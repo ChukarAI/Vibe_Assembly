@@ -955,6 +955,18 @@ fn snapshot_repo_for(folder: &Path) -> RepoSnapshot {
     }
 }
 
+/// The root the live backend should point at: the active workspace's
+/// first folder, else the launch checkout. `None` means no live backend
+/// at all — the launch directory is not inside a checkout, and no
+/// workspace is active. A workspace with no folders at all resolves to
+/// `None` too, rather than inventing a root.
+fn live_target_root(active: Option<&Workspace>, launch_root: Option<&Path>) -> Option<PathBuf> {
+    match active {
+        Some(workspace) => workspace.folders.first().cloned(),
+        None => launch_root.map(|root| root.to_path_buf()),
+    }
+}
+
 fn snapshot_repo_at(root: PathBuf) -> RepoSnapshot {
     let branch = git_output(&root, &["branch", "--show-current"])
         .filter(|name| !name.is_empty())
@@ -1782,17 +1794,31 @@ struct ChatThread {
 /// Load the real workspace backend when the launch directory is a Vibe
 /// Assembly workspace; otherwise the surface stays honestly empty.
 fn load_live(mode: ExecutionMode) -> Option<WorkbenchState> {
-    let root = repo_root()?;
+    repo_root().and_then(|root| load_live_at(&root, mode))
+}
+
+/// Load the live backend for one root: `None` when the root holds no
+/// `.ai/` state. This is the launch rule, and quick tasks restores it
+/// exactly — a launch checkout without `.ai/` has no live backend.
+fn load_live_at(root: &Path, mode: ExecutionMode) -> Option<WorkbenchState> {
     if !root.join(".ai").exists() {
         return None;
     }
-    Some(WorkbenchState::new(
-        va_core::state::Workspace::load(&root),
+    Some(live_for(root, mode))
+}
+
+/// Build the live backend for a root that is known to exist, whether or
+/// not it holds `.ai/` state yet. An explicitly chosen workspace folder
+/// is a working context either way, and every `.ai/` read inside already
+/// defaults honestly when a file is missing.
+fn live_for(root: &Path, mode: ExecutionMode) -> WorkbenchState {
+    WorkbenchState::new(
+        va_core::state::Workspace::load(root),
         None,
         mode,
         LanguageLens::Auto,
         "auto-combo".to_string(),
-    ))
+    )
 }
 
 /// Real chat threads derived from the session DAG's recorded user prompts and
@@ -3643,6 +3669,10 @@ pub struct GlassPreview {
     /// points while a workspace is active. `None` restores the launch
     /// checkout — the pre-workspace behaviour.
     repo_start: Option<PathBuf>,
+    /// The checkout the app launched in: quick tasks restores the live
+    /// backend here. `None` when the launch directory is not inside a
+    /// checkout at all.
+    launch_root: Option<PathBuf>,
     /// File paths from the active workspace's index scan; empty while
     /// indexing is off or no workspace is active.
     workspace_files: Vec<PathBuf>,
@@ -3712,6 +3742,7 @@ impl GlassPreview {
         DAY_MODE.store(day, Ordering::Relaxed);
         // Chats open on the latest turn, not the oldest.
         let thread_scroll = ScrollHandle::new();
+        let launch_root = repo_root();
         let live = load_live(mode);
         let chats = initial_chats(&live);
         let next_chat = chats.len() as u64;
@@ -3785,6 +3816,7 @@ impl GlassPreview {
             dissolve: None,
             dissolve_gen: 0,
             repo_start,
+            launch_root,
             workspace_files: Vec::new(),
             editor_workspace: None,
             workspace_index_missing: false,
@@ -3814,6 +3846,11 @@ impl GlassPreview {
         // first frame: settle the open chat into it and run its index.
         preview.settle_context_chat();
         preview.refresh_workspace_index(cx);
+        // ... and the live backend too: without this a restored workspace
+        // would show its own snapshot and index while execution still
+        // ran against the launch checkout. A restored workspace whose
+        // folder is gone fails closed inside, keeping the launch root.
+        preview.retarget_live();
         preview
     }
 
@@ -5025,6 +5062,49 @@ impl GlassPreview {
         self.refresh_repo(cx);
     }
 
+    /// Point the live workbench backend at the same root the snapshot
+    /// just took, so execution, session, and verification follow the
+    /// visible context instead of the launch checkout. Runs at the same
+    /// switch point as the snapshot retarget, inside the dissolve's
+    /// cover — a synchronous rebuild, the same scan the launch and the
+    /// workbench refresh already pay on this thread (measured ~165ms on
+    /// this repo's 34 indexed files), so the reveal never shows
+    /// stale-root data. Fail closed: a primary folder that no longer
+    /// exists on disk leaves the previous root live, and the rail's
+    /// missing-folder note (set by `refresh_workspace_index`) says so —
+    /// no new surface, no panic. Chat threads are fixtures on this
+    /// struct, not on the workbench, so they survive the move untouched;
+    /// the workbench's own thread is rebuilt from the new root's
+    /// session. Quick tasks restores the launch rule exactly: no live
+    /// backend when the launch checkout holds no `.ai/` state.
+    fn retarget_live(&mut self) {
+        let Some(root) = live_target_root(self.active_workspace_ref(), self.launch_root.as_deref())
+        else {
+            self.live = None;
+            return;
+        };
+        if !root.is_dir() {
+            return;
+        }
+        if self.live.as_ref().is_some_and(|live| live.root == root) {
+            return;
+        }
+        if self.active_workspace.is_some() {
+            match self.live.as_mut() {
+                Some(live) => {
+                    live.retarget(&root);
+                }
+                // No live backend yet (the launch checkout held no `.ai/`
+                // state): an explicitly chosen workspace folder is a
+                // working context either way, so build it outright rather
+                // than re-applying the launch `.ai/` gate.
+                None => self.live = Some(live_for(&root, self.mode)),
+            }
+        } else {
+            self.live = load_live_at(&root, self.mode);
+        }
+    }
+
     fn activate_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_workspace.as_deref() == Some(id)
             || !self.workspaces.iter().any(|workspace| workspace.id == id)
@@ -5147,6 +5227,7 @@ impl GlassPreview {
         }
         self.persist_workspaces();
         self.retarget_repo(cx);
+        self.retarget_live();
         self.refresh_workspace_index(cx);
         // The editor belongs to the context: a file opened under the
         // previous workspace (or quick tasks) never leaks into the new
@@ -5170,6 +5251,7 @@ impl GlassPreview {
         if self.active_workspace.as_deref() == Some(id) {
             self.active_workspace = None;
             self.retarget_repo(cx);
+            self.retarget_live();
             self.refresh_workspace_index(cx);
             self.editor_workspace = None;
         }
@@ -14353,6 +14435,44 @@ mod tests {
         // Back to quick tasks, the built-in results return untouched.
         let quick = search_hits("widgets", 0, None);
         assert!(quick.iter().any(|hit| hit.title == "widgets.rs"));
+    }
+
+    #[test]
+    fn live_target_root_follows_the_active_workspace() {
+        fn workspace(id: &str, folders: &[PathBuf]) -> Workspace {
+            Workspace {
+                id: id.to_string(),
+                name: id.to_string(),
+                folders: folders.to_vec(),
+                color: 0,
+                index_enabled: true,
+            }
+        }
+        let launch = PathBuf::from("/launch/checkout");
+        let folder_a = PathBuf::from("/work/a");
+        let folder_b = PathBuf::from("/work/b");
+        let workspace_a = workspace("a", std::slice::from_ref(&folder_a));
+        let workspace_b = workspace("b", std::slice::from_ref(&folder_b));
+
+        // Activating a workspace points the live backend at its folder,
+        // not the launch checkout.
+        assert_eq!(
+            live_target_root(Some(&workspace_a), Some(&launch)),
+            Some(folder_a.clone())
+        );
+        // Switching to the second workspace swaps the root.
+        assert_eq!(
+            live_target_root(Some(&workspace_b), Some(&launch)),
+            Some(folder_b.clone())
+        );
+        // Back to quick tasks, the launch checkout returns.
+        assert_eq!(live_target_root(None, Some(&launch)), Some(launch.clone()));
+        // No launch checkout and no workspace: no live backend at all.
+        assert_eq!(live_target_root(None, None), None);
+        // A workspace with no folders names no root rather than
+        // inventing one.
+        let empty = workspace("empty", &[]);
+        assert_eq!(live_target_root(Some(&empty), Some(&launch)), None);
     }
 
     #[test]

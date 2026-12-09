@@ -1480,6 +1480,28 @@ impl WorkbenchState {
         self.show_palette = false;
     }
 
+    /// Point this workbench at another root, re-reading everything that
+    /// belongs to the root: the repo map, the `.ai/` state (session,
+    /// verification, model combos), the task lock, the branch, and the
+    /// session views. The open buffers, thread, and patch state are
+    /// rebuilt from the new root — they name files under the old one,
+    /// so carrying them over would leak the old context into the new.
+    /// Mode, language lens, and the selected model survive the move:
+    /// they are the user's choices, not the root's. Returns false,
+    /// leaving the state untouched, when `root` is not a directory on
+    /// disk, so a deleted folder can never strand the workbench on a
+    /// dead root.
+    pub fn retarget(&mut self, root: &Path) -> bool {
+        if !root.is_dir() {
+            return false;
+        }
+        let mode = self.mode;
+        let language = self.language;
+        let model = self.model.clone();
+        *self = Self::new(Workspace::load(root), None, mode, language, model);
+        true
+    }
+
     pub fn refresh(&mut self) {
         self.tree = scan_project_tree(&self.root);
         self.repo_map = RepoMap::scan(&self.root);
@@ -3284,6 +3306,123 @@ mod tests {
         state.rollback();
         assert!(state.pending_patch.is_none());
         assert!(state.patch_preview.is_none());
+        drop(state);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Two fixture roots with distinguishable `.ai/` state, for the
+    /// retarget tests: distinct sources, verification notes, model
+    /// combos, and one recorded session prompt each.
+    fn retarget_fixture(name: &str, marker: &str) -> PathBuf {
+        let dir = temp_workspace(name);
+        fs::write(
+            dir.join("src").join(format!("{marker}.rs")),
+            format!("pub fn {marker}() {{\n    1\n}}\n"),
+        )
+        .expect("write marker source");
+        fs::write(
+            dir.join(".ai").join("verification.md"),
+            format!("verification for {marker}\n"),
+        )
+        .expect("write verification");
+        fs::write(
+            dir.join(".ai").join("model_combo.txt"),
+            format!("combo-{marker}-model\n"),
+        )
+        .expect("write model combo");
+        let mut state = state_for(&dir);
+        state.push_session(NodeKind::Prompt {
+            role: "user".to_string(),
+            text: format!("prompt for {marker}"),
+        });
+        state.persist_session();
+        drop(state);
+        dir
+    }
+
+    fn session_prompt_texts(state: &WorkbenchState) -> Vec<String> {
+        state
+            .session
+            .nodes()
+            .filter_map(|node| match &node.kind {
+                NodeKind::Prompt { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn retarget_swaps_repo_map_and_ai_state_between_roots() {
+        let dir_a = retarget_fixture("retarget-a", "alpha");
+        let dir_b = retarget_fixture("retarget-b", "beta");
+        let mut state = state_for(&dir_a);
+        assert_eq!(state.root, dir_a);
+        assert_eq!(state.repo_map.root, dir_a);
+        assert!(state
+            .repo_map
+            .files
+            .contains_key(&PathBuf::from("src/alpha.rs")));
+        assert!(state.verify_output.contains("verification for alpha"));
+        assert!(state
+            .models
+            .iter()
+            .any(|model| model == "combo-alpha-model"));
+        assert_eq!(session_prompt_texts(&state), vec!["prompt for alpha"]);
+
+        assert!(state.retarget(&dir_b));
+        assert_eq!(state.root, dir_b);
+        assert_eq!(state.repo_map.root, dir_b);
+        assert!(state
+            .repo_map
+            .files
+            .contains_key(&PathBuf::from("src/beta.rs")));
+        assert!(!state
+            .repo_map
+            .files
+            .contains_key(&PathBuf::from("src/alpha.rs")));
+        assert!(state.verify_output.contains("verification for beta"));
+        assert!(state.models.iter().any(|model| model == "combo-beta-model"));
+        assert_eq!(session_prompt_texts(&state), vec!["prompt for beta"]);
+        // The thread is rebuilt from the new root, not carried over.
+        assert!(!state.thread.is_empty());
+        assert_eq!(state.dag.len(), state.session.len());
+
+        // And back again: the swap is symmetric, nothing is lost.
+        assert!(state.retarget(&dir_a));
+        assert_eq!(state.root, dir_a);
+        assert_eq!(session_prompt_texts(&state), vec!["prompt for alpha"]);
+        assert!(state.verify_output.contains("verification for alpha"));
+
+        drop(state);
+        let _ = fs::remove_dir_all(dir_a);
+        let _ = fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn retarget_preserves_mode_language_and_model() {
+        let dir_a = retarget_fixture("retarget-choices-a", "alpha");
+        let dir_b = retarget_fixture("retarget-choices-b", "beta");
+        let mut state = state_for(&dir_a);
+        state.set_mode(ExecutionMode::Debug);
+        state.set_model("claude-sonnet".to_string());
+        assert!(state.retarget(&dir_b));
+        assert_eq!(state.mode, ExecutionMode::Debug);
+        assert_eq!(state.language, LanguageLens::Auto);
+        assert_eq!(state.model, "claude-sonnet");
+        drop(state);
+        let _ = fs::remove_dir_all(dir_a);
+        let _ = fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn retarget_to_a_missing_folder_fails_closed() {
+        let dir = retarget_fixture("retarget-missing", "alpha");
+        let mut state = state_for(&dir);
+        let gone = dir.join("gone");
+        assert!(!state.retarget(&gone));
+        assert_eq!(state.root, dir);
+        assert_eq!(state.repo_map.root, dir);
+        assert_eq!(session_prompt_texts(&state), vec!["prompt for alpha"]);
         drop(state);
         let _ = fs::remove_dir_all(dir);
     }
