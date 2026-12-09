@@ -275,11 +275,18 @@ pub fn pristine_template_files() -> Vec<(&'static str, &'static str)> {
 /// clobber durable, template-seeded files (project configuration above
 /// all). A named template's own seeded copies, applied after these
 /// defaults, win over them.
+/// The repo's curated model-knowledge base, embedded so `init` can seed
+/// it into fresh workspaces. Without it the `models` command fails on a
+/// fresh workspace (the offline allocator has nothing to read), which is
+/// exactly what an agent hitting a fresh workspace sees first.
+pub const DEFAULT_MODEL_KNOWLEDGE: &str = include_str!("../../../.ai/model_knowledge.json");
+
 pub fn init_seed_files() -> Vec<(&'static str, &'static str)> {
     let mut files = pristine_template_files();
     files.push(("ticket_contract.md", DEFAULT_TICKET_CONTRACT));
     files.push(("project_config.md", DEFAULT_PROJECT_CONFIG));
     files.push(("project_overview.md", DEFAULT_PROJECT_OVERVIEW));
+    files.push(("model_knowledge.json", DEFAULT_MODEL_KNOWLEDGE));
     files
 }
 
@@ -495,9 +502,19 @@ mod tests {
             "ticket_contract.md",
             "project_config.md",
             "project_overview.md",
+            "model_knowledge.json",
         ] {
             assert!(ai.join(f).is_file(), "fresh init must seed {f}");
         }
+
+        // The seeded knowledge base must parse: `models` reads it offline
+        // on a fresh workspace.
+        let knowledge = crate::allocator::load_knowledge(&project_dir)
+            .expect("seeded model_knowledge.json must parse");
+        assert!(
+            !knowledge.models.is_empty(),
+            "seeded model_knowledge.json must not be empty"
+        );
 
         // init_metadata fills the project name, so no placeholder remains
         // for doctor's "project configured" check to trip on.

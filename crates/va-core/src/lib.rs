@@ -1,6 +1,7 @@
 //! Core state engine, parser, router client, and allocator for Vibe Assembly.
 //! Pure Rust library with zero Node.js/npm dependencies.
 
+pub mod agent_roles;
 pub mod allocator;
 pub mod bootstrap;
 pub mod knowledge;
@@ -17,6 +18,12 @@ pub mod state;
 pub mod winhttp;
 
 // Re-export common types
+pub use agent_roles::{
+    check_depth, current_depth, is_free_model, load_agent_roles, parse_agent_roles,
+    save_agent_roles, serialize_agent_roles, to_json, validate_against_router, AgentLimits,
+    AgentRoles, RoleModel, RoleValidation, AGENT_DEPTH_ENV, AGENT_ROLES_FILE, AGENT_ROLES_VERSION,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_STEPS, DEFAULT_RUN_TIMEOUT_MS,
+};
 pub use allocator::{allocate, classify_model, load_knowledge, AllocationResult, ModelKnowledge};
 pub use bootstrap::{init_workspace, reset_template_state, TemplateInfo};
 pub use knowledge::{auto_combo, score_model, Assignment, Fitness, Role as ModelRole};

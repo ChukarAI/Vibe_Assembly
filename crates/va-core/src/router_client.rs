@@ -1105,6 +1105,64 @@ pub fn assignment_from_models(models: &[String], source: &str) -> RouterAssignme
     }
 }
 
+/// The model pool agent surfaces allocate from: live Router models when
+/// the Router answers, else `.ai/model_combo.txt` (plain ids; `role=model`
+/// locks are not pool members), plus zero-cost Vibe Local models when the
+/// Router is offline. Returns the pool and a human source label.
+///
+/// Unlike the old MCP auto-combo fallback, this never invents model ids:
+/// an empty pool is reported as empty, and the caller decides what that
+/// means.
+pub fn available_model_pool(root: &Path) -> (Vec<String>, String) {
+    let gateway = fetch_default();
+    if gateway.is_live() {
+        let models = gateway.model_names();
+        let n = models.len();
+        return (models, format!("Vibe Router ({n} model(s))"));
+    }
+
+    let mut models: Vec<String> = Vec::new();
+    let mut source = String::new();
+    if let Ok(text) = std::fs::read_to_string(root.join(".ai").join("model_combo.txt")) {
+        for line in text.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let clean = l.split('#').next().unwrap_or(l).trim();
+            if clean.is_empty() || clean.contains('=') {
+                continue;
+            }
+            models.push(clean.to_string());
+        }
+        if !models.is_empty() {
+            source = ".ai/model_combo.txt".to_string();
+        }
+    }
+
+    // Router offline: merge zero-cost Vibe Local models into the pool so
+    // local inference is allocated without a combo file.
+    let (local_host, local_port) = crate::local_node::local_endpoint();
+    if let Some(node) = crate::local_node::probe_vibe_local(&local_host, local_port, 300) {
+        let mut added = 0usize;
+        for model in node.models {
+            if !models.contains(&model) {
+                models.push(model);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            source = if source.is_empty() {
+                format!("Vibe Local ({added} zero-cost model(s))")
+            } else {
+                format!("{source} + Vibe Local ({added} zero-cost)")
+            };
+        }
+    }
+
+    (models, source)
+}
+
 /// Query the gateway with contextual Vibe-Link headers, falling back to /v1/models on 404.
 pub fn fetch_assignment_with_context(
     host: &str,
@@ -1771,6 +1829,38 @@ mod tests {
         assert_eq!(auth.bearer.as_deref(), Some("later-token"));
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn model_pool_reads_the_combo_file_and_never_invents_ids() {
+        // No Router on 127.0.0.1:20128 in the test sandbox, and no Vibe
+        // Local node: the pool must be exactly the combo file's plain ids.
+        let dir = std::env::temp_dir().join("va-pool-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".ai")).unwrap();
+        std::fs::write(
+            dir.join(".ai").join("model_combo.txt"),
+            "# comment\nreal-one\nboss=locked-boss\nreal-two # inline\n",
+        )
+        .unwrap();
+        let (models, source) = available_model_pool(&dir);
+        assert_eq!(models, vec!["real-one", "real-two"]);
+        assert!(source.contains("model_combo.txt"));
+        assert!(
+            models
+                .iter()
+                .all(|m| !m.contains("fallback") && !m.contains("default-")),
+            "pool must never invent ids: {models:?}"
+        );
+
+        // Empty combo, no Router: the pool is empty, honestly.
+        let bare = std::env::temp_dir().join("va-pool-test-bare");
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(bare.join(".ai")).unwrap();
+        let (models, _) = available_model_pool(&bare);
+        assert!(models.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
     }
 
     #[test]

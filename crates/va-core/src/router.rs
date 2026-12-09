@@ -243,13 +243,17 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
                         .and_then(|v| v.as_str())
                         .unwrap_or("workhorse");
 
-                    // Model name: if locked, use locked; else pick from combo or default
-                    let model = if let Some(l) = locks.get(&mode_norm) {
-                        l.clone()
-                    } else if let Some(first) = combo.first() {
-                        first.clone()
-                    } else {
-                        format!("default-{}-model", primary_class)
+                    // Model name: a lock wins, else the combo's first line.
+                    // A role with no real model source is SKIPPED: inventing
+                    // an id here (`default-<class>-model`) used to leak into
+                    // machine-readable `--json status` output, where an
+                    // agent would try to call a model that does not exist.
+                    let Some(model) = locks
+                        .get(&mode_norm)
+                        .cloned()
+                        .or_else(|| combo.first().cloned())
+                    else {
+                        continue;
                     };
 
                     roles.push(RoleAllocation {
@@ -272,7 +276,9 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
         }
     }
 
-    // Minimal baseline fallback when files are absent
+    // Minimal baseline fallback when files are absent. Only roles with a
+    // real model source (a combo lock) are listed — no invented ids (see
+    // above). With no source at all the honest answer is zero roles.
     let modes = [
         ("boss", "flagship"),
         ("chat", "fast"),
@@ -281,22 +287,31 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
         ("agent", "workhorse"),
     ];
 
-    let roles = modes
+    let roles: Vec<RoleAllocation> = modes
         .iter()
-        .map(|(m, c)| RoleAllocation {
-            mode: (*m).to_string(),
-            model: locks
+        .filter_map(|(m, c)| {
+            locks
                 .get(*m)
                 .cloned()
-                .unwrap_or_else(|| format!("fallback-{}", c)),
-            class: (*c).to_string(),
-            recommended_ticket_size: "S".to_string(),
+                .or_else(|| combo.first().cloned())
+                .map(|model| RoleAllocation {
+                    mode: (*m).to_string(),
+                    model,
+                    class: (*c).to_string(),
+                    recommended_ticket_size: "S".to_string(),
+                })
         })
         .collect();
 
+    let source = if roles.is_empty() {
+        "offline (default): no models known".to_string()
+    } else {
+        "offline (default)".to_string()
+    };
+
     RouterAssignment {
         is_live: false,
-        source: "offline (default)".to_string(),
+        source,
         roles,
         recommended_ticket_sizes: default_sizes,
     }
@@ -347,7 +362,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_offline_fallback_when_unreachable() {
+    fn offline_fallback_without_any_model_source_lists_no_roles() {
+        // No combo file, no knowledge file: the honest answer is zero
+        // roles. Inventing `fallback-<class>` ids here used to leak into
+        // machine-readable `--json status` output.
         let dir = std::env::temp_dir().join("va-router-offline-test");
         let ai = dir.join(".ai");
         let _ = fs::create_dir_all(&ai);
@@ -355,8 +373,57 @@ mod tests {
         let res = resolve_assignment(&dir);
         assert!(!res.is_live);
         assert!(res.source.contains("offline"));
+        assert!(res.roles.is_empty());
+        assert!(res.source.contains("no models known"));
+        assert!(
+            res.roles.iter().all(|r| !r.model.starts_with("fallback-")),
+            "must never invent fallback model ids"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_fallback_uses_the_combo_first_line() {
+        let dir = std::env::temp_dir().join("va-router-offline-combo-test");
+        let ai = dir.join(".ai");
+        let _ = fs::create_dir_all(&ai);
+        fs::write(
+            ai.join("model_combo.txt"),
+            "real-model-one\nreal-model-two\n",
+        )
+        .unwrap();
+
+        let res = resolve_assignment(&dir);
+        assert!(!res.is_live);
         assert!(!res.roles.is_empty());
         assert!(res.roles.iter().any(|r| r.mode == "code"));
+        assert!(
+            res.roles.iter().all(|r| r.model == "real-model-one"),
+            "every role must name the real combo model, got: {:?}",
+            res.roles
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_fallback_honours_combo_locks_per_role() {
+        let dir = std::env::temp_dir().join("va-router-offline-lock-test");
+        let ai = dir.join(".ai");
+        let _ = fs::create_dir_all(&ai);
+        fs::write(
+            ai.join("model_combo.txt"),
+            "plain-model\nboss=locked-boss-model\n",
+        )
+        .unwrap();
+
+        let res = resolve_assignment(&dir);
+        assert!(!res.is_live);
+        let boss = res.roles.iter().find(|r| r.mode == "boss").unwrap();
+        assert_eq!(boss.model, "locked-boss-model");
+        let code = res.roles.iter().find(|r| r.mode == "code").unwrap();
+        assert_eq!(code.model, "plain-model");
 
         let _ = fs::remove_dir_all(&dir);
     }
