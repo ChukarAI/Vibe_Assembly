@@ -19,20 +19,29 @@
 //!    and files touched. Nothing about a run is reported as success when
 //!    it was not.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use va_core::agent_errors::{unknown_role as unknown_role_error, AgentError};
 use va_core::agent_roles::{
-    check_depth, load_agent_roles, validate_against_router, AgentRoles, RoleModel, AGENT_DEPTH_ENV,
+    check_depth, is_free_model, load_agent_roles, validate_against_router, AgentRoles, RoleModel,
+    AGENT_DEPTH_ENV,
 };
 use va_core::knowledge::context_window_tokens;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
-use va_core::router_client::fetch_v1_models_detailed_default;
+use va_core::router_client::{fetch_v1_models_detailed_default, GatewayModel};
 use va_core::runtime::AtomicStateSync;
 
+use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
+use crate::agent_runs::{
+    append_event, cancel_path, load_record, new_run_id, now_ms, record_path,
+    save_checkpoint_session, save_record, RunCheckpoint, RunRecord, RunStatus,
+};
 use crate::engine::{Engine, EngineError, StagnationPolicy};
 use crate::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use crate::session::{ContextWindowConfig, NodeKind, Session};
@@ -52,6 +61,10 @@ pub struct AgentRunRequest {
     pub offline_mock: bool,
     /// Run-wide reasoning effort; a role map entry wins for its role.
     pub effort: ReasoningEffort,
+    /// Caller-supplied run id for correlation / idempotency. `None` means
+    /// "generate one". A supplied id that already has a record refuses
+    /// the run as a duplicate.
+    pub run_id: Option<String>,
 }
 
 impl Default for AgentRunRequest {
@@ -65,16 +78,31 @@ impl Default for AgentRunRequest {
             max_cost_micros: None,
             offline_mock: false,
             effort: ReasoningEffort::Auto,
+            run_id: None,
         }
     }
+}
+
+/// Overrides for `resume_agent_run`: new limits for the resumed segment.
+/// Everything else (task, mode, role map) comes from the stored record
+/// and the current role map file.
+#[derive(Debug, Clone, Default)]
+pub struct ResumeRequest {
+    pub max_steps: Option<u32>,
+    pub run_timeout_ms: Option<u64>,
+    pub max_cost_micros: Option<u64>,
 }
 
 /// The run result, serialized identically by the MCP tool and the CLI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRunResult {
-    /// `ok` | `stagnation` | `error` | `router_unreachable` | `refused`.
+    /// `ok` | `stagnation` | `error` | `router_unreachable` | `refused` |
+    /// `cancelled`.
     pub status: String,
     pub mode: String,
+    /// The run id. Empty when no run was started (a pre-start refusal).
+    #[serde(default)]
+    pub run_id: String,
     /// Models assigned to each role for this run: the models the run
     /// resolved live where it called them, plus the role map's assignment
     /// for roles the run never resolved (in an offline-mock run nothing
@@ -96,6 +124,20 @@ pub struct AgentRunResult {
     /// Human-readable failure detail, when the status is not `ok`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Machine-readable failure kind, when the status is not `ok`:
+    /// `cost_cap_exceeded` | `scope_denied` | `deadline_exceeded` |
+    /// `cancelled` | the `AgentError` code for pre-start refusals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    /// Pre-run cost estimate in micro-dollars, when it could be computed
+    /// (0 when every model the run uses is free, or the run is an
+    /// offline mock). `None` means unknown — the Router publishes no
+    /// per-model pricing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_micros: Option<u64>,
+    /// What the estimate is based on (`None` when there is no estimate).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_estimate_basis: Option<String>,
     /// Stagnation asked for a speculative-tournament escalation.
     pub escalate_tournament: bool,
 }
@@ -105,6 +147,7 @@ impl AgentRunResult {
         Self {
             status: "refused".to_string(),
             mode: mode.to_string(),
+            run_id: String::new(),
             models_used: BTreeMap::new(),
             steps: 0,
             patches: 0,
@@ -115,8 +158,20 @@ impl AgentRunResult {
             files_touched: Vec::new(),
             answer: None,
             error: Some(error.into()),
+            error_kind: None,
+            estimated_cost_micros: None,
+            cost_estimate_basis: None,
             escalate_tournament: false,
         }
+    }
+
+    /// A refusal from a structured [`AgentError`]: the code lands in
+    /// `error_kind` so a caller can switch on it.
+    fn refused_err(mode: &str, run_id: &str, err: AgentError) -> Self {
+        let mut r = Self::refused(mode, err.to_string());
+        r.run_id = run_id.to_string();
+        r.error_kind = Some(err.code.to_string());
+        r
     }
 }
 
@@ -146,13 +201,51 @@ impl Drop for EnvDepthGuard {
 /// Run one agent task. Never panics on bad input: every refusal is a
 /// structured result with `status` != `ok`.
 pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
+    run_agent_task_with_sink(root, req, None)
+}
+
+/// The same run, with a live event sink: every event the run emits is
+/// forwarded to `sink` as it happens (the run layer also persists a
+/// checkpoint on each step and appends every event to the run's log).
+pub fn run_agent_task_with_sink(
+    root: &Path,
+    req: AgentRunRequest,
+    caller_sink: Option<EventSink>,
+) -> AgentRunResult {
     let started = Instant::now();
     let mode = req.mode;
     if req.task.trim().is_empty() {
         let mut r = AgentRunResult::refused(mode.as_str(), "empty task");
+        r.error_kind = Some("empty_task".to_string());
         r.duration_ms = started.elapsed().as_millis() as u64;
         return r;
     }
+
+    // Resolve the run id. A caller-supplied id that already has a record
+    // refuses as a duplicate — the caller can inspect or resume it.
+    let run_id = match req.run_id.as_deref() {
+        Some(id) if !id.trim().is_empty() => {
+            let id = id.trim().to_string();
+            if record_path(root, &id).exists() {
+                let status = load_record(root, &id)
+                    .map(|r| r.status.as_str().to_string())
+                    .unwrap_or_else(|_| "unknown".to_string());
+                let mut r = AgentRunResult::refused_err(
+                    mode.as_str(),
+                    &id,
+                    AgentError::new(
+                        "duplicate_run_id",
+                        format!("run `{id}` already exists (status {status})"),
+                        "use `agent status <run-id>` to inspect it, or `agent resume <run-id>` to continue it",
+                    ),
+                );
+                r.duration_ms = started.elapsed().as_millis() as u64;
+                return r;
+            }
+            id
+        }
+        _ => new_run_id(&req.task),
+    };
 
     // 1. Role map (file) + per-call overrides. An invalid file refuses
     // the run: silently ignoring an operator's explicit map would be the
@@ -160,7 +253,15 @@ pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
     let file_roles = match load_agent_roles(root) {
         Ok(r) => r.unwrap_or_default(),
         Err(e) => {
-            let mut r = AgentRunResult::refused(mode.as_str(), e);
+            let mut r = AgentRunResult::refused_err(
+                mode.as_str(),
+                &run_id,
+                AgentError::new(
+                    "invalid_role_file",
+                    e,
+                    "edit .ai/agent_roles.json (see `agent roles` for the schema) or delete it to use defaults",
+                ),
+            );
             r.duration_ms = started.elapsed().as_millis() as u64;
             return r;
         }
@@ -171,10 +272,8 @@ pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
     };
     for (key, entry) in &req.role_overrides {
         let Some(role) = va_core::knowledge::Role::parse(key) else {
-            let mut r = AgentRunResult::refused(
-                mode.as_str(),
-                format!("unknown role `{key}` in per-call overrides"),
-            );
+            let mut r =
+                AgentRunResult::refused_err(mode.as_str(), &run_id, unknown_role_error(key));
             r.duration_ms = started.elapsed().as_millis() as u64;
             return r;
         };
@@ -184,9 +283,14 @@ pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
             match roles.roles.get(role.as_str()) {
                 Some(m) => m.model.clone(),
                 None => {
-                    let mut r = AgentRunResult::refused(
+                    let mut r = AgentRunResult::refused_err(
                         mode.as_str(),
-                        format!("role `{key}` has an effort override but no model in the role map"),
+                        &run_id,
+                        AgentError::new(
+                            "role_without_model",
+                            format!("role `{key}` has an effort override but no model in the role map"),
+                            "add a model for the role in .ai/agent_roles.json or pass role=model for this run",
+                        ),
                     );
                     r.duration_ms = started.elapsed().as_millis() as u64;
                     return r;
@@ -199,8 +303,15 @@ pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
     }
     if let Some(n) = req.max_steps {
         if n == 0 || n > 1_000 {
-            let mut r =
-                AgentRunResult::refused(mode.as_str(), "max_steps must be 1..=1000".to_string());
+            let mut r = AgentRunResult::refused_err(
+                mode.as_str(),
+                &run_id,
+                AgentError::new(
+                    "invalid_limit",
+                    "max_steps must be 1..=1000",
+                    "pass --max-steps within 1..=1000, or set it in .ai/agent_roles.json limits",
+                ),
+            );
             r.duration_ms = started.elapsed().as_millis() as u64;
             return r;
         }
@@ -208,9 +319,14 @@ pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
     }
     if let Some(ms) = req.run_timeout_ms {
         if !(1_000..=3_600_000).contains(&ms) {
-            let mut r = AgentRunResult::refused(
+            let mut r = AgentRunResult::refused_err(
                 mode.as_str(),
-                "run_timeout_ms must be 1000..=3600000".to_string(),
+                &run_id,
+                AgentError::new(
+                    "invalid_limit",
+                    "run_timeout_ms must be 1000..=3600000",
+                    "pass --run-timeout-ms within 1000..=3600000, or set it in .ai/agent_roles.json limits",
+                ),
             );
             r.duration_ms = started.elapsed().as_millis() as u64;
             return r;
@@ -227,7 +343,15 @@ pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
     let child_depth = match check_depth(roles.limits.max_depth) {
         Ok(d) => d,
         Err(e) => {
-            let mut r = AgentRunResult::refused(mode.as_str(), e);
+            let mut r = AgentRunResult::refused_err(
+                mode.as_str(),
+                &run_id,
+                AgentError::new(
+                    "depth_exceeded",
+                    e,
+                    "a run is already active in this call chain; raise max_depth in the role map (1..=5) or run outside the nested call",
+                ),
+            );
             r.duration_ms = started.elapsed().as_millis() as u64;
             return r;
         }
@@ -235,52 +359,551 @@ pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
     // The raised depth lives only for this run: the guard restores the
     // previous value on every return path. Without it, a long-lived MCP
     // server process would refuse every run after the first as "nested".
-    let _depth_guard = EnvDepthGuard::raise(child_depth);
+    let depth_guard = EnvDepthGuard::raise(child_depth);
 
-    // 3. Pre-flight + model validation against the live Router list.
+    // 3. Create the run record, then execute. From here on the run
+    // exists and is inspectable (`agent status <run-id>`).
+    let mut record = RunRecord::new(&run_id, &req.task, mode.as_str());
+    record.max_steps = roles.limits.max_steps;
+    record.max_cost_micros = roles.limits.max_cost_micros;
+    record.run_timeout_ms = roles.limits.run_timeout_ms;
+    record.max_depth = roles.limits.max_depth;
+    record.offline_mock = req.offline_mock;
+    if let Err(e) = save_record(root, &record) {
+        let mut r = AgentRunResult::refused_err(
+            mode.as_str(),
+            &run_id,
+            AgentError::new(
+                "run_record_unreadable",
+                format!("cannot write run record: {e}"),
+                "check the workspace .ai directory is writable",
+            ),
+        );
+        r.duration_ms = started.elapsed().as_millis() as u64;
+        return r;
+    }
+    let mut session = Session::new();
+    session.push(NodeKind::Prompt {
+        role: "user".to_string(),
+        text: req.task.clone(),
+    });
+    let _ = session.commit();
+    execute_run(
+        root,
+        req,
+        roles,
+        record,
+        session,
+        RunBase::default(),
+        started,
+        caller_sink,
+        depth_guard,
+        false,
+    )
+}
+
+/// Resume a run from its last checkpoint instead of restarting it
+/// (ADR-024). Only interrupted, cancelled, or failed runs resume; chat
+/// runs are single asks and have nothing to resume. The resumed run
+/// continues the same record and run id, with the current role map (the
+/// operator may have fixed a scope or raised a cap since the run died).
+pub fn resume_agent_run(
+    root: &Path,
+    run_id: &str,
+    resume: ResumeRequest,
+    caller_sink: Option<EventSink>,
+) -> AgentRunResult {
+    let started = Instant::now();
+    let mut record = match load_record(root, run_id) {
+        Ok(r) => r,
+        Err(e) => {
+            let mut r = AgentRunResult::refused("", e.to_string());
+            r.run_id = run_id.to_string();
+            r.error_kind = Some(e.code.to_string());
+            r.duration_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+    };
+    let mode = match record.mode.parse::<ExecutionMode>() {
+        Ok(m) => m,
+        Err(e) => {
+            let mut r = AgentRunResult::refused_err(
+                "",
+                run_id,
+                AgentError::new(
+                    "run_record_corrupt",
+                    format!("run record {run_id} has an unknown mode: {e}"),
+                    "the record is corrupt; start a fresh run instead",
+                ),
+            );
+            r.duration_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+    };
+    if mode == ExecutionMode::Chat {
+        let mut r = AgentRunResult::refused_err(
+            mode.as_str(),
+            run_id,
+            AgentError::new(
+                "run_not_resumable",
+                "chat runs are a single ask and cannot be resumed",
+                "start a fresh run with the same task",
+            ),
+        );
+        r.duration_ms = started.elapsed().as_millis() as u64;
+        return r;
+    }
+    let now = now_ms();
+    if !record.is_resumable(now) {
+        let status = record.effective_status(now);
+        let mut r = AgentRunResult::refused_err(
+            mode.as_str(),
+            run_id,
+            AgentError::new(
+                "run_not_resumable",
+                format!(
+                    "run `{run_id}` is {} and cannot be resumed",
+                    status.as_str()
+                ),
+                "only interrupted, cancelled, or failed runs resume; finished runs are done, refused runs never started",
+            ),
+        );
+        r.duration_ms = started.elapsed().as_millis() as u64;
+        return r;
+    }
+    let session = match crate::agent_runs::load_checkpoint_session(root, run_id) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut r = AgentRunResult::refused("", e.to_string());
+            r.run_id = run_id.to_string();
+            r.error_kind = Some(e.code.to_string());
+            r.duration_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+    };
+    // Current role map: the operator may have fixed a scope or a cap.
+    let mut roles = match load_agent_roles(root) {
+        Ok(r) => r.unwrap_or_default(),
+        Err(e) => {
+            let mut r = AgentRunResult::refused_err(
+                mode.as_str(),
+                run_id,
+                AgentError::new(
+                    "invalid_role_file",
+                    e,
+                    "edit .ai/agent_roles.json or delete it to use defaults",
+                ),
+            );
+            r.duration_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+    };
+    // Limits: the record's, with the resume overrides.
+    roles.limits.max_steps = record.max_steps;
+    roles.limits.max_cost_micros = record.max_cost_micros;
+    roles.limits.run_timeout_ms = record.run_timeout_ms;
+    roles.limits.max_depth = record.max_depth;
+    if let Some(n) = resume.max_steps {
+        if n == 0 || n > 1_000 {
+            let mut r = AgentRunResult::refused_err(
+                mode.as_str(),
+                run_id,
+                AgentError::new(
+                    "invalid_limit",
+                    "max_steps must be 1..=1000",
+                    "pass --max-steps within 1..=1000",
+                ),
+            );
+            r.duration_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+        roles.limits.max_steps = n;
+    }
+    if let Some(ms) = resume.run_timeout_ms {
+        if !(1_000..=3_600_000).contains(&ms) {
+            let mut r = AgentRunResult::refused_err(
+                mode.as_str(),
+                run_id,
+                AgentError::new(
+                    "invalid_limit",
+                    "run_timeout_ms must be 1000..=3600000",
+                    "pass --run-timeout-ms within 1000..=3600000",
+                ),
+            );
+            r.duration_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+        roles.limits.run_timeout_ms = ms;
+    }
+    if let Some(cap) = resume.max_cost_micros {
+        roles.limits.max_cost_micros = cap;
+    }
+    if record.steps >= roles.limits.max_steps {
+        let mut r = AgentRunResult::refused_err(
+            mode.as_str(),
+            run_id,
+            AgentError::new(
+                "run_not_resumable",
+                format!(
+                    "run `{run_id}` already used its step cap ({} steps); raise max_steps to continue",
+                    record.steps
+                ),
+                "resume with --max-steps above the steps already done",
+            ),
+        );
+        r.duration_ms = started.elapsed().as_millis() as u64;
+        return r;
+    }
+    let child_depth = match check_depth(roles.limits.max_depth) {
+        Ok(d) => d,
+        Err(e) => {
+            let mut r = AgentRunResult::refused_err(
+                mode.as_str(),
+                run_id,
+                AgentError::new(
+                    "depth_exceeded",
+                    e,
+                    "a run is already active in this call chain; run outside the nested call",
+                ),
+            );
+            r.duration_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+    };
+    let depth_guard = EnvDepthGuard::raise(child_depth);
+    record.status = RunStatus::Running;
+    record.resumes += 1;
+    record.last_heartbeat_ms = now;
+    record.finished_at_ms = None;
+    record.error = None;
+    record.error_kind = None;
+    if let Err(e) = save_record(root, &record) {
+        let mut r = AgentRunResult::refused_err(
+            mode.as_str(),
+            run_id,
+            AgentError::new(
+                "run_record_unreadable",
+                format!("cannot write run record: {e}"),
+                "check the workspace .ai directory is writable",
+            ),
+        );
+        r.duration_ms = started.elapsed().as_millis() as u64;
+        return r;
+    }
+    let base = RunBase {
+        steps: record.steps,
+        patches: record.patches,
+        verifications: record.verifications,
+        judge_rejections: record.judge_rejections,
+        cost_micros: record.cost_micros,
+        cost_by_role: record.cost_by_role.clone(),
+        files_touched: record.files_touched.clone(),
+        duration_ms: record.duration_ms,
+    };
+    let req = AgentRunRequest {
+        task: record.task.clone(),
+        mode,
+        role_overrides: BTreeMap::new(),
+        max_steps: Some(roles.limits.max_steps),
+        run_timeout_ms: Some(roles.limits.run_timeout_ms),
+        max_cost_micros: Some(roles.limits.max_cost_micros),
+        offline_mock: record.offline_mock,
+        effort: ReasoningEffort::Auto,
+        run_id: Some(run_id.to_string()),
+    };
+    execute_run(
+        root,
+        req,
+        roles,
+        record,
+        session,
+        base,
+        started,
+        caller_sink,
+        depth_guard,
+        true,
+    )
+}
+
+/// Totals a resumed run carries in, so results and caps bound the whole
+/// logical run rather than just the new segment.
+#[derive(Debug, Clone, Default)]
+struct RunBase {
+    steps: u32,
+    patches: u32,
+    verifications: u32,
+    judge_rejections: u32,
+    cost_micros: u64,
+    cost_by_role: BTreeMap<String, u64>,
+    files_touched: Vec<String>,
+    duration_ms: u64,
+}
+
+/// Mutable state shared by a run's event sinks: the record being built,
+/// the latest known spend, and the caller's sink.
+struct SinkState {
+    root: PathBuf,
+    record: RunRecord,
+    step_offset: u32,
+    last_engine_step: u32,
+    last_cost_micros: u64,
+    last_cost_by_role: BTreeMap<String, u64>,
+    caller_sink: Option<EventSink>,
+}
+
+/// The single funnel for a run's events: normalizes the step number
+/// (planner completion events carry the planner's counter; the log uses
+/// the engine's), tracks the latest spend, persists a checkpoint on
+/// every finished step, appends the event to the run's log, and forwards
+/// it to the caller's sink. Never panics and never fails the run: a
+/// persistence failure here is best-effort (the terminal record write
+/// at the end of the run is authoritative).
+fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &Session) {
+    let mut event = event.clone();
+    {
+        let mut s = state.borrow_mut();
+        match &event.kind {
+            AgentEventKind::StepStarted { .. } | AgentEventKind::StepFinished { .. } => {
+                s.last_engine_step = event.step;
+            }
+            AgentEventKind::Completion {
+                role,
+                total_cost_micros,
+                role_total_cost_micros,
+                ..
+            } => {
+                event.step = s.last_engine_step;
+                s.last_cost_micros = *total_cost_micros;
+                s.last_cost_by_role
+                    .insert(role.clone(), *role_total_cost_micros);
+            }
+            _ => {}
+        }
+        if let AgentEventKind::StepFinished { action, .. } = &event.kind {
+            let step = s.step_offset + event.step;
+            s.record.steps = step;
+            s.record.current_step = step;
+            s.record.current_action = Some(action.clone());
+            s.record.cost_micros = s.last_cost_micros;
+            s.record.cost_by_role = s.last_cost_by_role.clone();
+            s.record.last_heartbeat_ms = now_ms();
+            s.record.checkpoints.push(RunCheckpoint {
+                step,
+                session_head: session.head(),
+                at_ms: event.at_ms,
+            });
+            let _ = save_checkpoint_session(&s.root, &s.record.run_id, session);
+            let record = s.record.clone();
+            let _ = save_record(&s.root, &record);
+        }
+        append_event(&s.root, &s.record.run_id, &event);
+        if let Some(caller) = s.caller_sink.as_mut() {
+            caller(&event, session);
+        }
+    }
+}
+
+fn make_sink(state: Rc<RefCell<SinkState>>) -> EventSink {
+    Box::new(move |event, session| forward_event(&state, event, session))
+}
+
+/// Pre-run cost estimate. Honest by construction:
+/// - offline mock: 0 (no Router calls are made);
+/// - every model the run will use is free: 0;
+/// - otherwise: unknown — the Router publishes no per-model pricing, so
+///   no number is invented.
+fn estimate_cost(
+    req: &AgentRunRequest,
+    roles: &AgentRoles,
+    advertised: &[GatewayModel],
+) -> (Option<u64>, String) {
+    if req.offline_mock {
+        return (Some(0), "offline mock makes no Router calls".to_string());
+    }
+    let used_roles: &[&str] = if req.mode == ExecutionMode::Chat {
+        &["chat"]
+    } else {
+        &["boss", "code", "debug"]
+    };
+    let mut models = Vec::new();
+    for role in used_roles {
+        let model = match req.role_overrides.get(*role) {
+            Some(o) if !o.model.trim().is_empty() => Some(o.model.clone()),
+            _ => roles.roles.get(*role).map(|m| m.model.clone()),
+        };
+        match model {
+            Some(m) => models.push(m),
+            None => {
+                return (
+                    None,
+                    format!("role `{role}` has no mapped model; its cost is unknown"),
+                );
+            }
+        }
+    }
+    if models.iter().all(|m| is_free_model(m, advertised)) {
+        (
+            Some(0),
+            "every model this run will use is free via the Router".to_string(),
+        )
+    } else {
+        (
+            None,
+            "the Router publishes no per-model pricing, so the cost of paid models cannot be estimated"
+                .to_string(),
+        )
+    }
+}
+
+/// The shared execution core behind fresh runs and resumes: pre-flight,
+/// estimate, planner + engine with the run's sinks, result assembly, and
+/// the terminal record write. `base` carries the previous segment's
+/// totals for a resume (zero for a fresh run).
+#[allow(clippy::too_many_arguments)]
+fn execute_run(
+    root: &Path,
+    req: AgentRunRequest,
+    roles: AgentRoles,
+    record: RunRecord,
+    mut session: Session,
+    base: RunBase,
+    started: Instant,
+    caller_sink: Option<EventSink>,
+    _depth_guard: EnvDepthGuard,
+    resumed: bool,
+) -> AgentRunResult {
+    let mode = req.mode;
+    let run_id = record.run_id.clone();
+    let state = Rc::new(RefCell::new(SinkState {
+        root: root.to_path_buf(),
+        record,
+        step_offset: base.steps,
+        last_engine_step: base.steps,
+        last_cost_micros: base.cost_micros,
+        last_cost_by_role: base.cost_by_role.clone(),
+        caller_sink,
+    }));
+    let emit_state = state.clone();
+    let emit = |kind: AgentEventKind, session: &Session| {
+        let event = AgentEvent::new(
+            run_id.clone(),
+            0,
+            started.elapsed().as_millis() as u64,
+            kind,
+        );
+        forward_event(&emit_state, &event, session);
+    };
+    if resumed {
+        emit(
+            AgentEventKind::RunResumed {
+                from_step: base.steps,
+                reason: format!("resuming from checkpoint at step {}", base.steps),
+            },
+            &session,
+        );
+    } else {
+        emit(
+            AgentEventKind::RunStarted {
+                task: req.task.clone(),
+                mode: mode.as_str().to_string(),
+                models: roles
+                    .roles
+                    .iter()
+                    .map(|(r, e)| (r.clone(), e.model.clone()))
+                    .collect(),
+                max_steps: roles.limits.max_steps,
+                max_cost_micros: roles.limits.max_cost_micros,
+                run_timeout_ms: roles.limits.run_timeout_ms,
+            },
+            &session,
+        );
+    }
+
+    // Pre-flight + model validation against the live Router list.
+    let mut advertised: Vec<GatewayModel> = Vec::new();
     if !req.offline_mock {
         match fetch_v1_models_detailed_default(900) {
-            Ok(advertised) => {
+            Ok(list) => {
+                advertised = list;
                 let bad: Vec<String> = validate_against_router(&roles, &advertised)
                     .into_iter()
                     .filter_map(|v| match v {
-                        va_core::agent_roles::RoleValidation::UnknownModel {
-                            role,
-                            model,
-                        } => Some(format!("role `{role}` maps to `{model}`, which the Router does not advertise")),
+                        va_core::agent_roles::RoleValidation::UnknownModel { role, model } => {
+                            Some(format!(
+                            "role `{role}` maps to `{model}`, which the Router does not advertise"
+                        ))
+                        }
                         va_core::agent_roles::RoleValidation::Ok { .. } => None,
                     })
                     .collect();
                 if !bad.is_empty() {
-                    let mut r = AgentRunResult::refused(mode.as_str(), bad.join("; "));
-                    r.duration_ms = started.elapsed().as_millis() as u64;
-                    return r;
+                    let result = AgentRunResult {
+                        status: "refused".to_string(),
+                        mode: mode.as_str().to_string(),
+                        run_id: run_id.clone(),
+                        models_used: BTreeMap::new(),
+                        steps: base.steps,
+                        patches: base.patches,
+                        verifications: base.verifications,
+                        judge_rejections: base.judge_rejections,
+                        cost_micros: base.cost_micros,
+                        duration_ms: base.duration_ms + started.elapsed().as_millis() as u64,
+                        files_touched: base.files_touched.clone(),
+                        answer: None,
+                        error: Some(bad.join("; ")),
+                        error_kind: Some("unknown_model".to_string()),
+                        estimated_cost_micros: None,
+                        cost_estimate_basis: None,
+                        escalate_tournament: false,
+                    };
+                    return finalize_run(&state, &session, started, result);
                 }
             }
             Err(e) => {
-                let r = AgentRunResult {
+                let result = AgentRunResult {
                     status: "router_unreachable".to_string(),
                     mode: mode.as_str().to_string(),
+                    run_id: run_id.clone(),
                     models_used: BTreeMap::new(),
-                    steps: 0,
-                    patches: 0,
-                    verifications: 0,
-                    judge_rejections: 0,
-                    cost_micros: 0,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    files_touched: Vec::new(),
+                    steps: base.steps,
+                    patches: base.patches,
+                    verifications: base.verifications,
+                    judge_rejections: base.judge_rejections,
+                    cost_micros: base.cost_micros,
+                    duration_ms: base.duration_ms + started.elapsed().as_millis() as u64,
+                    files_touched: base.files_touched.clone(),
                     answer: None,
                     error: Some(format!(
                         "Vibe Router did not answer GET /v1/models: {e} (is the Router running? set VIBE_ROUTER_HOST/VIBE_ROUTER_PORT, or run with offline_mock)"
                     )),
+                    error_kind: Some("router_unreachable".to_string()),
+                    estimated_cost_micros: None,
+                    cost_estimate_basis: None,
                     escalate_tournament: false,
                 };
-                return r;
+                return finalize_run(&state, &session, started, result);
             }
         }
     }
 
-    // 4. Build the planner from the merged map.
+    // Cost estimate, before any spend.
+    let (estimate, basis) = estimate_cost(&req, &roles, &advertised);
+    {
+        let mut s = state.borrow_mut();
+        s.record.estimated_cost_micros = estimate;
+        s.record.cost_estimate_basis = Some(basis.clone());
+        let record = s.record.clone();
+        let _ = save_record(&s.root, &record);
+    }
+    emit(
+        AgentEventKind::CostEstimate {
+            estimated_cost_micros: estimate,
+            basis: basis.clone(),
+        },
+        &session,
+    );
+
+    // Build the planner from the merged map.
     let mut config = LivePlannerConfig::default_for(root);
     config.mode = mode;
     config.language = LanguageLens::Auto;
@@ -288,13 +911,21 @@ pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
     config.offline_mock = req.offline_mock;
     config.reasoning_effort = req.effort;
     config.max_cost_micros = roles.limits.max_cost_micros;
+    config.initial_cost_micros = base.cost_micros;
     for (role, entry) in &roles.roles {
         config.role_models.insert(role.clone(), entry.model.clone());
         if entry.effort != ReasoningEffort::Auto {
             config.role_effort.insert(role.clone(), entry.effort);
         }
+        if let Some(cap) = roles.role_cap(role) {
+            config.role_cost_caps.insert(role.clone(), cap);
+        }
     }
-    let mut planner = LiveRouterPlanner::with_config(config);
+    let mut planner = LiveRouterPlanner::with_config(config)
+        .with_event_sink(make_sink(state.clone()))
+        .with_run_id(run_id.clone())
+        .with_cancel_file(cancel_path(root, &run_id))
+        .with_role_cost_spent(base.cost_by_role.clone());
     planner.begin_task();
 
     // Models the run used, per role: live resolutions first, the role
@@ -309,13 +940,6 @@ pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
         used
     };
 
-    let mut session = Session::new();
-    session.push(NodeKind::Prompt {
-        role: "user".to_string(),
-        text: req.task.clone(),
-    });
-    let _ = session.commit();
-
     let probe_role = if mode == ExecutionMode::Chat {
         "chat"
     } else {
@@ -328,97 +952,232 @@ pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
     };
     let context = ContextWindowConfig::new(context_window_tokens(&active_model));
 
-    // 5a. Chat mode: one read-only ask.
+    // Chat mode: one read-only ask.
     if mode == ExecutionMode::Chat {
-        return match planner.ask(&req.task, &session) {
+        let result = match planner.ask(&req.task, &session) {
             Ok(answer) => {
-                persist_session(root, &session);
-                AgentRunResult {
-                    status: "ok".to_string(),
-                    mode: mode.as_str().to_string(),
-                    models_used: models_used(&planner),
-                    steps: 1,
-                    patches: 0,
-                    verifications: 0,
-                    judge_rejections: 0,
-                    cost_micros: planner.total_cost_micros(),
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    files_touched: Vec::new(),
-                    answer: Some(va_core::router_client::strip_think_blocks(&answer)),
-                    error: None,
-                    escalate_tournament: false,
-                }
+                let mut r = empty_result(mode.as_str(), &run_id, estimate, Some(basis.clone()));
+                r.status = "ok".to_string();
+                r.models_used = models_used(&planner);
+                r.steps = base.steps + 1;
+                r.cost_micros = planner.total_cost_micros();
+                r.duration_ms = base.duration_ms + started.elapsed().as_millis() as u64;
+                r.answer = Some(va_core::router_client::strip_think_blocks(&answer));
+                r
             }
-            Err(e) => AgentRunResult {
-                status: "error".to_string(),
-                mode: mode.as_str().to_string(),
-                models_used: models_used(&planner),
-                steps: 0,
-                patches: 0,
-                verifications: 0,
-                judge_rejections: 0,
-                cost_micros: planner.total_cost_micros(),
-                duration_ms: started.elapsed().as_millis() as u64,
-                files_touched: Vec::new(),
-                answer: None,
-                error: Some(e.to_string()),
-                escalate_tournament: false,
-            },
+            Err(e) => {
+                let mut r = empty_result(mode.as_str(), &run_id, estimate, Some(basis.clone()));
+                r.status = "error".to_string();
+                r.models_used = models_used(&planner);
+                r.cost_micros = planner.total_cost_micros();
+                r.duration_ms = base.duration_ms + started.elapsed().as_millis() as u64;
+                r.error = Some(e.to_string());
+                r.error_kind = Some(error_kind_for(&e));
+                r
+            }
         };
+        // A successful chat answer is a checkpoint too (the session holds
+        // the prompt + answer).
+        if result.status == "ok" {
+            let _ = save_checkpoint_session(root, &run_id, &session);
+        }
+        return finalize_run(&state, &session, started, result);
     }
 
-    // 5b. Every other mode: the full engine loop.
+    // Every other mode: the full engine loop.
+    let remaining_steps = roles.limits.max_steps.saturating_sub(base.steps).max(1);
+    let mut scopes = BTreeMap::new();
+    for role in va_core::knowledge::Role::all() {
+        scopes.insert(role.as_str().to_string(), roles.role_scope(role.as_str()));
+    }
     let mut engine = Engine::new(root)
-        .with_max_steps(roles.limits.max_steps)
+        .with_max_steps(remaining_steps)
         .with_profile(mode, LanguageLens::Auto)
         .with_context_window(context)
         .with_stagnation_policy(StagnationPolicy::EscalateTournament)
-        .with_deadline(Duration::from_millis(roles.limits.run_timeout_ms));
+        .with_deadline(Duration::from_millis(roles.limits.run_timeout_ms))
+        .with_event_sink(make_sink(state.clone()))
+        .with_run_id(run_id.clone())
+        .with_tool_scopes(scopes)
+        .with_cancel_file(cancel_path(root, &run_id));
     let result = engine.run(&mut session, &mut planner);
     let stats = engine.stats().clone();
-    persist_session(root, &session);
-    let mut files_touched: Vec<String> = engine
-        .working_set()
-        .iter()
-        .map(|w| w.path.clone())
-        .collect();
+    let mut files_touched: Vec<String> = base.files_touched.clone();
+    files_touched.extend(engine.working_set().iter().map(|w| w.path.clone()));
     files_touched.sort();
     files_touched.dedup();
-    let base = AgentRunResult {
-        status: "ok".to_string(),
-        mode: mode.as_str().to_string(),
-        models_used: models_used(&planner),
-        steps: stats.steps,
-        patches: stats.patches_applied,
-        verifications: stats.verifications_run,
-        judge_rejections: stats.judge_rejections,
-        cost_micros: planner.total_cost_micros(),
-        duration_ms: started.elapsed().as_millis() as u64,
-        files_touched,
-        answer: None,
-        error: None,
-        escalate_tournament: false,
-    };
-    match result {
-        Ok(_) => base,
+    let mut r = empty_result(mode.as_str(), &run_id, estimate, Some(basis));
+    r.models_used = models_used(&planner);
+    r.steps = base.steps + stats.steps;
+    r.patches = base.patches + stats.patches_applied;
+    r.verifications = base.verifications + stats.verifications_run;
+    r.judge_rejections = base.judge_rejections + stats.judge_rejections;
+    r.cost_micros = planner.total_cost_micros();
+    r.duration_ms = base.duration_ms + started.elapsed().as_millis() as u64;
+    r.files_touched = files_touched;
+    let r = match result {
+        Ok(_) => {
+            r.status = "ok".to_string();
+            r
+        }
         Err(EngineError::StagnationDetected {
             signature,
             attempts,
             escalate_tournament,
-        }) => AgentRunResult {
-            status: "stagnation".to_string(),
-            error: Some(format!(
+        }) => {
+            r.status = "stagnation".to_string();
+            r.error = Some(format!(
                 "stagnation detected after {attempts} identical failures ({signature})"
-            )),
-            escalate_tournament,
-            ..base
-        },
-        Err(e) => AgentRunResult {
-            status: "error".to_string(),
-            error: Some(e.to_string()),
-            ..base
-        },
+            ));
+            r.escalate_tournament = escalate_tournament;
+            r
+        }
+        Err(EngineError::Cancelled { .. }) => {
+            r.status = "cancelled".to_string();
+            r.error = Some("run cancelled".to_string());
+            r.error_kind = Some("cancelled".to_string());
+            r
+        }
+        Err(EngineError::CostCapExceeded { role, spent, cap }) => {
+            r.status = "error".to_string();
+            r.error = Some(match &role {
+                Some(role) => format!(
+                    "cost cap exceeded for role `{role}`: spent {spent} µ$ of {cap} µ$ budget"
+                ),
+                None => format!("cost cap exceeded: spent {spent} µ$ of {cap} µ$ budget"),
+            });
+            r.error_kind = Some("cost_cap_exceeded".to_string());
+            r
+        }
+        Err(EngineError::ScopeDenied { role, tool, reason }) => {
+            r.status = "error".to_string();
+            r.error = Some(format!("role `{role}` may not use tool `{tool}`: {reason}"));
+            r.error_kind = Some("scope_denied".to_string());
+            r
+        }
+        Err(EngineError::DeadlineExceeded { .. }) => {
+            r.status = "error".to_string();
+            r.error = Some("run deadline exceeded".to_string());
+            r.error_kind = Some("deadline_exceeded".to_string());
+            r
+        }
+        Err(e) => {
+            r.status = "error".to_string();
+            r.error = Some(e.to_string());
+            r.error_kind = Some(error_kind_for(&e));
+            r
+        }
+    };
+    finalize_run(&state, &session, started, r)
+}
+
+/// The error kind for an engine error that has no dedicated mapping:
+/// derived from its message so the result stays machine-readable.
+fn error_kind_for(e: &EngineError) -> String {
+    let text = e.to_string();
+    if text.contains("cost cap exceeded") {
+        "cost_cap_exceeded".to_string()
+    } else if text.contains("deadline exceeded") {
+        "deadline_exceeded".to_string()
+    } else if text.contains("may not use tool") {
+        "scope_denied".to_string()
+    } else if text.contains("cancelled") {
+        "cancelled".to_string()
+    } else {
+        "error".to_string()
     }
+}
+
+/// A zeroed result with the run id and the cost estimate filled in.
+fn empty_result(
+    mode: &str,
+    run_id: &str,
+    estimate: Option<u64>,
+    basis: Option<String>,
+) -> AgentRunResult {
+    AgentRunResult {
+        status: "ok".to_string(),
+        mode: mode.to_string(),
+        run_id: run_id.to_string(),
+        models_used: BTreeMap::new(),
+        steps: 0,
+        patches: 0,
+        verifications: 0,
+        judge_rejections: 0,
+        cost_micros: 0,
+        duration_ms: 0,
+        files_touched: Vec::new(),
+        answer: None,
+        error: None,
+        error_kind: None,
+        estimated_cost_micros: estimate,
+        cost_estimate_basis: basis,
+        escalate_tournament: false,
+    }
+}
+
+/// Write the terminal record, persist the session, emit the terminal
+/// event, and return the result.
+fn finalize_run(
+    state: &Rc<RefCell<SinkState>>,
+    session: &Session,
+    started: Instant,
+    result: AgentRunResult,
+) -> AgentRunResult {
+    {
+        let mut s = state.borrow_mut();
+        s.record.status = match result.status.as_str() {
+            "ok" => RunStatus::Ok,
+            "stagnation" => RunStatus::Stagnation,
+            "error" => RunStatus::Error,
+            "router_unreachable" => RunStatus::RouterUnreachable,
+            "refused" => RunStatus::Refused,
+            "cancelled" => RunStatus::Cancelled,
+            _ => RunStatus::Error,
+        };
+        s.record.finished_at_ms = Some(now_ms());
+        s.record.last_heartbeat_ms = now_ms();
+        s.record.steps = result.steps;
+        s.record.patches = result.patches;
+        s.record.verifications = result.verifications;
+        s.record.judge_rejections = result.judge_rejections;
+        s.record.cost_micros = result.cost_micros;
+        s.record.duration_ms = result.duration_ms;
+        s.record.models_used = result.models_used.clone();
+        s.record.files_touched = result.files_touched.clone();
+        s.record.error = result.error.clone();
+        s.record.error_kind = result.error_kind.clone();
+        let record = s.record.clone();
+        let _ = save_record(&s.root, &record);
+        persist_session(&s.root, session);
+    }
+    let kind = if result.status == "cancelled" {
+        AgentEventKind::RunCancelled {
+            steps: result.steps,
+            cost_micros: result.cost_micros,
+            duration_ms: result.duration_ms,
+        }
+    } else {
+        AgentEventKind::RunFinished {
+            status: result.status.clone(),
+            steps: result.steps,
+            patches: result.patches,
+            verifications: result.verifications,
+            cost_micros: result.cost_micros,
+            duration_ms: result.duration_ms,
+            files_touched: result.files_touched.clone(),
+            error: result.error.clone(),
+            error_kind: result.error_kind.clone(),
+        }
+    };
+    let event = AgentEvent::new(
+        result.run_id.clone(),
+        result.steps,
+        started.elapsed().as_millis() as u64,
+        kind,
+    );
+    forward_event(state, &event, session);
+    result
 }
 
 fn persist_session(root: &Path, session: &Session) {
@@ -594,6 +1353,182 @@ mod tests {
             std::env::var(AGENT_DEPTH_ENV).is_err(),
             "the depth variable must be restored after a run"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_run_id_is_refused() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("dup");
+        let first = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "Say hello.".to_string(),
+                mode: ExecutionMode::Chat,
+                offline_mock: true,
+                run_id: Some("run-dup".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(first.status, "ok", "error: {:?}", first.error);
+        let second = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "Say hello again.".to_string(),
+                mode: ExecutionMode::Chat,
+                offline_mock: true,
+                run_id: Some("run-dup".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(second.status, "refused");
+        assert_eq!(second.error_kind.as_deref(), Some("duplicate_run_id"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn estimate_is_zero_for_offline_mock_and_free_models() {
+        // The role map pins chat to the model under test; the advertised
+        // pool only decides free-ness.
+        let free_roles = parse_agent_roles(
+            r#"{ "version": 1, "roles": { "chat": { "model": "some-model:free" } } }"#,
+        )
+        .unwrap();
+        // Offline mock: no Router calls at all.
+        let req = AgentRunRequest {
+            task: "x".to_string(),
+            mode: ExecutionMode::Chat,
+            offline_mock: true,
+            ..Default::default()
+        };
+        let (estimate, basis) = estimate_cost(&req, &free_roles, &[]);
+        assert_eq!(estimate, Some(0));
+        assert!(basis.contains("offline mock"));
+        // Every model free: the advertised pool lists a :free model.
+        let free = GatewayModel {
+            id: "some-model:free".to_string(),
+            effort_levels: None,
+            members: None,
+        };
+        let req = AgentRunRequest {
+            task: "x".to_string(),
+            mode: ExecutionMode::Chat,
+            offline_mock: false,
+            ..Default::default()
+        };
+        let (estimate, _) = estimate_cost(&req, &free_roles, std::slice::from_ref(&free));
+        assert_eq!(estimate, Some(0));
+        // A paid model: unknown, never invented.
+        let paid_roles = parse_agent_roles(
+            r#"{ "version": 1, "roles": { "chat": { "model": "some-model" } } }"#,
+        )
+        .unwrap();
+        let paid = GatewayModel {
+            id: "some-model".to_string(),
+            effort_levels: None,
+            members: None,
+        };
+        let (estimate, basis) = estimate_cost(&req, &paid_roles, std::slice::from_ref(&paid));
+        assert_eq!(estimate, None);
+        assert!(basis.contains("no per-model pricing"));
+    }
+
+    #[test]
+    fn run_record_events_and_checkpoint_are_written() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("record");
+        let result = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "Say hello.".to_string(),
+                mode: ExecutionMode::Chat,
+                offline_mock: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.status, "ok", "error: {:?}", result.error);
+        let record = crate::agent_runs::load_record(&root, &result.run_id).unwrap();
+        assert_eq!(record.status, crate::agent_runs::RunStatus::Ok);
+        assert_eq!(record.estimated_cost_micros, Some(0));
+        let (events, skipped) = crate::agent_runs::read_events(&root, &result.run_id).unwrap();
+        assert_eq!(skipped, 0);
+        assert!(events.len() >= 3, "events: {events:?}");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.kind, AgentEventKind::RunStarted { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.kind, AgentEventKind::RunFinished { .. })));
+        assert!(
+            crate::agent_runs::session_path(&root, &result.run_id).exists(),
+            "a chat answer is a checkpoint"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_completes_a_step_capped_run() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("resume");
+        // The offline mock patches the first block of README.md, then
+        // reports Done — without a file to patch it finishes in one step.
+        std::fs::write(root.join("README.md"), "# Title\n\nSome text.\n").unwrap();
+        // max_steps=1: the mock engine patches once, then aborts at the
+        // cap — an error run, and therefore resumable.
+        let first = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "add nothing".to_string(),
+                mode: ExecutionMode::Code,
+                offline_mock: true,
+                max_steps: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(first.status, "error", "error: {:?}", first.error);
+        assert_eq!(first.steps, 1);
+        let run_id = first.run_id.clone();
+        let resumed = resume_agent_run(
+            &root,
+            &run_id,
+            ResumeRequest {
+                max_steps: Some(5),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(resumed.status, "ok", "error: {:?}", resumed.error);
+        assert_eq!(resumed.run_id, run_id, "resume keeps the run id");
+        assert!(
+            resumed.steps > 1,
+            "the resumed run continues past the first segment's step"
+        );
+        let record = crate::agent_runs::load_record(&root, &run_id).unwrap();
+        assert_eq!(record.resumes, 1);
+        assert_eq!(record.status, crate::agent_runs::RunStatus::Ok);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_refuses_finished_and_unknown_runs() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("resume-refuse");
+        let done = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "Say hello.".to_string(),
+                mode: ExecutionMode::Chat,
+                offline_mock: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(done.status, "ok");
+        let again = resume_agent_run(&root, &done.run_id, ResumeRequest::default(), None);
+        assert_eq!(again.status, "refused");
+        assert_eq!(again.error_kind.as_deref(), Some("run_not_resumable"));
+        let unknown = resume_agent_run(&root, "run-nope", ResumeRequest::default(), None);
+        assert_eq!(unknown.status, "refused");
+        assert_eq!(unknown.error_kind.as_deref(), Some("unknown_run"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

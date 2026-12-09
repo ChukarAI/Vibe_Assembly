@@ -125,6 +125,7 @@ pub struct ModelRecommendation {
 ///   then free, then context window.
 /// - debug / judge / chat: free first (these roles must be cheap), then
 ///   capability, then context window.
+///
 /// Combos stay in the pool — the Router resolves them — and are labelled
 /// as such in the reasons. Returns at most `top_n` entries; the full
 /// pool stays available via `agent models`.

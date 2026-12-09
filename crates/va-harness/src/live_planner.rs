@@ -29,6 +29,7 @@ use va_core::router_client::{
     ChatMessage, RequestContext, RouterAuth, RouterStatus, WireFormat,
 };
 
+use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::components::HarnessLayers;
 use crate::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use crate::engine::{Action, EngineError, Planner};
@@ -68,6 +69,14 @@ pub struct LivePlannerConfig {
     /// price is only known after it returns); the cap bounds all further
     /// calls, not the one already placed.
     pub max_cost_micros: u64,
+    /// Per-role spend caps in micro-dollars (role slug -> cap); 0 or
+    /// absent means "no per-role cap". Enforced alongside the run-wide
+    /// cap before every completion (ADR-024).
+    pub role_cost_caps: BTreeMap<String, u64>,
+    /// Spend already incurred before this planner started (micro-dollars):
+    /// a resumed run seeds it from the previous segment so the caps bound
+    /// the whole logical run, not just the new segment.
+    pub initial_cost_micros: u64,
     /// Optional independent judge model (reported to the UI; the deterministic
     /// judge always runs regardless).
     pub judge_model: Option<String>,
@@ -107,6 +116,8 @@ impl LivePlannerConfig {
             role_models: BTreeMap::new(),
             role_effort: BTreeMap::new(),
             max_cost_micros: 0,
+            role_cost_caps: BTreeMap::new(),
+            initial_cost_micros: 0,
             judge_model: None,
             reasoning_effort: ReasoningEffort::Auto,
             offline_mock: false,
@@ -154,6 +165,20 @@ pub struct LiveRouterPlanner {
     /// Cumulative Router spend for this planner (micro-dollars), summed
     /// over every completion that reported cost telemetry.
     total_cost_micros: u64,
+    /// Spend per role (micro-dollars), for per-role caps (ADR-024).
+    role_cost_spent: BTreeMap<String, u64>,
+    /// Live event stream (agent runs only); `None` keeps the historical
+    /// silent behaviour.
+    event_sink: Option<EventSink>,
+    /// Run id stamped on every emitted event.
+    run_id: String,
+    /// Clock for event `at_ms`; starts when the sink is attached.
+    event_clock: Option<std::time::Instant>,
+    /// Cancel marker file; when it exists the next completion refuses.
+    cancel_file: Option<std::path::PathBuf>,
+    /// The planner role that produced the last action, for the engine's
+    /// per-role tool scoping (see `Planner::acting_role`).
+    action_role: Option<String>,
     /// Boss targets waiting for a Code call.
     plan_targets: Vec<Target>,
     boss_done: bool,
@@ -184,6 +209,7 @@ impl LiveRouterPlanner {
 
     pub fn with_config(config: LivePlannerConfig) -> Self {
         let experience = ExperienceStore::load(&config.repo_root);
+        let initial_cost = config.initial_cost_micros;
         Self {
             config,
             step_index: 0,
@@ -194,7 +220,13 @@ impl LiveRouterPlanner {
             last_tok_per_sec: None,
             last_backend: None,
             models: BTreeMap::new(),
-            total_cost_micros: 0,
+            total_cost_micros: initial_cost,
+            role_cost_spent: BTreeMap::new(),
+            event_sink: None,
+            run_id: String::new(),
+            event_clock: None,
+            cancel_file: None,
+            action_role: None,
             plan_targets: Vec::new(),
             boss_done: false,
             verification_emitted: false,
@@ -217,6 +249,112 @@ impl LiveRouterPlanner {
     pub fn with_verification_command(mut self, cmd: impl Into<String>) -> Self {
         self.config.verification_command = Some(cmd.into());
         self
+    }
+
+    /// Attach a live event sink for an agent run (ADR-024). The clock
+    /// starts here, so event `at_ms` is milliseconds since just before
+    /// the run.
+    pub fn with_event_sink(mut self, sink: EventSink) -> Self {
+        self.event_sink = Some(sink);
+        self.event_clock = Some(std::time::Instant::now());
+        self
+    }
+
+    /// Stamp this run id on every emitted event.
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = run_id.into();
+        self
+    }
+
+    /// Cancel marker file: when it exists the next completion refuses
+    /// with `EngineError::Cancelled`.
+    pub fn with_cancel_file(mut self, path: std::path::PathBuf) -> Self {
+        self.cancel_file = Some(path);
+        self
+    }
+
+    /// Seed per-role spend (micro-dollars) from a previous run segment,
+    /// so per-role caps bound a resumed run as a whole.
+    pub fn with_role_cost_spent(mut self, spent: BTreeMap<String, u64>) -> Self {
+        self.role_cost_spent = spent;
+        self
+    }
+
+    /// Spend by role so far, for run records and resume seeding.
+    pub fn role_cost_spent(&self) -> &BTreeMap<String, u64> {
+        &self.role_cost_spent
+    }
+
+    /// Emit one event to the sink, if one is attached. Never panics.
+    fn emit(&mut self, kind: AgentEventKind, session: &Session) {
+        let Some(sink) = self.event_sink.as_mut() else {
+            return;
+        };
+        let at_ms = self
+            .event_clock
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let event = AgentEvent::new(self.run_id.clone(), self.step_index as u32, at_ms, kind);
+        sink(&event, session);
+    }
+
+    fn cancel_requested(&self) -> bool {
+        self.cancel_file.as_ref().is_some_and(|p| p.exists())
+    }
+
+    /// Whether one role's cap already tripped.
+    pub fn role_cap_exceeded(&self, role: &str) -> bool {
+        match self.config.role_cost_caps.get(role) {
+            Some(cap) if *cap > 0 => self.role_cost_spent.get(role).copied().unwrap_or(0) >= *cap,
+            _ => false,
+        }
+    }
+
+    /// Enforce the caps and the cancel marker before a completion for
+    /// `role`: run-wide cap, then the role's cap, then cancellation.
+    /// Emits a `cost_exceeded` event on a cap trip so the run log shows
+    /// which budget fired, for which role, at what spend.
+    fn check_caps(&mut self, role: &str, session: &Session) -> Result<(), EngineError> {
+        if self.cancel_requested() {
+            return Err(EngineError::Cancelled {
+                steps: self.step_index as u32,
+            });
+        }
+        if self.cost_cap_exceeded() {
+            self.emit(
+                AgentEventKind::CostExceeded {
+                    role: Some(role.to_string()),
+                    spent_micros: self.total_cost_micros,
+                    cap_micros: self.config.max_cost_micros,
+                    scope: "run".to_string(),
+                },
+                session,
+            );
+            return Err(EngineError::CostCapExceeded {
+                role: None,
+                spent: self.total_cost_micros,
+                cap: self.config.max_cost_micros,
+            });
+        }
+        if self.role_cap_exceeded(role) {
+            let spent = self.role_cost_spent.get(role).copied().unwrap_or(0);
+            let cap = self.config.role_cost_caps[role];
+            self.emit(
+                AgentEventKind::CostExceeded {
+                    role: Some(role.to_string()),
+                    spent_micros: spent,
+                    cap_micros: cap,
+                    scope: "role".to_string(),
+                },
+                session,
+            );
+            return Err(EngineError::CostCapExceeded {
+                role: Some(role.to_string()),
+                spent,
+                cap,
+            });
+        }
+        Ok(())
     }
 
     pub fn config(&self) -> &LivePlannerConfig {
@@ -290,6 +428,7 @@ impl LiveRouterPlanner {
         self.response_files.clear();
         self.offline_patched = false;
         self.last_failure_detail = None;
+        self.action_role = None;
     }
 
     /// Model-authored patches are the only live path; nothing is synthesized.
@@ -482,16 +621,11 @@ impl LiveRouterPlanner {
         ];
         let mut retried = false;
         loop {
-            // Cost cap: checked before every completion (including the
-            // retry), so a run that already spent its budget places no
-            // further calls. A single call can still overshoot — its price
-            // is only known after it returns.
-            if self.cost_cap_exceeded() {
-                return Err(EngineError::Aborted(format!(
-                    "cost cap exceeded: spent {} µ$ of {} µ$ budget (role `{role}`)",
-                    self.total_cost_micros, self.config.max_cost_micros
-                )));
-            }
+            // Caps and cancel: checked before every completion (including
+            // the retry), so a run that already spent its budget — or was
+            // cancelled — places no further calls. A single call can still
+            // overshoot its cap: its price is only known after it returns.
+            self.check_caps(role, session)?;
             let ctx = RequestContext {
                 role: Some(role.to_string()),
                 node_id: session.head(),
@@ -556,6 +690,19 @@ impl LiveRouterPlanner {
                     if let Some(cost) = result.telemetry.cost_micros {
                         self.last_cost_micros = cost;
                         self.total_cost_micros = self.total_cost_micros.saturating_add(cost);
+                        let entry = self.role_cost_spent.entry(role.to_string()).or_insert(0);
+                        *entry = entry.saturating_add(cost);
+                        let role_total = self.role_cost_spent.get(role).copied().unwrap_or(0);
+                        self.emit(
+                            AgentEventKind::Completion {
+                                role: role.to_string(),
+                                model: model.clone(),
+                                cost_micros: cost,
+                                total_cost_micros: self.total_cost_micros,
+                                role_total_cost_micros: role_total,
+                            },
+                            session,
+                        );
                     }
                     if let Some(latency) = result.telemetry.latency_ms {
                         self.last_latency_ms = latency;
@@ -749,6 +896,9 @@ impl LiveRouterPlanner {
         } else {
             "debug"
         };
+        // The patches (and the terminal action) this call produces act as
+        // this role — the engine scopes them accordingly.
+        self.action_role = Some(role.to_string());
         let response = self.complete(role, &prompt, session)?;
         self.last_diagnostics.clear();
         self.last_failure_detail = None;
@@ -842,6 +992,8 @@ impl LiveRouterPlanner {
     }
 
     fn next_terminal_action(&mut self) -> Result<Action, EngineError> {
+        // The terminal verification is Debug's job; Done uses no tool.
+        self.action_role = Some("debug".to_string());
         if !self.verification_emitted {
             self.verification_emitted = true;
             let command =
@@ -858,6 +1010,7 @@ impl LiveRouterPlanner {
     /// Deterministic offline synthesis, used only by unit tests and
     /// `--offline-mock`. A no-op patch preserves the file byte-for-byte.
     fn offline_action(&mut self, _session: &Session) -> Result<Action, EngineError> {
+        self.action_role = Some("code".to_string());
         if self.offline_patched {
             return Ok(Action::Done);
         }
@@ -974,6 +1127,13 @@ impl LiveRouterPlanner {
 }
 
 impl Planner for LiveRouterPlanner {
+    /// The role that produced the last action, for the engine's per-role
+    /// tool scoping. Scripted (mock) actions act as Code; queued patches
+    /// keep the role the Code/Debug response that produced them carried.
+    fn acting_role(&self) -> Option<&str> {
+        self.action_role.as_deref()
+    }
+
     fn next_action(&mut self, session: &Session) -> Result<Action, EngineError> {
         // Deterministic scripted actions (unit tests only).
         if let Some(actions) = &mut self.config.mock_actions {
@@ -982,6 +1142,7 @@ impl Planner for LiveRouterPlanner {
                 .cloned()
                 .unwrap_or(Action::Done);
             self.step_index += 1;
+            self.action_role = Some("code".to_string());
             return Ok(action);
         }
         if let Some(action) = self.pending_actions.pop_front() {
@@ -1017,6 +1178,7 @@ impl Planner for LiveRouterPlanner {
                 self.config.task_prompt.clone().unwrap_or_default(),
                 answer
             ));
+            self.action_role = Some("chat".to_string());
             return Ok(Action::Done);
         }
 
@@ -1233,6 +1395,77 @@ mod tests {
         nocap.total_cost_micros = u64::MAX;
         assert!(!nocap.cost_cap_exceeded());
         assert_eq!(nocap.total_cost_micros(), u64::MAX);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn role_cap_trips_per_role_not_per_run() {
+        let root = temp_root("role-cap");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.role_cost_caps.insert("code".to_string(), 100);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        assert!(!planner.role_cap_exceeded("code"));
+        assert!(!planner.role_cap_exceeded("boss"));
+        planner.role_cost_spent.insert("code".to_string(), 99);
+        assert!(!planner.role_cap_exceeded("code"));
+        planner.role_cost_spent.insert("code".to_string(), 100);
+        assert!(planner.role_cap_exceeded("code"));
+        // The other role's spend is untouched.
+        assert!(!planner.role_cap_exceeded("boss"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_refuses_before_any_call_when_a_cap_tripped() {
+        let root = temp_root("cap-complete");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.max_cost_micros = 100;
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner.total_cost_micros = 100;
+        let session = Session::new();
+        // No Router is running in this test: a tripped cap must refuse
+        // before any network is attempted.
+        match planner.complete("code", "hello", &session) {
+            Err(EngineError::CostCapExceeded { role, spent, cap }) => {
+                assert_eq!(role, None);
+                assert_eq!(spent, 100);
+                assert_eq!(cap, 100);
+            }
+            other => panic!("expected CostCapExceeded, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_refuses_a_role_cap_with_the_role_named() {
+        let root = temp_root("role-cap-complete");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.role_cost_caps.insert("code".to_string(), 50);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner.role_cost_spent.insert("code".to_string(), 50);
+        let session = Session::new();
+        match planner.complete("code", "hello", &session) {
+            Err(EngineError::CostCapExceeded { role, spent, cap }) => {
+                assert_eq!(role.as_deref(), Some("code"));
+                assert_eq!(spent, 50);
+                assert_eq!(cap, 50);
+            }
+            other => panic!("expected CostCapExceeded, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_marker_refuses_the_next_completion() {
+        let root = temp_root("cancel-complete");
+        let marker = root.join("run.cancel");
+        std::fs::write(&marker, b"cancel").unwrap();
+        let mut planner = LiveRouterPlanner::new(&root).with_cancel_file(marker);
+        let session = Session::new();
+        match planner.complete("chat", "hello", &session) {
+            Err(EngineError::Cancelled { .. }) => {}
+            other => panic!("expected Cancelled, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

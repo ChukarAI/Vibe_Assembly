@@ -11,10 +11,13 @@
 //! deterministic `judge` plays that role, and the single permitted retry is
 //! enforced by `Judge::record_failure`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use va_core::agent_roles::RoleScope;
 use va_core::modes::{ExecutionMode, LanguageLens};
 
+use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::experience::StepFailure;
 use crate::judge::{Judge, JudgeConfig, Verdict};
 use crate::patcher::{apply_patch, segment_blocks, PatchOp};
@@ -37,6 +40,14 @@ pub trait Planner {
     /// original fail-fast behaviour.
     fn on_failure(&mut self, _failure: &StepFailure) -> bool {
         false
+    }
+
+    /// The planner role that produced the last action (`boss` / `code` /
+    /// `debug` / `chat`), when the planner tracks one. The engine uses it
+    /// for per-role tool scoping; the default (`None`) means "unscoped"
+    /// and keeps every non-agent planner unrestricted, as before.
+    fn acting_role(&self) -> Option<&str> {
+        None
     }
 }
 
@@ -81,6 +92,26 @@ pub enum EngineError {
     DeadlineExceeded {
         steps: u32,
     },
+    /// The run was cancelled through its cancel marker
+    /// (`.ai/agent_runs/<id>.cancel`). `steps` is how many steps completed
+    /// before the cancellation took effect at the next step boundary.
+    Cancelled {
+        steps: u32,
+    },
+    /// A role tried to use a tool outside its scope (ADR-024): the acting
+    /// role, the tool (`patch` or `verify`), and why it was refused.
+    ScopeDenied {
+        role: String,
+        tool: String,
+        reason: String,
+    },
+    /// A spend cap fired: the run-wide cap (`role` is `None`) or one
+    /// role's cap. `spent` / `cap` are micro-dollars.
+    CostCapExceeded {
+        role: Option<String>,
+        spent: u64,
+        cap: u64,
+    },
 }
 
 impl std::fmt::Display for EngineError {
@@ -102,6 +133,24 @@ impl std::fmt::Display for EngineError {
                 f,
                 "run deadline exceeded after {steps} step(s); the step cap was not reached"
             ),
+            EngineError::Cancelled { steps } => write!(
+                f,
+                "run cancelled after {steps} step(s)"
+            ),
+            EngineError::ScopeDenied { role, tool, reason } => write!(
+                f,
+                "role `{role}` may not use tool `{tool}`: {reason}"
+            ),
+            EngineError::CostCapExceeded { role, spent, cap } => match role {
+                Some(role) => write!(
+                    f,
+                    "cost cap exceeded for role `{role}`: spent {spent} µ$ of {cap} µ$ budget"
+                ),
+                None => write!(
+                    f,
+                    "cost cap exceeded: spent {spent} µ$ of {cap} µ$ budget"
+                ),
+            },
             EngineError::ReadOnlyMode { mode } => write!(
                 f,
                 "mode `{mode}` is read-only - patches are forbidden; switch to code, web or debug"
@@ -199,6 +248,23 @@ pub struct Engine {
     last_failure: Option<(String, u32)>,
     /// Fresh block hashes for files modified during this run.
     working_set: Vec<WorkingSetEntry>,
+    /// Live event stream (agent runs only). `None` keeps the historical
+    /// silent behaviour for human/desktop runs.
+    event_sink: Option<EventSink>,
+    /// Run id stamped on every emitted event.
+    run_id: String,
+    /// Clock for event `at_ms`; starts when the sink is attached.
+    event_clock: Option<std::time::Instant>,
+    /// Per-role tool scopes (ADR-024). Empty means "unrestricted" — the
+    /// historical behaviour for every non-agent run.
+    tool_scopes: BTreeMap<String, RoleScope>,
+    /// Cancel marker file (`.ai/agent_runs/<id>.cancel`); when it exists
+    /// the loop stops at the next step boundary.
+    cancel_file: Option<PathBuf>,
+    /// The planner role that produced the current step's action, refreshed
+    /// from the planner after each `next_action` call. Used for tool
+    /// scoping; `None` when the planner reports none.
+    current_role: Option<String>,
 }
 
 impl Engine {
@@ -221,6 +287,12 @@ impl Engine {
             stagnation_policy: StagnationPolicy::EscalateTournament,
             last_failure: None,
             working_set: Vec::new(),
+            event_sink: None,
+            run_id: String::new(),
+            event_clock: None,
+            tool_scopes: BTreeMap::new(),
+            cancel_file: None,
+            current_role: None,
         }
     }
 
@@ -295,6 +367,100 @@ impl Engine {
         self
     }
 
+    /// Attach a live event sink for an agent run. The clock starts here,
+    /// so event `at_ms` is milliseconds since just before the run.
+    pub fn with_event_sink(mut self, sink: EventSink) -> Self {
+        self.event_sink = Some(sink);
+        self.event_clock = Some(std::time::Instant::now());
+        self
+    }
+
+    /// Stamp this run id on every emitted event.
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = run_id.into();
+        self
+    }
+
+    /// Per-role tool scopes for this run (ADR-024). An empty map means
+    /// unrestricted. A role with no entry falls back to its default scope.
+    pub fn with_tool_scopes(mut self, scopes: BTreeMap<String, RoleScope>) -> Self {
+        self.tool_scopes = scopes;
+        self
+    }
+
+    /// Cancel marker file: when it exists the loop stops at the next step
+    /// boundary with `EngineError::Cancelled`.
+    pub fn with_cancel_file(mut self, path: PathBuf) -> Self {
+        self.cancel_file = Some(path);
+        self
+    }
+
+    /// Emit one event to the sink, if one is attached. Never panics: a
+    /// failing sink must not take the run down with it.
+    fn emit(&mut self, kind: AgentEventKind, step: u32, session: &Session) {
+        let Some(sink) = self.event_sink.as_mut() else {
+            return;
+        };
+        let at_ms = self
+            .event_clock
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let event = AgentEvent::new(self.run_id.clone(), step, at_ms, kind);
+        sink(&event, session);
+    }
+
+    /// Whether the run's cancel marker exists.
+    fn cancel_requested(&self) -> bool {
+        self.cancel_file.as_ref().is_some_and(|p| p.exists())
+    }
+
+    /// Enforce the acting role's tool scope for one tool use. Unrestricted
+    /// when no scopes are configured (every non-agent run) or when the
+    /// planner reports no acting role.
+    fn check_scope(&mut self, tool: &str, session: &Session) -> Result<(), EngineError> {
+        if self.tool_scopes.is_empty() {
+            return Ok(());
+        }
+        let Some(role) = self.current_role.clone() else {
+            return Ok(());
+        };
+        let scope = self.tool_scopes.get(&role).copied().unwrap_or_else(|| {
+            va_core::knowledge::Role::parse(&role)
+                .map(|r| RoleScope::default_for(&r))
+                .unwrap_or_else(RoleScope::read_only)
+        });
+        let allowed = match tool {
+            "patch" => scope.patch,
+            "verify" => scope.verify,
+            _ => true,
+        };
+        if allowed {
+            return Ok(());
+        }
+        let reason = match tool {
+            "patch" => format!("role `{role}` has patch=false in its tool scope (read-only role)"),
+            "verify" => {
+                format!("role `{role}` has verify=false in its tool scope (no shell commands)")
+            }
+            _ => format!("role `{role}` may not use tool `{tool}`"),
+        };
+        let step = self.stats.steps;
+        self.emit(
+            AgentEventKind::ScopeDenied {
+                role: role.clone(),
+                tool: tool.to_string(),
+                reason: reason.clone(),
+            },
+            step,
+            session,
+        );
+        Err(EngineError::ScopeDenied {
+            role,
+            tool: tool.to_string(),
+            reason,
+        })
+    }
+
     pub fn stats(&self) -> &EngineStats {
         &self.stats
     }
@@ -322,6 +488,13 @@ impl Engine {
                     });
                 }
             }
+            // Cancel takes effect at the next step boundary: the marker
+            // file is how `agent cancel` stops a running run.
+            if self.cancel_requested() {
+                let steps = self.stats.steps;
+                self.emit(AgentEventKind::CancelRequested, steps, session);
+                return Err(EngineError::Cancelled { steps });
+            }
             self.stats.steps += 1;
 
             // Automatic context management: compact the *view* at the model's
@@ -340,6 +513,15 @@ impl Engine {
 
             let action = planner.next_action(session)?;
             let label = describe(&action);
+            self.current_role = planner.acting_role().map(str::to_string);
+            self.emit(
+                AgentEventKind::StepStarted {
+                    action: label.clone(),
+                    role: self.current_role.clone(),
+                },
+                self.stats.steps,
+                session,
+            );
 
             match action {
                 Action::Done => {
@@ -354,6 +536,15 @@ impl Engine {
                                 verified: false,
                                 judge: Some(feedback.clone()),
                             });
+                            self.emit(
+                                AgentEventKind::StepFinished {
+                                    action: label.clone(),
+                                    verified: false,
+                                    judge: Some(feedback.clone()),
+                                },
+                                self.stats.steps,
+                                session,
+                            );
                             if self.judge.record_failure() {
                                 self.stats.retries_used += 1;
                                 session.push(NodeKind::Thought {
@@ -429,6 +620,15 @@ impl Engine {
                         verified: true,
                         judge: None,
                     });
+                    self.emit(
+                        AgentEventKind::StepFinished {
+                            action: describe(&Action::Done),
+                            verified: true,
+                            judge: None,
+                        },
+                        self.stats.steps,
+                        session,
+                    );
                     return Ok(records);
                 }
                 Action::Abort { reason } => {
@@ -436,6 +636,15 @@ impl Engine {
                         text: format!("abort: {reason}"),
                     });
                     session.commit()?;
+                    self.emit(
+                        AgentEventKind::StepFinished {
+                            action: format!("abort: {reason}"),
+                            verified: false,
+                            judge: None,
+                        },
+                        self.stats.steps,
+                        session,
+                    );
                     return Err(EngineError::Aborted(reason));
                 }
                 Action::Patch { path, op } => {
@@ -444,6 +653,9 @@ impl Engine {
                             mode: self.mode.as_str().to_string(),
                         });
                     }
+                    // Per-role tool scope (ADR-024): a read-only role may
+                    // not write, whatever the planner asked for.
+                    self.check_scope("patch", session)?;
                     // Reject traversal, absolute paths, Windows drive-relative
                     // prefixes ("C:file" joins onto another drive's cwd), and
                     // NTFS alternate data streams ("file.rs:stream").
@@ -476,6 +688,15 @@ impl Engine {
                                 command: "patch".to_string(),
                                 detail: e.to_string(),
                             };
+                            self.emit(
+                                AgentEventKind::StepFinished {
+                                    action: label.clone(),
+                                    verified: false,
+                                    judge: None,
+                                },
+                                self.stats.steps,
+                                session,
+                            );
                             if self.note_failure(&failure, planner, session)? {
                                 continue;
                             }
@@ -488,6 +709,15 @@ impl Engine {
                     self.stats.patches_applied += 1;
                     self.refresh_working_set(&path);
                     self.last_failure = None;
+                    self.emit(
+                        AgentEventKind::PatchApplied {
+                            path: path.display().to_string(),
+                            bytes_before: before.len(),
+                            bytes_after: after.len(),
+                        },
+                        self.stats.steps,
+                        session,
+                    );
 
                     session.push(NodeKind::Patch {
                         path: path.display().to_string(),
@@ -502,19 +732,39 @@ impl Engine {
                         Verdict::Pass
                     };
                     match verdict {
-                        Verdict::Pass => records.push(StepRecord {
-                            action: label,
-                            verified: true,
-                            judge: None,
-                        }),
+                        Verdict::Pass => {
+                            records.push(StepRecord {
+                                action: label.clone(),
+                                verified: true,
+                                judge: None,
+                            });
+                            self.emit(
+                                AgentEventKind::StepFinished {
+                                    action: label,
+                                    verified: true,
+                                    judge: None,
+                                },
+                                self.stats.steps,
+                                session,
+                            );
+                        }
                         Verdict::Reject(findings) => {
                             let feedback = Judge::feedback(&findings);
                             self.stats.judge_rejections += 1;
                             records.push(StepRecord {
-                                action: label,
+                                action: label.clone(),
                                 verified: false,
                                 judge: Some(feedback.clone()),
                             });
+                            self.emit(
+                                AgentEventKind::StepFinished {
+                                    action: label,
+                                    verified: false,
+                                    judge: Some(feedback.clone()),
+                                },
+                                self.stats.steps,
+                                session,
+                            );
                             if self.judge.record_failure() {
                                 // One targeted retry is permitted; the planner
                                 // is expected to address the feedback.
@@ -535,6 +785,9 @@ impl Engine {
                     }
                 }
                 Action::Verify { command } => {
+                    // Per-role tool scope (ADR-024): a role without shell
+                    // access may not run verification commands.
+                    self.check_scope("verify", session)?;
                     self.stats.verifications_run += 1;
                     let res = self
                         .sandbox
@@ -568,10 +821,27 @@ impl Engine {
                     session.commit()?;
 
                     records.push(StepRecord {
-                        action: label,
+                        action: label.clone(),
                         verified: passed,
                         judge: None,
                     });
+                    self.emit(
+                        AgentEventKind::Verification {
+                            command: command.clone(),
+                            passed,
+                        },
+                        self.stats.steps,
+                        session,
+                    );
+                    self.emit(
+                        AgentEventKind::StepFinished {
+                            action: label,
+                            verified: passed,
+                            judge: None,
+                        },
+                        self.stats.steps,
+                        session,
+                    );
 
                     if !passed {
                         // Roll back to the last verified node so the next
@@ -918,6 +1188,192 @@ mod tests {
             index: 0,
         };
         assert!(engine.run(&mut session, &mut planner).is_ok());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn events_stream_the_step_lifecycle() {
+        use crate::agent_events::AgentEventKind;
+        let repo = temp_repo("events");
+        let seen: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let capture = seen.clone();
+        let sink: crate::agent_events::EventSink = Box::new(move |event, _session| {
+            let kind = match &event.kind {
+                AgentEventKind::StepStarted { .. } => "step_started",
+                AgentEventKind::StepFinished { .. } => "step_finished",
+                AgentEventKind::PatchApplied { .. } => "patch_applied",
+                AgentEventKind::Verification { .. } => "verification",
+                _ => "other",
+            };
+            capture.borrow_mut().push(kind.to_string());
+        });
+        let path = repo.join("lib.rs");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let block = segment_blocks(&before).first().cloned().unwrap();
+        let op = PatchOp::new(block.hash, "fn a() {\n    let x = 2;\n    x\n}\n");
+        let mut planner = ScriptedPlanner {
+            script: vec![
+                Action::Patch {
+                    path: PathBuf::from("lib.rs"),
+                    op,
+                },
+                Action::Verify {
+                    command: "exit 0".to_string(),
+                },
+                Action::Done,
+            ],
+            index: 0,
+        };
+        let mut session = Session::new();
+        let mut engine = Engine::new(&repo)
+            .with_max_steps(10)
+            .with_run_id("run-events")
+            .with_event_sink(sink);
+        let records = engine.run(&mut session, &mut planner).unwrap();
+        assert_eq!(records.len(), 3);
+        let kinds = seen.borrow().clone();
+        assert_eq!(
+            kinds,
+            vec![
+                "step_started",
+                "patch_applied",
+                "step_finished",
+                "step_started",
+                "verification",
+                "step_finished",
+                "step_started",
+                "step_finished",
+            ],
+            "every step must open and close in the stream, got {kinds:?}"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A planner that arms the run's own cancel marker on its first step:
+    /// the marker must stop the loop at the next step boundary.
+    struct CancellingPlanner {
+        marker: PathBuf,
+        armed: bool,
+    }
+
+    impl Planner for CancellingPlanner {
+        fn next_action(&mut self, _session: &Session) -> Result<Action, EngineError> {
+            if !self.armed {
+                self.armed = true;
+                let _ = std::fs::write(&self.marker, b"cancel");
+            }
+            Ok(Action::Verify {
+                command: "exit 0".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn cancel_marker_stops_the_run_at_the_next_step_boundary() {
+        let repo = temp_repo("cancel");
+        let marker = repo.join("run.cancel");
+        let mut engine = Engine::new(&repo)
+            .with_max_steps(50)
+            .with_cancel_file(marker);
+        let mut session = Session::new();
+        let mut planner = CancellingPlanner {
+            marker: repo.join("run.cancel"),
+            armed: false,
+        };
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::Cancelled { steps }) => {
+                assert_eq!(steps, 1, "one step ran before the marker took effect")
+            }
+            other => panic!("expected Cancelled, got {other:?}"),
+        }
+        assert_eq!(engine.stats().steps, 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A planner that reports which role it acts as, for scope tests.
+    struct RolePlanner {
+        role: &'static str,
+        script: Vec<Action>,
+        index: usize,
+    }
+
+    impl Planner for RolePlanner {
+        fn next_action(&mut self, _session: &Session) -> Result<Action, EngineError> {
+            let action = self.script.get(self.index).cloned().unwrap_or(Action::Done);
+            self.index += 1;
+            Ok(action)
+        }
+
+        fn acting_role(&self) -> Option<&str> {
+            Some(self.role)
+        }
+    }
+
+    #[test]
+    fn scope_denial_blocks_a_read_only_role_from_patching() {
+        use va_core::agent_roles::RoleScope;
+        let repo = temp_repo("scope-deny");
+        let path = repo.join("lib.rs");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let block = segment_blocks(&before).first().cloned().unwrap();
+        let op = PatchOp::new(block.hash, "fn a() {\n    let x = 2;\n    x\n}\n");
+        let mut scopes = std::collections::BTreeMap::new();
+        scopes.insert("boss".to_string(), RoleScope::read_only());
+        let mut engine = Engine::new(&repo)
+            .with_max_steps(4)
+            .with_tool_scopes(scopes);
+        let mut session = Session::new();
+        let mut planner = RolePlanner {
+            role: "boss",
+            script: vec![Action::Patch {
+                path: PathBuf::from("lib.rs"),
+                op,
+            }],
+            index: 0,
+        };
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::ScopeDenied { role, tool, .. }) => {
+                assert_eq!(role, "boss");
+                assert_eq!(tool, "patch");
+            }
+            other => panic!("expected ScopeDenied, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "a denied patch must not touch the file"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn scope_allows_a_role_within_its_scope() {
+        use va_core::agent_roles::RoleScope;
+        let repo = temp_repo("scope-allow");
+        let path = repo.join("lib.rs");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let block = segment_blocks(&before).first().cloned().unwrap();
+        let op = PatchOp::new(block.hash, "fn a() {\n    let x = 2;\n    x\n}\n");
+        let mut scopes = std::collections::BTreeMap::new();
+        scopes.insert("code".to_string(), RoleScope::new(true, false));
+        let mut engine = Engine::new(&repo)
+            .with_max_steps(4)
+            .with_tool_scopes(scopes);
+        let mut session = Session::new();
+        let mut planner = RolePlanner {
+            role: "code",
+            script: vec![
+                Action::Patch {
+                    path: PathBuf::from("lib.rs"),
+                    op,
+                },
+                Action::Done,
+            ],
+            index: 0,
+        };
+        assert!(engine.run(&mut session, &mut planner).is_ok());
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&repo);
     }
 

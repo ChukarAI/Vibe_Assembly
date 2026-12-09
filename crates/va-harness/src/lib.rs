@@ -13,7 +13,9 @@
 //! * [`computer_use`] - cross-platform Computer Use action protocol and
 //!   fail-closed safety policy core (dry-run only, no OS input injection).
 
+pub mod agent_events;
 pub mod agent_run;
+pub mod agent_runs;
 pub mod components;
 pub mod computer_use;
 pub mod diagnostics;
