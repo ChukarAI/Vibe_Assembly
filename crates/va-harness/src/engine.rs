@@ -56,6 +56,21 @@ pub trait Planner {
 pub enum Action {
     /// Apply a hash-anchored patch to a file.
     Patch { path: PathBuf, op: PatchOp },
+    /// Replace a whole file with new content (debug rewrite mode for
+    /// small files whose structure is broken beyond block patching —
+    /// e.g. a missing closing delimiter the model keeps failing to
+    /// close with a block patch). `expected_file_hash` is the hash
+    /// the planner saw when it read the file for the prompt: the
+    /// engine refuses the rewrite when the file drifted since, so a
+    /// concurrent external edit is never silently clobbered. The
+    /// rewrite is validated exactly like a patch afterwards — the
+    /// deterministic judge reviews the delta and the run's
+    /// verification command still has to pass.
+    Rewrite {
+        path: PathBuf,
+        content: String,
+        expected_file_hash: u64,
+    },
     /// Run a verification command.
     Verify { command: String },
     /// Finish successfully.
@@ -648,33 +663,7 @@ impl Engine {
                     return Err(EngineError::Aborted(reason));
                 }
                 Action::Patch { path, op } => {
-                    if !self.mode.allows_writes() {
-                        return Err(EngineError::ReadOnlyMode {
-                            mode: self.mode.as_str().to_string(),
-                        });
-                    }
-                    // Per-role tool scope (ADR-024): a read-only role may
-                    // not write, whatever the planner asked for.
-                    self.check_scope("patch", session)?;
-                    // Reject traversal, absolute paths, Windows drive-relative
-                    // prefixes ("C:file" joins onto another drive's cwd), and
-                    // NTFS alternate data streams ("file.rs:stream").
-                    if path.components().any(|c| {
-                        matches!(
-                            c,
-                            std::path::Component::ParentDir | std::path::Component::Prefix(_)
-                        )
-                    }) || path.is_absolute()
-                        || path.to_string_lossy().contains(':')
-                    {
-                        return Err(EngineError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!(
-                                "patch path must stay inside the workspace: {}",
-                                path.display()
-                            ),
-                        )));
-                    }
+                    self.check_write(&path, session)?;
                     let full = self.repo.join(&path);
                     let before = std::fs::read_to_string(&full)?;
                     let after = match apply_patch(&before, &op) {
@@ -688,100 +677,72 @@ impl Engine {
                                 command: "patch".to_string(),
                                 detail: e.to_string(),
                             };
-                            self.emit(
-                                AgentEventKind::StepFinished {
-                                    action: label.clone(),
-                                    verified: false,
-                                    judge: None,
-                                },
-                                self.stats.steps,
-                                session,
-                            );
-                            if self.note_failure(&failure, planner, session)? {
+                            if self.note_write_failure(&label, &failure, planner, session)? {
                                 continue;
                             }
                             return Err(EngineError::Patch(e));
                         }
                     };
-                    // Atomic replace: a crash mid-write must never corrupt the
-                    // source file the harness is trusted to edit.
-                    va_core::runtime::AtomicStateSync::write_atomic(&full, after.as_bytes())?;
-                    self.stats.patches_applied += 1;
-                    self.refresh_working_set(&path);
-                    self.last_failure = None;
-                    self.emit(
-                        AgentEventKind::PatchApplied {
-                            path: path.display().to_string(),
-                            bytes_before: before.len(),
-                            bytes_after: after.len(),
-                        },
-                        self.stats.steps,
+                    if self.finish_file_write(
+                        &label,
+                        &path,
+                        &before,
+                        &after,
+                        &mut records,
                         session,
-                    );
-
-                    session.push(NodeKind::Patch {
-                        path: path.display().to_string(),
-                        summary: format!("{} bytes → {}", before.len(), after.len()),
-                    });
-                    session.commit()?;
-
-                    // Judge the delta this patch produced.
-                    let verdict = if self.reviewer.is_repository() {
-                        self.reviewer.review_since_checkpoint(&self.judge)?
+                    )? {
+                        continue;
+                    }
+                }
+                Action::Rewrite {
+                    path,
+                    content,
+                    expected_file_hash,
+                } => {
+                    self.check_write(&path, session)?;
+                    let full = self.repo.join(&path);
+                    let before = std::fs::read_to_string(&full)?;
+                    // Fail-closed before touching disk: an empty
+                    // rewrite would delete the file, and a drifted
+                    // file means someone else edited it since the
+                    // planner read it for the prompt — refusing is
+                    // the only safe answer in both cases.
+                    let after = if content.trim().is_empty() {
+                        Err(crate::patcher::PatchError::EmptyReplacement)
+                    } else if crate::patcher::hash_file(&before) != expected_file_hash {
+                        Err(crate::patcher::PatchError::FileDrifted {
+                            expected: expected_file_hash,
+                            actual: crate::patcher::hash_file(&before),
+                        })
                     } else {
-                        Verdict::Pass
+                        Ok(content.clone())
                     };
-                    match verdict {
-                        Verdict::Pass => {
-                            records.push(StepRecord {
-                                action: label.clone(),
-                                verified: true,
-                                judge: None,
-                            });
-                            self.emit(
-                                AgentEventKind::StepFinished {
-                                    action: label,
-                                    verified: true,
-                                    judge: None,
-                                },
-                                self.stats.steps,
-                                session,
-                            );
-                        }
-                        Verdict::Reject(findings) => {
-                            let feedback = Judge::feedback(&findings);
-                            self.stats.judge_rejections += 1;
-                            records.push(StepRecord {
-                                action: label.clone(),
-                                verified: false,
-                                judge: Some(feedback.clone()),
-                            });
-                            self.emit(
-                                AgentEventKind::StepFinished {
-                                    action: label,
-                                    verified: false,
-                                    judge: Some(feedback.clone()),
-                                },
-                                self.stats.steps,
-                                session,
-                            );
-                            if self.judge.record_failure() {
-                                // One targeted retry is permitted; the planner
-                                // is expected to address the feedback.
-                                self.stats.retries_used += 1;
-                                session.push(NodeKind::Thought {
-                                    text: format!("judge feedback: {feedback}"),
-                                });
-                                session.commit()?;
-                            } else {
-                                session.push(NodeKind::Verification {
-                                    passed: false,
-                                    detail: "judge rejected twice".to_string(),
-                                });
-                                session.commit()?;
-                                return Err(EngineError::Rejected(feedback));
+                    let after = match after {
+                        Ok(after) => after,
+                        Err(e) => {
+                            let failure = StepFailure {
+                                language: self.language.as_str().to_string(),
+                                domain: self.mode.as_str().to_string(),
+                                file: Some(path.display().to_string()),
+                                block_hash: None,
+                                command: "rewrite".to_string(),
+                                detail: e.to_string(),
+                            };
+                            if self.note_write_failure(&label, &failure, planner, session)? {
+                                continue;
                             }
+                            return Err(EngineError::Patch(e));
                         }
+                    };
+                    if self.finish_file_write(
+                        &label,
+                        &path,
+                        &before,
+                        &after,
+                        &mut records,
+                        session,
+                    )? {
+                        continue;
                     }
                 }
                 Action::Verify { command } => {
@@ -877,6 +838,175 @@ impl Engine {
         )))
     }
 
+    /// Guards shared by every file-writing action (patch / rewrite):
+    /// the mode must allow writes, the acting role's scope must allow
+    /// the patch tool, and the path must stay inside the workspace.
+    /// A rewrite is a write, so it is scoped as the patch tool —
+    /// read-only roles are refused the same way as for block patches.
+    fn check_write(&mut self, path: &Path, session: &mut Session) -> Result<(), EngineError> {
+        if !self.mode.allows_writes() {
+            return Err(EngineError::ReadOnlyMode {
+                mode: self.mode.as_str().to_string(),
+            });
+        }
+        // Per-role tool scope (ADR-024): a read-only role may not
+        // write, whatever the planner asked for.
+        self.check_scope("patch", session)?;
+        // Reject traversal, absolute paths, Windows drive-relative
+        // prefixes ("C:file" joins onto another drive's cwd), and
+        // NTFS alternate data streams ("file.rs:stream").
+        if path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::Prefix(_)
+            )
+        }) || path.is_absolute()
+            || path.to_string_lossy().contains(':')
+        {
+            return Err(EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "patch path must stay inside the workspace: {}",
+                    path.display()
+                ),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Record a failed file write (patch or rewrite) as a
+    /// `StepFailure`, emit the failed step, and ask the planner
+    /// whether to retry. Returns `Ok(true)` when the planner wants
+    /// another attempt (the caller continues the loop), `Ok(false)`
+    /// when the run must fail with the write error. The caller builds
+    /// the failure with `command` `"patch"` or `"rewrite"`: the
+    /// planner counts verification failures — not write failures —
+    /// towards rewrite eligibility, so a failed rewrite never makes
+    /// itself eligible again.
+    fn note_write_failure<P: Planner>(
+        &mut self,
+        label: &str,
+        failure: &StepFailure,
+        planner: &mut P,
+        session: &mut Session,
+    ) -> Result<bool, EngineError> {
+        self.emit(
+            AgentEventKind::StepFinished {
+                action: label.to_string(),
+                verified: false,
+                judge: None,
+            },
+            self.stats.steps,
+            session,
+        );
+        self.note_failure(failure, planner, session)
+    }
+
+    /// Shared tail for file-writing actions (patch / rewrite):
+    /// atomic write, stats, `PatchApplied` event, session node,
+    /// working-set refresh, then the deterministic judge on the
+    /// delta. A rewrite is reported as a patch application: it is a
+    /// file write, the byte counts are the same shape, and the run
+    /// summary's patch count stays meaningful; the step label
+    /// (`rewrite <path>`) is what distinguishes it in the log.
+    /// Returns `Ok(true)` when the judge rejected once and the loop
+    /// should retry (the planner addresses the feedback next step),
+    /// `Ok(false)` when the write is accepted. A second judge
+    /// rejection returns `Err(EngineError::Rejected)`.
+    fn finish_file_write(
+        &mut self,
+        label: &str,
+        path: &Path,
+        before: &str,
+        after: &str,
+        records: &mut Vec<StepRecord>,
+        session: &mut Session,
+    ) -> Result<bool, EngineError> {
+        // Atomic replace: a crash mid-write must never corrupt the
+        // source file the harness is trusted to edit.
+        let full = self.repo.join(path);
+        va_core::runtime::AtomicStateSync::write_atomic(full.as_path(), after.as_bytes())?;
+        self.stats.patches_applied += 1;
+        self.refresh_working_set(path);
+        self.last_failure = None;
+        self.emit(
+            AgentEventKind::PatchApplied {
+                path: path.display().to_string(),
+                bytes_before: before.len(),
+                bytes_after: after.len(),
+            },
+            self.stats.steps,
+            session,
+        );
+
+        session.push(NodeKind::Patch {
+            path: path.display().to_string(),
+            summary: format!("{} bytes → {}", before.len(), after.len()),
+        });
+        session.commit()?;
+
+        // Judge the delta this write produced.
+        let verdict = if self.reviewer.is_repository() {
+            self.reviewer.review_since_checkpoint(&self.judge)?
+        } else {
+            Verdict::Pass
+        };
+        match verdict {
+            Verdict::Pass => {
+                records.push(StepRecord {
+                    action: label.to_string(),
+                    verified: true,
+                    judge: None,
+                });
+                self.emit(
+                    AgentEventKind::StepFinished {
+                        action: label.to_string(),
+                        verified: true,
+                        judge: None,
+                    },
+                    self.stats.steps,
+                    session,
+                );
+                Ok(false)
+            }
+            Verdict::Reject(findings) => {
+                let feedback = Judge::feedback(&findings);
+                self.stats.judge_rejections += 1;
+                records.push(StepRecord {
+                    action: label.to_string(),
+                    verified: false,
+                    judge: Some(feedback.clone()),
+                });
+                self.emit(
+                    AgentEventKind::StepFinished {
+                        action: label.to_string(),
+                        verified: false,
+                        judge: Some(feedback.clone()),
+                    },
+                    self.stats.steps,
+                    session,
+                );
+                if self.judge.record_failure() {
+                    // One targeted retry is permitted; the planner
+                    // is expected to address the feedback.
+                    self.stats.retries_used += 1;
+                    session.push(NodeKind::Thought {
+                        text: format!("judge feedback: {feedback}"),
+                    });
+                    session.commit()?;
+                    Ok(true)
+                } else {
+                    session.push(NodeKind::Verification {
+                        passed: false,
+                        detail: "judge rejected twice".to_string(),
+                    });
+                    session.commit()?;
+                    Err(EngineError::Rejected(feedback))
+                }
+            }
+        }
+    }
+
     /// Record a failure, detect identical-failure stagnation, and let the
     /// planner attempt a recovery.
     fn note_failure<P: Planner>(
@@ -939,6 +1069,7 @@ impl Engine {
 fn describe(action: &Action) -> String {
     match action {
         Action::Patch { path, .. } => format!("patch {}", path.display()),
+        Action::Rewrite { path, .. } => format!("rewrite {}", path.display()),
         Action::Verify { command } => format!("verify `{command}`"),
         Action::Done => "done".to_string(),
         Action::Abort { reason } => format!("abort: {reason}"),
@@ -1063,6 +1194,61 @@ mod tests {
             session.get(head).map(|n| &n.kind),
             Some(NodeKind::Observation { .. })
         ));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn rewrite_replaces_the_whole_file() {
+        let repo = temp_repo("rewrite");
+        let before = "fn a() {\n    let x = 1;\n    x\n}\n";
+        let after = "fn a() {\n    let x = 2;\n    x\n}\n";
+        std::fs::write(repo.join("lib.rs"), before).unwrap();
+        let mut engine = Engine::new(&repo);
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![
+                Action::Rewrite {
+                    path: PathBuf::from("lib.rs"),
+                    content: after.to_string(),
+                    expected_file_hash: crate::patcher::hash_file(before),
+                },
+                Action::Done,
+            ],
+            index: 0,
+        };
+        let records = engine.run(&mut session, &mut planner).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("lib.rs")).unwrap(), after);
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|r| r.verified));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn rewrite_refuses_a_drifted_file() {
+        let repo = temp_repo("rewrite-drift");
+        let before = "fn a() {\n    let x = 1;\n    x\n}\n";
+        std::fs::write(repo.join("lib.rs"), before).unwrap();
+        let mut engine = Engine::new(&repo);
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![Action::Rewrite {
+                path: PathBuf::from("lib.rs"),
+                content: "fn a() {\n    99\n}\n".to_string(),
+                expected_file_hash: 0xDEAD,
+            }],
+            index: 0,
+        };
+        assert!(matches!(
+            engine.run(&mut session, &mut planner),
+            Err(EngineError::Patch(
+                crate::patcher::PatchError::FileDrifted { .. }
+            ))
+        ));
+        // The file is untouched: a refused rewrite never writes.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("lib.rs")).unwrap(),
+            before
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 

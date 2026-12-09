@@ -205,7 +205,17 @@ pub struct LiveRouterPlanner {
     pending_actions: VecDeque<Action>,
     /// The last block we patched, as `(file, signature)`. The signature lets
     /// Debug re-resolve the *new* hash after the patch changed the block body.
-    last_patch: Option<(PathBuf, String)>,
+    /// `None` for the signature means "whole file": a whole-file rewrite
+    /// has no block to re-target, so the next Debug round targets the
+    /// file as a whole (block_hash `None`) instead of one stale block.
+    last_patch: Option<(PathBuf, Option<String>)>,
+    /// Failed verifications per file in this run. Debug is offered the
+    /// whole-file rewrite for a file once its count reaches
+    /// `REWRITE_AFTER_FAILED_VERIFICATIONS`. Only verification
+    /// failures count — a patch that fails to apply is a different
+    /// problem and never makes a rewrite eligible. Cleared when a new
+    /// task starts.
+    failed_verifications: BTreeMap<PathBuf, u32>,
     /// Files already covered by the current Code response. Only the first
     /// patch per file carries the whole-file drift assertion; later patches
     /// run against the file as updated by earlier patches in the same batch.
@@ -251,6 +261,7 @@ impl LiveRouterPlanner {
             verification_emitted: false,
             pending_actions: VecDeque::new(),
             last_patch: None,
+            failed_verifications: BTreeMap::new(),
             response_files: std::collections::HashSet::new(),
             last_failure_detail: None,
             experience,
@@ -444,6 +455,7 @@ impl LiveRouterPlanner {
         self.pending_actions.clear();
         self.last_diagnostics.clear();
         self.last_patch = None;
+        self.failed_verifications.clear();
         self.response_files.clear();
         self.offline_patched = false;
         self.last_failure_detail = None;
@@ -692,7 +704,9 @@ impl LiveRouterPlanner {
                     role: Some(role.to_string()),
                     node_id: session.head(),
                     profile: Some(self.config.mode.as_str().to_string()),
-                    is_retry: retried || !self.last_diagnostics.is_empty(),
+                    is_retry: retried
+                        || !self.last_diagnostics.is_empty()
+                        || self.last_failure_detail.is_some(),
                     reasoning_effort: self.effort_for(role),
                 };
                 // The wire format selects the client: OpenAI chat
@@ -980,6 +994,54 @@ impl LiveRouterPlanner {
         Ok(())
     }
 
+    /// Whether the next call is a Debug round: a previous step failed
+    /// and left evidence. The Code role runs the first pass; Debug
+    /// runs every retry.
+    fn is_debug_round(&self) -> bool {
+        !self.last_diagnostics.is_empty() || self.last_failure_detail.is_some()
+    }
+
+    /// Files Debug may rewrite whole in the next call: small files
+    /// (see `REWRITE_MAX_BYTES`) whose verification has already
+    /// failed at least `REWRITE_AFTER_FAILED_VERIFICATIONS` times in
+    /// this run. Only the files the run is currently targeting (or
+    /// just patched) are considered, and only in a Debug round — the
+    /// first-pass Code role never gets a rewrite offer, so the normal
+    /// path is unchanged.
+    fn rewrite_candidates(&self) -> Vec<PathBuf> {
+        if !self.is_debug_round() {
+            return Vec::new();
+        }
+        let mut files: Vec<PathBuf> = self
+            .plan_targets
+            .iter()
+            .map(|t| t.file.clone())
+            .chain(self.last_patch.as_ref().map(|(f, _)| f.clone()))
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+            .into_iter()
+            .filter(|f| {
+                self.failed_verifications.get(f).copied().unwrap_or(0)
+                    >= REWRITE_AFTER_FAILED_VERIFICATIONS
+                    && std::fs::metadata(self.config.repo_root.join(f))
+                        .map(|m| m.len() as usize <= REWRITE_MAX_BYTES)
+                        .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// The patch schema for the next call: v2 (with the optional
+    /// `rewrite` object) when a rewrite is offered, v1 otherwise.
+    fn patch_schema(&self) -> &'static str {
+        if self.rewrite_candidates().is_empty() {
+            CODE_PATCH_SCHEMA
+        } else {
+            CODE_PATCH_SCHEMA_WITH_REWRITE
+        }
+    }
+
     fn code_prompt(&self, session: &Session) -> Result<String, EngineError> {
         let targets = self.plan_targets.clone();
         let mut block_sections = String::new();
@@ -1033,41 +1095,67 @@ impl LiveRouterPlanner {
             diagnostics.push('\n');
         }
         if let Some(detail) = &self.last_failure_detail {
-            diagnostics.push_str("\nRAW FAILURE OUTPUT\n");
+            diagnostics.push_str("\nRAW FAILURE OUTPUT (verification stderr, first 2000 chars)\n");
             for line in detail.lines().take(40) {
                 diagnostics.push_str(line);
                 diagnostics.push('\n');
             }
         }
 
+        // Whole-file rewrite mode: for each eligible file, show the
+        // complete current content so Debug can return the whole
+        // corrected file. Block sections above stay for reference —
+        // the file is small, so showing it twice costs little and
+        // the full text is what a rewrite needs.
+        let rewrite_files = self.rewrite_candidates();
+        let mut rewrite_sections = String::new();
+        for file in &rewrite_files {
+            let full = self.config.repo_root.join(file);
+            if let Ok(content) = std::fs::read_to_string(&full) {
+                rewrite_sections.push_str(&format!(
+                    "\nFULL FILE {} ({} bytes — rewrite mode: block patches already failed on this file, so you may return the complete corrected file in \"rewrite\" instead)\n---\n{}\n---\n",
+                    file.display(),
+                    content.len(),
+                    content
+                ));
+            }
+        }
+        let rewrite_rules = if rewrite_files.is_empty() {
+            String::new()
+        } else {
+            "\n- Whole-file rewrite is available ONLY for the file(s) shown under FULL FILE above: return the COMPLETE corrected file in \"rewrite\" (every line, including the parts you do not change). Never drop existing functions or tests — a rewrite that loses code is worse than the breakage.\n- Use either \"patches\" or \"rewrite\" for a file, never both for the same file. Patches for other files may accompany a rewrite.\n- Never rewrite a file that is not listed under FULL FILE above.\n".to_string()
+        };
+
         Ok(format!(
-            "TASK\n{}\n\nEXACT BLOCKS TO EDIT\n{}\n\nSESSION CONTEXT\n{}\n{}\
+            "TASK\n{}\n\nEXACT BLOCKS TO EDIT\n{}{}\n\nSESSION CONTEXT\n{}\n{}\
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
              Rules:\n\
              - Address the block by the short hash shown above; never by line number.\n\
              - `replacement` must be the complete new block text, preserving indentation.\n\
              - Author real code. Never emit placeholders such as `todo!()`.\n\
-             - If no change is needed, reply {{\"done\":true}}.\n",
+             - If no change is needed, reply {{\"done\":true}}.\n{}",
             self.task_text(),
             block_sections,
+            rewrite_sections,
             surface.render_with_working_set(&working_set),
             diagnostics,
-            CODE_PATCH_SCHEMA,
+            self.patch_schema(),
+            rewrite_rules,
         ))
     }
 
     fn code_action(&mut self, session: &Session) -> Result<Action, EngineError> {
         let prompt = self.code_prompt(session)?;
-        let role = if self.last_diagnostics.is_empty() && self.last_failure_detail.is_none() {
-            "code"
-        } else {
+        let role = if self.is_debug_round() {
             "debug"
+        } else {
+            "code"
         };
         // The patches (and the terminal action) this call produces act as
         // this role — the engine scopes them accordingly.
         self.action_role = Some(role.to_string());
-        let value = self.complete_json(role, &prompt, CODE_PATCH_SCHEMA, session, "code")?;
+        let value = self.complete_json(role, &prompt, self.patch_schema(), session, "code")?;
         self.last_diagnostics.clear();
         self.last_failure_detail = None;
         if value.get("done").and_then(Value::as_bool) == Some(true) {
@@ -1093,6 +1181,26 @@ impl LiveRouterPlanner {
         } else if value.get("target_hash").is_some() {
             if let Some(action) = self.parse_patch(&value)? {
                 patches.push(action);
+            }
+        }
+        // A rewrite replaces its whole file, so patches for that same
+        // file would apply to pre-rewrite content — drop them.
+        // Patches for other files are independent and still apply.
+        // The rewrite is parsed after the patches so its `last_patch`
+        // (whole-file, no signature) wins over any block signature a
+        // dropped same-file patch just recorded.
+        let rewrite = match value.get("rewrite") {
+            Some(item) => self.parse_rewrite(item)?,
+            None => None,
+        };
+        if let Some(rewrite) = &rewrite {
+            if let Action::Rewrite { path, .. } = rewrite {
+                let rewrite_path = path.clone();
+                patches.retain(|a| match a {
+                    Action::Patch { path, .. } => path != &rewrite_path,
+                    _ => true,
+                });
+                patches.insert(0, rewrite.clone());
             }
         }
 
@@ -1149,8 +1257,68 @@ impl LiveRouterPlanner {
         if first_in_file {
             op = op.with_expected_file_hash(hash_file(&content));
         }
-        self.last_patch = Some((file.clone(), block.signature.clone()));
+        self.last_patch = Some((file.clone(), Some(block.signature.clone())));
         Ok(Some(Action::Patch { path: file, op }))
+    }
+
+    /// Parse a top-level `rewrite` object (`{"file": ..., "content": ...}`)
+    /// into a whole-file `Action::Rewrite`. Fail-closed: a rewrite for a
+    /// file that was never offered one (too large, or no failed
+    /// verification on it) aborts the action with a reason naming the
+    /// rule, instead of silently applying a whole-file replacement the
+    /// prompt never authorised. A missing `file`/`content` is not an
+    /// error — like `parse_patch`, it simply means "no rewrite", and
+    /// the run proceeds with whatever patches the response carried.
+    fn parse_rewrite(&mut self, item: &Value) -> Result<Option<Action>, EngineError> {
+        let file = item
+            .get("file")
+            .or_else(|| item.get("path"))
+            .or_else(|| item.get("filename"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        let content = item
+            .get("content")
+            .or_else(|| item.get("replacement"))
+            .or_else(|| item.get("text"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let (Some(file), Some(content)) = (file, content) else {
+            return Ok(None);
+        };
+        if content.trim().is_empty() {
+            return Err(EngineError::Aborted(format!(
+                "rewrite for {} has empty content — a rewrite must be the complete file",
+                file.display()
+            )));
+        }
+        let full = self.config.repo_root.join(&file);
+        let current = std::fs::read_to_string(&full)
+            .map_err(|e| EngineError::Aborted(format!("cannot read {}: {e}", file.display())))?;
+        if current.len() > REWRITE_MAX_BYTES {
+            return Err(EngineError::Aborted(format!(
+                "rewrite for {} refused: {} bytes exceeds the {}-byte rewrite cap — use block patches",
+                file.display(),
+                current.len(),
+                REWRITE_MAX_BYTES
+            )));
+        }
+        let failures = self.failed_verifications.get(&file).copied().unwrap_or(0);
+        if failures < REWRITE_AFTER_FAILED_VERIFICATIONS {
+            return Err(EngineError::Aborted(format!(
+                "rewrite for {} was not offered: block patches have not failed on it yet ({} failed verifications)",
+                file.display(),
+                failures
+            )));
+        }
+        // The rewrite replaces the file, so there is no block to
+        // re-target afterwards: the next Debug round targets the
+        // whole file (see `on_failure`).
+        self.last_patch = Some((file.clone(), None));
+        Ok(Some(Action::Rewrite {
+            path: file,
+            content,
+            expected_file_hash: hash_file(&current),
+        }))
     }
 
     fn next_terminal_action(&mut self) -> Result<Action, EngineError> {
@@ -1368,24 +1536,55 @@ impl Planner for LiveRouterPlanner {
         }
         self.last_diagnostics =
             DiagnosticPinpointer::pin_from_output(&self.config.repo_root, &failure.detail);
-        if self.last_diagnostics.is_empty() {
-            // Keep the raw failure text so Debug still receives evidence when
-            // the compiler emitted no parseable span.
-            self.last_failure_detail = Some(failure.detail.clone());
-        } else {
-            self.last_failure_detail = None;
+        // Keep the raw failure output for Debug in all cases, capped so a
+        // chatty compiler cannot flood the prompt. Before this fix the raw
+        // text was dropped whenever pinning succeeded, so Debug only ever
+        // saw the pinned summary — never rustc's verbatim error, notes and
+        // spans. The engine prefixes the pinned feedback to the detail
+        // when it has some; strip that prefix so the raw section is not
+        // the same feedback twice. When the prefix does not match
+        // exactly, keep the whole detail — showing the error twice is
+        // harmless, hiding it is not.
+        let feedback = PinnedDiagnostic::format_feedback(&self.last_diagnostics);
+        let raw = failure
+            .detail
+            .strip_prefix(feedback.as_str())
+            .map(|s| s.trim_start_matches(['\n', ' ']))
+            .unwrap_or(failure.detail.as_str());
+        let capped: String = raw.chars().take(VERIFY_STDERR_CHARS).collect();
+        self.last_failure_detail = Some(capped);
+        // Count verification failures per file: a patch that fails to
+        // apply (command "patch") is not a verification failure and
+        // never makes a rewrite eligible. Verification failures carry
+        // no file, so attribute them to the last patched file, or the
+        // first plan target when nothing was patched yet.
+        if failure.command != "patch" {
+            let file = failure
+                .file
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| self.last_patch.as_ref().map(|(f, _)| f.clone()))
+                .or_else(|| self.plan_targets.first().map(|t| t.file.clone()));
+            if let Some(file) = file {
+                *self.failed_verifications.entry(file).or_insert(0) += 1;
+            }
         }
         // Re-target the last edited block so Debug edits the code it broke.
         // The patch replaced the block body, so the old hash is stale: resolve
         // the *new* hash by the stable signature captured before patching.
+        // A rewrite carries no signature, so its file is re-targeted as a
+        // whole (block_hash `None`) — Debug sees every block of it.
         if let Some((file, signature)) = self.last_patch.clone() {
             let full = self.config.repo_root.join(&file);
-            let retargeted = std::fs::read_to_string(&full).ok().and_then(|content| {
-                segment_blocks(&content)
-                    .into_iter()
-                    .find(|b| b.signature == signature)
-                    .map(|b| b.hash)
-            });
+            let retargeted = match signature {
+                Some(signature) => std::fs::read_to_string(&full).ok().and_then(|content| {
+                    segment_blocks(&content)
+                        .into_iter()
+                        .find(|b| b.signature == signature)
+                        .map(|b| b.hash)
+                }),
+                None => None,
+            };
             self.plan_targets = vec![Target {
                 file,
                 block_hash: retargeted,
@@ -1434,7 +1633,39 @@ fn completion_failure_is_fallback_eligible(err: &str) -> bool {
 /// The exact patch JSON schema the Code/Debug roles must return. The
 /// Code prompt and the JSON-repair re-prompt share it, so a repair asks
 /// for the same shape the first call asked for.
+///
+/// Schema v1 (block patches only) is the default. Schema v2 adds an
+/// optional top-level `rewrite` object and is used only when Debug is
+/// offered whole-file rewrite mode for a small file (see
+/// `REWRITE_MAX_BYTES`); a v1-shaped reply — no `rewrite` key — still
+/// parses under v2, and v1 readers ignore unknown fields, so old
+/// prompts and old responses stay valid.
 const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"done\":false,\"abort\":null}";
+const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"done\":false,\"abort\":null}";
+
+/// Byte cap for whole-file rewrite mode (2026-12-09, live-trial fix).
+/// The trial files were ~200-500 bytes; 4 KiB is ~100 lines, so the
+/// full file fits cheaply in the prompt (~1k tokens), a complete
+/// rewrite stays inside the 4096-token output budget with room for
+/// reasoning, and a bad rewrite is reviewable on one screen. Above
+/// the cap the model keeps block patches only — rewriting a large
+/// file whole risks silently dropping code the model did not re-emit.
+const REWRITE_MAX_BYTES: usize = 4096;
+
+/// Failed verifications on one file before Debug is offered the
+/// whole-file rewrite for it. One is enough: the first block-patch
+/// round already failed, and the live trials showed every further
+/// block patch on the same broken file made it worse (duplicated
+/// functions, code outside the module). A parse failure needs no
+/// separate detector — rustc reports it as a verification failure,
+/// so it is counted here too.
+const REWRITE_AFTER_FAILED_VERIFICATIONS: u32 = 1;
+
+/// Verification stderr shown to the Debug role, capped in chars
+/// (not bytes, so a multi-byte character is never split). The raw
+/// compiler output is what the model debugs against; the pinned
+/// diagnostics above it are only a summary.
+const VERIFY_STDERR_CHARS: usize = 2000;
 
 /// A short, honest classification of why `extract_json` failed, for the
 /// repair prompt and the `JsonRepair` event. It counts brace/bracket
@@ -1994,8 +2225,8 @@ mod tests {
     }
 
     /// A planner pointed at the fake Router on `port`, with the code
-    /// role mapped so no assignment fetch is attempted, and an event
-    /// recorder attached. Returns the planner and the recorded kinds.
+    /// and debug roles mapped so no assignment fetch is attempted, and
+    /// an event recorder attached. Returns the planner and the recorded kinds.
     fn repair_planner(
         root: &Path,
         port: u16,
@@ -2010,6 +2241,9 @@ mod tests {
         config
             .role_models
             .insert("code".to_string(), "code-model".to_string());
+        config
+            .role_models
+            .insert("debug".to_string(), "debug-model".to_string());
         let events: std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>> =
             std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let capture = events.clone();
@@ -2191,6 +2425,279 @@ mod tests {
                 assert!(!after.contains("pub fn add"), "patched file: {after}");
             }
             other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The live-trial shape (run 7): `mod tests` lost its closing `}`.
+    const BROKEN_LIB: &str = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\npub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq!(result, 4);\n    }\n\n    #[test]\n    fn greet_returns_hello() {\n        assert_eq!(greet(\"World\"), \"Hello, World!\");\n    }\n";
+    /// The same file with the missing delimiter restored.
+    const FIXED_LIB: &str = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\npub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq!(result, 4);\n    }\n\n    #[test]\n    fn greet_returns_hello() {\n        assert_eq!(greet(\"World\"), \"Hello, World!\");\n    }\n}\n";
+    /// What rustc prints for the broken file.
+    const RUSTC_UNCLOSED: &str = "error: this file contains an unclosed delimiter\n  --> src/lib.rs:21:5\n   |\n21 |     }\n   |      ^\n";
+
+    /// A temp repo with the broken trial file and an active task.
+    fn broken_lib_root(tag: &str) -> PathBuf {
+        let root = temp_root(tag);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Add a greet function.").unwrap();
+        root
+    }
+
+    /// Drive a verification failure into the planner the way the
+    /// engine does: a `StepFailure` with the verification command and
+    /// the compiler's stderr as the detail.
+    fn fail_verification(planner: &mut LiveRouterPlanner, detail: &str) {
+        let failure = StepFailure {
+            language: "rust".to_string(),
+            domain: "code".to_string(),
+            file: None,
+            block_hash: None,
+            command: "cargo test".to_string(),
+            detail: detail.to_string(),
+        };
+        assert!(
+            planner.on_failure(&failure),
+            "a live planner accepts the failure for recovery"
+        );
+    }
+
+    /// The user message of a captured chat-completions request body.
+    /// Asserting on the user message (not the whole body) keeps the
+    /// system prompt's wording out of the assertion.
+    fn user_prompt_of(body: &str) -> String {
+        let value: Value = serde_json::from_str(body).expect("captured body is JSON");
+        value["messages"][1]["content"]
+            .as_str()
+            .expect("second message is the user prompt")
+            .to_string()
+    }
+
+    /// A planner for the broken file, with plan targets on it.
+    fn broken_lib_planner(
+        root: &Path,
+        port: u16,
+    ) -> (
+        LiveRouterPlanner,
+        std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) {
+        let (mut planner, events) = repair_planner(root, port);
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        (planner, events)
+    }
+
+    /// The rewrite reply for the given whole-file content, as the
+    /// model would send it.
+    fn rewrite_reply(content: &str) -> String {
+        serde_json::json!({
+            "patches": [],
+            "rewrite": {"file": "src/lib.rs", "content": content},
+            "done": false,
+            "abort": null
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn rewrite_applies_to_broken_small_file_after_failed_verification() {
+        let root = broken_lib_root("rewrite-small");
+        assert!(
+            BROKEN_LIB.len() <= REWRITE_MAX_BYTES,
+            "fixture must be under the cap"
+        );
+        let reply = rewrite_reply(FIXED_LIB);
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&reply))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        fail_verification(&mut planner, RUSTC_UNCLOSED);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the rewrite JSON yields a rewrite");
+        server.join().expect("fake Router thread");
+        // The prompt offered rewrite mode: the full file and the v2
+        // schema reached the model.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[0]);
+        assert!(
+            prompt.contains("FULL FILE src/lib.rs"),
+            "prompt must show the whole file: {prompt}"
+        );
+        assert!(
+            prompt.contains("\"rewrite\""),
+            "prompt must use the v2 schema: {prompt}"
+        );
+        // And the failure evidence reached the model too.
+        assert!(
+            prompt.contains("unclosed delimiter"),
+            "prompt must carry the compiler error: {prompt}"
+        );
+        match action {
+            Action::Rewrite {
+                path,
+                content,
+                expected_file_hash,
+            } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                assert_eq!(content, FIXED_LIB);
+                assert_eq!(expected_file_hash, hash_file(BROKEN_LIB));
+                // The rewrite restores the structure the block patch
+                // kept failing to close: delimiters balance again.
+                assert_eq!(
+                    content.matches('{').count(),
+                    content.matches('}').count(),
+                    "rewritten file must balance: {content}"
+                );
+                assert!(content.ends_with("}\n"), "rewritten file: {content}");
+            }
+            other => panic!("expected a Rewrite action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn debug_prompt_contains_verification_stderr_and_caps_it() {
+        let root = broken_lib_root("rewrite-stderr");
+        // A long stderr: the error line first, then filler, then a
+        // marker past the 2000-char cap that must never reach the model.
+        let long_detail = format!(
+            "{RUSTC_UNCLOSED}\n{}\nTAIL_MARKER_MUST_BE_CUT",
+            "filler line that says nothing\n".repeat(200)
+        );
+        assert!(long_detail.chars().count() > VERIFY_STDERR_CHARS + 100);
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        fail_verification(&mut planner, &long_detail);
+        let session = Session::new();
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[0]);
+        assert!(
+            prompt.contains("unclosed delimiter"),
+            "prompt must carry the exact compiler error: {prompt}"
+        );
+        assert!(
+            prompt.contains("src/lib.rs:21:5"),
+            "prompt must carry the error location: {prompt}"
+        );
+        assert!(
+            !prompt.contains("TAIL_MARKER_MUST_BE_CUT"),
+            "stderr past the cap must not reach the model: {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewrite_not_offered_for_large_files() {
+        let root = temp_root("rewrite-large");
+        // Same broken shape, padded past the cap with a comment.
+        let mut large = BROKEN_LIB.to_string();
+        while large.len() <= REWRITE_MAX_BYTES {
+            large.push_str("// padding to push the file over the rewrite cap\n");
+        }
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), &large).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Add a greet function.").unwrap();
+        // Phase A: the prompt must not offer rewrite mode at all.
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        fail_verification(&mut planner, RUSTC_UNCLOSED);
+        let session = Session::new();
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[0]);
+        assert!(
+            !prompt.contains("FULL FILE"),
+            "large files must not get a rewrite offer: {prompt}"
+        );
+        assert!(
+            !prompt.contains("\"rewrite\""),
+            "large files must not get the v2 schema: {prompt}"
+        );
+        // Phase B: a rewrite for the large file anyway is refused,
+        // naming the cap — the model cannot talk the planner into
+        // replacing a file the prompt never offered.
+        let reply = rewrite_reply(&large);
+        let (port, server, _bodies) = run_fake_router_capturing(vec![(200, chat_body(&reply))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        fail_verification(&mut planner, RUSTC_UNCLOSED);
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(msg.contains("rewrite cap"), "message: {msg}");
+            }
+            other => panic!("expected Aborted(rewrite cap), got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewrite_rejected_when_not_offered() {
+        // No failed verification yet: the first-pass Code role must
+        // not be able to rewrite, even if it tries.
+        let root = broken_lib_root("rewrite-gate");
+        let reply = rewrite_reply(FIXED_LIB);
+        let (port, server, _bodies) = run_fake_router_capturing(vec![(200, chat_body(&reply))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(msg.contains("was not offered"), "message: {msg}");
+            }
+            other => panic!("expected Aborted(not offered), got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewrite_json_repair_recovers_malformed_rewrite() {
+        let root = broken_lib_root("rewrite-repair");
+        let valid = rewrite_reply(FIXED_LIB);
+        // Trial shape: the `]` that closes the patches array removed
+        // — the array never closes.
+        let malformed = valid.replace("\"patches\":[]", "\"patches\":[");
+        assert_ne!(malformed, valid);
+        assert!(extract_json(&malformed).is_none());
+        assert!(extract_json(&valid).is_some());
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&malformed)), (200, chat_body(&valid))]);
+        let (mut planner, events) = broken_lib_planner(&root, port);
+        fail_verification(&mut planner, RUSTC_UNCLOSED);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the repaired rewrite JSON yields a rewrite");
+        server.join().expect("fake Router thread");
+        // Bounded: exactly two completions — the first call and the one
+        // repair, under the v2 schema both times.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert!(
+            user_prompt_of(&bodies[1]).contains("corrected"),
+            "second request is the repair re-prompt"
+        );
+        assert!(
+            json_repair_events(&events)
+                .iter()
+                .any(|(_, _, succeeded, _)| *succeeded),
+            "a successful repair event is expected: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Rewrite { content, .. } => assert_eq!(content, FIXED_LIB),
+            other => panic!("expected a Rewrite action, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
     }
