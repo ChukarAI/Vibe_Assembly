@@ -98,6 +98,18 @@ pub enum AgentEventKind {
         reason: String,
         next_model: String,
     },
+    /// A role's JSON reply failed to parse, so the run re-prompted the
+    /// same role once with the raw output and asked for the corrected
+    /// JSON only. `attempt` is always 1 today: exactly one repair per
+    /// step, then the run aborts as before. `succeeded` says whether
+    /// the repair output parsed; `detail` classifies the original
+    /// failure (see `parse_failure_kind` in `live_planner`).
+    JsonRepair {
+        role: String,
+        attempt: u32,
+        succeeded: bool,
+        detail: String,
+    },
     CostExceeded {
         role: Option<String>,
         spent_micros: u64,

@@ -828,6 +828,78 @@ impl LiveRouterPlanner {
         }
     }
 
+    /// Complete once for `role`, parse the reply as JSON, and — when the
+    /// reply does not parse — re-prompt the same role once with the raw
+    /// output (capped to the first 4000 characters) and the parse
+    /// failure, asking for the corrected JSON only. Exactly one repair
+    /// attempt per call; a second parse failure aborts with the same
+    /// error shape as an unrepaired one. The repair runs inside the
+    /// current step: it consumes no step from `max_steps`. It goes
+    /// through `complete`, so the cost caps, the cancel marker and the
+    /// fallback chain all still apply to it. One `JsonRepair` event is
+    /// emitted for the attempt, recording whether it succeeded.
+    fn complete_json(
+        &mut self,
+        role: &str,
+        prompt: &str,
+        schema: &str,
+        session: &Session,
+        label: &str,
+    ) -> Result<Value, EngineError> {
+        let response = self.complete(role, prompt, session)?;
+        if let Some(value) = extract_json(&response) {
+            return Ok(value);
+        }
+        let detail = parse_failure_kind(&response);
+        let (capped, cut) = if response.chars().count() > 4000 {
+            (response.chars().take(4000).collect::<String>(), true)
+        } else {
+            (response.clone(), false)
+        };
+        let cut_note = if cut {
+            " (first 4000 characters; the rest was cut off)"
+        } else {
+            ""
+        };
+        let repair_prompt = format!(
+            "Your previous reply was not valid JSON ({detail}). Here is the raw reply{cut_note}:\n\
+             ---\n{capped}\n---\n\
+             Reply with ONLY the corrected JSON, using exactly this schema:\n\
+             {schema}\n\
+             No prose, no markdown fences, no commentary."
+        );
+        let repaired = self.complete(role, &repair_prompt, session)?;
+        match extract_json(&repaired) {
+            Some(value) => {
+                self.emit(
+                    AgentEventKind::JsonRepair {
+                        role: role.to_string(),
+                        attempt: 1,
+                        succeeded: true,
+                        detail,
+                    },
+                    session,
+                );
+                Ok(value)
+            }
+            None => {
+                self.emit(
+                    AgentEventKind::JsonRepair {
+                        role: role.to_string(),
+                        attempt: 1,
+                        succeeded: false,
+                        detail,
+                    },
+                    session,
+                );
+                Err(EngineError::Aborted(format!(
+                    "{label} returned no parseable JSON: {}",
+                    first_line(&repaired)
+                )))
+            }
+        }
+    }
+
     fn boss_plan(&mut self, session: &Session) -> Result<(), EngineError> {
         let (surface, _) = session
             .context_surface_with_budget(&self.config.context)
@@ -971,9 +1043,7 @@ impl LiveRouterPlanner {
         Ok(format!(
             "TASK\n{}\n\nEXACT BLOCKS TO EDIT\n{}\n\nSESSION CONTEXT\n{}\n{}\
              Reply with JSON only, no prose, using this schema:\n\
-             {{\"patches\":[{{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\
-             \"replacement\":\"complete replacement text for the block\"}}],\
-             \"done\":false,\"abort\":null}}\n\
+             {}\n\
              Rules:\n\
              - Address the block by the short hash shown above; never by line number.\n\
              - `replacement` must be the complete new block text, preserving indentation.\n\
@@ -983,6 +1053,7 @@ impl LiveRouterPlanner {
             block_sections,
             surface.render_with_working_set(&working_set),
             diagnostics,
+            CODE_PATCH_SCHEMA,
         ))
     }
 
@@ -996,15 +1067,9 @@ impl LiveRouterPlanner {
         // The patches (and the terminal action) this call produces act as
         // this role — the engine scopes them accordingly.
         self.action_role = Some(role.to_string());
-        let response = self.complete(role, &prompt, session)?;
+        let value = self.complete_json(role, &prompt, CODE_PATCH_SCHEMA, session, "code")?;
         self.last_diagnostics.clear();
         self.last_failure_detail = None;
-        let value = extract_json(&response).ok_or_else(|| {
-            EngineError::Aborted(format!(
-                "code returned no parseable JSON: {}",
-                first_line(&response)
-            ))
-        })?;
         if value.get("done").and_then(Value::as_bool) == Some(true) {
             self.plan_targets.clear();
             return self.next_terminal_action();
@@ -1364,6 +1429,45 @@ fn completion_failure_is_fallback_eligible(err: &str) -> bool {
         || err.contains("timed out")
         || err.contains("connection reset")
         || err.contains("broken pipe")
+}
+
+/// The exact patch JSON schema the Code/Debug roles must return. The
+/// Code prompt and the JSON-repair re-prompt share it, so a repair asks
+/// for the same shape the first call asked for.
+const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"done\":false,\"abort\":null}";
+
+/// A short, honest classification of why `extract_json` failed, for the
+/// repair prompt and the `JsonRepair` event. It counts brace/bracket
+/// balance outside strings and never claims more than the text shows.
+fn parse_failure_kind(text: &str) -> String {
+    let cleaned = va_core::router_client::strip_think_blocks(text);
+    let trimmed = cleaned.trim();
+    if !trimmed.contains('{') {
+        return "no JSON object found in the reply".to_string();
+    }
+    let mut curly = 0i32;
+    let mut square = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '{' if !in_string => curly += 1,
+            '}' if !in_string => curly -= 1,
+            '[' if !in_string => square += 1,
+            ']' if !in_string => square -= 1,
+            _ => {}
+        }
+    }
+    if curly != 0 || square != 0 {
+        return "unbalanced braces/brackets in the JSON".to_string();
+    }
+    "the reply is not valid JSON (check quotes, commas and escaping)".to_string()
 }
 
 /// Extract the first JSON object from model prose or fenced code.
@@ -1784,6 +1888,310 @@ mod tests {
             other => panic!("expected Aborted, got {other:?}"),
         }
         server.join().expect("fake Router thread");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Trial shape (run-6e73e1896c45e72a, 2026-12-09): the patches array
+    /// never closes — the `]` before `"done"` is missing. The patch
+    /// content is right; the envelope is not.
+    const MALFORMED_MISSING_BRACKET: &str = r#"{"patches":[{"file":"src/lib.rs","target_hash":"F9AA","replacement":"pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}"},"done":false,"abort":null}"#;
+
+    #[test]
+    fn parse_failure_kind_classifies_the_trial_shapes() {
+        // No JSON at all.
+        assert_eq!(
+            parse_failure_kind("hello, no JSON here"),
+            "no JSON object found in the reply"
+        );
+        // Trial cases 1/2: the patches array never closes.
+        assert_eq!(
+            parse_failure_kind(MALFORMED_MISSING_BRACKET),
+            "unbalanced braces/brackets in the JSON"
+        );
+        // Trial case 3: `done`/`abort` nested inside the array, the
+        // outer object never closed — also unbalanced.
+        assert_eq!(
+            parse_failure_kind(
+                r#"{"patches":[{"file":"a.rs","target_hash":"2523","replacement":"x"},{"done":false,"abort":null}]"#
+            ),
+            "unbalanced braces/brackets in the JSON"
+        );
+        // Balanced but still not JSON (a value is missing).
+        assert_eq!(
+            parse_failure_kind(r#"{"a": }"#),
+            "the reply is not valid JSON (check quotes, commas and escaping)"
+        );
+    }
+
+    /// Like `run_fake_router`, but records every request body so a test
+    /// can prove what the planner actually sent (e.g. that a repair
+    /// re-prompt carried the raw output), and takes runtime-built
+    /// bodies. Returns the port, the server thread, and the recorder.
+    fn run_fake_router_capturing(
+        responses: Vec<(u16, String)>,
+    ) -> (
+        u16,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        let handle = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head_text = String::from_utf8_lossy(&head).to_string();
+                let content_len = head_text
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body_buf = vec![0u8; content_len];
+                let _ = stream.read_exact(&mut body_buf);
+                recorded
+                    .lock()
+                    .expect("request recorder")
+                    .push(String::from_utf8_lossy(&body_buf).into_owned());
+                let reason = match status {
+                    200 => "OK",
+                    429 => "Too Many Requests",
+                    _ => "Error",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (port, handle, bodies)
+    }
+
+    /// One fake chat-completion body carrying `content` as the model's
+    /// message text.
+    fn chat_body(content: &str) -> String {
+        serde_json::json!({
+            "choices": [{"message": {"content": content}}],
+            "model": "m"
+        })
+        .to_string()
+    }
+
+    /// A planner pointed at the fake Router on `port`, with the code
+    /// role mapped so no assignment fetch is attempted, and an event
+    /// recorder attached. Returns the planner and the recorded kinds.
+    fn repair_planner(
+        root: &Path,
+        port: u16,
+    ) -> (
+        LiveRouterPlanner,
+        std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) {
+        let mut config = LivePlannerConfig::default_for(root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config
+            .role_models
+            .insert("code".to_string(), "code-model".to_string());
+        let events: std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let capture = events.clone();
+        let planner = LiveRouterPlanner::with_config(config).with_event_sink(Box::new(
+            move |event, _session| {
+                capture.borrow_mut().push(event.kind.clone());
+            },
+        ));
+        (planner, events)
+    }
+
+    fn json_repair_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(String, u32, bool, String)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::JsonRepair {
+                    role,
+                    attempt,
+                    succeeded,
+                    detail,
+                } => Some((role.clone(), *attempt, *succeeded, detail.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn json_repair_recovers_a_missing_bracket() {
+        let root = temp_root("json-repair-ok");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MALFORMED_MISSING_BRACKET)),
+            (200, chat_body(r#"{"done":true}"#)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        let session = Session::new();
+        let value = planner
+            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .expect("the repair output parses");
+        assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
+        server.join().expect("fake Router thread");
+        // Exactly two completions: the first call and the one repair.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        // The second request is the repair re-prompt: it carries the
+        // raw output and asks for the corrected JSON only.
+        assert!(
+            bodies[1].contains("corrected"),
+            "repair prompt: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[1].contains("F9AA"),
+            "repair prompt must carry the raw output: {}",
+            bodies[1]
+        );
+        let repairs = json_repair_events(&events);
+        assert_eq!(repairs.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(repairs[0].0, "code");
+        assert_eq!(repairs[0].1, 1);
+        assert!(repairs[0].2);
+        assert!(
+            repairs[0].3.contains("unbalanced"),
+            "detail: {}",
+            repairs[0].3
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn json_repair_aborts_when_the_repair_also_fails() {
+        let root = temp_root("json-repair-fail");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MALFORMED_MISSING_BRACKET)),
+            (200, chat_body(MALFORMED_MISSING_BRACKET)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        let session = Session::new();
+        match planner.complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code") {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(
+                    msg.starts_with("code returned no parseable JSON:"),
+                    "message: {msg}"
+                );
+            }
+            other => panic!("expected Aborted(no parseable JSON), got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        // Bounded: exactly two completions — the first call and the one
+        // repair. A third attempt would have hit the closed listener
+        // and surfaced a connect error instead of the parse abort.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let repairs = json_repair_events(&events);
+        assert_eq!(repairs.len(), 1, "events: {:?}", events.borrow());
+        assert!(!repairs[0].2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn valid_json_needs_no_repair() {
+        let root = temp_root("json-repair-none");
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, events) = repair_planner(&root, port);
+        let session = Session::new();
+        let value = planner
+            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .expect("valid JSON parses on the first try");
+        assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert!(
+            json_repair_events(&events).is_empty(),
+            "no repair event for valid JSON: {:?}",
+            events.borrow()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_action_repairs_malformed_patch_json_and_applies_the_patch() {
+        let root = temp_root("json-repair-e2e");
+        let lib = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq!(result, 4);\n    }\n}\n";
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), lib).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Add a greet function.").unwrap();
+        let block = segment_blocks(lib).first().cloned().unwrap();
+        let short = format!("{:04X}", (block.hash >> 48) as u16);
+        let replacement =
+            "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}";
+        // Built by hand (not `json!`): the key order must be exact —
+        // `serde_json::Map` ordering depends on whether the
+        // `preserve_order` feature is unified in by another crate, so
+        // a `json!` value can serialize `patches` first or last.
+        let valid = format!(
+            "{{\"patches\":[{{\"file\":\"src/lib.rs\",\"target_hash\":\"{short}\",\"replacement\":{}}}],\"done\":false,\"abort\":null}}",
+            serde_json::to_string(replacement).unwrap(),
+        );
+        // Trial shape: the same reply with the `]` that closes the
+        // patches array removed — the array never closes.
+        let malformed = valid.replace("}],\"done\"", "},\"done\"");
+        assert_ne!(malformed, valid);
+        assert!(extract_json(&malformed).is_none());
+        assert!(extract_json(&valid).is_some());
+
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&malformed)), (200, chat_body(&valid))]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the repaired patch JSON yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert!(
+            json_repair_events(&events)
+                .iter()
+                .any(|(_, _, succeeded, _)| *succeeded),
+            "a successful repair event is expected: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let after = crate::patcher::apply_patch(lib, &op)
+                    .expect("the repaired patch applies to the file");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+                // The patch replaced the first block, so `add` is gone
+                // and `greet` is in its place.
+                assert!(!after.contains("pub fn add"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
