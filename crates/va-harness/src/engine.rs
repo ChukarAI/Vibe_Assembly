@@ -75,6 +75,12 @@ pub enum EngineError {
         attempts: u32,
         escalate_tournament: bool,
     },
+    /// The run-level wall-clock deadline fired. `steps` is how many steps
+    /// completed before the deadline; the trajectory DAG keeps them all, so
+    /// the run is resumable and auditable, never silently "completed".
+    DeadlineExceeded {
+        steps: u32,
+    },
 }
 
 impl std::fmt::Display for EngineError {
@@ -92,6 +98,10 @@ impl std::fmt::Display for EngineError {
                 write!(f, "judge rejected the change:\n{feedback}")
             }
             EngineError::Aborted(r) => write!(f, "aborted: {r}"),
+            EngineError::DeadlineExceeded { steps } => write!(
+                f,
+                "run deadline exceeded after {steps} step(s); the step cap was not reached"
+            ),
             EngineError::ReadOnlyMode { mode } => write!(
                 f,
                 "mode `{mode}` is read-only - patches are forbidden; switch to code, web or debug"
@@ -177,6 +187,10 @@ pub struct Engine {
     stats: EngineStats,
     /// Hard cap so a misbehaving planner cannot loop forever.
     max_steps: u32,
+    /// Wall-clock deadline for the whole run, if set. Checked at the top
+    /// of every step; `None` means "no deadline" (the historical
+    /// behaviour). Agent runs always set one.
+    deadline: Option<std::time::Instant>,
     mode: ExecutionMode,
     language: LanguageLens,
     context: ContextWindowConfig,
@@ -200,6 +214,7 @@ impl Engine {
             verification_commands: Vec::new(),
             stats: EngineStats::default(),
             max_steps: 50,
+            deadline: None,
             mode: ExecutionMode::Code,
             language: LanguageLens::Auto,
             context: ContextWindowConfig::default(),
@@ -271,6 +286,15 @@ impl Engine {
         self
     }
 
+    /// Bound the whole run by wall-clock time. The deadline is checked at
+    /// the top of every step and aborts with
+    /// `EngineError::DeadlineExceeded` — an honest failure, never a silent
+    /// "completed". A zero duration aborts before the first step.
+    pub fn with_deadline(mut self, duration: std::time::Duration) -> Self {
+        self.deadline = Some(std::time::Instant::now() + duration);
+        self
+    }
+
     pub fn stats(&self) -> &EngineStats {
         &self.stats
     }
@@ -291,6 +315,13 @@ impl Engine {
         let mut records = Vec::new();
 
         while self.stats.steps < self.max_steps {
+            if let Some(deadline) = self.deadline {
+                if std::time::Instant::now() >= deadline {
+                    return Err(EngineError::DeadlineExceeded {
+                        steps: self.stats.steps,
+                    });
+                }
+            }
             self.stats.steps += 1;
 
             // Automatic context management: compact the *view* at the model's
@@ -853,6 +884,40 @@ mod tests {
         }
         assert_eq!(engine.stats().steps, 3, "must stop at the cap");
         assert_eq!(engine.stats().verifications_run, 3);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn zero_deadline_aborts_before_the_first_step() {
+        let repo = temp_repo("deadline0");
+        let mut engine = Engine::new(&repo)
+            .with_max_steps(50)
+            .with_deadline(std::time::Duration::ZERO);
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![Action::Done],
+            index: 0,
+        };
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::DeadlineExceeded { steps }) => assert_eq!(steps, 0),
+            other => panic!("expected DeadlineExceeded, got {other:?}"),
+        }
+        assert_eq!(engine.stats().steps, 0);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn generous_deadline_does_not_trip_a_short_run() {
+        let repo = temp_repo("deadline-ok");
+        let mut engine = Engine::new(&repo)
+            .with_max_steps(50)
+            .with_deadline(std::time::Duration::from_secs(60));
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![Action::Done],
+            index: 0,
+        };
+        assert!(engine.run(&mut session, &mut planner).is_ok());
         let _ = std::fs::remove_dir_all(&repo);
     }
 

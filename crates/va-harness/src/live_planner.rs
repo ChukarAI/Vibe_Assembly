@@ -55,6 +55,19 @@ pub struct LivePlannerConfig {
     pub language: LanguageLens,
     /// Pinned model for every role, or `None` for router auto-combo.
     pub model: Option<String>,
+    /// Per-role model overrides from `.ai/agent_roles.json` (role slug ->
+    /// model id). Consulted by `resolve_model` after the pinned `--model`
+    /// and before the per-mode file: an explicit operator choice for a
+    /// role always wins over the allocator and the router assignment.
+    pub role_models: BTreeMap<String, String>,
+    /// Per-role reasoning effort, same precedence as `role_models`.
+    pub role_effort: BTreeMap<String, ReasoningEffort>,
+    /// Cumulative spend cap in micro-dollars; 0 = no cap. Enforced before
+    /// every completion: once spent >= cap the run aborts instead of
+    /// placing another call. A single call can overshoot the cap (its
+    /// price is only known after it returns); the cap bounds all further
+    /// calls, not the one already placed.
+    pub max_cost_micros: u64,
     /// Optional independent judge model (reported to the UI; the deterministic
     /// judge always runs regardless).
     pub judge_model: Option<String>,
@@ -91,6 +104,9 @@ impl LivePlannerConfig {
             mode: ExecutionMode::Code,
             language: LanguageLens::Auto,
             model: None,
+            role_models: BTreeMap::new(),
+            role_effort: BTreeMap::new(),
+            max_cost_micros: 0,
             judge_model: None,
             reasoning_effort: ReasoningEffort::Auto,
             offline_mock: false,
@@ -135,6 +151,9 @@ pub struct LiveRouterPlanner {
     pub last_backend: Option<String>,
     /// Resolved role → model map, cached after the first assignment query.
     models: BTreeMap<String, String>,
+    /// Cumulative Router spend for this planner (micro-dollars), summed
+    /// over every completion that reported cost telemetry.
+    total_cost_micros: u64,
     /// Boss targets waiting for a Code call.
     plan_targets: Vec<Target>,
     boss_done: bool,
@@ -175,6 +194,7 @@ impl LiveRouterPlanner {
             last_tok_per_sec: None,
             last_backend: None,
             models: BTreeMap::new(),
+            total_cost_micros: 0,
             plan_targets: Vec::new(),
             boss_done: false,
             verification_emitted: false,
@@ -217,6 +237,34 @@ impl LiveRouterPlanner {
             return Some(m.clone());
         }
         self.models.get("judge").cloned()
+    }
+
+    /// Cumulative Router spend for this planner (micro-dollars), summed
+    /// over every completion that reported cost telemetry.
+    pub fn total_cost_micros(&self) -> u64 {
+        self.total_cost_micros
+    }
+
+    /// Resolved role → model map for the roles actually used so far.
+    /// Only roles the run resolved appear here — never a guess.
+    pub fn models_used(&self) -> &BTreeMap<String, String> {
+        &self.models
+    }
+
+    /// Whether the cumulative spend already reached the configured cap.
+    /// A cap of 0 means "no cap" and never trips.
+    pub fn cost_cap_exceeded(&self) -> bool {
+        self.config.max_cost_micros > 0 && self.total_cost_micros >= self.config.max_cost_micros
+    }
+
+    /// Reasoning effort for a role: the role map's value wins over the
+    /// run-wide setting.
+    fn effort_for(&self, role: &str) -> ReasoningEffort {
+        self.config
+            .role_effort
+            .get(role)
+            .copied()
+            .unwrap_or(self.config.reasoning_effort)
     }
 
     /// Access the generated repository symbol map text.
@@ -337,11 +385,22 @@ impl LiveRouterPlanner {
         out
     }
 
-    /// Resolve the model for a role: pinned override, router assignment, local
-    /// combo file, then a conservative default.
+    /// Resolve the model for a role: pinned override, agent role map,
+    /// router assignment cache, per-mode file, live router assignment,
+    /// local combo file, then a conservative default.
     fn resolve_model(&mut self, role: &str) -> String {
         if let Some(model) = &self.config.model {
-            return model.clone();
+            let model = model.clone();
+            self.models.insert(role.to_string(), model.clone());
+            return model;
+        }
+        // The agent role map (`.ai/agent_roles.json`) is an explicit
+        // operator choice for this role; it wins over the allocator, the
+        // router assignment, and the per-mode file alike.
+        if let Some(model) = self.config.role_models.get(role) {
+            let model = model.clone();
+            self.models.insert(role.to_string(), model.clone());
+            return model;
         }
         if let Some(model) = self.models.get(role) {
             return model.clone();
@@ -423,12 +482,22 @@ impl LiveRouterPlanner {
         ];
         let mut retried = false;
         loop {
+            // Cost cap: checked before every completion (including the
+            // retry), so a run that already spent its budget places no
+            // further calls. A single call can still overshoot — its price
+            // is only known after it returns.
+            if self.cost_cap_exceeded() {
+                return Err(EngineError::Aborted(format!(
+                    "cost cap exceeded: spent {} µ$ of {} µ$ budget (role `{role}`)",
+                    self.total_cost_micros, self.config.max_cost_micros
+                )));
+            }
             let ctx = RequestContext {
                 role: Some(role.to_string()),
                 node_id: session.head(),
                 profile: Some(self.config.mode.as_str().to_string()),
                 is_retry: retried || !self.last_diagnostics.is_empty(),
-                reasoning_effort: self.config.reasoning_effort,
+                reasoning_effort: self.effort_for(role),
             };
             // The wire format selects the client: OpenAI chat completions
             // for the router / local nodes / OpenAI-shaped providers, the
@@ -486,6 +555,7 @@ impl LiveRouterPlanner {
                 Ok(result) => {
                     if let Some(cost) = result.telemetry.cost_micros {
                         self.last_cost_micros = cost;
+                        self.total_cost_micros = self.total_cost_micros.saturating_add(cost);
                     }
                     if let Some(latency) = result.telemetry.latency_ms {
                         self.last_latency_ms = latency;
@@ -1080,4 +1150,89 @@ fn lookup_block(content: &str, hash_text: &str) -> Option<(u64, crate::patcher::
 /// Build a deterministic session observation for tests and offline runs.
 pub fn observation_id(seed: &str) -> u64 {
     hash_str(seed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("va-planner-test-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".ai").join("models")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn role_map_beats_per_mode_file_and_combo() {
+        let root = temp_root("role-map");
+        std::fs::write(root.join(".ai").join("model_combo.txt"), "combo-model\n").unwrap();
+        std::fs::write(
+            root.join(".ai").join("models").join("code.txt"),
+            "file-model\n",
+        )
+        .unwrap();
+
+        // No role map: the per-mode file wins over the combo.
+        let mut plain = LiveRouterPlanner::new(&root);
+        assert_eq!(plain.active_model("code"), "file-model");
+
+        // Role map: wins over both the file and the combo.
+        let mut config = LivePlannerConfig::default_for(&root);
+        config
+            .role_models
+            .insert("code".to_string(), "role-model".to_string());
+        let mut mapped = LiveRouterPlanner::with_config(config);
+        assert_eq!(mapped.active_model("code"), "role-model");
+        // ...and the resolution is recorded for the run summary.
+        assert_eq!(
+            mapped.models_used().get("code").map(|s| s.as_str()),
+            Some("role-model")
+        );
+
+        // Pinned --model still wins over the role map.
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.model = Some("pinned-model".to_string());
+        config
+            .role_models
+            .insert("code".to_string(), "role-model".to_string());
+        let mut pinned = LiveRouterPlanner::with_config(config);
+        assert_eq!(pinned.active_model("code"), "pinned-model");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn role_effort_beats_run_wide_effort() {
+        let root = temp_root("role-effort");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.reasoning_effort = ReasoningEffort::Medium;
+        config
+            .role_effort
+            .insert("boss".to_string(), ReasoningEffort::High);
+        let planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(planner.effort_for("boss"), ReasoningEffort::High);
+        assert_eq!(planner.effort_for("code"), ReasoningEffort::Medium);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cost_cap_trips_only_when_configured_and_reached() {
+        let root = temp_root("cost-cap");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.max_cost_micros = 100;
+        let mut planner = LiveRouterPlanner::with_config(config);
+        assert!(!planner.cost_cap_exceeded());
+        planner.total_cost_micros = 99;
+        assert!(!planner.cost_cap_exceeded());
+        planner.total_cost_micros = 100;
+        assert!(planner.cost_cap_exceeded());
+
+        // A cap of 0 means "no cap" and never trips.
+        let mut nocap = LiveRouterPlanner::new(&root);
+        nocap.total_cost_micros = u64::MAX;
+        assert!(!nocap.cost_cap_exceeded());
+        assert_eq!(nocap.total_cost_micros(), u64::MAX);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

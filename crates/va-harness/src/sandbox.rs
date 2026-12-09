@@ -52,6 +52,11 @@ impl SandboxConfig {
                 "RUST_LOG".into(),
                 "LANG".into(),
                 "LC_ALL".into(),
+                // The Assembly nesting-depth guard (agent runs): a
+                // verification command must inherit the depth of the run
+                // that spawned it, or a nested `vibe-assembly` call from
+                // inside a run would look like a fresh top-level call.
+                "VIBE_ASSEMBLY_DEPTH".into(),
             ],
         }
     }
