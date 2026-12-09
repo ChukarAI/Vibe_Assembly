@@ -1,12 +1,14 @@
 //! Core state engine, parser, router client, and allocator for Vibe Assembly.
 //! Pure Rust library with zero Node.js/npm dependencies.
 
+pub mod agent_errors;
 pub mod agent_roles;
 pub mod allocator;
 pub mod bootstrap;
 pub mod knowledge;
 pub mod local_node;
 pub mod lock;
+pub mod model_recommend;
 pub mod modes;
 pub mod parser;
 pub mod process;
