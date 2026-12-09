@@ -25,7 +25,7 @@ use va_core::agent_errors::unknown_run as unknown_run_error;
 use va_core::agent_errors::AgentError;
 use va_core::agent_roles::AgentLimits;
 
-use crate::agent_events::AgentEvent;
+use crate::agent_events::{AgentEvent, AgentEventKind};
 use crate::session::Session;
 
 /// Directory (inside `.ai/`) holding run records.
@@ -187,6 +187,13 @@ impl RunRecord {
         self.effective_status(now).is_resumable()
     }
 }
+
+/// Serializes tests that mutate process-wide env (the depth guard,
+/// Router host/port). Test modules in this crate share the one guard,
+/// so an env-mutating test can never make another test's run refuse
+/// spuriously.
+#[cfg(test)]
+pub(crate) static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Unix time in milliseconds.
 pub fn now_ms() -> u64 {
@@ -429,6 +436,448 @@ pub fn request_cancel(root: &Path, run_id: &str) -> Result<CancelOutcome, AgentE
     Ok(CancelOutcome::Requested)
 }
 
+/// One active agent run per workspace (ADR-026).
+///
+/// The engine and the planner share mutable workspace state (`.ai/`
+/// session, the working tree), so two agent runs in the same workspace
+/// must never execute at once: the second run fails closed with
+/// `workspace_busy` instead of silently corrupting the first run's
+/// state. The lock is a file under `.ai/agent_runs/` holding the
+/// holder's pid, run id, and a heartbeat; a lock whose heartbeat is
+/// older than [`RUN_STALE_MS`] — or whose pid is dead — is stolen by
+/// the next acquirer, so a crashed run never blocks the workspace
+/// forever. This is the same 10-minute staleness rule the run registry
+/// uses to read a stale `running` record as `interrupted`.
+///
+/// The lock deliberately covers agent runs only: read-only commands
+/// (`status`, `logs`, `runs`, `doctor`, `models`, `recommend`) never
+/// take it, and `cancel` never takes it either (it must work while a
+/// run holds the lock). A plan holds the lock only while a model step
+/// executes — a plan paused at an external step releases it, so a plan
+/// awaiting its caller for hours does not block the workspace.
+pub const RUN_LOCK_FILE: &str = ".lock";
+
+/// Who holds the workspace run lock, as read from the lock file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunLockInfo {
+    pub pid: u32,
+    pub run_id: String,
+    pub holder: String,
+    pub acquired_at_ms: u64,
+    pub heartbeat_ms: u64,
+}
+
+/// The lock file path for the workspace run lock.
+pub fn run_lock_path(root: &Path) -> PathBuf {
+    runs_dir(root).join(RUN_LOCK_FILE)
+}
+
+/// The lock file path for one plan (`<plan_id>.lock`).
+pub fn plan_lock_path(root: &Path, plan_id: &str) -> PathBuf {
+    runs_dir(root).join(format!("{plan_id}.lock"))
+}
+
+/// Read the workspace run lock, if any. Returns `None` when the file is
+/// absent or unreadable — an unreadable lock is treated as no lock, and
+/// the atomic create in `acquire` is the real arbiter.
+pub fn read_run_lock(root: &Path) -> Option<RunLockInfo> {
+    let text = std::fs::read_to_string(run_lock_path(root)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// A held lock file. Dropping it releases the lock (removes the file);
+/// callers that want to keep the lock must keep the guard alive.
+#[derive(Debug)]
+pub struct FileLockGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl FileLockGuard {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn release(mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+            self.active = false;
+        }
+    }
+}
+
+/// Refresh a lock file's heartbeat (best-effort: a failed touch never
+/// fails the run — staleness is only consulted by the next acquirer).
+pub fn touch_lock_file(path: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    value["heartbeat_ms"] = serde_json::json!(now_ms());
+    let _ = va_core::runtime::AtomicStateSync::write_atomic(path, value.to_string().as_bytes());
+}
+
+/// Whether a lock file's holder is dead: heartbeat older than
+/// [`RUN_STALE_MS`], or the pid no longer exists (a crashed holder
+/// leaves a fresh heartbeat behind).
+fn lock_is_stale(info: &RunLockInfo, now: u64) -> bool {
+    now.saturating_sub(info.heartbeat_ms) > RUN_STALE_MS || !va_core::lock::is_pid_alive(info.pid)
+}
+
+/// Acquire a lock file at `path`, waiting up to `wait_ms` for a live
+/// holder to release it (polling every 250 ms). A stale holder is
+/// stolen on the spot. A live holder past the wait budget refuses with
+/// a structured `workspace_busy` / `plan_busy` error naming the holder.
+fn acquire_lock_file(
+    root: &Path,
+    path: &Path,
+    run_id: &str,
+    holder: &str,
+    wait_ms: u64,
+    busy_code: &'static str,
+    busy_fix: &dyn Fn(&str) -> String,
+) -> Result<FileLockGuard, AgentError> {
+    use std::io::Write as _;
+    let _ = std::fs::create_dir_all(runs_dir(root));
+    let waited_start = std::time::Instant::now();
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut file) => {
+                let now = now_ms();
+                let payload = serde_json::json!({
+                    "pid": std::process::id(),
+                    "run_id": run_id,
+                    "holder": holder,
+                    "acquired_at_ms": now,
+                    "heartbeat_ms": now,
+                });
+                let _ = file.write_all(payload.to_string().as_bytes());
+                return Ok(FileLockGuard {
+                    path: path.to_path_buf(),
+                    active: true,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let now = now_ms();
+                let info: Option<RunLockInfo> = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok());
+                match info {
+                    // Unreadable or stale: remove and retry once per
+                    // loop iteration (a concurrent stealer may win the
+                    // race — the next iteration retries the create).
+                    None => {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Some(info) if lock_is_stale(&info, now) => {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Some(info) => {
+                        let waited = waited_start.elapsed().as_millis() as u64;
+                        if waited >= wait_ms {
+                            let age = now.saturating_sub(info.acquired_at_ms);
+                            return Err(AgentError::new(
+                                busy_code,
+                                format!(
+                                    "workspace already has an active agent run `{}` (holder pid {}, running {} ms)",
+                                    info.run_id, info.pid, age
+                                ),
+                                busy_fix(&info.run_id),
+                            ));
+                        }
+                        let remaining = wait_ms - waited;
+                        std::thread::sleep(std::time::Duration::from_millis(remaining.min(250)));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(AgentError::new(
+                    "run_record_unreadable",
+                    format!("cannot create lock file {}: {e}", path.display()),
+                    "check the workspace .ai directory is writable",
+                ));
+            }
+        }
+    }
+}
+
+/// Acquire the workspace run lock for one agent run. `wait_ms` bounds
+/// how long a second run waits for a live holder before refusing with
+/// `workspace_busy` (0 = refuse at once).
+pub fn acquire_run_lock(
+    root: &Path,
+    run_id: &str,
+    wait_ms: u64,
+) -> Result<FileLockGuard, AgentError> {
+    let path = run_lock_path(root);
+    acquire_lock_file(
+        root,
+        &path,
+        run_id,
+        "agent-run",
+        wait_ms,
+        "workspace_busy",
+        &|id| {
+            format!(
+            "wait for it to finish (`agent status {id}`), retry with --wait-ms, or `agent cancel {id}`"
+        )
+        },
+    )
+}
+
+/// Acquire one plan's lock for the duration of a plan command. No
+/// waiting: a second plan command on the same plan refuses at once with
+/// `plan_busy`.
+pub fn acquire_plan_lock(root: &Path, plan_id: &str) -> Result<FileLockGuard, AgentError> {
+    let path = plan_lock_path(root, plan_id);
+    acquire_lock_file(root, &path, plan_id, "plan", 0, "plan_busy", &|id| {
+        format!("wait for the in-flight plan command to finish, then retry (`agent plan-status {id}` to inspect it)")
+    })
+}
+
+/// A run's compact digest (ADR-026): what happened, what failed, what
+/// is left open. Derived from the run record and the event log — never
+/// invented; a run with no event log says so.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub run_id: String,
+    pub status: String,
+    /// One-line headline, e.g. `run run-abc — ok (code, 14 steps, 420 µ$)`.
+    pub headline: String,
+    /// The digest as short lines (at most 20).
+    pub lines: Vec<String>,
+    pub steps: u32,
+    pub patches: u32,
+    pub verifications: u32,
+    pub judge_rejections: u32,
+    pub cost_micros: u64,
+    pub cost_by_role: BTreeMap<String, u64>,
+    pub models_used: BTreeMap<String, String>,
+    pub files_touched: Vec<String>,
+    pub fallbacks_used: u32,
+    /// Human detail for the fallbacks used (at most 3).
+    pub fallback_detail: Vec<String>,
+    pub scope_denials: u32,
+    pub cost_exceeded_events: u32,
+    pub error: Option<String>,
+    pub error_kind: Option<String>,
+    /// What is left open, as actionable items (empty means finished).
+    pub open_items: Vec<String>,
+    pub resumable: bool,
+    pub events_seen: usize,
+    pub events_skipped: usize,
+}
+
+/// Build the digest for a finished (or in-flight) run. The record is
+/// required; a missing event log is reported, not fatal.
+pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError> {
+    let now = now_ms();
+    let record = load_record(root, run_id)?;
+    let status = record.effective_status(now);
+    let (events, skipped) = match read_events(root, run_id) {
+        Ok((events, skipped)) => (events, skipped),
+        Err(_) => (Vec::new(), 0),
+    };
+    let mut fallbacks_used = 0u32;
+    let mut fallback_detail: Vec<String> = Vec::new();
+    let mut scope_denials = 0u32;
+    let mut cost_exceeded_events = 0u32;
+    for event in &events {
+        match &event.kind {
+            AgentEventKind::FallbackUsed {
+                role,
+                failed_model,
+                reason,
+                next_model,
+            } => {
+                fallbacks_used += 1;
+                if fallback_detail.len() < 3 {
+                    fallback_detail
+                        .push(format!("{role}: {failed_model} → {next_model} ({reason})"));
+                }
+            }
+            AgentEventKind::ScopeDenied { .. } => scope_denials += 1,
+            AgentEventKind::CostExceeded { .. } => cost_exceeded_events += 1,
+            _ => {}
+        }
+    }
+    let resumable = record.is_resumable(now);
+    let mut open_items: Vec<String> = Vec::new();
+    match status {
+        RunStatus::Ok => {}
+        RunStatus::Stagnation => open_items.push(
+            "review the repeated failure, adjust the task, then resume or start a fresh run"
+                .to_string(),
+        ),
+        RunStatus::Error => match record.error_kind.as_deref() {
+            Some("cost_cap_exceeded") => open_items.push(
+                "raise the cap (roles-set --max-cost-micros / --role-cap-micros) and resume"
+                    .to_string(),
+            ),
+            Some("scope_denied") => {
+                open_items.push("fix the role scope in .ai/agent_roles.json and resume".to_string())
+            }
+            Some("role_external") => open_items
+                .push("the caller must perform the external role's step, then resume".to_string()),
+            Some("deadline_exceeded") => {
+                open_items.push("raise the run timeout and resume".to_string())
+            }
+            _ => open_items.push("fix the cause, then resume the run".to_string()),
+        },
+        RunStatus::RouterUnreachable => {
+            open_items.push("start Vibe Router (va-agent up) and resume".to_string())
+        }
+        RunStatus::Refused => {
+            open_items.push("fix the refusal cause and start a fresh run".to_string())
+        }
+        RunStatus::Cancelled => {
+            open_items.push("resume to continue, or leave the run cancelled".to_string())
+        }
+        RunStatus::Interrupted => {
+            open_items.push("resume to continue from the last checkpoint".to_string())
+        }
+        RunStatus::Running => open_items.push("run is still in flight".to_string()),
+    }
+    let headline = format!(
+        "run {} — {} ({}, {} steps, {} µ$, {} ms)",
+        record.run_id,
+        status.as_str(),
+        record.mode,
+        record.steps,
+        record.cost_micros,
+        record.duration_ms
+    );
+    let mut lines: Vec<String> = vec![headline.clone()];
+    lines.push(format!("cost: {} µ$ total", record.cost_micros));
+    if !record.cost_by_role.is_empty() {
+        let parts: Vec<String> = record
+            .cost_by_role
+            .iter()
+            .map(|(role, spent)| format!("{role} {spent} µ$"))
+            .collect();
+        lines.push(format!("cost by role: {}", parts.join(", ")));
+    }
+    if record.models_used.is_empty() {
+        lines.push("models: none resolved".to_string());
+    } else {
+        let parts: Vec<String> = record
+            .models_used
+            .iter()
+            .map(|(role, model)| format!("{role}={model}"))
+            .collect();
+        lines.push(format!("models: {}", parts.join(", ")));
+    }
+    if record.files_touched.is_empty() {
+        lines.push("files touched: none".to_string());
+    } else {
+        let shown: Vec<String> = record.files_touched.iter().take(10).cloned().collect();
+        let extra = record.files_touched.len().saturating_sub(shown.len());
+        lines.push(format!(
+            "files touched ({}): {}{}",
+            record.files_touched.len(),
+            shown.join(", "),
+            if extra > 0 {
+                format!(" …and {extra} more")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    lines.push(format!(
+        "patches: {} applied · {} verifications · {} judge rejections",
+        record.patches, record.verifications, record.judge_rejections
+    ));
+    if fallbacks_used > 0 {
+        lines.push(format!(
+            "fallbacks: {} ({})",
+            fallbacks_used,
+            fallback_detail.join("; ")
+        ));
+    }
+    if scope_denials > 0 {
+        lines.push(format!("scope denials: {scope_denials}"));
+    }
+    if cost_exceeded_events > 0 {
+        lines.push(format!("cost-cap trips: {cost_exceeded_events}"));
+    }
+    if events.is_empty() {
+        lines.push("events: no event log recorded for this run".to_string());
+    } else if skipped > 0 {
+        lines.push(format!(
+            "events: {} seen, {skipped} malformed line(s) skipped",
+            events.len()
+        ));
+    }
+    if let Some(error) = &record.error {
+        let short: String = error.chars().take(200).collect();
+        lines.push(format!(
+            "error{}: {short}",
+            match &record.error_kind {
+                Some(kind) => format!(" ({kind})"),
+                None => String::new(),
+            }
+        ));
+    }
+    if open_items.is_empty() {
+        lines.push("open items: none — run finished".to_string());
+    } else {
+        lines.push("open items:".to_string());
+        for item in &open_items {
+            lines.push(format!("  - {item}"));
+        }
+    }
+    lines.push(format!(
+        "resumable: {}",
+        if resumable {
+            format!("yes — agent resume {}", record.run_id)
+        } else {
+            "no".to_string()
+        }
+    ));
+    // The digest stays compact: at most 20 lines; the struct fields
+    // keep the full data.
+    lines.truncate(20);
+    Ok(RunSummary {
+        run_id: record.run_id,
+        status: status.as_str().to_string(),
+        headline,
+        lines,
+        steps: record.steps,
+        patches: record.patches,
+        verifications: record.verifications,
+        judge_rejections: record.judge_rejections,
+        cost_micros: record.cost_micros,
+        cost_by_role: record.cost_by_role.clone(),
+        models_used: record.models_used.clone(),
+        files_touched: record.files_touched.clone(),
+        fallbacks_used,
+        fallback_detail,
+        scope_denials,
+        cost_exceeded_events,
+        error: record.error.clone(),
+        error_kind: record.error_kind.clone(),
+        open_items,
+        resumable,
+        events_seen: events.len(),
+        events_skipped: skipped,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,6 +1001,135 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-e").unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(skipped, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn second_run_is_refused_busy_while_the_first_holds_the_lock() {
+        let root = temp_root("lock-busy");
+        let guard = acquire_run_lock(&root, "run-first", 0).unwrap();
+        assert!(run_lock_path(&root).exists());
+        let err = acquire_run_lock(&root, "run-second", 0).unwrap_err();
+        assert_eq!(err.code, "workspace_busy");
+        assert!(err.to_string().contains("run-first"));
+        // The holder is visible to readers.
+        let info = read_run_lock(&root).unwrap();
+        assert_eq!(info.run_id, "run-first");
+        assert_eq!(info.pid, std::process::id());
+        drop(guard);
+        assert!(!run_lock_path(&root).exists());
+        // After release the second run acquires cleanly.
+        let _guard2 = acquire_run_lock(&root, "run-second", 0).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn waiting_acquires_the_lock_once_the_holder_releases_it() {
+        let root = temp_root("lock-wait");
+        let guard = acquire_run_lock(&root, "run-first", 0).unwrap();
+        let root2 = root.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(guard);
+            let _ = root2;
+        });
+        let _guard2 = acquire_run_lock(&root, "run-second", 5_000)
+            .expect("the lock frees within the wait budget");
+        releaser.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dead_holders_lock_is_stolen_even_with_a_fresh_heartbeat() {
+        let root = temp_root("lock-stale");
+        let _ = std::fs::create_dir_all(runs_dir(&root));
+        std::fs::write(
+            run_lock_path(&root),
+            serde_json::json!({
+                "pid": 999_999_999u32,
+                "run_id": "run-dead",
+                "holder": "agent-run",
+                "acquired_at_ms": now_ms(),
+                "heartbeat_ms": now_ms(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // A crashed holder leaves a fresh heartbeat behind; the pid
+        // check is what makes the lock stealable.
+        let _guard =
+            acquire_run_lock(&root, "run-live", 0).expect("a dead holder's lock is stolen");
+        let info = read_run_lock(&root).unwrap();
+        assert_eq!(info.run_id, "run-live");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_is_derived_from_record_and_events_not_invented() {
+        let root = temp_root("summary");
+        let mut record = RunRecord::new("run-sum", "do a thing", "code");
+        record.status = RunStatus::Ok;
+        record.steps = 4;
+        record.patches = 2;
+        record.verifications = 1;
+        record.cost_micros = 420;
+        record.cost_by_role.insert("code".to_string(), 300);
+        record
+            .models_used
+            .insert("code".to_string(), "model-x".to_string());
+        record.files_touched = vec!["src/a.rs".to_string(), "src/b.rs".to_string()];
+        record.duration_ms = 1234;
+        save_record(&root, &record).unwrap();
+        append_event(
+            &root,
+            "run-sum",
+            &AgentEvent::new(
+                "run-sum",
+                1,
+                10,
+                AgentEventKind::FallbackUsed {
+                    role: "code".to_string(),
+                    failed_model: "m1".to_string(),
+                    reason: "HTTP 429".to_string(),
+                    next_model: "m2".to_string(),
+                },
+            ),
+        );
+        let summary = summarize_run(&root, "run-sum").unwrap();
+        assert_eq!(summary.status, "ok");
+        assert_eq!(summary.fallbacks_used, 1);
+        assert_eq!(summary.cost_micros, 420);
+        assert!(summary.lines.len() <= 20);
+        assert!(summary.lines.iter().any(|l| l.contains("model-x")));
+        assert!(summary.lines.iter().any(|l| l.contains("m1 → m2")));
+        assert!(summary.open_items.is_empty());
+        assert!(!summary.resumable);
+        // A run with no event log says so instead of inventing one.
+        let bare = RunRecord::new("run-bare", "nothing yet", "chat");
+        save_record(&root, &bare).unwrap();
+        let bare_summary = summarize_run(&root, "run-bare").unwrap();
+        assert_eq!(bare_summary.events_seen, 0);
+        assert!(bare_summary
+            .lines
+            .iter()
+            .any(|l| l.contains("no event log")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_of_a_failed_run_names_what_is_left_open() {
+        let root = temp_root("summary-failed");
+        let mut record = RunRecord::new("run-fail", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.error = Some("cost cap exceeded for role `code`".to_string());
+        record.error_kind = Some("cost_cap_exceeded".to_string());
+        save_record(&root, &record).unwrap();
+        let summary = summarize_run(&root, "run-fail").unwrap();
+        assert!(summary.resumable);
+        assert!(summary
+            .open_items
+            .iter()
+            .any(|i| i.contains("raise the cap")));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

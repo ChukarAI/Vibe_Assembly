@@ -14,6 +14,7 @@
 //!   fail-closed safety policy core (dry-run only, no OS input injection).
 
 pub mod agent_events;
+pub mod agent_plan;
 pub mod agent_run;
 pub mod agent_runs;
 pub mod components;

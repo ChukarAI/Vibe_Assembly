@@ -123,11 +123,62 @@ pub enum AgentEventKind {
         files_touched: Vec<String>,
         error: Option<String>,
         error_kind: Option<String>,
+        /// The run's compact digest (ADR-026), derived from the record
+        /// and the event log. `None` when the digest could not be built;
+        /// a missing digest never fails the run. `#[serde(default)]` so
+        /// logs written before the digest existed still parse. Boxed:
+        /// the digest is large and events are constructed on every
+        /// step, so embedding it by value would bloat the whole enum.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<Box<crate::agent_runs::RunSummary>>,
     },
     RunCancelled {
         steps: u32,
         cost_micros: u64,
         duration_ms: u64,
+    },
+    /// A plan started executing (`run_id` carries the plan id).
+    PlanStarted {
+        plan_id: String,
+        steps: u32,
+    },
+    /// One plan step started executing. `step` is the 1-based step index.
+    PlanStepStarted {
+        step_id: String,
+        role: String,
+    },
+    /// One plan step finished. `status` is the step's terminal state
+    /// (`done` | `failed` | `cancelled`); `run_id` is the step run's id
+    /// for model steps, empty for caller steps.
+    PlanStepFinished {
+        step_id: String,
+        role: String,
+        status: String,
+        run_id: Option<String>,
+        cost_micros: u64,
+    },
+    /// A step's role is external: the plan pauses here and the caller
+    /// must perform the step and submit the outcome (`plan-step`).
+    PlanStepNeedsCaller {
+        step_id: String,
+        role: String,
+        task: String,
+    },
+    /// The caller submitted an outcome for a needs-caller step.
+    PlanStepOutcome {
+        step_id: String,
+        status: String,
+        summary: Option<String>,
+    },
+    /// The plan reached a terminal state.
+    PlanFinished {
+        status: String,
+        steps_done: u32,
+        cost_micros: u64,
+        files_touched: Vec<String>,
+    },
+    PlanCancelled {
+        reason: String,
     },
 }
 

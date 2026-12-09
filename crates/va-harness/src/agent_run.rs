@@ -34,13 +34,14 @@ use va_core::agent_roles::{
 };
 use va_core::knowledge::context_window_tokens;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
-use va_core::router_client::{fetch_v1_models_detailed_default, GatewayModel};
+use va_core::router_client::{fetch_v1_models_detailed_with_auth, GatewayModel, RouterAuth};
 use va_core::runtime::AtomicStateSync;
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::agent_runs::{
-    append_event, cancel_path, load_record, new_run_id, now_ms, record_path,
-    save_checkpoint_session, save_record, RunCheckpoint, RunRecord, RunStatus,
+    acquire_run_lock, append_event, cancel_path, load_record, new_run_id, now_ms, record_path,
+    save_checkpoint_session, save_record, summarize_run, touch_lock_file, FileLockGuard,
+    RunCheckpoint, RunRecord, RunStatus,
 };
 use crate::engine::{Engine, EngineError, StagnationPolicy};
 use crate::live_planner::{LivePlannerConfig, LiveRouterPlanner};
@@ -65,6 +66,15 @@ pub struct AgentRunRequest {
     /// "generate one". A supplied id that already has a record refuses
     /// the run as a duplicate.
     pub run_id: Option<String>,
+    /// Per-call Router credentials for this run only (ADR-026): passed
+    /// via CLI flag / MCP param, used for this run's model calls, never
+    /// written to disk, logs, or the run record. `None` means "use the
+    /// environment-discovered auth" (`VIBE_ROUTER_TOKEN` / workspace
+    /// token file).
+    pub router_auth: Option<RouterAuth>,
+    /// How long to wait (ms) for another run's workspace lock before
+    /// refusing with `workspace_busy`. 0 = refuse at once.
+    pub wait_ms: u64,
 }
 
 impl Default for AgentRunRequest {
@@ -79,6 +89,8 @@ impl Default for AgentRunRequest {
             offline_mock: false,
             effort: ReasoningEffort::Auto,
             run_id: None,
+            router_auth: None,
+            wait_ms: 0,
         }
     }
 }
@@ -91,6 +103,10 @@ pub struct ResumeRequest {
     pub max_steps: Option<u32>,
     pub run_timeout_ms: Option<u64>,
     pub max_cost_micros: Option<u64>,
+    /// Per-call Router credentials for the resumed segment (ADR-026).
+    pub router_auth: Option<RouterAuth>,
+    /// How long to wait (ms) for the workspace run lock.
+    pub wait_ms: u64,
 }
 
 /// The run result, serialized identically by the MCP tool and the CLI.
@@ -198,6 +214,73 @@ impl Drop for EnvDepthGuard {
     }
 }
 
+/// Load the role map and merge per-call overrides + limit overrides
+/// (fail-closed). Shared by runs and dry-run previews: a preview must
+/// resolve exactly the roles a run would resolve, or its preview is a
+/// lie. An invalid file refuses the run: silently ignoring an
+/// operator's explicit map would be the opposite of fail-closed.
+pub(crate) fn merge_roles(root: &Path, req: &AgentRunRequest) -> Result<AgentRoles, AgentError> {
+    let file_roles = load_agent_roles(root)
+        .map_err(|e| {
+            AgentError::new(
+                "invalid_role_file",
+                e,
+                "edit .ai/agent_roles.json (see `agent roles` for the schema) or delete it to use defaults",
+            )
+        })?
+        .unwrap_or_default();
+    let mut roles = AgentRoles {
+        roles: file_roles.roles,
+        limits: file_roles.limits,
+    };
+    for (key, entry) in &req.role_overrides {
+        let Some(role) = va_core::knowledge::Role::parse(key) else {
+            return Err(unknown_role_error(key));
+        };
+        // Effort-only override (empty model): keep the file map's model
+        // for the role; refuse when the map has none either.
+        let model = if entry.model.trim().is_empty() {
+            match roles.roles.get(role.as_str()) {
+                Some(m) => m.model.clone(),
+                None => {
+                    return Err(AgentError::new(
+                        "role_without_model",
+                        format!("role `{key}` has an effort override but no model in the role map"),
+                        "add a model for the role in .ai/agent_roles.json or pass role=model for this run",
+                    ));
+                }
+            }
+        } else {
+            entry.model.clone()
+        };
+        roles.set_role(role, model, entry.effort);
+    }
+    if let Some(n) = req.max_steps {
+        if n == 0 || n > 1_000 {
+            return Err(AgentError::new(
+                "invalid_limit",
+                "max_steps must be 1..=1000",
+                "pass --max-steps within 1..=1000, or set it in .ai/agent_roles.json limits",
+            ));
+        }
+        roles.limits.max_steps = n;
+    }
+    if let Some(ms) = req.run_timeout_ms {
+        if !(1_000..=3_600_000).contains(&ms) {
+            return Err(AgentError::new(
+                "invalid_limit",
+                "run_timeout_ms must be 1000..=3600000",
+                "pass --run-timeout-ms within 1000..=3600000, or set it in .ai/agent_roles.json limits",
+            ));
+        }
+        roles.limits.run_timeout_ms = ms;
+    }
+    if let Some(cap) = req.max_cost_micros {
+        roles.limits.max_cost_micros = cap;
+    }
+    Ok(roles)
+}
+
 /// Run one agent task. Never panics on bad input: every refusal is a
 /// structured result with `status` != `ok`.
 pub fn run_agent_task(root: &Path, req: AgentRunRequest) -> AgentRunResult {
@@ -247,95 +330,15 @@ pub fn run_agent_task_with_sink(
         _ => new_run_id(&req.task),
     };
 
-    // 1. Role map (file) + per-call overrides. An invalid file refuses
-    // the run: silently ignoring an operator's explicit map would be the
-    // opposite of fail-closed.
-    let file_roles = match load_agent_roles(root) {
-        Ok(r) => r.unwrap_or_default(),
+    // 1. Role map (file) + per-call overrides + limit overrides.
+    let roles = match merge_roles(root, &req) {
+        Ok(r) => r,
         Err(e) => {
-            let mut r = AgentRunResult::refused_err(
-                mode.as_str(),
-                &run_id,
-                AgentError::new(
-                    "invalid_role_file",
-                    e,
-                    "edit .ai/agent_roles.json (see `agent roles` for the schema) or delete it to use defaults",
-                ),
-            );
+            let mut r = AgentRunResult::refused_err(mode.as_str(), &run_id, e);
             r.duration_ms = started.elapsed().as_millis() as u64;
             return r;
         }
     };
-    let mut roles = AgentRoles {
-        roles: file_roles.roles,
-        limits: file_roles.limits,
-    };
-    for (key, entry) in &req.role_overrides {
-        let Some(role) = va_core::knowledge::Role::parse(key) else {
-            let mut r =
-                AgentRunResult::refused_err(mode.as_str(), &run_id, unknown_role_error(key));
-            r.duration_ms = started.elapsed().as_millis() as u64;
-            return r;
-        };
-        // Effort-only override (empty model): keep the file map's model
-        // for the role; refuse when the map has none either.
-        let model = if entry.model.trim().is_empty() {
-            match roles.roles.get(role.as_str()) {
-                Some(m) => m.model.clone(),
-                None => {
-                    let mut r = AgentRunResult::refused_err(
-                        mode.as_str(),
-                        &run_id,
-                        AgentError::new(
-                            "role_without_model",
-                            format!("role `{key}` has an effort override but no model in the role map"),
-                            "add a model for the role in .ai/agent_roles.json or pass role=model for this run",
-                        ),
-                    );
-                    r.duration_ms = started.elapsed().as_millis() as u64;
-                    return r;
-                }
-            }
-        } else {
-            entry.model.clone()
-        };
-        roles.set_role(role, model, entry.effort);
-    }
-    if let Some(n) = req.max_steps {
-        if n == 0 || n > 1_000 {
-            let mut r = AgentRunResult::refused_err(
-                mode.as_str(),
-                &run_id,
-                AgentError::new(
-                    "invalid_limit",
-                    "max_steps must be 1..=1000",
-                    "pass --max-steps within 1..=1000, or set it in .ai/agent_roles.json limits",
-                ),
-            );
-            r.duration_ms = started.elapsed().as_millis() as u64;
-            return r;
-        }
-        roles.limits.max_steps = n;
-    }
-    if let Some(ms) = req.run_timeout_ms {
-        if !(1_000..=3_600_000).contains(&ms) {
-            let mut r = AgentRunResult::refused_err(
-                mode.as_str(),
-                &run_id,
-                AgentError::new(
-                    "invalid_limit",
-                    "run_timeout_ms must be 1000..=3600000",
-                    "pass --run-timeout-ms within 1000..=3600000, or set it in .ai/agent_roles.json limits",
-                ),
-            );
-            r.duration_ms = started.elapsed().as_millis() as u64;
-            return r;
-        }
-        roles.limits.run_timeout_ms = ms;
-    }
-    if let Some(cap) = req.max_cost_micros {
-        roles.limits.max_cost_micros = cap;
-    }
 
     // 2. Recursion guard. On success the depth is raised for this
     // process, so verification commands and tools spawned by the run
@@ -360,6 +363,32 @@ pub fn run_agent_task_with_sink(
     // previous value on every return path. Without it, a long-lived MCP
     // server process would refuse every run after the first as "nested".
     let depth_guard = EnvDepthGuard::raise(child_depth);
+
+    // 2b. Workspace run lock (ADR-026): one agent run per workspace.
+    // A live holder refuses the run with `workspace_busy` (after the
+    // wait budget, if any); the guard is held until the run finalizes,
+    // so a second run can never write over the first run's state.
+    if req.wait_ms > 3_600_000 {
+        let mut r = AgentRunResult::refused_err(
+            mode.as_str(),
+            &run_id,
+            AgentError::new(
+                "invalid_limit",
+                "wait_ms must be 0..=3600000",
+                "pass --wait-ms within 0..=3600000",
+            ),
+        );
+        r.duration_ms = started.elapsed().as_millis() as u64;
+        return r;
+    }
+    let lock_guard = match acquire_run_lock(root, &run_id, req.wait_ms) {
+        Ok(g) => g,
+        Err(e) => {
+            let mut r = AgentRunResult::refused_err(mode.as_str(), &run_id, e);
+            r.duration_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+    };
 
     // 3. Create the run record, then execute. From here on the run
     // exists and is inspectable (`agent status <run-id>`).
@@ -398,6 +427,7 @@ pub fn run_agent_task_with_sink(
         started,
         caller_sink,
         depth_guard,
+        Some(lock_guard),
         false,
     )
 }
@@ -571,6 +601,29 @@ pub fn resume_agent_run(
         }
     };
     let depth_guard = EnvDepthGuard::raise(child_depth);
+    // Workspace run lock (ADR-026), acquired before the record flips
+    // back to Running so a refused resume leaves the record untouched.
+    if resume.wait_ms > 3_600_000 {
+        let mut r = AgentRunResult::refused_err(
+            mode.as_str(),
+            run_id,
+            AgentError::new(
+                "invalid_limit",
+                "wait_ms must be 0..=3600000",
+                "pass --wait-ms within 0..=3600000",
+            ),
+        );
+        r.duration_ms = started.elapsed().as_millis() as u64;
+        return r;
+    }
+    let lock_guard = match acquire_run_lock(root, run_id, resume.wait_ms) {
+        Ok(g) => g,
+        Err(e) => {
+            let mut r = AgentRunResult::refused_err(mode.as_str(), run_id, e);
+            r.duration_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+    };
     record.status = RunStatus::Running;
     record.resumes += 1;
     record.last_heartbeat_ms = now;
@@ -610,6 +663,8 @@ pub fn resume_agent_run(
         offline_mock: record.offline_mock,
         effort: ReasoningEffort::Auto,
         run_id: Some(run_id.to_string()),
+        router_auth: resume.router_auth.clone(),
+        wait_ms: resume.wait_ms,
     };
     execute_run(
         root,
@@ -621,6 +676,7 @@ pub fn resume_agent_run(
         started,
         caller_sink,
         depth_guard,
+        Some(lock_guard),
         true,
     )
 }
@@ -649,6 +705,10 @@ struct SinkState {
     last_cost_micros: u64,
     last_cost_by_role: BTreeMap<String, u64>,
     caller_sink: Option<EventSink>,
+    /// The workspace run lock's path, when this run holds it: the
+    /// heartbeat is refreshed on every finished step so a long run is
+    /// never mistaken for a dead one.
+    lock_path: Option<PathBuf>,
 }
 
 /// The single funnel for a run's events: normalizes the step number
@@ -695,6 +755,9 @@ fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &S
             let _ = save_checkpoint_session(&s.root, &s.record.run_id, session);
             let record = s.record.clone();
             let _ = save_record(&s.root, &record);
+            if let Some(lock_path) = &s.lock_path {
+                touch_lock_file(lock_path);
+            }
         }
         append_event(&s.root, &s.record.run_id, &event);
         if let Some(caller) = s.caller_sink.as_mut() {
@@ -783,6 +846,298 @@ fn estimate_cost(
     }
 }
 
+/// What a dry-run preview reports for one role.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewRole {
+    pub role: String,
+    pub model: String,
+    pub external: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
+    pub tools: PreviewTools,
+    pub role_cap_micros: Option<u64>,
+}
+
+/// A role's tool scope, as the preview reports it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewTools {
+    pub patch: bool,
+    pub verify: bool,
+}
+
+/// Per-role model validation in a preview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewValidation {
+    pub role: String,
+    pub model: String,
+    /// `ok` | `unknown` | `external` | `unvalidated` | `mock`.
+    pub status: String,
+}
+
+/// The files a preview can (and cannot) promise.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewFiles {
+    /// False whenever the engine loop discovers its targets
+    /// adaptively: a dry-run makes no model calls, so the file list
+    /// cannot be known in advance — and is reported unknown, never
+    /// invented. True only for modes that deterministically touch no
+    /// files (chat).
+    pub known: bool,
+    pub files: Vec<String>,
+    pub note: String,
+}
+
+/// Why a previewed run would not run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewRefusal {
+    pub code: String,
+    pub message: String,
+    pub fix: String,
+}
+
+/// A dry-run preview (ADR-026): everything a run WOULD do, computed
+/// without executing anything, writing anything, or calling any model.
+/// The only network call a preview may make is the read-only
+/// `GET /v1/models` metadata fetch for validation — never a chat
+/// completion. No run record is created, no lock is taken, no session
+/// is written.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRunPreview {
+    pub dry_run: bool,
+    pub would_run: bool,
+    pub mode: String,
+    /// The task, truncated to 500 chars (with `task_truncated` set).
+    pub task_preview: String,
+    pub task_truncated: bool,
+    pub roles: Vec<PreviewRole>,
+    pub max_steps: u32,
+    pub max_cost_micros: u64,
+    pub run_timeout_ms: u64,
+    pub max_depth: u32,
+    pub estimated_cost_micros: Option<u64>,
+    pub cost_estimate_basis: String,
+    pub models_validated: Vec<PreviewValidation>,
+    pub files: PreviewFiles,
+    pub would_call_models: bool,
+    pub refusal: Option<PreviewRefusal>,
+}
+
+/// Build a dry-run preview for a run request. Hard input errors (bad
+/// role file, unknown override role, out-of-range limit) are returned
+/// as `Err`; a run that would be refused at pre-flight (unknown model,
+/// unreachable Router) is returned as a preview with `would_run: false`
+/// and a `refusal` — the preview itself is the answer.
+pub fn preview_agent_run(
+    root: &Path,
+    req: &AgentRunRequest,
+) -> Result<AgentRunPreview, AgentError> {
+    if req.task.trim().is_empty() {
+        return Err(AgentError::new(
+            "empty_task",
+            "empty task",
+            "pass a non-empty task to preview",
+        ));
+    }
+    if req.wait_ms > 3_600_000 {
+        return Err(AgentError::new(
+            "invalid_limit",
+            "wait_ms must be 0..=3600000",
+            "pass --wait-ms within 0..=3600000",
+        ));
+    }
+    let roles = merge_roles(root, req)?;
+    let mode = req.mode;
+    let auth = req
+        .router_auth
+        .clone()
+        .unwrap_or_else(|| RouterAuth::discover(Some(root)));
+    let used_roles: &[&str] = if mode == ExecutionMode::Chat {
+        &["chat"]
+    } else {
+        &["boss", "code", "debug"]
+    };
+    // Per-role preview rows: the model the run would resolve (override
+    // wins over the map, exactly as a run resolves it).
+    let mut preview_roles: Vec<PreviewRole> = Vec::new();
+    for role in used_roles {
+        let (model, external) = match req.role_overrides.get(*role) {
+            Some(o) if !o.model.trim().is_empty() => (
+                o.model.clone(),
+                o.model.trim() == va_core::agent_roles::EXTERNAL_MODEL,
+            ),
+            _ => match roles.roles.get(*role) {
+                Some(e) => (e.model.clone(), e.is_external()),
+                None => (String::new(), false),
+            },
+        };
+        // Fallbacks follow the run's merge exactly (set_role keeps the
+        // map's chain for a non-external override, drops it for an
+        // external override).
+        let fallbacks = if external {
+            Vec::new()
+        } else {
+            roles
+                .roles
+                .get(*role)
+                .map(|e| e.fallbacks.clone())
+                .unwrap_or_default()
+        };
+        let scope = roles.role_scope(role);
+        preview_roles.push(PreviewRole {
+            role: role.to_string(),
+            model,
+            external,
+            fallbacks,
+            tools: PreviewTools {
+                patch: scope.patch,
+                verify: scope.verify,
+            },
+            role_cap_micros: roles.role_cap(role),
+        });
+    }
+    // Validation against the live Router list — skipped exactly when a
+    // run skips its pre-flight (offline mock, or every used role
+    // external). A fetch failure is a refusal, mirroring the run.
+    let mut validated: Vec<PreviewValidation> = Vec::new();
+    let mut refusal: Option<PreviewRefusal> = None;
+    let mut advertised: Vec<GatewayModel> = Vec::new();
+    if req.offline_mock {
+        for row in &preview_roles {
+            validated.push(PreviewValidation {
+                role: row.role.clone(),
+                model: row.model.clone(),
+                status: if row.external {
+                    "external".to_string()
+                } else {
+                    "mock".to_string()
+                },
+            });
+        }
+    } else if roles_all_external(req, &roles) {
+        for row in &preview_roles {
+            validated.push(PreviewValidation {
+                role: row.role.clone(),
+                model: row.model.clone(),
+                status: "external".to_string(),
+            });
+        }
+    } else {
+        match fetch_v1_models_detailed_with_auth(&auth, 900) {
+            Ok(list) => {
+                advertised = list;
+                for outcome in validate_against_router(&roles, &advertised) {
+                    let (role, model, status) = match outcome {
+                        va_core::agent_roles::RoleValidation::Ok { role, model } => {
+                            (role, model, "ok")
+                        }
+                        va_core::agent_roles::RoleValidation::OkFallback { role, model } => {
+                            (role, model, "ok")
+                        }
+                        va_core::agent_roles::RoleValidation::UnknownModel { role, model } => {
+                            (role, model, "unknown")
+                        }
+                        va_core::agent_roles::RoleValidation::UnknownFallback { role, model } => {
+                            (role, model, "unknown")
+                        }
+                    };
+                    // Only the roles this run uses belong in the preview.
+                    if used_roles.contains(&role.as_str()) {
+                        validated.push(PreviewValidation {
+                            role,
+                            model,
+                            status: status.to_string(),
+                        });
+                    }
+                }
+                // Roles the map walk skipped need an explicit row: an
+                // external role is "external" (the caller supplies it,
+                // there is nothing to validate), and a role the map
+                // never assigned is "unvalidated" (the allocator may
+                // still pick a model for it at run time).
+                for row in &preview_roles {
+                    if row.external && !validated.iter().any(|v| v.role == row.role) {
+                        validated.push(PreviewValidation {
+                            role: row.role.clone(),
+                            model: row.model.clone(),
+                            status: "external".to_string(),
+                        });
+                    } else if row.model.is_empty() {
+                        validated.push(PreviewValidation {
+                            role: row.role.clone(),
+                            model: String::new(),
+                            status: "unvalidated".to_string(),
+                        });
+                    }
+                }
+                let bad: Vec<String> = validated
+                    .iter()
+                    .filter(|v| v.status == "unknown")
+                    .map(|v| {
+                        format!(
+                            "role `{}` maps to `{}`, which the Router does not advertise",
+                            v.role, v.model
+                        )
+                    })
+                    .collect();
+                if !bad.is_empty() {
+                    refusal = Some(PreviewRefusal {
+                        code: "unknown_model".to_string(),
+                        message: bad.join("; "),
+                        fix:
+                            "pick an advertised model (`agent models`) or fix .ai/agent_roles.json"
+                                .to_string(),
+                    });
+                }
+            }
+            Err(e) => {
+                refusal = Some(PreviewRefusal {
+                    code: "router_unreachable".to_string(),
+                    message: format!("Vibe Router did not answer GET /v1/models: {e}"),
+                    fix: "start the Router (va-agent up) or set VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; use --offline-mock for a preview that must not touch the Router".to_string(),
+                });
+            }
+        }
+    }
+    let (estimate, basis) = estimate_cost(req, &roles, &advertised);
+    let would_call_models = !req.offline_mock
+        && preview_roles
+            .iter()
+            .any(|r| !r.external && !r.model.is_empty());
+    let files = if mode == ExecutionMode::Chat {
+        PreviewFiles {
+            known: true,
+            files: Vec::new(),
+            note: "chat mode is read-only and touches no files".to_string(),
+        }
+    } else {
+        PreviewFiles {
+            known: false,
+            files: Vec::new(),
+            note: "the engine loop discovers its target files adaptively from the Boss's first plan; a dry-run makes no model calls, so the file list cannot be known in advance".to_string(),
+        }
+    };
+    let task_preview: String = req.task.chars().take(500).collect();
+    let task_truncated = req.task.chars().count() > 500;
+    Ok(AgentRunPreview {
+        dry_run: true,
+        would_run: refusal.is_none(),
+        mode: mode.as_str().to_string(),
+        task_preview,
+        task_truncated,
+        roles: preview_roles,
+        max_steps: roles.limits.max_steps,
+        max_cost_micros: roles.limits.max_cost_micros,
+        run_timeout_ms: roles.limits.run_timeout_ms,
+        max_depth: roles.limits.max_depth,
+        estimated_cost_micros: estimate,
+        cost_estimate_basis: basis,
+        models_validated: validated,
+        files,
+        would_call_models,
+        refusal,
+    })
+}
+
 /// The shared execution core behind fresh runs and resumes: pre-flight,
 /// estimate, planner + engine with the run's sinks, result assembly, and
 /// the terminal record write. `base` carries the previous segment's
@@ -798,10 +1153,19 @@ fn execute_run(
     started: Instant,
     caller_sink: Option<EventSink>,
     _depth_guard: EnvDepthGuard,
+    lock_guard: Option<FileLockGuard>,
     resumed: bool,
 ) -> AgentRunResult {
     let mode = req.mode;
     let run_id = record.run_id.clone();
+    // The run's Router credentials: per-call when supplied (ADR-026),
+    // otherwise the environment-discovered auth. Resolved once here so
+    // the pre-flight and the planner use the same credentials.
+    let auth = req
+        .router_auth
+        .clone()
+        .unwrap_or_else(|| RouterAuth::discover(Some(root)));
+    let lock_path = lock_guard.as_ref().map(|g| g.path().to_path_buf());
     let state = Rc::new(RefCell::new(SinkState {
         root: root.to_path_buf(),
         record,
@@ -810,6 +1174,7 @@ fn execute_run(
         last_cost_micros: base.cost_micros,
         last_cost_by_role: base.cost_by_role.clone(),
         caller_sink,
+        lock_path,
     }));
     let emit_state = state.clone();
     let emit = |kind: AgentEventKind, session: &Session| {
@@ -853,7 +1218,7 @@ fn execute_run(
     // refuse a run that needs nothing from it.
     let mut advertised: Vec<GatewayModel> = Vec::new();
     if !req.offline_mock && !roles_all_external(&req, &roles) {
-        match fetch_v1_models_detailed_default(900) {
+        match fetch_v1_models_detailed_with_auth(&auth, 900) {
             Ok(list) => {
                 advertised = list;
                 let bad: Vec<String> = validate_against_router(&roles, &advertised)
@@ -940,8 +1305,11 @@ fn execute_run(
         &session,
     );
 
-    // Build the planner from the merged map.
+    // Build the planner from the merged map. The planner gets the same
+    // resolved auth as the pre-flight, so a per-call credential applies
+    // to every Router call the run makes.
     let mut config = LivePlannerConfig::default_for(root);
+    config.auth = auth;
     config.mode = mode;
     config.language = LanguageLens::Auto;
     config.task_prompt = Some(req.task.clone());
@@ -1197,6 +1565,16 @@ fn finalize_run(
         let _ = save_record(&s.root, &record);
         persist_session(&s.root, session);
     }
+    // The run's digest (ADR-026), derived from the just-saved record
+    // and the event log. Best-effort: a digest that cannot be built is
+    // `None`, never a reason to fail the run.
+    let summary = {
+        let (root, run_id) = {
+            let s = state.borrow();
+            (s.root.clone(), s.record.run_id.clone())
+        };
+        summarize_run(&root, &run_id).ok().map(Box::new)
+    };
     let kind = if result.status == "cancelled" {
         AgentEventKind::RunCancelled {
             steps: result.steps,
@@ -1214,6 +1592,7 @@ fn finalize_run(
             files_touched: result.files_touched.clone(),
             error: result.error.clone(),
             error_kind: result.error_kind.clone(),
+            summary,
         }
     };
     let event = AgentEvent::new(
@@ -1238,9 +1617,11 @@ mod tests {
 
     // Run tests share one process and one environment: the depth test
     // mutates `VIBE_ASSEMBLY_DEPTH`, so every test that runs a task takes
-    // this lock for its whole duration — otherwise a mock run executing
-    // while the depth variable is raised would be refused spuriously.
-    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // the crate-shared guard for its whole duration — otherwise a mock
+    // run executing while the depth variable is raised would be refused
+    // spuriously. (The guard lives in agent_runs so the plan tests can
+    // share it too.)
+    use crate::agent_runs::ENV_GUARD;
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("va-agent-run-test-{tag}"));
@@ -1477,6 +1858,93 @@ mod tests {
         let (estimate, basis) = estimate_cost(&req, &paid_roles, std::slice::from_ref(&paid));
         assert_eq!(estimate, None);
         assert!(basis.contains("no per-model pricing"));
+    }
+
+    #[test]
+    fn preview_chat_mock_is_side_effect_free_and_files_are_known() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("preview-chat");
+        let req = AgentRunRequest {
+            task: "what does this repo do?".to_string(),
+            mode: ExecutionMode::Chat,
+            offline_mock: true,
+            ..Default::default()
+        };
+        let preview = preview_agent_run(&root, &req).unwrap();
+        assert!(preview.dry_run);
+        assert!(preview.would_run);
+        assert!(preview.refusal.is_none());
+        assert!(!preview.would_call_models);
+        assert!(preview.files.known);
+        assert!(preview.files.files.is_empty());
+        assert_eq!(preview.estimated_cost_micros, Some(0));
+        // Side-effect-free: no run record, no event log, no registry
+        // directory at all.
+        assert!(!crate::agent_runs::runs_dir(&root).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_code_mock_reports_files_unknown_never_invented() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("preview-code");
+        let req = AgentRunRequest {
+            task: "fix the bug".to_string(),
+            mode: ExecutionMode::Code,
+            offline_mock: true,
+            ..Default::default()
+        };
+        let preview = preview_agent_run(&root, &req).unwrap();
+        assert!(preview.would_run);
+        // Offline mock never calls a model — but a live code run would,
+        // and its files are still unknown in advance.
+        assert!(!preview.would_call_models);
+        assert!(!preview.files.known);
+        assert!(preview.files.files.is_empty());
+        assert!(preview.files.note.contains("cannot be known"));
+        assert!(!crate::agent_runs::runs_dir(&root).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_rejects_bad_input_fail_closed() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("preview-bad");
+        let empty = AgentRunRequest {
+            task: "   ".to_string(),
+            mode: ExecutionMode::Chat,
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_agent_run(&root, &empty).unwrap_err().code,
+            "empty_task"
+        );
+        let bad_wait = AgentRunRequest {
+            task: "x".to_string(),
+            mode: ExecutionMode::Chat,
+            wait_ms: 3_600_001,
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_agent_run(&root, &bad_wait).unwrap_err().code,
+            "invalid_limit"
+        );
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "wizard".to_string(),
+            va_core::agent_roles::RoleModel::new("some-model"),
+        );
+        let bad_role = AgentRunRequest {
+            task: "x".to_string(),
+            mode: ExecutionMode::Chat,
+            role_overrides: overrides,
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_agent_run(&root, &bad_role).unwrap_err().code,
+            "unknown_role"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
