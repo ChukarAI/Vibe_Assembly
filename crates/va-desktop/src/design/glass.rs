@@ -6698,6 +6698,12 @@ fn workspace_row(
                         .child(meta),
                 ),
         )
+        // The selected-state dot a selected chat row and the active
+        // quick-tasks row both carry: without it the workspace row's
+        // tint and border were the only active marks.
+        .when(active, |this| {
+            this.child(div().size(px(5.0)).rounded_full().bg(brand()))
+        })
         .child(
             div()
                 .id(("glass-workspace-remove", index))
