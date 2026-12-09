@@ -523,7 +523,7 @@ so the two cannot drift. The human CLI still exposes the same surface as the
 delegations into the agent crate. One shared version: v2.8.0 ships the human
 desktop and the agent binary as separate release assets under the same tag
 (`vibe-assembly-agent-windows-x64.exe` / `vibe-assembly-agent-linux-x64`).
-(ADR-023, ADR-024; the dogfooding critique is
+(ADR-023, ADR-024, ADR-025, ADR-026; the dogfooding critique is
 `vibe-assembly-agent-tool-critique-2026-12-09.md`.)
 
 **Install.** Download `vibe-assembly-agent-<platform>-<arch>` from a release,
@@ -635,11 +635,12 @@ mid-flight resumes from its last checkpoint instead of restarting:
 ```bash
 vibe-assembly-agent run --task "Add a health endpoint." --mode code --stream-jsonl --json
 vibe-assembly-agent run --file task.md --mode chat --offline-mock --json
-vibe-assembly-agent runs                       # list known runs
+vibe-assembly-agent runs                       # list known runs (+ locked_by: the run holding the workspace lock, if any)
 vibe-assembly-agent status run-9f2c41ab77     # state, step, cost, elapsed, models
 vibe-assembly-agent logs run-9f2c41ab77        # the run's event log
 vibe-assembly-agent resume run-9f2c41ab77      # continue an interrupted/cancelled/failed run
 vibe-assembly-agent cancel run-9f2c41ab77      # stop a running run
+vibe-assembly-agent runs summary run-9f2c41ab77  # compact digest: what happened, what failed, what is left open
 ```
 
 The result carries `status` (`ok` | `stagnation` | `error` |
@@ -657,13 +658,60 @@ no args, or `vibe-assembly mcp`):
 `vibe_assembly_agent_roles` (get / validate / set), `vibe_assembly_router_models`,
 `vibe_assembly_recommend_models`, `vibe_assembly_run_task` (with
 `stream_events: true` it emits `notifications/message` lines as the run
-works; otherwise it returns the full event log in the result),
-`vibe_assembly_agent_runs` (list / status / logs / cancel / resume),
+works; otherwise it returns the full event log in the result; `dry_run: true`
+returns a side-effect-free preview instead of running),
+`vibe_assembly_agent_runs` (list / status / logs / summary / cancel / resume),
+`vibe_assembly_plan` (create / run / step / status / cancel / preview),
 `vibe_assembly_agent_doctor`, plus the fixed
 `vibe_assembly_auto_combo` (now allocates from the real pool — live Router
 models, else `.ai/model_combo.txt`, plus Vibe Local when the Router is
 offline — and reports `source` + `models_available`) and
 `vibe_assembly_repomap` with `format: "json"`.
+
+**Plan/step protocol (for an external Boss).** When the caller IS the Boss
+— planning happens outside, no Boss model — it supplies a plan (ordered
+steps, each a role + a task) and Assembly executes them one by one, so the
+caller can adapt between steps. A plan is validated fail-closed (unknown
+role, empty task, unknown mode, duplicate step id, empty or >50-step plan,
+unknown JSON fields — all rejected with structured errors) and persisted in
+the run registry (`.ai/agent_runs/<plan-id>.plan.json`), so it survives
+across calls:
+
+```bash
+vibe-assembly-agent plan-create --file plan.json --json   # {"steps": [{"role": "code", "task": "..."}]}
+vibe-assembly-agent plan-run plan-3dab042cc369e9b4 --offline-mock --role-model boss=external
+vibe-assembly-agent plan-step plan-3dab042cc369e9b4 --status ok --summary "approach: minimal patch" --files-touched plan.md
+vibe-assembly-agent plan-run plan-3dab042cc369e9b4 --offline-mock --role-model boss=external
+vibe-assembly-agent plan-status plan-3dab042cc369e9b4
+vibe-assembly-agent plan-cancel plan-3dab042cc369e9b4 --reason "no longer needed"
+```
+
+A step whose role is external pauses the plan as `needs_caller` instead of
+failing it — the caller performs the step and submits the outcome with
+`plan-step`, then `plan-run` continues. A failed model step fails the plan;
+a failed plan retries from the first step that is not done. `plan-run
+--only-next` executes exactly one step per call. Each model step is its own
+run with its own run id; plan events (`plan_started`, `plan_step_started`,
+`plan_step_finished`, `plan_step_needs_caller`, `plan_step_outcome`,
+`plan_finished`, `plan_cancelled`) ride the plan's event log and the stream
+sink.
+
+**Dry-run preview.** `run --dry-run` shows what a run WOULD do — roles,
+models incl. fallback chains, limits, honest cost estimate + basis,
+per-role validation, files — without executing anything, writing anything,
+or calling any model (exit 0 would-run, 3 preview-refuses, 1 hard error).
+Files are reported `known: false` with an explicit note for engine modes:
+the engine discovers its targets adaptively, so the file list cannot be
+known in advance and is never invented; only chat mode is `known: true`
+(read-only, touches nothing). A would-be pre-flight refusal comes back as
+a preview with `would_run: false` and a `refusal` (code/message/fix).
+`plan-preview` previews a plan's steps the same way, external steps
+previewing as needs-caller.
+
+**Run summaries.** Every finished run's `run_finished` event carries a
+compact digest (what happened, what failed, what is left open, models,
+cost, files — ~20 lines, derived from the record + event log, never
+invented). `runs summary <id>` returns it for the next run to read.
 
 **Doctor.** `vibe-assembly-agent doctor --json` pre-flights the workspace:
 workspace initialised, role map parses, caps set, depth sane, Router
@@ -691,9 +739,21 @@ with did-you-mean suggestions for close model/role/run names.
   tripwire, not a sandbox: run Assembly in its own container or VM if you
   want isolation. The Computer Use policy is dry-run only — no live OS
   input injection.
+- One agent run per workspace: a second run refuses at once with a
+  structured `workspace_busy` naming the run that holds the lock, unless
+  `--wait-ms` bounds a wait for it (0..=3,600,000). A lock whose heartbeat
+  is older than 10 minutes or whose holder pid is dead is stolen, so a
+  crashed run never wedges the workspace. A plan awaiting its caller does
+  not hold the workspace lock. There is deliberately no durable queue —
+  there is no background drainer in a stdio MCP server or a one-shot CLI,
+  so a queue that never drains would be worse than an honest busy error.
 - Router credentials are environment-first (`VIBE_ROUTER_TOKEN` /
-  `VIBE_ROUTER_API_KEY`); Assembly never logs a key and never accepts one
-  per call. A keyless local Router needs no token.
+  `VIBE_ROUTER_API_KEY`); a run can also take credentials for that call
+  only — `--router-token` / `--router-api-key` on the CLI,
+  `router_token` / `router_api_key` over MCP — used for the run's model
+  calls, never written to disk, logs, or the registry, never echoed back,
+  dropped at run end. Prefer env vars on shared machines: a CLI flag is
+  visible in the process list. A keyless local Router needs no token.
 - A run streams events live (`--stream-jsonl` on the CLI,
   `stream_events: true` over MCP) and can be cancelled by id at the next
   step boundary; a SIGINT-killed run reads as `interrupted` and is

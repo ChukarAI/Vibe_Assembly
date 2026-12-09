@@ -1,10 +1,10 @@
 # Current Operational State
 
-- **Active Milestone:** External Boss + per-role fallback chains (ADR-025, unreleased): role-map schema v3 — `model: "external"` roles and ordered fallback chains
-- **Release:** Unreleased (main) - External Boss + per-role fallback chains (ADR-025): role-map schema v3 (v1/v2 still parse, writer writes v3) — a role may set `model: "external"` (the caller does that role; the run never calls a model for it and fails closed with `role_external` if a step would need it; validation skips model resolution for external roles; the Router pre-flight is skipped when every used role is external) and each role gains an ordered `fallbacks: [model, ...]` list (max 5) tried on rate-limit / unreachable / 429-class failures with a `fallback_used` JSONL event, sticky on success, validated against the Router pool like primaries; `roles-set` gains `--external` and `--fallbacks`; `recommend` skips external roles. Also on main, unreleased: agent wishlist wave (ADR-024) — new `crates/va-agent` (lib `va_agent` + bin `vibe-assembly-agent`, MCP server on stdio with no args, top-level agent commands; va-cli's `agent` group and `mcp` are thin delegations) with live JSONL event streaming + cancel by run id, default run-wide cost cap $1.00 (1,000,000 µ$) plus per-role caps, per-role tool scopes, durable run registry under `.ai/agent_runs/` (`agent runs`/`status`/`logs`/`resume`/`cancel`), model metadata + per-role recommendations (price always unknown — the Router publishes none), structured `AgentError` with did-you-mean suggestions, and `agent doctor --json` (7 pre-flight checks). Release + CI now build, smoke-test, and ship the agent binary as a fourth asset (`vibe-assembly-agent-windows-x64.exe` / `vibe-assembly-agent-linux-x64`) under the same v2.8.0 tag. Also on main, unreleased: Assembly as an agent's tool (ADR-023), live WorkbenchState retargeting on workspace switch, workspace-rail polish, README banner with the new mark. No new dependencies. No version bump, no tag, no push — v2.8.0 is the owner's shared version for both binaries; tagging waits for his tap.
+- **Active Milestone:** Agent second wishlist (ADR-026, unreleased): plan/step protocol for the external Boss, one-run-per-workspace with `workspace_busy` + bounded wait, dry-run preview, per-call credentials, run summaries
+- **Release:** Unreleased (main) - Agent second wishlist (ADR-026): `va-harness::agent_plan` — persisted plans (`.ai/agent_runs/<plan-id>.plan.json`) with `plan-create`/`plan-run`/`plan-step`/`plan-status`/`plan-cancel`/`plan-preview` and MCP `vibe_assembly_plan`; external-role steps pause the plan as `needs_caller` instead of failing it; one active agent run per workspace (`.ai/agent_runs/.lock`, `workspace_busy` naming the holder, `--wait-ms` bounded wait, stale locks stolen after 10 min or on dead pid; no durable queue by design); side-effect-free dry-run preview (`run --dry-run`, MCP `dry_run`, `plan-preview`) with honest cost estimate and files `known: false` for engine modes; per-call `--router-token`/`--router-api-key` (CLI) and `router_token`/`router_api_key` (MCP), in-memory only, never persisted; `RunSummary` digest in every `RunFinished` event and `agent runs summary <id>`. Also on main, unreleased: external Boss + per-role fallback chains (ADR-025): role-map schema v3 (v1/v2 still parse, writer writes v3) — a role may set `model: "external"` (the caller does that role; the run never calls a model for it and fails closed with `role_external` if a step would need it; validation skips model resolution for external roles; the Router pre-flight is skipped when every used role is external) and each role gains an ordered `fallbacks: [model, ...]` list (max 5) tried on rate-limit / unreachable / 429-class failures with a `fallback_used` JSONL event, sticky on success, validated against the Router pool like primaries; `roles-set` gains `--external` and `--fallbacks`; `recommend` skips external roles. Also on main, unreleased: agent wishlist wave (ADR-024) — new `crates/va-agent` (lib `va_agent` + bin `vibe-assembly-agent`, MCP server on stdio with no args, top-level agent commands; va-cli's `agent` group and `mcp` are thin delegations) with live JSONL event streaming + cancel by run id, default run-wide cost cap $1.00 (1,000,000 µ$) plus per-role caps, per-role tool scopes, durable run registry under `.ai/agent_runs/` (`agent runs`/`status`/`logs`/`resume`/`cancel`), model metadata + per-role recommendations (price always unknown — the Router publishes none), structured `AgentError` with did-you-mean suggestions, and `agent doctor --json` (7 pre-flight checks). Release + CI now build, smoke-test, and ship the agent binary as a fourth asset (`vibe-assembly-agent-windows-x64.exe` / `vibe-assembly-agent-linux-x64`) under the same v2.8.0 tag. Also on main, unreleased: Assembly as an agent's tool (ADR-023), live WorkbenchState retargeting on workspace switch, workspace-rail polish, README banner with the new mark. No new dependencies. No version bump, no tag, no push — v2.8.0 is the owner's shared version for both binaries; tagging waits for his tap.
 - **Previous release:** v2.7.1 - one shared `va_core::quiet_command` (new `va-core::process` module) applies CREATE_NO_WINDOW to every non-interactive spawn in the desktop and harness (workbench cargo/git, review plumbing, sandbox verification), so the GUI-subsystem desktop never flashes a console; the Liquid Glass workspace index now feeds the command sheet's file results and the Editor drawer, which opens real files from disk with harness-segmented FNV-1a block outlines; the post-v2.7.0 brand artwork (new square icon + regenerated Windows ICO) and the `init`/`doctor` seeding fix ship in the binaries.
 - **Previous release:** v2.7.0 - cross-platform `va-harness::computer_use`: ordered action protocol with fail-closed screenshot-to-physical coordinate conversion, deterministic ReadOnly/Mutating tiering, fail-closed `SafetyPolicy` (per-app AskEveryTime default, app/domain allowlists denying unknowns, credential/payment hard takeover with zero screenshots during takeover, batch pre-flight, step/duration/cost budgets, shared kill-switch, `&SafetyPolicy` prompt-injection boundary), `DesktopDriver` + deterministic `DryRunDriver`, mandatory post-action screenshot verification, and append-only JSONL audit log. CLI `computer-use policy|dry-run` and MCP `vibe_assembly_computer_use_dry_run` surfaces added. Duplicate `Cursor/*(1).svg` files removed. No OS input injection, no new dependencies; live Win32 `SendInput`/capture driver and the Phase 5 screenshot transcript stream remain pending for v2.8.0.
-- **Current Assignment:** Complete - external Boss + per-role fallback chains (ADR-025) implemented, dogfooded, and gated; commits on main, unpushed, untagged.
+- **Current Assignment:** Complete - agent second wishlist (ADR-026) implemented, dogfooded, and gated; commits on main, unpushed, untagged.
 - **Planning Status:** Complete.
 - **Implementation Status:**
   - `va-core`: parser, single-writer task lock, allocator, model knowledge,
@@ -49,9 +49,18 @@
     (durable run registry under `.ai/agent_runs/`: record, event log,
     checkpoint, cancel marker; stale-Running reads as `interrupted` after
     10 min; resume continues the same id), per-role cost caps in the live
-    planner, scope checks in the engine (`ScopeDenied`), and `computer_use`
-    (Computer Use action protocol, fail-closed safety policy, dry-run driver,
-    post-action screenshot verification, JSONL audit log).
+    planner, scope checks in the engine (`ScopeDenied`), `agent_plan`
+    (persisted step-by-step plans for an external Boss: external-role steps
+    pause as `needs_caller`, failed plans retry from the first non-`Done`
+    step), the workspace run lock (one active run per workspace,
+    `workspace_busy` + `--wait-ms` bounded wait, stale locks stolen after
+    10 min or on dead pid; no durable queue by design), `preview_agent_run`
+    (side-effect-free dry-run preview with honest cost estimate and files
+    `known: false` for engine modes), per-call `RouterAuth` (in-memory only,
+    never persisted), `summarize_run` (a `RunSummary` digest derived from
+    the record + event log, carried in every `RunFinished` event), and
+    `computer_use` (Computer Use action protocol, fail-closed safety policy,
+    dry-run driver, post-action screenshot verification, JSONL audit log).
   - `va-cli`: `vibe-assembly` with `status`, `models`, `doctor`, `init`,
     `reset`, `up`, `repomap`, `diagnose`, `run`, `prompt`, `chat`, `tui`/`top`,
     `profile`, `session`, `mcp`, `patch`, `blocks`, `fork`, `rollback`, and
@@ -72,16 +81,21 @@
     the MCP server adds
     `vibe_assembly_agent_roles`, `vibe_assembly_router_models`,
     `vibe_assembly_recommend_models`, `vibe_assembly_agent_runs`,
-    `vibe_assembly_agent_doctor`, and `vibe_assembly_run_task` (17 tools
-    total), fixes `vibe_assembly_auto_combo`
+    `vibe_assembly_agent_doctor`, `vibe_assembly_plan`, and
+    `vibe_assembly_run_task` (18 tools total), fixes `vibe_assembly_auto_combo`
     to allocate from the real available pool, and adds `format: "json"` to
     `vibe_assembly_repomap`.
   - `va-agent`: the agent binary `vibe-assembly-agent` — no args runs the
     MCP server on stdio; top-level commands `mcp`, `init`, `up`, `roles`,
     `roles-set`, `roles-validate`, `models`, `recommend`, `run`, `runs`,
-    `status`, `logs`, `resume`, `cancel`, `doctor`; live JSONL event
-    streaming (`run --stream-jsonl`, MCP `stream_events`), run registry
-    inspection, resume, cancel, and `doctor --json` (7 pre-flight checks).
+    `status`, `logs`, `resume`, `cancel`, `doctor`, `plan-create`,
+    `plan-preview`, `plan-run`, `plan-step`, `plan-status`, `plan-cancel`;
+    live JSONL event streaming (`run --stream-jsonl`, MCP `stream_events`),
+    run registry inspection, resume, cancel, `doctor --json` (7 pre-flight
+    checks), dry-run preview (`run --dry-run`, MCP `dry_run`), per-call
+    Router credentials (`--router-token` / `--router-api-key`, MCP
+    `router_token` / `router_api_key`), run summaries (`runs summary`),
+    and the MCP `vibe_assembly_plan` tool (18 tools total).
   - `va-desktop`: native GPUI 0.2.2 Liquid Glass default surface (persisted
     night/day palettes, hover nav with pinned Session/Changes/Editor/History
     drawer, fit-to-height sections, nav-clear card text, real command search
@@ -101,29 +115,33 @@
     `win32.rs`) with `--overlay-demo`, DPI mapping, eased yellow cursor/trail,
     supplied rounded cursor assets, cursor halo/click rays, screen-edge glow,
     reduced motion, zero-idle frames, and `Esc` abort.
-- **Verification Status:** 488 tests in the workspace (450 at the agent-tool
-  wave + 38 new: va-core 13, va-harness 21, va-agent 20, va-cli integration 11
-  unchanged). Verified locally on Linux: formatting clean; strict clippy clean
-  with `-D warnings` for
-  va-core/va-harness/va-cli/va-agent (va-desktop untouched by this wave — its 49
-  pre-existing overlay dead-code errors stand); 486 tests passing (va-core
-  lib 106, va-harness lib 97, va-agent lib 20, va-cli bin 0 + integration 11,
-  va-desktop 122,
-  plus integration suites) with only the 2 pre-existing sandbox
-  UDP-discovery failures in va-core `local_node_test` (identical on pristine
-  HEAD — UDP loopback is unavailable in the sandbox; they pass in CI);
-  va-core, va-harness, va-cli, and va-agent type-check clean against
-  `x86_64-pc-windows-msvc`; release.yml and ci.yml parse as valid YAML; the
-  release binaries were built and dogfooded live on a fresh workspace
-  (`init` → `doctor --json` → `roles-set` with cap+tools → `recommend`
-  (honest router_unreachable) → `run --stream-jsonl` → `status`/`logs` →
-  step-capped run resumed to ok → cancel refusals → `runs`) and the MCP
-  server was driven with a stdio Python driver (17 tools, agent_runs list,
-  doctor, recommend -32000, run_task with streaming notifications). Dogfooding
-  caught and fixed 3 bugs: the parallel-test depth-guard flake (RUN_GUARD
-  mutex), a doubled error prefix in `recommend`, and the `unknown_run` fix
-  text promising a list command that did not exist (`agent runs` added).
-  Full-workspace Windows gates run in GitHub Actions CI.
+- **Verification Status:** 522 tests in the workspace (499 at the ADR-025
+  wave + 23 new in ADR-026: va-core 1, va-harness 19, va-agent 3 MCP).
+  Verified locally on Linux: formatting clean; strict clippy clean with
+  `-D warnings` for va-core/va-harness/va-agent (va-desktop untouched by
+  this wave — its 49 pre-existing overlay dead-code errors stand); 520 tests
+  passing with only the 2 pre-existing sandbox UDP-discovery failures in
+  va-core `local_node_test` (identical on pristine HEAD — UDP loopback is
+  unavailable in the sandbox; they pass in CI); va-core, va-harness, and
+  va-agent type-check clean against `x86_64-pc-windows-msvc`; the release
+  agent binary was built and dogfooded live on a fresh workspace
+  (3-step plan with an external Boss step → previewed with zero side effects
+  by full `.ai` hash diff → ran to `AwaitingCaller` → outcome submitted →
+  ran to `Done`; `run --dry-run` live refuses exit 3 with a structured
+  `router_unreachable` refusal and mock previews exit 0, both with zero file
+  changes; a hand-held lock makes a second run refuse `workspace_busy`
+  naming the holder and `--wait-ms 1500` waits the full budget then refuses;
+  a stale lock is stolen; a per-call token + API key run leaves zero trace
+  in `.ai/`; `runs summary` prints the digest and the `run_finished` event
+  carries it; 5 rounds of two concurrent mock runs produced one genuine
+  `refused` collision) and the MCP server was driven over stdio (18 tools,
+  `vibe_assembly_plan` create, `run_task` dry-run). Dogfooding caught and
+  fixed 2 bugs: `PlanStarted` fired once per `plan-run` call instead of
+  once per plan, and the embedded run summary tripped clippy's
+  large-enum-variant lint (now boxed). One flake seen once under parallel
+  load (`per_call_auth_is_sent_on_the_models_fetch`, passed alone and in
+  three reruns) is flagged in ADR-026. Full-workspace Windows gates run in
+  GitHub Actions CI.
 - **Resume Anchor:** n/a - wave verified and complete.
 - **Blockers:** None. Open owner questions (ADR-024): the default cost cap
   ($1.00 today — tune it); Router auth for free models (keyless local Router
