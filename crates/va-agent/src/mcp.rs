@@ -14,6 +14,13 @@
 //! resume by run id), `vibe_assembly_agent_doctor` (the pre-flight
 //! check), and `vibe_assembly_recommend_models` (per-role picks from the
 //! live pool).
+//!
+//! ADR-026 additions: `run_task` gains `dry_run` (a side-effect-free
+//! preview), per-call `router_token` / `router_api_key`, and `wait_ms`
+//! (bounded wait for the workspace run lock); `vibe_assembly_agent_runs`
+//! gains a `summary` action, `locked_by` in the list, and credentials +
+//! wait on resume; `vibe_assembly_plan` (create / run / step / status /
+//! cancel / preview) drives a plan step by step for an external Boss.
 //! * `vibe_assembly_list_blocks`: returns hash-anchored code blocks for a file.
 //! * `vibe_assembly_patch_block`: applies deterministic hash-anchored edits with 1-hop recovery.
 //! * `vibe_assembly_judge_diff`: evaluates a unified diff against anti-slop and minimalism rules.
@@ -37,14 +44,20 @@ use va_core::knowledge::{auto_combo, Role};
 use va_core::model_recommend::{metadata_for, recommend};
 use va_core::modes::{ExecutionMode, ReasoningEffort};
 use va_core::router_client::{
-    available_model_pool, fetch_v1_models_detailed_default, router_endpoint,
+    available_model_pool, fetch_v1_models_detailed_default, router_endpoint, RouterAuth,
 };
 use va_core::runtime::AtomicStateSync;
 use va_harness::agent_events::AgentEvent;
-use va_harness::agent_run::{
-    resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
+use va_harness::agent_plan::{
+    cancel_plan, create_plan, load_plan, parse_plan_steps, preview_plan_steps, run_plan,
+    submit_plan_step_outcome, PlanStatus, PlanStepInput, PlanStepOutcome,
 };
-use va_harness::agent_runs::{load_record, now_ms, read_events, request_cancel, CancelOutcome};
+use va_harness::agent_run::{
+    preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
+};
+use va_harness::agent_runs::{
+    load_record, now_ms, read_events, read_run_lock, request_cancel, summarize_run, CancelOutcome,
+};
 use va_harness::computer_use::{
     ComputerAction, ComputerUseRunner, DryRunDriver, PolicyDecision, SafetyPolicy, ScreenRect,
     ScreenshotScale, TargetContext,
@@ -246,23 +259,59 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                             "role_models": { "type": "object", "description": "Ephemeral per-role overrides for this run only: {role: model-id}" },
                             "role_effort": { "type": "object", "description": "Ephemeral per-role reasoning effort for this run only: {role: auto|minimal|low|medium|high|xhigh}" },
                             "run_id": { "type": "string", "description": "Caller-supplied run id (refused when it already exists; otherwise one is assigned and returned)" },
-                            "stream_events": { "type": "boolean", "description": "Stream run events as notifications/message lines while the run executes (default false; without it the full event log is returned in the result)" }
+                            "stream_events": { "type": "boolean", "description": "Stream run events as notifications/message lines while the run executes (default false; without it the full event log is returned in the result)" },
+                            "dry_run": { "type": "boolean", "description": "Preview only: return what the run WOULD do (roles, models incl. fallbacks, cost estimate, files) without executing anything, writing anything, or calling any model (default false)" },
+                            "router_token": { "type": "string", "description": "Router bearer token for THIS call only (sent as Authorization: Bearer). Overrides the environment-discovered auth; never written to disk, logs, or the registry" },
+                            "router_api_key": { "type": "string", "description": "Router API key for THIS call only (sent as X-API-Key). Same handling as router_token" },
+                            "wait_ms": { "type": "integer", "description": "How long to wait in milliseconds (0..=3600000) for the workspace run lock when another agent run is active, before refusing with workspace_busy (default 0: refuse at once)" }
                         },
                         "required": ["task"]
                     }
                 },
                 {
-                    "name": "vibe_assembly_agent_runs",
-                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run. status: state, current step, cost so far, elapsed, models used. logs: the run's event log (optionally the last N). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint.",
+                    "name": "vibe_assembly_plan",
+                    "description": "Drive a plan step by step for an external Boss. create: persist an ordered list of steps ({role, task} each) and get a plan id. run: execute the plan's steps one by one (each model step is its own run); a step whose role is external pauses the plan as needs-caller instead of failing it. step: submit the caller's outcome for the needs-caller step (status ok|failed, summary, files_touched, cost_micros) and continue with run. status: the plan's state and per-step results. cancel: stop the plan (remaining steps become skipped). preview: per-step dry-run previews (external steps preview as needs-caller) without executing anything.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "action": { "type": "string", "enum": ["list", "status", "logs", "cancel", "resume"], "description": "What to do with the run" },
+                            "action": { "type": "string", "enum": ["create", "run", "step", "status", "cancel", "preview"], "description": "What to do with the plan" },
+                            "plan_id": { "type": "string", "description": "Plan id (plan-...) — not needed for create or for preview with inline steps" },
+                            "steps": { "type": "array", "description": "For create / preview: the plan's steps, each {\"role\": \"code|boss|debug|judge|agent|chat\", \"task\": \"...\", \"id\"?: \"...\", \"mode\"?: \"code|web|chat|debug\"}" },
+                            "only_next": { "type": "boolean", "description": "For run: execute exactly one step, then pause (default false)" },
+                            "stream_events": { "type": "boolean", "description": "For run: stream plan events as notifications/message lines while the plan executes (default false)" },
+                            "max_steps": { "type": "integer", "description": "For run: step cap for each model step" },
+                            "run_timeout_ms": { "type": "integer", "description": "For run: wall-clock deadline in milliseconds for each model step" },
+                            "max_cost_micros": { "type": "integer", "description": "For run: spend cap in micro-dollars for each model step" },
+                            "offline_mock": { "type": "boolean", "description": "For run: deterministic offline synthesis for model steps; never calls the Router (default false)" },
+                            "role_models": { "type": "object", "description": "For run: ephemeral per-role overrides for the plan's model steps: {role: model-id}" },
+                            "role_effort": { "type": "object", "description": "For run: ephemeral per-role reasoning effort for the plan's model steps: {role: auto|minimal|low|medium|high|xhigh}" },
+                            "router_token": { "type": "string", "description": "For run: Router bearer token for THIS plan's model steps only (same handling as run_task router_token)" },
+                            "router_api_key": { "type": "string", "description": "For run: Router API key for THIS plan's model steps only (same handling as run_task router_api_key)" },
+                            "wait_ms": { "type": "integer", "description": "For run: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
+                            "status": { "type": "string", "enum": ["ok", "failed"], "description": "For step: the outcome status (default ok)" },
+                            "summary": { "type": "string", "description": "For step: one line saying what the caller did" },
+                            "files_touched": { "type": "array", "description": "For step: files the caller touched while performing the step" },
+                            "cost_micros": { "type": "integer", "description": "For step: what the step cost the caller, in micro-dollars, when known" },
+                            "reason": { "type": "string", "description": "For cancel: why the plan is being cancelled" }
+                        },
+                        "required": ["action"]
+                    }
+                },
+                {
+                    "name": "vibe_assembly_agent_runs",
+                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any). status: state, current step, cost so far, elapsed, models used. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["list", "status", "logs", "summary", "cancel", "resume"], "description": "What to do with the run" },
                             "run_id": { "type": "string", "description": "Run id (run-...) — not needed for list" },
                             "tail": { "type": "integer", "description": "For logs: only the last N events" },
                             "max_steps": { "type": "integer", "description": "For resume: step cap for the resumed segment" },
                             "run_timeout_ms": { "type": "integer", "description": "For resume: wall-clock deadline in milliseconds" },
-                            "max_cost_micros": { "type": "integer", "description": "For resume: spend cap in micro-dollars" }
+                            "max_cost_micros": { "type": "integer", "description": "For resume: spend cap in micro-dollars" },
+                            "router_token": { "type": "string", "description": "For resume: Router bearer token for THIS resume only (same handling as run_task router_token)" },
+                            "router_api_key": { "type": "string", "description": "For resume: Router API key for THIS resume only (same handling as run_task router_api_key)" },
+                            "wait_ms": { "type": "integer", "description": "For resume: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" }
                         },
                         "required": ["action", "run_id"]
                     }
@@ -476,6 +525,69 @@ fn mcp_event_notification(event: &AgentEvent) -> String {
         "params": { "level": "info", "data": data }
     })
     .to_string()
+}
+
+/// Per-call Router credentials from MCP params: `None` when neither
+/// param was given (the run then uses the environment-discovered
+/// auth). The values live in process memory only for the run's
+/// duration — they are never written to disk, logs, or the registry,
+/// and never echoed back in any output.
+fn mcp_router_auth(args: &Value) -> Option<RouterAuth> {
+    let token = args
+        .get("router_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let api_key = args
+        .get("router_api_key")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    match (token, api_key) {
+        (None, None) => None,
+        (t, k) => Some(RouterAuth {
+            bearer: t,
+            api_key: k,
+        }),
+    }
+}
+
+/// Parse `role_models` / `role_effort` MCP params into per-call role
+/// overrides, shared by `run_task` and the plan tool's `run` action.
+fn mcp_role_overrides(args: &Value) -> Result<BTreeMap<String, RoleModel>, Value> {
+    let mut overrides: BTreeMap<String, RoleModel> = BTreeMap::new();
+    if let Some(obj) = args.get("role_models").and_then(|v| v.as_object()) {
+        for (key, v) in obj {
+            let model = v.as_str().ok_or_else(|| {
+                json!({"code": -32602, "message": format!("role_models `{key}` must be a model id string")})
+            })?;
+            overrides.insert(key.clone(), RoleModel::new(model));
+        }
+    }
+    if let Some(obj) = args.get("role_effort").and_then(|v| v.as_object()) {
+        for (key, v) in obj {
+            let s = v.as_str().ok_or_else(|| {
+                json!({"code": -32602, "message": format!("role_effort `{key}` must be an effort string")})
+            })?;
+            let effort = s.parse::<ReasoningEffort>().map_err(
+                |e| json!({"code": -32602, "message": format!("role_effort `{key}`: {e}")}),
+            )?;
+            overrides
+                .entry(key.clone())
+                .or_insert_with(|| RoleModel::new(""))
+                .effort = effort;
+        }
+    }
+    Ok(overrides)
+}
+
+/// Parse a plan's `steps` MCP param into validated step records.
+fn mcp_plan_steps(args: &Value) -> Result<Vec<va_harness::agent_plan::PlanStepRecord>, Value> {
+    let steps = args.get("steps").and_then(|v| v.as_array()).ok_or_else(|| {
+        json!({"code": -32602, "message": "Missing required argument `steps` (array of {role, task} objects)"})
+    })?;
+    let inputs: Vec<PlanStepInput> = serde_json::from_value(Value::Array(steps.clone())).map_err(
+        |e| json!({"code": -32602, "message": format!("`steps` is not a valid step list: {e}")}),
+    )?;
+    parse_plan_steps(inputs).map_err(|e| agent_error_json(&e))
 }
 
 /// One tool result carrying a JSON document as its text content.
@@ -1036,32 +1148,10 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 .unwrap_or("code")
                 .parse::<ExecutionMode>()
                 .map_err(|e| json!({"code": -32602, "message": e}))?;
-            let mut overrides: BTreeMap<String, RoleModel> = BTreeMap::new();
-            if let Some(obj) = args.get("role_models").and_then(|v| v.as_object()) {
-                for (key, v) in obj {
-                    let model = v.as_str().ok_or_else(|| {
-                        json!({"code": -32602, "message": format!("role_models `{key}` must be a model id string")})
-                    })?;
-                    overrides.insert(key.clone(), RoleModel::new(model));
-                }
-            }
-            if let Some(obj) = args.get("role_effort").and_then(|v| v.as_object()) {
-                for (key, v) in obj {
-                    let s = v.as_str().ok_or_else(|| {
-                        json!({"code": -32602, "message": format!("role_effort `{key}` must be an effort string")})
-                    })?;
-                    let effort = s.parse::<ReasoningEffort>().map_err(
-                        |e| json!({"code": -32602, "message": format!("role_effort `{key}`: {e}")}),
-                    )?;
-                    // Effort-only override: the model comes from the role
-                    // map (run_agent_task fills it in, and refuses when the
-                    // map has no model for the role either).
-                    overrides
-                        .entry(key.clone())
-                        .or_insert_with(|| RoleModel::new(""))
-                        .effort = effort;
-                }
-            }
+            // Effort-only override: the model comes from the role map
+            // (run_agent_task fills it in, and refuses when the map has
+            // no model for the role either).
+            let overrides = mcp_role_overrides(args)?;
             let run_id = args
                 .get("run_id")
                 .and_then(|v| v.as_str())
@@ -1086,7 +1176,24 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     .unwrap_or(false),
                 effort: ReasoningEffort::Auto,
                 run_id,
+                router_auth: mcp_router_auth(args),
+                wait_ms: args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0),
             };
+            // A dry-run preview is the answer, not a run: no lock, no
+            // record, no model call. `isError` when the preview refuses.
+            if args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let preview = preview_agent_run(r, &req).map_err(|e| agent_error_json(&e))?;
+                let is_error = !preview.would_run;
+                let text = serde_json::to_string_pretty(&preview).unwrap_or_default();
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": is_error
+                }));
+            }
             // Streaming writes notifications/message lines straight to
             // stdout as the run emits them. The sink captures nothing, so
             // it satisfies the 'static bound on EventSink; the server is
@@ -1141,7 +1248,8 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                         "resumes": record.resumes,
                     }));
                 }
-                return Ok(tool_text(&json!({ "runs": rows })));
+                let locked_by = read_run_lock(r).map(|info| info.run_id);
+                return Ok(tool_text(&json!({ "runs": rows, "locked_by": locked_by })));
             }
             let run_id = args
                 .get("run_id")
@@ -1176,6 +1284,12 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                         "malformed_lines_skipped": skipped,
                     })))
                 }
+                "summary" => {
+                    let summary = summarize_run(r, &run_id).map_err(|e| agent_error_json(&e))?;
+                    Ok(tool_text(
+                        &serde_json::to_value(&summary).unwrap_or(Value::Null),
+                    ))
+                }
                 "cancel" => match request_cancel(r, &run_id) {
                     Ok(CancelOutcome::Requested) => Ok(tool_text(&json!({
                         "run_id": run_id,
@@ -1202,6 +1316,8 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                 .map(|n| n as u32),
                             run_timeout_ms: args.get("run_timeout_ms").and_then(|v| v.as_u64()),
                             max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
+                            router_auth: mcp_router_auth(args),
+                            wait_ms: args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0),
                         },
                         None,
                     );
@@ -1216,7 +1332,155 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     }))
                 }
                 _ => Err(
-                    json!({"code": -32602, "message": "Invalid `action` (expected status|logs|cancel|resume)"}),
+                    json!({"code": -32602, "message": "Invalid `action` (expected list|status|logs|summary|cancel|resume)"}),
+                ),
+            }
+        }
+        "vibe_assembly_plan" => {
+            let r = root.ok_or_else(|| {
+                json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
+            })?;
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            // The run-wide settings the plan's model steps inherit.
+            let plan_base = |args: &Value| -> Result<AgentRunRequest, Value> {
+                Ok(AgentRunRequest {
+                    task: String::new(),
+                    mode: ExecutionMode::Code,
+                    role_overrides: mcp_role_overrides(args)?,
+                    max_steps: args
+                        .get("max_steps")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32),
+                    run_timeout_ms: args.get("run_timeout_ms").and_then(|v| v.as_u64()),
+                    max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
+                    offline_mock: args
+                        .get("offline_mock")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    effort: ReasoningEffort::Auto,
+                    run_id: None,
+                    router_auth: mcp_router_auth(args),
+                    wait_ms: args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                })
+            };
+            let plan_id_arg = || {
+                args.get("plan_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        json!({"code": -32602, "message": "Missing required argument `plan_id`"})
+                    })
+                    .map(|s| s.to_string())
+            };
+            match action {
+                "create" => {
+                    let steps = mcp_plan_steps(args)?;
+                    let plan = create_plan(r, steps).map_err(|e| agent_error_json(&e))?;
+                    Ok(tool_text(
+                        &serde_json::to_value(&plan).unwrap_or(Value::Null),
+                    ))
+                }
+                "run" => {
+                    let plan_id = plan_id_arg()?;
+                    let base = plan_base(args)?;
+                    let only_next = args
+                        .get("only_next")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let stream = args
+                        .get("stream_events")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let sink = if stream {
+                        Some(Box::new(|event: &AgentEvent, _session: &Session| {
+                            let note = mcp_event_notification(event);
+                            let mut out = std::io::stdout();
+                            use std::io::Write;
+                            let _ = out.write_all(note.as_bytes());
+                            let _ = out.write_all(b"\n");
+                            let _ = out.flush();
+                        })
+                            as va_harness::agent_events::EventSink)
+                    } else {
+                        None
+                    };
+                    let result = run_plan(r, &plan_id, &base, only_next, sink)
+                        .map_err(|e| agent_error_json(&e))?;
+                    let is_error = result.status == PlanStatus::Failed;
+                    let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+                    Ok(json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": is_error
+                    }))
+                }
+                "step" => {
+                    let plan_id = plan_id_arg()?;
+                    let outcome = PlanStepOutcome {
+                        status: args
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        summary: args
+                            .get("summary")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        files_touched: args
+                            .get("files_touched")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|s| s.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        cost_micros: args.get("cost_micros").and_then(|v| v.as_u64()),
+                    };
+                    let result = submit_plan_step_outcome(r, &plan_id, outcome)
+                        .map_err(|e| agent_error_json(&e))?;
+                    let is_error = result.status == PlanStatus::Failed;
+                    let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+                    Ok(json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": is_error
+                    }))
+                }
+                "status" => {
+                    let plan_id = plan_id_arg()?;
+                    let plan = load_plan(r, &plan_id).map_err(|e| agent_error_json(&e))?;
+                    Ok(tool_text(
+                        &serde_json::to_value(&plan).unwrap_or(Value::Null),
+                    ))
+                }
+                "cancel" => {
+                    let plan_id = plan_id_arg()?;
+                    let reason = args
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("cancelled by the caller");
+                    let plan =
+                        cancel_plan(r, &plan_id, reason).map_err(|e| agent_error_json(&e))?;
+                    Ok(tool_text(
+                        &serde_json::to_value(&plan).unwrap_or(Value::Null),
+                    ))
+                }
+                "preview" => {
+                    let (plan_id, steps) = match args.get("plan_id").and_then(|v| v.as_str()) {
+                        Some(id) => {
+                            let plan = load_plan(r, id).map_err(|e| agent_error_json(&e))?;
+                            (Some(id.to_string()), plan.steps)
+                        }
+                        None => (None, mcp_plan_steps(args)?),
+                    };
+                    let base = plan_base(args)?;
+                    let previews =
+                        preview_plan_steps(r, &steps, &base).map_err(|e| agent_error_json(&e))?;
+                    Ok(tool_text(&json!({
+                        "plan_id": plan_id,
+                        "dry_run": true,
+                        "steps": previews,
+                    })))
+                }
+                _ => Err(
+                    json!({"code": -32602, "message": "Invalid `action` (expected create|run|step|status|cancel|preview)"}),
                 ),
             }
         }
@@ -1698,6 +1962,7 @@ mod tests {
         assert!(names.contains(&"vibe_assembly_router_models"));
         assert!(names.contains(&"vibe_assembly_run_task"));
         assert!(names.contains(&"vibe_assembly_agent_runs"));
+        assert!(names.contains(&"vibe_assembly_plan"));
         assert!(names.contains(&"vibe_assembly_agent_doctor"));
         assert!(names.contains(&"vibe_assembly_recommend_models"));
         assert!(names.contains(&"vibe_assembly_repomap"));
@@ -2155,6 +2420,115 @@ mod tests {
         );
         assert_eq!(unknown["error"]["code"], -32602);
         assert_eq!(unknown["error"]["data"]["code"], "unknown_run");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_run_task_dry_run_is_side_effect_free() {
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = mcp_temp_root("dry-run");
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_run_task",
+            json!({"task": "what does this repo do?", "mode": "chat", "offline_mock": true, "dry_run": true}),
+        );
+        assert_eq!(resp["result"]["isError"], false);
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["dry_run"], true);
+        assert_eq!(doc["would_run"], true);
+        assert_eq!(doc["mode"], "chat");
+        assert_eq!(doc["would_call_models"], false);
+        assert_eq!(doc["files"]["known"], true);
+        // No run was created: the list is empty.
+        let listed = call_tool(&root, "vibe_assembly_agent_runs", json!({"action": "list"}));
+        let doc = tool_doc(&listed);
+        assert_eq!(doc["runs"].as_array().unwrap().len(), 0);
+        assert_eq!(doc["locked_by"], Value::Null);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_plan_flow_with_external_boss() {
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = mcp_temp_root("plan-flow");
+        let created = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "create", "steps": [
+                {"role": "boss", "task": "decide the approach"},
+                {"role": "chat", "task": "summarize the approach"}
+            ]}),
+        );
+        assert_eq!(created["result"]["isError"], false);
+        let doc = tool_doc(&created);
+        let plan_id = doc["plan_id"].as_str().unwrap().to_string();
+        assert!(plan_id.starts_with("plan-"));
+        // Boss is external: the plan pauses as needs-caller.
+        let run = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "run", "plan_id": plan_id, "offline_mock": true, "role_models": {"boss": "external"}}),
+        );
+        assert_eq!(run["result"]["isError"], false);
+        let doc = tool_doc(&run);
+        assert_eq!(doc["status"], "awaiting_caller");
+        assert_eq!(doc["steps"][0]["status"], "needs_caller");
+        // The caller performs the Boss step and submits the outcome.
+        let stepped = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "step", "plan_id": plan_id, "status": "ok", "summary": "approach: minimal patch", "files_touched": ["plan.md"]}),
+        );
+        assert_eq!(stepped["result"]["isError"], false);
+        let doc = tool_doc(&stepped);
+        assert_eq!(doc["status"], "pending");
+        assert_eq!(doc["steps"][0]["status"], "done");
+        // Continue: the chat step runs offline-mock to completion.
+        let run2 = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "run", "plan_id": plan_id, "offline_mock": true, "role_models": {"boss": "external"}}),
+        );
+        assert_eq!(run2["result"]["isError"], false);
+        let doc = tool_doc(&run2);
+        assert_eq!(doc["status"], "done");
+        assert_eq!(doc["steps"][1]["status"], "done");
+        assert!(doc["steps"][1]["run_id"].is_string());
+        // A bad step list is refused, fail-closed.
+        let bad = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "create", "steps": [{"role": "wizard", "task": "do magic"}]}),
+        );
+        assert_eq!(bad["error"]["code"], -32602);
+        assert_eq!(bad["error"]["data"]["code"], "unknown_role");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_agent_runs_summary_reports_a_digest() {
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = mcp_temp_root("runs-summary");
+        let run = call_tool(
+            &root,
+            "vibe_assembly_run_task",
+            json!({"task": "say hello", "mode": "chat", "offline_mock": true, "run_id": "run-mcp-summary"}),
+        );
+        assert_eq!(run["result"]["isError"], false);
+        let summary = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "summary", "run_id": "run-mcp-summary"}),
+        );
+        assert_eq!(summary["result"]["isError"], false);
+        let doc = tool_doc(&summary);
+        assert_eq!(doc["run_id"], "run-mcp-summary");
+        assert_eq!(doc["status"], "ok");
+        assert!(doc["lines"].as_array().unwrap().len() >= 2);
+        assert_eq!(doc["resumable"], false);
+        let listed = call_tool(&root, "vibe_assembly_agent_runs", json!({"action": "list"}));
+        let doc = tool_doc(&listed);
+        assert_eq!(doc["locked_by"], Value::Null);
         let _ = std::fs::remove_dir_all(&root);
     }
 

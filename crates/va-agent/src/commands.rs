@@ -25,13 +25,19 @@ use va_core::local_node::{
 use va_core::model_recommend::{metadata_for, recommend};
 use va_core::modes::{ExecutionMode, ReasoningEffort};
 use va_core::router::parse_env_router_endpoint;
-use va_core::router_client::{fetch_v1_models_detailed_default, router_endpoint};
+use va_core::router_client::{fetch_v1_models_detailed_default, router_endpoint, RouterAuth};
 use va_harness::agent_events::{AgentEvent, EventSink};
+use va_harness::agent_plan::{
+    cancel_plan, create_plan, load_plan, parse_plan_file, preview_plan_steps, run_plan,
+    submit_plan_step_outcome, PlanStepOutcome,
+};
 use va_harness::agent_run::{
-    resume_agent_run, run_agent_task_with_sink, AgentRunRequest, AgentRunResult, ResumeRequest,
+    preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, AgentRunResult,
+    ResumeRequest,
 };
 use va_harness::agent_runs::{
-    list_run_ids, load_record, now_ms, read_events, request_cancel, CancelOutcome,
+    list_run_ids, load_record, now_ms, read_events, read_run_lock, request_cancel, summarize_run,
+    CancelOutcome,
 };
 
 use crate::doctor::run_doctor_checks;
@@ -163,6 +169,257 @@ pub fn agent_error_structured(err: &AgentError, json: bool) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// Per-call Router credentials from CLI flags: `None` when neither flag
+/// was given (the run then uses the environment-discovered auth). The
+/// values live in process memory only for the run's duration — they are
+/// never written to disk, logs, or the registry.
+fn router_auth_from_flags(token: &Option<String>, api_key: &Option<String>) -> Option<RouterAuth> {
+    match (token, api_key) {
+        (None, None) => None,
+        _ => Some(RouterAuth {
+            bearer: token.clone(),
+            api_key: api_key.clone(),
+        }),
+    }
+}
+
+/// Parse repeatable `--role-model role=model` flags into overrides.
+fn parse_role_models(
+    role_model: &[String],
+) -> Result<std::collections::BTreeMap<String, RoleModel>, String> {
+    let mut overrides = std::collections::BTreeMap::new();
+    for item in role_model {
+        let Some((role_name, model_id)) = item.split_once('=') else {
+            return Err(format!("--role-model `{item}` must be `role=model`"));
+        };
+        let Some(role) = Role::parse(role_name.trim()) else {
+            return Err(format!(
+                "unknown role `{}` in --role-model",
+                role_name.trim()
+            ));
+        };
+        if model_id.trim().is_empty() {
+            return Err(format!("empty model in --role-model `{item}`"));
+        }
+        overrides.insert(role.as_str().to_string(), RoleModel::new(model_id.trim()));
+    }
+    Ok(overrides)
+}
+
+/// Print a dry-run preview and map it to an exit code: 0 when the run
+/// would proceed, 3 when the preview refuses it, 1 on hard errors
+/// (handled by the caller, not here).
+fn print_preview(preview: &va_harness::agent_run::AgentRunPreview, json: bool) -> ExitCode {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(preview).unwrap_or_default()
+        );
+    } else {
+        println!();
+        println!(" dry-run preview — nothing was executed or written");
+        println!("   mode: {}", preview.mode);
+        println!("   task: {}", preview.task_preview);
+        if preview.task_truncated {
+            println!("   (task truncated to 500 chars)");
+        }
+        for role in &preview.roles {
+            let fallbacks = if role.fallbacks.is_empty() {
+                String::new()
+            } else {
+                format!(" (fallbacks: {})", role.fallbacks.join(" → "))
+            };
+            let cap = role
+                .role_cap_micros
+                .map(|c| format!(" · cap {c} µ$"))
+                .unwrap_or_default();
+            let external = if role.external { " [external]" } else { "" };
+            println!(
+                "   {}: {}{}{} · tools: {}{}{}",
+                role.role,
+                if role.model.is_empty() {
+                    "(no model mapped)"
+                } else {
+                    &role.model
+                },
+                fallbacks,
+                external,
+                if role.tools.patch {
+                    "patch"
+                } else {
+                    "read-only"
+                },
+                if role.tools.verify { "+verify" } else { "" },
+                cap,
+            );
+        }
+        println!(
+            "   limits: {} steps · {} µ$ · {} ms · depth {}",
+            preview.max_steps, preview.max_cost_micros, preview.run_timeout_ms, preview.max_depth
+        );
+        match preview.estimated_cost_micros {
+            Some(c) => println!(
+                "   estimated cost: {c} µ$ ({})",
+                preview.cost_estimate_basis
+            ),
+            None => println!(
+                "   estimated cost: unknown ({})",
+                preview.cost_estimate_basis
+            ),
+        }
+        for v in &preview.models_validated {
+            println!("   validate {}={}: {}", v.role, v.model, v.status);
+        }
+        if preview.files.known {
+            println!("   files: known — none ({})", preview.files.note);
+        } else {
+            println!("   files: unknown — {}", preview.files.note);
+        }
+        println!(
+            "   would call models: {}",
+            if preview.would_call_models {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+        if let Some(refusal) = &preview.refusal {
+            println!("   ✗ would NOT run: {} — {}", refusal.code, refusal.message);
+            println!("     fix: {}", refusal.fix);
+        } else {
+            println!("   ✓ would run");
+        }
+        println!();
+    }
+    if preview.would_run {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
+/// Print a plan's state after a plan command and map it to an exit
+/// code: 0 for done / awaiting-caller / pending (all normal pauses),
+/// 1 for a failed plan.
+fn print_plan_result(result: &va_harness::agent_plan::PlanRunResult, json: bool) -> ExitCode {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(result).unwrap_or_default()
+        );
+    } else {
+        println!();
+        println!(
+            " plan {} — {:?} · {} step(s) · {} µ$",
+            result.plan_id,
+            result.status,
+            result.steps.len(),
+            result.total_cost_micros
+        );
+        for step in &result.steps {
+            let mark = match step.status {
+                va_harness::agent_plan::PlanStepStatus::Done => "✓",
+                va_harness::agent_plan::PlanStepStatus::Failed => "✗",
+                va_harness::agent_plan::PlanStepStatus::NeedsCaller => "○",
+                va_harness::agent_plan::PlanStepStatus::Skipped => "–",
+                va_harness::agent_plan::PlanStepStatus::Pending => "·",
+            };
+            println!(
+                "   {} {} [{}] {:?}{}",
+                mark,
+                step.step_id,
+                step.role,
+                step.status,
+                step.error
+                    .as_ref()
+                    .map(|e| format!(" — {e}"))
+                    .unwrap_or_default()
+            );
+        }
+        if let Some(error) = &result.error {
+            println!("   error: {error}");
+        }
+        println!();
+    }
+    match result.status {
+        va_harness::agent_plan::PlanStatus::Failed => ExitCode::from(1),
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+/// Read plan steps from `--file` or `--steps` (exactly one). A bare
+/// JSON array is accepted as shorthand for `{"steps": [...]}`.
+fn read_plan_input(
+    file: Option<&Path>,
+    steps: Option<&str>,
+    json: bool,
+) -> Result<Vec<va_harness::agent_plan::PlanStepRecord>, ExitCode> {
+    let value: serde_json::Value = match (file, steps) {
+        (Some(f), None) => match std::fs::read_to_string(f) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(agent_error(
+                        &format!("plan file {} is not valid JSON: {e}", f.display()),
+                        json,
+                    ))
+                }
+            },
+            Err(e) => {
+                return Err(agent_error(
+                    &format!("cannot read {}: {e}", f.display()),
+                    json,
+                ))
+            }
+        },
+        (None, Some(s)) => match serde_json::from_str(s) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(agent_error(
+                    &format!("--steps is not valid JSON: {e}"),
+                    json,
+                ))
+            }
+        },
+        (Some(_), Some(_)) => {
+            return Err(agent_error("pass exactly one of --file or --steps", json));
+        }
+        (None, None) => {
+            return Err(agent_error("pass --file <path> or --steps '<json>'", json));
+        }
+    };
+    // A bare array is accepted as shorthand for {"steps": [...]}.
+    let value = match &value {
+        serde_json::Value::Array(_) => serde_json::json!({ "steps": value }),
+        _ => value,
+    };
+    parse_plan_file(&value).map_err(|e| agent_error_structured(&e, json))
+}
+
+/// Print a persisted plan record (plan-create / plan-status /
+/// plan-cancel).
+fn print_plan_record(plan: &va_harness::agent_plan::PlanRecord, json: bool) -> ExitCode {
+    if json {
+        println!("{}", serde_json::to_string_pretty(plan).unwrap_or_default());
+    } else {
+        println!();
+        println!(
+            " plan {} — {:?} · {} step(s)",
+            plan.plan_id,
+            plan.status,
+            plan.steps.len()
+        );
+        for step in &plan.steps {
+            println!(
+                "   {} [{}] {:?} — {}",
+                step.id, step.role, step.status, step.task
+            );
+        }
+        println!();
+    }
+    ExitCode::SUCCESS
+}
+
 /// The live event sink for `--stream-jsonl`: one compact JSON line per
 /// event, flushed immediately. `None` when streaming is off.
 pub fn stream_sink(stream: bool) -> Option<EventSink> {
@@ -267,6 +524,20 @@ pub fn run_init(
             ExitCode::from(1)
         }
     }
+}
+
+/// Subcommands of `agent runs`.
+#[derive(Subcommand)]
+pub enum RunsCommand {
+    /// Show one run's compact digest: what happened, what failed, what
+    /// is left open, models used, cost, files touched
+    Summary {
+        /// Run id (run-...)
+        run_id: String,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -375,12 +646,180 @@ pub enum AgentCommand {
         /// Caller-supplied run id (refused when it already exists)
         #[arg(long)]
         run_id: Option<String>,
+        /// Preview only: show what the run WOULD do (roles, models,
+        /// cost estimate, files) without executing anything, writing
+        /// anything, or calling any model. Exit 0 when the run would
+        /// proceed, 3 when the preview refuses it, 1 on hard errors.
+        #[arg(long)]
+        dry_run: bool,
+        /// Router bearer token for THIS run only (sent as
+        /// `Authorization: Bearer`). Overrides the environment-discovered
+        /// auth; never written to disk, logs, or the registry. Prefer
+        /// `VIBE_ROUTER_TOKEN` on shared machines (a flag is visible in
+        /// the process list).
+        #[arg(long)]
+        router_token: Option<String>,
+        /// Router API key for THIS run only (sent as `X-API-Key`).
+        /// Same handling as --router-token; prefer `VIBE_ROUTER_API_KEY`
+        /// on shared machines.
+        #[arg(long)]
+        router_api_key: Option<String>,
+        /// How long to wait (ms, 0..=3600000) for the workspace run lock
+        /// when another agent run is active, before refusing with
+        /// `workspace_busy`. Default 0: refuse at once.
+        #[arg(long)]
+        wait_ms: Option<u64>,
         /// Emit machine-readable JSON (errors as JSON too)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a plan: an ordered list of steps for an external Boss to
+    /// drive one by one (`plan-run` executes them; steps for an
+    /// external role pause the plan as needs-caller)
+    PlanCreate {
+        /// Plan file: JSON `{"steps": [{"role": "code", "task": "..."}]}`
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Inline plan steps as a JSON array (alternative to --file)
+        #[arg(long)]
+        steps: Option<String>,
+        /// Emit machine-readable JSON (errors as JSON too)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview a plan's steps without creating or executing anything:
+    /// per-step dry-run previews (external steps preview as needs-caller)
+    PlanPreview {
+        /// Plan file: JSON `{"steps": [{"role": "code", "task": "..."}]}`
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Inline plan steps as a JSON array (alternative to --file)
+        #[arg(long)]
+        steps: Option<String>,
+        /// Step cap for each model step preview (1..=1000)
+        #[arg(long)]
+        max_steps: Option<u32>,
+        /// Wall-clock deadline in milliseconds for each model step preview
+        /// (1000..=3600000)
+        #[arg(long)]
+        run_timeout_ms: Option<u64>,
+        /// Spend cap in micro-dollars for each model step preview
+        /// (0 = no cap)
+        #[arg(long)]
+        max_cost_micros: Option<u64>,
+        /// Deterministic offline synthesis for model step previews;
+        /// never calls the Router
+        #[arg(long)]
+        offline_mock: bool,
+        /// Ephemeral per-role override for the previews, `role=model`
+        /// (repeatable)
+        #[arg(long)]
+        role_model: Vec<String>,
+        /// Router bearer token for the previews only (same handling as
+        /// `run --router-token`)
+        #[arg(long)]
+        router_token: Option<String>,
+        /// Router API key for the previews only (same handling as
+        /// `run --router-api-key`)
+        #[arg(long)]
+        router_api_key: Option<String>,
+        /// How long to wait (ms, 0..=3600000) for the workspace run lock
+        /// (previews never take it; validated for parity with plan-run)
+        #[arg(long)]
+        wait_ms: Option<u64>,
+        /// Emit machine-readable JSON (errors as JSON too)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a plan step by step (each model step is its own run)
+    PlanRun {
+        /// Plan id (plan-...)
+        plan_id: String,
+        /// Execute exactly one step, then pause (the plan stays open)
+        #[arg(long)]
+        only_next: bool,
+        /// Stream plan events as JSONL on stdout while the plan executes
+        #[arg(long)]
+        stream_jsonl: bool,
+        /// Step cap for each model step (1..=1000)
+        #[arg(long)]
+        max_steps: Option<u32>,
+        /// Wall-clock deadline in milliseconds for each model step
+        /// (1000..=3600000)
+        #[arg(long)]
+        run_timeout_ms: Option<u64>,
+        /// Spend cap in micro-dollars for each model step (0 = no cap)
+        #[arg(long)]
+        max_cost_micros: Option<u64>,
+        /// Deterministic offline synthesis for model steps; never calls
+        /// the Router
+        #[arg(long)]
+        offline_mock: bool,
+        /// Ephemeral per-role override for this plan's model steps,
+        /// `role=model` (repeatable)
+        #[arg(long)]
+        role_model: Vec<String>,
+        /// Router bearer token for THIS plan's model steps only (same
+        /// handling as `run --router-token`)
+        #[arg(long)]
+        router_token: Option<String>,
+        /// Router API key for THIS plan's model steps only (same handling
+        /// as `run --router-api-key`)
+        #[arg(long)]
+        router_api_key: Option<String>,
+        /// How long to wait (ms, 0..=3600000) for the workspace run lock
+        /// when another agent run is active, before a model step refuses
+        /// with `workspace_busy`. Default 0: refuse at once.
+        #[arg(long)]
+        wait_ms: Option<u64>,
+        /// Emit machine-readable JSON (errors as JSON too)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Submit the caller's outcome for a plan's needs-caller step
+    PlanStep {
+        /// Plan id (plan-...)
+        plan_id: String,
+        /// Outcome status: ok (the caller performed the step) or failed
+        #[arg(long, default_value = "ok")]
+        status: String,
+        /// One line saying what the caller did
+        #[arg(long)]
+        summary: Option<String>,
+        /// Files the caller touched, comma-separated
+        #[arg(long)]
+        files_touched: Option<String>,
+        /// What the step cost the caller, in micro-dollars, when known
+        #[arg(long)]
+        cost_micros: Option<u64>,
+        /// Emit machine-readable JSON (errors as JSON too)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one plan's state and per-step results
+    PlanStatus {
+        /// Plan id (plan-...)
+        plan_id: String,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a plan (remaining steps become skipped)
+    PlanCancel {
+        /// Plan id (plan-...)
+        plan_id: String,
+        /// Why the plan is being cancelled
+        #[arg(long, default_value = "cancelled by the caller")]
+        reason: String,
+        /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
     /// List known runs (id, status, steps, cost)
     Runs {
+        /// Subcommand: `summary <run-id>` shows one run's compact digest
+        #[command(subcommand)]
+        action: Option<RunsCommand>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -420,6 +859,19 @@ pub enum AgentCommand {
         /// Stream run events as JSONL on stdout while the run executes
         #[arg(long)]
         stream_jsonl: bool,
+        /// Router bearer token for THIS resume only (same handling as
+        /// `run --router-token`)
+        #[arg(long)]
+        router_token: Option<String>,
+        /// Router API key for THIS resume only (same handling as
+        /// `run --router-api-key`)
+        #[arg(long)]
+        router_api_key: Option<String>,
+        /// How long to wait (ms, 0..=3600000) for the workspace run lock
+        /// when another agent run is active, before refusing with
+        /// `workspace_busy`. Default 0: refuse at once.
+        #[arg(long)]
+        wait_ms: Option<u64>,
         /// Emit machine-readable JSON (errors as JSON too)
         #[arg(long)]
         json: bool,
@@ -887,6 +1339,10 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             role_model,
             stream_jsonl,
             run_id,
+            dry_run,
+            router_token,
+            router_api_key,
+            wait_ms,
             json,
         } => {
             let task_text = match (task.as_deref(), file.as_deref()) {
@@ -906,25 +1362,10 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 Ok(m) => m,
                 Err(e) => return agent_error(&e, *json),
             };
-            let mut overrides = std::collections::BTreeMap::new();
-            for item in role_model {
-                let Some((role_name, model_id)) = item.split_once('=') else {
-                    return agent_error(
-                        &format!("--role-model `{item}` must be `role=model`"),
-                        *json,
-                    );
-                };
-                let Some(role) = Role::parse(role_name.trim()) else {
-                    return agent_error(
-                        &format!("unknown role `{}` in --role-model", role_name.trim()),
-                        *json,
-                    );
-                };
-                if model_id.trim().is_empty() {
-                    return agent_error(&format!("empty model in --role-model `{item}`"), *json);
-                }
-                overrides.insert(role.as_str().to_string(), RoleModel::new(model_id.trim()));
-            }
+            let overrides = match parse_role_models(role_model) {
+                Ok(o) => o,
+                Err(e) => return agent_error(&e, *json),
+            };
             let req = AgentRunRequest {
                 task: task_text,
                 mode,
@@ -935,12 +1376,219 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 offline_mock: *offline_mock,
                 effort: ReasoningEffort::Auto,
                 run_id: run_id.clone(),
+                router_auth: router_auth_from_flags(router_token, router_api_key),
+                wait_ms: wait_ms.unwrap_or(0),
             };
+            if *dry_run {
+                return match preview_agent_run(root, &req) {
+                    Ok(preview) => print_preview(&preview, *json),
+                    Err(e) => agent_error_structured(&e, *json),
+                };
+            }
             let sink = stream_sink(*stream_jsonl);
             let result = run_agent_task_with_sink(root, req, sink);
             finish_run(&result, mode, *json, *stream_jsonl, style)
         }
-        AgentCommand::Runs { json } => {
+        AgentCommand::PlanCreate { file, steps, json } => {
+            let steps = match read_plan_input(file.as_deref(), steps.as_deref(), *json) {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            match create_plan(root, steps) {
+                Ok(plan) => print_plan_record(&plan, *json),
+                Err(e) => agent_error_structured(&e, *json),
+            }
+        }
+        AgentCommand::PlanPreview {
+            file,
+            steps,
+            max_steps,
+            run_timeout_ms,
+            max_cost_micros,
+            offline_mock,
+            role_model,
+            router_token,
+            router_api_key,
+            wait_ms,
+            json,
+        } => {
+            let steps = match read_plan_input(file.as_deref(), steps.as_deref(), *json) {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let overrides = match parse_role_models(role_model) {
+                Ok(o) => o,
+                Err(e) => return agent_error(&e, *json),
+            };
+            let base = AgentRunRequest {
+                task: String::new(),
+                mode: ExecutionMode::Code,
+                role_overrides: overrides,
+                max_steps: *max_steps,
+                run_timeout_ms: *run_timeout_ms,
+                max_cost_micros: *max_cost_micros,
+                offline_mock: *offline_mock,
+                effort: ReasoningEffort::Auto,
+                run_id: None,
+                router_auth: router_auth_from_flags(router_token, router_api_key),
+                wait_ms: wait_ms.unwrap_or(0),
+            };
+            match preview_plan_steps(root, &steps, &base) {
+                Ok(previews) => {
+                    if *json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::json!({ "dry_run": true, "steps": previews })
+                            )
+                            .unwrap_or_default()
+                        );
+                        ExitCode::SUCCESS
+                    } else {
+                        println!();
+                        println!(" plan dry-run preview — nothing was created or executed");
+                        let mut any_refusal = false;
+                        for step in &previews {
+                            if step.needs_caller {
+                                println!(
+                                    "   {} [{}] {} — needs caller",
+                                    step.step_id, step.role, step.mode
+                                );
+                            } else if let Some(preview) = &step.preview {
+                                if preview.would_run {
+                                    println!(
+                                        "   {} [{}] {} — would run ({})",
+                                        step.step_id,
+                                        step.role,
+                                        step.mode,
+                                        preview.cost_estimate_basis
+                                    );
+                                } else {
+                                    any_refusal = true;
+                                    println!(
+                                        "   {} [{}] {} — would NOT run: {}",
+                                        step.step_id,
+                                        step.role,
+                                        step.mode,
+                                        preview
+                                            .refusal
+                                            .as_ref()
+                                            .map(|r| r.message.as_str())
+                                            .unwrap_or("refused")
+                                    );
+                                }
+                            }
+                        }
+                        println!();
+                        if any_refusal {
+                            ExitCode::from(3)
+                        } else {
+                            ExitCode::SUCCESS
+                        }
+                    }
+                }
+                Err(e) => agent_error_structured(&e, *json),
+            }
+        }
+        AgentCommand::PlanRun {
+            plan_id,
+            only_next,
+            stream_jsonl,
+            max_steps,
+            run_timeout_ms,
+            max_cost_micros,
+            offline_mock,
+            role_model,
+            router_token,
+            router_api_key,
+            wait_ms,
+            json,
+        } => {
+            let overrides = match parse_role_models(role_model) {
+                Ok(o) => o,
+                Err(e) => return agent_error(&e, *json),
+            };
+            let base = AgentRunRequest {
+                task: String::new(),
+                mode: ExecutionMode::Code,
+                role_overrides: overrides,
+                max_steps: *max_steps,
+                run_timeout_ms: *run_timeout_ms,
+                max_cost_micros: *max_cost_micros,
+                offline_mock: *offline_mock,
+                effort: ReasoningEffort::Auto,
+                run_id: None,
+                router_auth: router_auth_from_flags(router_token, router_api_key),
+                wait_ms: wait_ms.unwrap_or(0),
+            };
+            let sink = stream_sink(*stream_jsonl);
+            match run_plan(root, plan_id, &base, *only_next, sink) {
+                Ok(result) => print_plan_result(&result, *json),
+                Err(e) => agent_error_structured(&e, *json),
+            }
+        }
+        AgentCommand::PlanStep {
+            plan_id,
+            status,
+            summary,
+            files_touched,
+            cost_micros,
+            json,
+        } => {
+            let outcome = PlanStepOutcome {
+                status: Some(status.clone()),
+                summary: summary.clone(),
+                files_touched: files_touched
+                    .as_deref()
+                    .map(|csv| {
+                        csv.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                cost_micros: *cost_micros,
+            };
+            match submit_plan_step_outcome(root, plan_id, outcome) {
+                Ok(result) => print_plan_result(&result, *json),
+                Err(e) => agent_error_structured(&e, *json),
+            }
+        }
+        AgentCommand::PlanStatus { plan_id, json } => match load_plan(root, plan_id) {
+            Ok(plan) => print_plan_record(&plan, *json),
+            Err(e) => agent_error_structured(&e, *json),
+        },
+        AgentCommand::PlanCancel {
+            plan_id,
+            reason,
+            json,
+        } => match cancel_plan(root, plan_id, reason) {
+            Ok(plan) => print_plan_record(&plan, *json),
+            Err(e) => agent_error_structured(&e, *json),
+        },
+        AgentCommand::Runs { action, json } => {
+            if let Some(RunsCommand::Summary {
+                run_id,
+                json: summary_json,
+            }) = action
+            {
+                return match summarize_run(root, run_id) {
+                    Ok(summary) => {
+                        if *summary_json || *json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&summary).unwrap_or_default()
+                            );
+                        } else {
+                            for line in &summary.lines {
+                                println!("{line}");
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => agent_error_structured(&e, *summary_json || *json),
+                };
+            }
             let now = now_ms();
             let mut rows: Vec<serde_json::Value> = Vec::new();
             for id in list_run_ids(root) {
@@ -957,10 +1605,20 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     "resumes": record.resumes,
                 }));
             }
+            // The workspace run lock: which run holds it, if any (one
+            // lock per workspace, so it is a list-level field, not a
+            // per-row one).
+            let locked_by = read_run_lock(root).map(|info| info.run_id);
             if *json {
-                println!("{}", serde_json::json!({ "runs": rows }));
+                println!(
+                    "{}",
+                    serde_json::json!({ "runs": rows, "locked_by": locked_by })
+                );
             } else if rows.is_empty() {
                 println!("○ No runs yet in this workspace.");
+                if let Some(holder) = &locked_by {
+                    println!("  (workspace locked by run {holder})");
+                }
             } else {
                 println!();
                 for row in &rows {
@@ -972,6 +1630,9 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                         row["steps"].as_u64().unwrap_or(0),
                         row["cost_micros"].as_u64().unwrap_or(0)
                     );
+                }
+                if let Some(holder) = &locked_by {
+                    println!("  workspace locked by run {holder}");
                 }
                 println!();
             }
@@ -1066,6 +1727,9 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             run_timeout_ms,
             max_cost_micros,
             stream_jsonl,
+            router_token,
+            router_api_key,
+            wait_ms,
             json,
         } => {
             let mode = match load_record(root, run_id) {
@@ -1088,6 +1752,8 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     max_steps: *max_steps,
                     run_timeout_ms: *run_timeout_ms,
                     max_cost_micros: *max_cost_micros,
+                    router_auth: router_auth_from_flags(router_token, router_api_key),
+                    wait_ms: wait_ms.unwrap_or(0),
                 },
                 sink,
             );
