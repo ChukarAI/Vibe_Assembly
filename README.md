@@ -16,9 +16,9 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 411 tests passing, clippy clean with `-D warnings`, both
+**Current status:** 486 tests passing, clippy clean with `-D warnings`, all
 release binaries build. GitHub Actions runs the full workspace on Windows and
-the core/harness/CLI crates on headless Linux. There is no browser runtime,
+the core/harness/CLI/agent crates on headless Linux. There is no browser runtime,
 webview, or Node/npm toolchain.
 
 ## The problem
@@ -515,16 +515,22 @@ An external agent (Muse, a Hermes agent, any other agent) can install Assembly
 on its own server and drive it as its harness instead of calling model APIs
 directly. Assembly owns the routing; the outer agent owns the search for the
 right model per role and delegates tasks to Assembly's planner roles. The
-surface is MCP-first — the MCP server already speaks JSON-RPC over stdio and
-fails closed — with the CLI `agent` group as a thin second surface over the
-exact same functions, so the two cannot drift. (ADR-023; the dogfooding
-critique is `vibe-assembly-agent-tool-critique-2026-12-09.md`.)
+agent version is a distinct binary, `vibe-assembly-agent` — the MCP server +
+agent commands as its whole surface, no `agent` prefix (the binary IS the
+agent surface) — reusing the same va-core/va-harness as the human desktop/CLI,
+so the two cannot drift. The human CLI still exposes the same surface as the
+`agent` group (`vibe-assembly agent ...`) and `vibe-assembly mcp`, thin
+delegations into the agent crate. One shared version: v2.8.0 ships the human
+desktop and the agent binary as separate release assets under the same tag
+(`vibe-assembly-agent-windows-x64.exe` / `vibe-assembly-agent-linux-x64`).
+(ADR-023, ADR-024; the dogfooding critique is
+`vibe-assembly-agent-tool-critique-2026-12-09.md`.)
 
-**Install.** Download `vibe-assembly-cli-<platform>-<arch>` from a release,
+**Install.** Download `vibe-assembly-agent-<platform>-<arch>` from a release,
 put it on `PATH`, and check it answers:
 
 ```bash
-vibe-assembly --version   # vibe-assembly 2.7.1 (or later)
+vibe-assembly-agent --version   # vibe-assembly-agent 2.7.1 (or later)
 ```
 
 **Bootstrap a workspace.** The readiness probe is `up --json`; a fresh
@@ -532,27 +538,34 @@ workspace is `init` (which seeds `.ai/model_knowledge.json`, so `models`
 works offline) followed by `doctor`:
 
 ```bash
-vibe-assembly up --json
-vibe-assembly init demo
-vibe-assembly --root demo doctor
+vibe-assembly-agent up --json
+vibe-assembly-agent init demo
+vibe-assembly-agent doctor --json
 ```
 
 **Configure the roles.** The per-role model map is `.ai/agent_roles.json`
-(version 1): each of the six roles — `boss`, `code`, `debug`, `judge`,
+(version 2): each of the six roles — `boss`, `code`, `debug`, `judge`,
 `agent`, `chat` — maps to a model id and a reasoning effort, plus run limits.
+Each role may also declare its own cost cap (`max_cost_micros`) and the tools
+it may use (`tools: {patch, verify}`); a missing key means the role default.
 Put the strongest model on Boss, a coder on Code, a cheap model on Chat:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "roles": {
     "boss": { "model": "gpt-5", "effort": "high" },
-    "code": { "model": "qwen3-coder", "effort": "medium" },
+    "code": {
+      "model": "qwen3-coder",
+      "effort": "medium",
+      "max_cost_micros": 500000,
+      "tools": { "patch": true, "verify": false }
+    },
     "chat": { "model": "gemini-2.0-flash", "effort": "low" }
   },
   "limits": {
     "max_steps": 50,
-    "max_cost_micros": 0,
+    "max_cost_micros": 1000000,
     "run_timeout_ms": 900000,
     "max_depth": 1
   }
@@ -564,43 +577,75 @@ the file on disk is valid by construction) or write the file by hand —
 an invalid file refuses every run, fail-closed:
 
 ```bash
-vibe-assembly agent roles-set --role boss --model gpt-5 --effort high
-vibe-assembly agent roles-set --role code --model qwen3-coder --max-steps 30
-vibe-assembly agent roles --json
-vibe-assembly agent roles-validate --json   # ok / unknown / unvalidated per role
+vibe-assembly-agent roles-set --role boss --model gpt-5 --effort high
+vibe-assembly-agent roles-set --role code --model qwen3-coder --max-steps 30
+vibe-assembly-agent roles-set --role code --model qwen3-coder --role-cap-micros 500000 --tools patch
+vibe-assembly-agent roles --json
+vibe-assembly-agent roles-validate --json   # ok / unknown / unvalidated per role
 ```
 
+Tool scopes (enforced in the engine, the thing that touches disk/shell):
+`patch` = writes, `verify` = shell. Defaults: boss read-only, code write /
+no shell, debug write + shell, judge read-only, agent write / no shell,
+chat read-only. A role that tries to exceed its scope fails closed with a
+`scope_denied` event.
+
 **Discover models.** The outer agent searches the internet and checks the
-Router's live list; Assembly exposes the list, it does not rank it:
+Router's live list; Assembly exposes the list and recommends from it, it
+does not search:
 
 ```bash
-vibe-assembly agent models --json            # effort_levels, members, free flags
-vibe-assembly agent models --json --free-only
+vibe-assembly-agent models --json            # effort_levels, members, free flags, context tokens, price (always unknown — the Router publishes none)
+vibe-assembly-agent models --json --free-only
+vibe-assembly-agent recommend code --json    # ranked per-role recommendations, with reasons
 ```
 
 **Drive it.** One task, one mode, one structured result. `chat` is a single
 read-only ask; `code` / `web` / `debug` run the full Boss → Code → Verify →
-Debug → Judge loop with the role map applied:
+Debug → Judge loop with the role map applied. Every run gets a stable id and
+streams JSONL events as it works (`--stream-jsonl`); the record, event log,
+and checkpoint live under `.ai/agent_runs/<id>/`, so a run that died
+mid-flight resumes from its last checkpoint instead of restarting:
 
 ```bash
-vibe-assembly agent run --task "Add a health endpoint." --mode code --json
-vibe-assembly agent run --file task.md --mode chat --offline-mock --json
+vibe-assembly-agent run --task "Add a health endpoint." --mode code --stream-jsonl --json
+vibe-assembly-agent run --file task.md --mode chat --offline-mock --json
+vibe-assembly-agent runs                       # list known runs
+vibe-assembly-agent status run-9f2c41ab77     # state, step, cost, elapsed, models
+vibe-assembly-agent logs run-9f2c41ab77        # the run's event log
+vibe-assembly-agent resume run-9f2c41ab77      # continue an interrupted/cancelled/failed run
+vibe-assembly-agent cancel run-9f2c41ab77      # stop a running run
 ```
 
 The result carries `status` (`ok` | `stagnation` | `error` |
-`router_unreachable` | `refused`), `mode`, `models_used`, `steps`, `patches`,
+`router_unreachable` | `refused` | `cancelled`), `mode`, `run_id`, `models_used`, `steps`, `patches`,
 `verifications`, `judge_rejections`, `cost_micros`, `duration_ms`,
-`files_touched`, and `answer` / `error`. Exit codes: 0 ok, 3 stagnation,
+`files_touched`, `estimated_cost_micros` + `cost_estimate_basis` (0 only when
+every model is free or the run is offline-mock; otherwise `null` — unknown,
+never invented), and `answer` / `error`. Exit codes: 0 ok, 3 stagnation,
 1 anything else. The session is persisted to `.ai/session.jsonl`, so the
 run is a durable artifact, not just stdout.
 
-The same surface exists as MCP tools over stdio (`vibe-assembly mcp`):
+The same surface exists as MCP tools over stdio (`vibe-assembly-agent` with
+no args, or `vibe-assembly mcp`):
 `vibe_assembly_agent_roles` (get / validate / set), `vibe_assembly_router_models`,
-`vibe_assembly_run_task` (blocks until the run finishes), plus the fixed
+`vibe_assembly_recommend_models`, `vibe_assembly_run_task` (with
+`stream_events: true` it emits `notifications/message` lines as the run
+works; otherwise it returns the full event log in the result),
+`vibe_assembly_agent_runs` (list / status / logs / cancel / resume),
+`vibe_assembly_agent_doctor`, plus the fixed
 `vibe_assembly_auto_combo` (now allocates from the real pool — live Router
 models, else `.ai/model_combo.txt`, plus Vibe Local when the Router is
 offline — and reports `source` + `models_available`) and
 `vibe_assembly_repomap` with `format: "json"`.
+
+**Doctor.** `vibe-assembly-agent doctor --json` pre-flights the workspace:
+workspace initialised, role map parses, caps set, depth sane, Router
+reachable, models resolvable, Vibe Local reachable — each check
+`{name, status pass|warn|fail, detail, fix}`. Exit 0 unless any check fails.
+Every failure on the agent surface reports a structured error
+`{"error": {"code", "message", "fix", "suggestions", "alternatives"}}`,
+with did-you-mean suggestions for close model/role/run names.
 
 **Limits an agent must know.**
 
@@ -610,9 +655,10 @@ offline — and reports `source` + `models_available`) and
   `router_unreachable`; a role map with an unvalidated model is not a
   reason to fail — validation degrades to `unvalidated` when the Router
   cannot be reached.
-- Runs are bounded by step cap, wall-clock deadline, and cost cap
-  (`max_cost_micros`, 0 = no cap — the default is deliberately fail-open so
-  existing runs do not start failing; set a real cap for unattended agents).
+- Runs are bounded by step cap, wall-clock deadline, run-wide cost cap
+  (`max_cost_micros`, default **1,000,000 µ$ = $1.00** — the owner's to tune;
+  an explicit 0 still means no cap), and per-role cost caps in the role map.
+  A cap trip stops the run with a `cost_exceeded` event naming the scope.
   There is no token cap yet.
 - The depth guard (`VIBE_ASSEMBLY_DEPTH`, default max 1) refuses an
   Assembly run nested inside another Assembly run. It is a recursion
@@ -622,8 +668,10 @@ offline — and reports `source` + `models_available`) and
 - Router credentials are environment-first (`VIBE_ROUTER_TOKEN` /
   `VIBE_ROUTER_API_KEY`); Assembly never logs a key and never accepts one
   per call. A keyless local Router needs no token.
-- `agent run` is synchronous and blocks until the run finishes; there is no
-  live event stream yet.
+- A run streams events live (`--stream-jsonl` on the CLI,
+  `stream_events: true` over MCP) and can be cancelled by id at the next
+  step boundary; a SIGINT-killed run reads as `interrupted` and is
+  resumable from its last checkpoint.
 
 ## Context safety
 
@@ -673,7 +721,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`, and
 `va-cli` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **411 tests passing**, clippy clean, both release binaries
+Current workspace: **486 tests passing**, clippy clean, all release binaries
 built. GitHub Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI crates. The live HTTP planner is tested against a local mock
 OpenAI-compatible TCP server; unit tests cover compaction, think-trace eviction,

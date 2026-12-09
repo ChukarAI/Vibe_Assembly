@@ -30,7 +30,9 @@ use va_harness::agent_events::{AgentEvent, EventSink};
 use va_harness::agent_run::{
     resume_agent_run, run_agent_task_with_sink, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
-use va_harness::agent_runs::{load_record, now_ms, read_events, request_cancel, CancelOutcome};
+use va_harness::agent_runs::{
+    list_run_ids, load_record, now_ms, read_events, request_cancel, CancelOutcome,
+};
 
 use crate::doctor::run_doctor_checks;
 
@@ -336,6 +338,12 @@ pub enum AgentCommand {
         #[arg(long)]
         run_id: Option<String>,
         /// Emit machine-readable JSON (errors as JSON too)
+        #[arg(long)]
+        json: bool,
+    },
+    /// List known runs (id, status, steps, cost)
+    Runs {
+        /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -824,6 +832,43 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             let result = run_agent_task_with_sink(root, req, sink);
             finish_run(&result, mode, *json, *stream_jsonl, style)
         }
+        AgentCommand::Runs { json } => {
+            let now = now_ms();
+            let mut rows: Vec<serde_json::Value> = Vec::new();
+            for id in list_run_ids(root) {
+                let Ok(record) = load_record(root, &id) else {
+                    continue;
+                };
+                rows.push(serde_json::json!({
+                    "run_id": record.run_id,
+                    "mode": record.mode,
+                    "status": record.effective_status(now).as_str(),
+                    "steps": record.steps,
+                    "cost_micros": record.cost_micros,
+                    "created_at_ms": record.created_at_ms,
+                    "resumes": record.resumes,
+                }));
+            }
+            if *json {
+                println!("{}", serde_json::json!({ "runs": rows }));
+            } else if rows.is_empty() {
+                println!("○ No runs yet in this workspace.");
+            } else {
+                println!();
+                for row in &rows {
+                    println!(
+                        " {} {:<22} {:<11} {} step(s) · {} µ$",
+                        row["run_id"].as_str().unwrap_or("?"),
+                        row["mode"].as_str().unwrap_or("?"),
+                        row["status"].as_str().unwrap_or("?"),
+                        row["steps"].as_u64().unwrap_or(0),
+                        row["cost_micros"].as_u64().unwrap_or(0)
+                    );
+                }
+                println!();
+            }
+            ExitCode::SUCCESS
+        }
         AgentCommand::Status { run_id, json } => {
             let record = match load_record(root, run_id) {
                 Ok(r) => r,
@@ -1006,12 +1051,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             let advertised = match fetch_v1_models_detailed_default(900) {
                 Ok(m) => m,
                 Err(e) => {
-                    return agent_error_structured(
-                        &router_unreachable_error(&format!(
-                            "Vibe Router did not answer GET /v1/models: {e}"
-                        )),
-                        *json,
-                    )
+                    return agent_error_structured(&router_unreachable_error(&e.to_string()), *json)
                 }
             };
             let recs = recommend(&parsed, &advertised, *top);

@@ -157,7 +157,7 @@ pub fn unknown_run(run_id: &str, known_ids: &[String]) -> AgentError {
     let mut err = AgentError::new(
         "unknown_run",
         format!("no run with id `{run_id}`"),
-        "list known runs with `agent status` on a full id from a previous `agent run` result",
+        "list known runs with `agent runs`",
     );
     if let Some(s) = suggestion {
         err = err.with_suggestions(vec![s]);

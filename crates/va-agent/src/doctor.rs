@@ -189,7 +189,7 @@ pub fn run_doctor_checks(root: &Path) -> Vec<DoctorCheck> {
                 format!("GET /v1/models failed: {e}"),
                 "start the Router (`vibe-assembly-agent up`) or set VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; use --offline-mock for runs that must not touch the Router",
             ));
-            checks.push(DoctorCheck::fail(
+            checks.push(DoctorCheck::warn(
                 "models_resolvable",
                 "cannot validate mapped models while the Router is unreachable",
                 "fix router_reachable first, then re-run `agent doctor`",

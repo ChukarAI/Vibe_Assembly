@@ -33,6 +33,7 @@ jobs:
         run: |
           ./target/release/vibe-assembly.exe --version
           ./target/release/vibe-assembly-desktop.exe --version
+          ./target/release/vibe-assembly-agent.exe --version
 
   linux-headless:
     runs-on: ubuntu-latest
@@ -43,21 +44,27 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run strict Clippy for headless crates
-        run: cargo clippy -p va-core -p va-harness -p va-cli --all-targets -j 2 -- -D warnings
+        run: cargo clippy -p va-core -p va-harness -p va-cli -p va-agent --all-targets -j 2 -- -D warnings
       - name: Test headless crates
-        run: cargo test -p va-core -p va-harness -p va-cli -j 2
+        run: cargo test -p va-core -p va-harness -p va-cli -p va-agent -j 2
       - name: Build release CLI
-        run: cargo build --release -p va-cli -j 2
+        run: cargo build --release -p va-cli -p va-agent -j 2
       - name: Smoke-test Linux CLI
-        run: ./target/release/vibe-assembly --version
+        run: |
+          ./target/release/vibe-assembly --version
+          ./target/release/vibe-assembly-agent --version
       - name: Package Linux CLI
         run: |
           mkdir -p dist
           cp target/release/vibe-assembly "dist/vibe-assembly-cli-linux-x64"
           chmod +x "dist/vibe-assembly-cli-linux-x64"
+          cp target/release/vibe-assembly-agent "dist/vibe-assembly-agent-linux-x64"
+          chmod +x "dist/vibe-assembly-agent-linux-x64"
       - name: Upload Linux CLI artifact
         uses: actions/upload-artifact@v4
         with:
           name: vibe-assembly-linux-x86_64
-          path: "dist/vibe-assembly-cli-linux-x64"
+          path: |
+            dist/vibe-assembly-cli-linux-x64
+            dist/vibe-assembly-agent-linux-x64
           if-no-files-found: error

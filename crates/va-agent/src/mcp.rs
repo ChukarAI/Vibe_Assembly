@@ -253,12 +253,12 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_runs",
-                    "description": "Inspect, cancel, or resume agent runs by id. status: state, current step, cost so far, elapsed, models used. logs: the run's event log (optionally the last N). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint.",
+                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run. status: state, current step, cost so far, elapsed, models used. logs: the run's event log (optionally the last N). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "action": { "type": "string", "enum": ["status", "logs", "cancel", "resume"], "description": "What to do with the run" },
-                            "run_id": { "type": "string", "description": "Run id (run-...)" },
+                            "action": { "type": "string", "enum": ["list", "status", "logs", "cancel", "resume"], "description": "What to do with the run" },
+                            "run_id": { "type": "string", "description": "Run id (run-...) — not needed for list" },
                             "tail": { "type": "integer", "description": "For logs: only the last N events" },
                             "max_steps": { "type": "integer", "description": "For resume: step cap for the resumed segment" },
                             "run_timeout_ms": { "type": "integer", "description": "For resume: wall-clock deadline in milliseconds" },
@@ -1093,11 +1093,30 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
             })?;
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            if action == "list" {
+                let now = now_ms();
+                let mut rows: Vec<Value> = Vec::new();
+                for id in va_harness::agent_runs::list_run_ids(r) {
+                    let Ok(record) = load_record(r, &id) else {
+                        continue;
+                    };
+                    rows.push(json!({
+                        "run_id": record.run_id,
+                        "mode": record.mode,
+                        "status": record.effective_status(now).as_str(),
+                        "steps": record.steps,
+                        "cost_micros": record.cost_micros,
+                        "created_at_ms": record.created_at_ms,
+                        "resumes": record.resumes,
+                    }));
+                }
+                return Ok(tool_text(&json!({ "runs": rows })));
+            }
             let run_id = args
                 .get("run_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(
-                    || json!({"code": -32602, "message": "Missing required argument `run_id`" }),
+                    || json!({"code": -32602, "message": "Missing required argument `run_id`"}),
                 )?
                 .to_string();
             match action {
@@ -2050,6 +2069,10 @@ mod tests {
         );
         let doc = tool_doc(&run);
         assert_eq!(doc["run_id"], "run-mcp-1");
+        let listed = call_tool(&root, "vibe_assembly_agent_runs", json!({"action": "list"}));
+        let doc = tool_doc(&listed);
+        assert_eq!(doc["runs"][0]["run_id"], "run-mcp-1");
+        assert_eq!(doc["runs"][0]["status"], "ok");
         let status = call_tool(
             &root,
             "vibe_assembly_agent_runs",
