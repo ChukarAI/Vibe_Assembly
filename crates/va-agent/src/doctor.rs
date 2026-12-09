@@ -167,19 +167,32 @@ pub fn run_doctor_checks(root: &Path) -> Vec<DoctorCheck> {
                     va_core::agent_roles::RoleValidation::UnknownModel { role, model } => {
                         Some(format!("role `{role}` → `{model}`"))
                     }
-                    va_core::agent_roles::RoleValidation::Ok { .. } => None,
+                    va_core::agent_roles::RoleValidation::UnknownFallback { role, model } => {
+                        Some(format!("role `{role}` fallback → `{model}`"))
+                    }
+                    va_core::agent_roles::RoleValidation::Ok { .. }
+                    | va_core::agent_roles::RoleValidation::OkFallback { .. } => None,
                 })
                 .collect();
+            // External roles need no model, so they are not counted here.
+            let checked = results.len();
             if unknown.is_empty() {
                 checks.push(DoctorCheck::pass(
                     "models_resolvable",
-                    format!("all {} mapped model(s) are advertised", roles.roles.len()),
+                    format!(
+                        "all {checked} mapped model(s) and fallback(s) are advertised{}",
+                        if roles.roles.values().any(|e| e.is_external()) {
+                            " (external roles need no model)"
+                        } else {
+                            ""
+                        }
+                    ),
                 ));
             } else {
                 checks.push(DoctorCheck::fail(
                     "models_resolvable",
                     format!("not advertised by the Router: {}", unknown.join(", ")),
-                    "pick a model from `agent models` and update the role map with `agent roles-set --role <role> --model <id>`",
+                    "pick a model from `agent models` and update the role map with `agent roles-set --role <role> --model <id>` (or --fallbacks for a chain entry)",
                 ));
             }
         }

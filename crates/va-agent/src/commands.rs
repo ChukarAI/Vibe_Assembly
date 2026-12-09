@@ -87,6 +87,30 @@ pub fn scope_label(scope: RoleScope) -> String {
     }
 }
 
+/// Parse a `--fallbacks` flag: comma list of model ids. An empty value
+/// clears the chain. Each id must be non-empty with no whitespace;
+/// duplicates are rejected here (the strict parser re-checks them
+/// against the primary on the round-trip before anything lands on disk).
+pub fn parse_fallbacks_flag(s: &str) -> Result<Vec<String>, String> {
+    let mut list = Vec::new();
+    for part in s.split(',') {
+        let id = part.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if id.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "fallback model `{id}` contains whitespace in --fallbacks"
+            ));
+        }
+        if list.iter().any(|m: &String| m == id) {
+            return Err(format!("fallback model `{id}` is listed twice"));
+        }
+        list.push(id.to_string());
+    }
+    Ok(list)
+}
+
 /// Parse a `--tools` flag: comma list of `patch` and/or `verify`;
 /// `none` (or empty) means read-only.
 pub fn parse_tools_flag(s: &str) -> Result<RoleScope, String> {
@@ -261,6 +285,20 @@ pub enum AgentCommand {
         /// Model id for the role
         #[arg(long)]
         model: Option<String>,
+        /// Mark the role as caller-supplied (`model: "external"`): the
+        /// outer agent does this role itself, so Assembly never calls a
+        /// model for it. Mutually exclusive with --model; clears any
+        /// fallback chain on the role.
+        #[arg(long)]
+        external: bool,
+        /// Ordered fallback models for the --role being set: comma list
+        /// of model ids, tried in order when the primary fails with a
+        /// rate-limit / unreachable / 5xx-class error. An empty value
+        /// clears the chain. The role must already have a model (or get
+        /// one with --model in the same call); an external role cannot
+        /// have fallbacks.
+        #[arg(long)]
+        fallbacks: Option<String>,
         /// Reasoning effort: auto | minimal | low | medium | high | xhigh
         #[arg(long)]
         effort: Option<String>,
@@ -452,6 +490,12 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             println!();
             for (role, entry) in &roles.roles {
                 let mut extras = String::new();
+                if entry.is_external() {
+                    extras.push_str(" · caller-supplied (no model call)");
+                }
+                if !entry.fallbacks.is_empty() {
+                    extras.push_str(&format!(" · fallback: {}", entry.fallbacks.join(" → ")));
+                }
                 if let Some(cap) = entry.max_cost_micros {
                     extras.push_str(&format!(" · cap {cap} µ$"));
                 }
@@ -493,6 +537,8 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
         AgentCommand::RolesSet {
             role,
             model,
+            external,
+            fallbacks,
             effort,
             max_steps,
             max_cost_micros,
@@ -507,12 +553,19 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 Err(e) => return agent_error(&e, *json),
             };
             let mut changed = false;
-            if role.is_some() || model.is_some() {
+            if *external && model.is_some() {
+                return agent_error("--external and --model are mutually exclusive", *json);
+            }
+            // Only a model (or the external marker) assigns the role:
+            // a bare --role with --fallbacks / --tools / --role-cap-micros
+            // addresses the entry those flags then act on, and must not
+            // demand a --model first.
+            if model.is_some() || *external {
                 let Some(role_name) = role.as_deref() else {
-                    return agent_error("--role is required together with --model", *json);
-                };
-                let Some(model_id) = model.as_deref() else {
-                    return agent_error("--model is required together with --role", *json);
+                    return agent_error(
+                        "--role is required together with --model / --external",
+                        *json,
+                    );
                 };
                 let Some(parsed) = Role::parse(role_name) else {
                     return agent_error(&unknown_role_message(role_name), *json);
@@ -529,7 +582,40 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                         .map(|e| e.effort)
                         .unwrap_or(ReasoningEffort::Auto),
                 };
-                roles.set_role(parsed, model_id.trim(), wanted);
+                if *external {
+                    roles.set_role(parsed, va_core::agent_roles::EXTERNAL_MODEL, wanted);
+                } else {
+                    let Some(model_id) = model.as_deref() else {
+                        return agent_error("--model is required together with --role", *json);
+                    };
+                    roles.set_role(parsed, model_id.trim(), wanted);
+                }
+                changed = true;
+            }
+            if let Some(fallbacks) = fallbacks {
+                let Some(role_name) = role.as_deref() else {
+                    return agent_error("--role is required together with --fallbacks", *json);
+                };
+                let Some(parsed) = Role::parse(role_name) else {
+                    return agent_error(&unknown_role_message(role_name), *json);
+                };
+                let list = match parse_fallbacks_flag(fallbacks) {
+                    Ok(l) => l,
+                    Err(e) => return agent_error(&e, *json),
+                };
+                let Some(entry) = roles.roles.get_mut(parsed.as_str()) else {
+                    return agent_error(
+                        &format!("role `{role_name}` has no model yet — pass --model too"),
+                        *json,
+                    );
+                };
+                if entry.is_external() {
+                    return agent_error(
+                        &format!("role `{role_name}` is external and cannot have fallbacks"),
+                        *json,
+                    );
+                }
+                entry.fallbacks = list;
                 changed = true;
             }
             if let Some(n) = max_steps {
@@ -634,7 +720,13 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     let results = validate_against_router(&roles, &advertised);
                     let unknown = results
                         .iter()
-                        .filter(|r| matches!(r, RoleValidation::UnknownModel { .. }))
+                        .filter(|r| {
+                            matches!(
+                                r,
+                                RoleValidation::UnknownModel { .. }
+                                    | RoleValidation::UnknownFallback { .. }
+                            )
+                        })
                         .count();
                     if *json {
                         let entries: Vec<serde_json::Value> = results
@@ -642,6 +734,8 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                             .map(|v| match v {
                                 RoleValidation::Ok { role, model } => serde_json::json!({"role": role, "model": model, "status": "ok"}),
                                 RoleValidation::UnknownModel { role, model } => serde_json::json!({"role": role, "model": model, "status": "unknown", "reason": "not advertised by the Router"}),
+                                RoleValidation::OkFallback { role, model } => serde_json::json!({"role": role, "model": model, "fallback": true, "status": "ok"}),
+                                RoleValidation::UnknownFallback { role, model } => serde_json::json!({"role": role, "model": model, "fallback": true, "status": "unknown", "reason": "fallback not advertised by the Router"}),
                             })
                             .collect();
                         println!(
@@ -665,6 +759,16 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                                     " {}✗ {:<7} → {} (not advertised by the Router){}",
                                     style.red, role, model, style.reset
                                 ),
+                                RoleValidation::OkFallback { role, model } => {
+                                    println!(
+                                        " {}✓ {:<7} ↪ {} (fallback){}",
+                                        style.green, role, model, style.reset
+                                    )
+                                }
+                                RoleValidation::UnknownFallback { role, model } => println!(
+                                    " {}✗ {:<7} ↪ {} (fallback not advertised by the Router){}",
+                                    style.red, role, model, style.reset
+                                ),
                             }
                         }
                     }
@@ -680,7 +784,11 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                             .roles
                             .iter()
                             .map(|(role, entry)| {
-                                serde_json::json!({"role": role, "model": entry.model, "status": "unvalidated", "reason": format!("Router unreachable: {e}")})
+                                if entry.is_external() {
+                                    serde_json::json!({"role": role, "model": entry.model, "status": "external", "reason": "caller-supplied; no Router validation needed"})
+                                } else {
+                                    serde_json::json!({"role": role, "model": entry.model, "status": "unvalidated", "reason": format!("Router unreachable: {e}")})
+                                }
                             })
                             .collect();
                         println!(
@@ -1048,6 +1156,33 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             let Some(parsed) = Role::parse(role) else {
                 return agent_error(&unknown_role_message(role), *json);
             };
+            // An external role needs no recommendation: the caller does
+            // the role, so there is no model to pick. (No Router call is
+            // made for this answer.)
+            if let Ok(Some(mapped)) = load_agent_roles(root) {
+                if mapped
+                    .roles
+                    .get(parsed.as_str())
+                    .is_some_and(|e| e.is_external())
+                {
+                    if *json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "role": role,
+                                "external": true,
+                                "recommendations": [],
+                                "note": "role is external — the caller supplies this role, so no model recommendation applies",
+                            })
+                        );
+                    } else {
+                        println!(
+                            "○ Role `{role}` is external — the caller supplies it, so no model recommendation applies."
+                        );
+                    }
+                    return ExitCode::SUCCESS;
+                }
+            }
             let advertised = match fetch_v1_models_detailed_default(900) {
                 Ok(m) => m,
                 Err(e) => {

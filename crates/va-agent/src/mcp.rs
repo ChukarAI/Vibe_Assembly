@@ -210,7 +210,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_roles",
-                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth). `validate` also checks every mapped model against the Router's live advertised list when reachable.",
+                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), and a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -819,6 +819,14 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                             role,
                                             model,
                                         } => json!({"role": role, "model": model, "status": "unknown", "reason": "not advertised by the Router"}),
+                                        va_core::agent_roles::RoleValidation::OkFallback {
+                                            role,
+                                            model,
+                                        } => json!({"role": role, "model": model, "fallback": true, "status": "ok"}),
+                                        va_core::agent_roles::RoleValidation::UnknownFallback {
+                                            role,
+                                            model,
+                                        } => json!({"role": role, "model": model, "fallback": true, "status": "unknown", "reason": "fallback not advertised by the Router"}),
                                     })
                                     .collect();
                             Ok(tool_text(&json!({
@@ -832,7 +840,11 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                 .roles
                                 .iter()
                                 .map(|(role, entry)| {
-                                    json!({"role": role, "model": entry.model, "status": "unvalidated", "reason": format!("Router unreachable: {e}")})
+                                    if entry.is_external() {
+                                        json!({"role": role, "model": entry.model, "status": "external", "reason": "caller-supplied; no Router validation needed"})
+                                    } else {
+                                        json!({"role": role, "model": entry.model, "status": "unvalidated", "reason": format!("Router unreachable: {e}")})
+                                    }
                                 })
                                 .collect();
                             Ok(tool_text(&json!({
@@ -858,10 +870,10 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                             for ekey in entry_obj.keys() {
                                 if !matches!(
                                     ekey.as_str(),
-                                    "model" | "effort" | "max_cost_micros" | "tools"
+                                    "model" | "effort" | "max_cost_micros" | "tools" | "fallbacks"
                                 ) {
                                     return Err(
-                                        json!({"code": -32602, "message": format!("Unknown key `{ekey}` in role `{key}` (expected model|effort|max_cost_micros|tools)")}),
+                                        json!({"code": -32602, "message": format!("Unknown key `{ekey}` in role `{key}` (expected model|effort|max_cost_micros|tools|fallbacks)")}),
                                     );
                                 }
                             }
@@ -883,8 +895,27 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                 None => ReasoningEffort::Auto,
                             };
                             roles.set_role(role, model.trim(), effort);
-                            // Per-role cap and tool scope: set_role preserves
-                            // the existing ones, so apply them after it.
+                            // Per-role cap, tool scope and fallback chain:
+                            // set_role preserves the existing ones, so
+                            // apply them after it. (The strict round-trip
+                            // below rejects a chain on an external role,
+                            // a chain entry equal to the primary, and
+                            // duplicates.)
+                            if let Some(chain) = entry_obj.get("fallbacks") {
+                                let arr = chain.as_array().ok_or_else(|| {
+                                    json!({"code": -32602, "message": format!("Role `{key}` `fallbacks` must be an array of model ids")})
+                                })?;
+                                let mut list = Vec::with_capacity(arr.len());
+                                for item in arr {
+                                    let id = item.as_str().ok_or_else(|| {
+                                        json!({"code": -32602, "message": format!("Role `{key}` `fallbacks` entries must be strings")})
+                                    })?;
+                                    list.push(id.trim().to_string());
+                                }
+                                if let Some(entry) = roles.roles.get_mut(role.as_str()) {
+                                    entry.fallbacks = list;
+                                }
+                            }
                             if let Some(cap) = entry_obj.get("max_cost_micros") {
                                 let n = cap.as_u64().ok_or_else(|| {
                                     json!({"code": -32602, "message": format!("Role `{key}` `max_cost_micros` must be a non-negative integer")})
@@ -1213,6 +1244,24 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     &role_name,
                 )));
             };
+            // An external role needs no recommendation: the caller does
+            // the role, so there is no model to pick.
+            if let Some(r) = root {
+                if let Ok(Some(mapped)) = load_agent_roles(r) {
+                    if mapped
+                        .roles
+                        .get(role.as_str())
+                        .is_some_and(|e| e.is_external())
+                    {
+                        return Ok(tool_text(&json!({
+                            "role": role_name,
+                            "external": true,
+                            "recommendations": [],
+                            "note": "role is external — the caller supplies this role, so no model recommendation applies",
+                        })));
+                    }
+                }
+            }
             let advertised = fetch_v1_models_detailed_default(900).map_err(|e| {
                 json!({"code": -32000, "message": format!("Vibe Router did not answer GET /v1/models: {e}")})
             })?;
