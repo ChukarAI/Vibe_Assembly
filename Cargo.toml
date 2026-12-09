@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/va-core",
     "crates/va-cli",
+    "crates/va-agent",
     "crates/va-desktop",
     "crates/va-harness",
 ]

@@ -5098,12 +5098,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "va-agent"
+version = "2.7.1"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "va-core",
+ "va-harness",
+]
+
+[[package]]
 name = "va-cli"
 version = "2.7.1"
 dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "va-agent",
  "va-core",
  "va-harness",
 ]

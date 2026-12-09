@@ -1,0 +1,1346 @@
+//! The agent version's command surface (ADR-024).
+//!
+//! The same commands the MCP server exposes, over the CLI. `va-cli`
+//! delegates its `agent` group and its `mcp` subcommand here, so the two
+//! binaries cannot drift: every behaviour lives in this module (or in
+//! `va-harness`, which both binaries share).
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::Subcommand;
+use va_core::agent_errors::{
+    router_unreachable as router_unreachable_error, unknown_role as unknown_role_error, AgentError,
+};
+use va_core::agent_roles::{
+    load_agent_roles, parse_agent_roles, save_agent_roles, serialize_agent_roles,
+    to_json as agent_roles_json, validate_against_router, AgentRoles, RoleModel, RoleScope,
+    RoleValidation,
+};
+use va_core::bootstrap;
+use va_core::knowledge::Role;
+use va_core::local_node::{
+    discover_lan_workers, discovery_port, local_endpoint, probe_vibe_local, LocalNodeStatus,
+};
+use va_core::model_recommend::{metadata_for, recommend};
+use va_core::modes::{ExecutionMode, ReasoningEffort};
+use va_core::router::parse_env_router_endpoint;
+use va_core::router_client::{fetch_v1_models_detailed_default, router_endpoint};
+use va_harness::agent_events::{AgentEvent, EventSink};
+use va_harness::agent_run::{
+    resume_agent_run, run_agent_task_with_sink, AgentRunRequest, AgentRunResult, ResumeRequest,
+};
+use va_harness::agent_runs::{load_record, now_ms, read_events, request_cancel, CancelOutcome};
+
+use crate::doctor::run_doctor_checks;
+
+/// Terminal styling for the agent commands. The agent binary runs plain
+/// (agents parse output); the human CLI builds one from its `Palette`
+/// so its `agent` output keeps its colours.
+#[derive(Debug, Clone, Copy)]
+pub struct Style {
+    pub bold: &'static str,
+    pub reset: &'static str,
+    pub dim: &'static str,
+    pub green: &'static str,
+    pub red: &'static str,
+    pub yellow: &'static str,
+}
+
+impl Style {
+    /// No styling at all: what the agent binary uses.
+    pub const fn plain() -> Self {
+        Self {
+            bold: "",
+            reset: "",
+            dim: "",
+            green: "",
+            red: "",
+            yellow: "",
+        }
+    }
+}
+
+/// One planner role's glyph (same mapping as the human CLI's renderer).
+pub fn role_icon(role: &str) -> &'static str {
+    match role {
+        "boss" => "👑",
+        "chat" => "💬",
+        "code" => "💻",
+        "debug" => "🐞",
+        // "hermes" is the legacy name of the docs mode, renamed to Agent.
+        "agent" | "hermes" => "📣",
+        _ => "•",
+    }
+}
+
+/// `patch` / `verify` as a short label (`read-only`, `patch`, `verify`,
+/// `patch+verify`).
+pub fn scope_label(scope: RoleScope) -> String {
+    match (scope.patch, scope.verify) {
+        (false, false) => "read-only".to_string(),
+        (true, false) => "patch".to_string(),
+        (false, true) => "verify".to_string(),
+        (true, true) => "patch+verify".to_string(),
+    }
+}
+
+/// Parse a `--tools` flag: comma list of `patch` and/or `verify`;
+/// `none` (or empty) means read-only.
+pub fn parse_tools_flag(s: &str) -> Result<RoleScope, String> {
+    let mut patch = false;
+    let mut verify = false;
+    for part in s.split(',') {
+        match part.trim() {
+            "" | "none" => {}
+            "patch" => patch = true,
+            "verify" => verify = true,
+            other => {
+                return Err(format!(
+                    "unknown tool `{other}` in --tools (expected patch|verify|none)"
+                ))
+            }
+        }
+    }
+    Ok(RoleScope::new(patch, verify))
+}
+
+/// An unknown role, with the closest known role suggested.
+pub fn unknown_role_message(input: &str) -> String {
+    unknown_role_error(input).to_string()
+}
+
+/// A plain failure: JSON document when `--json`, human line otherwise.
+pub fn agent_error(message: &str, json: bool) -> ExitCode {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"status": "error", "error": message})
+        );
+    } else {
+        eprintln!("❌ {message}");
+    }
+    ExitCode::from(1)
+}
+
+/// A structured failure (`AgentError`): the full `{"error": {...}}`
+/// document when `--json`, the Display form otherwise.
+pub fn agent_error_structured(err: &AgentError, json: bool) -> ExitCode {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+        );
+    } else {
+        eprintln!("❌ {err}");
+    }
+    ExitCode::from(1)
+}
+
+/// The live event sink for `--stream-jsonl`: one compact JSON line per
+/// event, flushed immediately. `None` when streaming is off.
+pub fn stream_sink(stream: bool) -> Option<EventSink> {
+    if !stream {
+        return None;
+    }
+    Some(Box::new(|event, _session| {
+        println!("{}", event.to_json_line());
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }))
+}
+
+/// Print a run's terminal result and map its status to an exit code.
+/// When streaming, the result is one more compact JSON line (the event
+/// stream already carried the terminal `run_finished` event); otherwise
+/// `--json` prints it pretty and the human form prints a summary.
+pub fn finish_run(
+    result: &AgentRunResult,
+    mode: ExecutionMode,
+    json: bool,
+    streamed: bool,
+    style: &Style,
+) -> ExitCode {
+    if streamed {
+        if json {
+            println!("{}", serde_json::to_string(result).unwrap_or_default());
+        } else {
+            print_run_summary(result, mode, style);
+        }
+    } else if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(result).unwrap_or_default()
+        );
+    } else {
+        print_run_summary(result, mode, style);
+    }
+    match result.status.as_str() {
+        "ok" => ExitCode::SUCCESS,
+        "stagnation" => ExitCode::from(3),
+        _ => ExitCode::from(1),
+    }
+}
+
+fn print_run_summary(result: &AgentRunResult, mode: ExecutionMode, style: &Style) {
+    println!();
+    match result.status.as_str() {
+        "ok" => println!(
+            " {}✓ {} run complete: {} step(s) · {} patch(es) · {} verification(s) · {} µ$ · {} ms{}",
+            style.green,
+            mode.label(),
+            result.steps,
+            result.patches,
+            result.verifications,
+            result.cost_micros,
+            result.duration_ms,
+            style.reset
+        ),
+        other => eprintln!(
+            " {}✗ {} run {other}: {}{}",
+            style.red,
+            mode.label(),
+            result.error.as_deref().unwrap_or("unknown error"),
+            style.reset
+        ),
+    }
+    if let Some(answer) = &result.answer {
+        println!("{answer}");
+    }
+    if !result.files_touched.is_empty() {
+        println!(
+            " {}files:{} {}",
+            style.dim,
+            style.reset,
+            result.files_touched.join(", ")
+        );
+    }
+    println!();
+}
+
+/// Create a new Vibe Assembly workspace for agent use: the same
+/// `init_workspace` the human CLI uses, plus the model-combo seed.
+pub fn run_init(
+    target: &Path,
+    name: &str,
+    template: Option<&str>,
+    templates_dir: Option<&Path>,
+) -> ExitCode {
+    let tdir = templates_dir
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("templates"));
+    match bootstrap::init_workspace(target, name, template, Some(&tdir)) {
+        Ok(()) => {
+            seed_model_combo(target);
+            println!("✅ Created Vibe Assembly workspace at {}", target.display());
+            println!("   Next: `vibe-assembly-agent doctor` to pre-flight it.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("❌ {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub enum AgentCommand {
+    /// Show the effective per-role model map and limits
+    Roles {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set one role's model (and optional effort) and/or run limits
+    RolesSet {
+        /// Planner role: boss | code | debug | judge | agent | chat
+        #[arg(long)]
+        role: Option<String>,
+        /// Model id for the role
+        #[arg(long)]
+        model: Option<String>,
+        /// Reasoning effort: auto | minimal | low | medium | high | xhigh
+        #[arg(long)]
+        effort: Option<String>,
+        /// Step cap for agent runs (1..=1000)
+        #[arg(long)]
+        max_steps: Option<u32>,
+        /// Spend cap in micro-dollars (0 = no cap)
+        #[arg(long)]
+        max_cost_micros: Option<u64>,
+        /// Run wall-clock deadline in milliseconds (1000..=3600000)
+        #[arg(long)]
+        run_timeout_ms: Option<u64>,
+        /// Maximum Assembly nesting depth (1..=5)
+        #[arg(long)]
+        max_depth: Option<u32>,
+        /// Per-role spend cap in micro-dollars for the --role being set
+        /// (0 = no per-role cap; the run-wide cap still applies)
+        #[arg(long)]
+        role_cap_micros: Option<u64>,
+        /// Per-role tool scope for the --role being set: comma list of
+        /// `patch` and/or `verify` (`none` = read-only)
+        #[arg(long)]
+        tools: Option<String>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate the role map against the Router's live model list
+    RolesValidate {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the models the configured Vibe Router advertises
+    Models {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Only list free models
+        #[arg(long)]
+        free_only: bool,
+    },
+    /// Run one task through the loop with the role map applied
+    Run {
+        /// Task text
+        #[arg(long)]
+        task: Option<String>,
+        /// Read the task text from a file
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Execution mode: code | web | chat | debug
+        #[arg(long, default_value = "code")]
+        mode: String,
+        /// Step cap for this run (1..=1000)
+        #[arg(long)]
+        max_steps: Option<u32>,
+        /// Wall-clock deadline in milliseconds (1000..=3600000)
+        #[arg(long)]
+        run_timeout_ms: Option<u64>,
+        /// Spend cap in micro-dollars (0 = no cap)
+        #[arg(long)]
+        max_cost_micros: Option<u64>,
+        /// Deterministic offline synthesis; never calls the Router
+        #[arg(long)]
+        offline_mock: bool,
+        /// Ephemeral per-role override for this run only, `role=model`
+        /// (repeatable; effort-only overrides are not supported here —
+        /// set effort in the role map)
+        #[arg(long)]
+        role_model: Vec<String>,
+        /// Stream run events as JSONL on stdout while the run executes
+        #[arg(long)]
+        stream_jsonl: bool,
+        /// Caller-supplied run id (refused when it already exists)
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Emit machine-readable JSON (errors as JSON too)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one run's state, current step, cost, elapsed, and models used
+    Status {
+        /// Run id (run-...)
+        run_id: String,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replay one run's event log
+    Logs {
+        /// Run id (run-...)
+        run_id: String,
+        /// Only the last N events
+        #[arg(long)]
+        tail: Option<usize>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resume a run from its last checkpoint
+    Resume {
+        /// Run id (run-...)
+        run_id: String,
+        /// Step cap for the resumed segment (1..=1000)
+        #[arg(long)]
+        max_steps: Option<u32>,
+        /// Wall-clock deadline in milliseconds (1000..=3600000)
+        #[arg(long)]
+        run_timeout_ms: Option<u64>,
+        /// Spend cap in micro-dollars (0 = no cap)
+        #[arg(long)]
+        max_cost_micros: Option<u64>,
+        /// Stream run events as JSONL on stdout while the run executes
+        #[arg(long)]
+        stream_jsonl: bool,
+        /// Emit machine-readable JSON (errors as JSON too)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a running run by id
+    Cancel {
+        /// Run id (run-...)
+        run_id: String,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pre-flight check for the agent surface (role map, models, caps, Router)
+    Doctor {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Recommend models for one role from the live Router pool
+    Recommend {
+        /// Planner role: boss | code | debug | judge | agent | chat
+        role: String,
+        /// How many recommendations to show (default 5)
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Agent-facing surface (ADR-024). Every subcommand is scriptable:
+/// `--json` prints a machine-readable document and errors as JSON too.
+#[allow(clippy::too_many_lines)]
+pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode {
+    match action {
+        AgentCommand::Roles { json } => {
+            let loaded = match load_agent_roles(root) {
+                Ok(r) => r,
+                Err(e) => return agent_error(&e, *json),
+            };
+            let (roles, file_exists) = match loaded {
+                Some(r) => (r, true),
+                None => (AgentRoles::default(), false),
+            };
+            if *json {
+                let mut doc = agent_roles_json(&roles);
+                doc["file_exists"] = serde_json::json!(file_exists);
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            if !file_exists {
+                println!("○ No .ai/agent_roles.json — defaults apply (no overrides).");
+            }
+            println!();
+            println!(
+                " {}🤖 AGENT ROLES{}  {}·  {}{}",
+                style.bold,
+                style.reset,
+                style.dim,
+                if file_exists {
+                    ".ai/agent_roles.json"
+                } else {
+                    "defaults"
+                },
+                style.reset
+            );
+            println!();
+            for (role, entry) in &roles.roles {
+                let mut extras = String::new();
+                if let Some(cap) = entry.max_cost_micros {
+                    extras.push_str(&format!(" · cap {cap} µ$"));
+                }
+                if let Some(tools) = entry.tools {
+                    extras.push_str(&format!(" · tools {}", scope_label(tools)));
+                }
+                println!(
+                    " {} {:<7} → {}{:<28}{} {}· {}{}{}",
+                    role_icon(role),
+                    role,
+                    style.bold,
+                    entry.model,
+                    style.reset,
+                    style.dim,
+                    entry.effort.as_str(),
+                    style.reset,
+                    extras
+                );
+            }
+            if roles.roles.is_empty() {
+                println!(
+                    " {}(no roles mapped — the allocator and Router decide){}",
+                    style.dim, style.reset
+                );
+            }
+            println!();
+            println!(
+                " {}limits:{} steps {} · cost cap {} µ$ · deadline {} ms · depth {}",
+                style.dim,
+                style.reset,
+                roles.limits.max_steps,
+                roles.limits.max_cost_micros,
+                roles.limits.run_timeout_ms,
+                roles.limits.max_depth
+            );
+            println!();
+            ExitCode::SUCCESS
+        }
+        AgentCommand::RolesSet {
+            role,
+            model,
+            effort,
+            max_steps,
+            max_cost_micros,
+            run_timeout_ms,
+            max_depth,
+            role_cap_micros,
+            tools,
+            json,
+        } => {
+            let mut roles = match load_agent_roles(root) {
+                Ok(r) => r.unwrap_or_default(),
+                Err(e) => return agent_error(&e, *json),
+            };
+            let mut changed = false;
+            if role.is_some() || model.is_some() {
+                let Some(role_name) = role.as_deref() else {
+                    return agent_error("--role is required together with --model", *json);
+                };
+                let Some(model_id) = model.as_deref() else {
+                    return agent_error("--model is required together with --role", *json);
+                };
+                let Some(parsed) = Role::parse(role_name) else {
+                    return agent_error(&unknown_role_message(role_name), *json);
+                };
+                let wanted = match effort.as_deref() {
+                    Some(s) => match s.parse::<ReasoningEffort>() {
+                        Ok(e) => e,
+                        Err(e) => return agent_error(&e, *json),
+                    },
+                    // Unspecified effort preserves the role's current one.
+                    None => roles
+                        .roles
+                        .get(parsed.as_str())
+                        .map(|e| e.effort)
+                        .unwrap_or(ReasoningEffort::Auto),
+                };
+                roles.set_role(parsed, model_id.trim(), wanted);
+                changed = true;
+            }
+            if let Some(n) = max_steps {
+                roles.limits.max_steps = *n;
+                changed = true;
+            }
+            if let Some(n) = max_cost_micros {
+                roles.limits.max_cost_micros = *n;
+                changed = true;
+            }
+            if let Some(n) = run_timeout_ms {
+                roles.limits.run_timeout_ms = *n;
+                changed = true;
+            }
+            if let Some(n) = max_depth {
+                roles.limits.max_depth = *n;
+                changed = true;
+            }
+            if let Some(cap) = role_cap_micros {
+                let Some(role_name) = role.as_deref() else {
+                    return agent_error(
+                        "--role is required together with --role-cap-micros",
+                        *json,
+                    );
+                };
+                let Some(parsed) = Role::parse(role_name) else {
+                    return agent_error(&unknown_role_message(role_name), *json);
+                };
+                let Some(entry) = roles.roles.get_mut(parsed.as_str()) else {
+                    return agent_error(
+                        &format!("role `{role_name}` has no model yet — pass --model too"),
+                        *json,
+                    );
+                };
+                entry.max_cost_micros = Some(*cap);
+                changed = true;
+            }
+            if let Some(tools) = tools {
+                let Some(role_name) = role.as_deref() else {
+                    return agent_error("--role is required together with --tools", *json);
+                };
+                let Some(parsed) = Role::parse(role_name) else {
+                    return agent_error(&unknown_role_message(role_name), *json);
+                };
+                let scope = match parse_tools_flag(tools) {
+                    Ok(s) => s,
+                    Err(e) => return agent_error(&e, *json),
+                };
+                let Some(entry) = roles.roles.get_mut(parsed.as_str()) else {
+                    return agent_error(
+                        &format!("role `{role_name}` has no model yet — pass --model too"),
+                        *json,
+                    );
+                };
+                entry.tools = Some(scope);
+                changed = true;
+            }
+            if !changed {
+                return agent_error("nothing to set: pass --role/--model or a limit flag", *json);
+            }
+            // Round-trip through the strict parser: the file that lands on
+            // disk is guaranteed valid by construction.
+            let checked = match parse_agent_roles(&serialize_agent_roles(&roles)) {
+                Ok(r) => r,
+                Err(e) => return agent_error(&e, *json),
+            };
+            if let Err(e) = save_agent_roles(root, &checked) {
+                return agent_error(&e, *json);
+            }
+            if *json {
+                let mut doc = agent_roles_json(&checked);
+                doc["file_exists"] = serde_json::json!(true);
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("✅ Saved .ai/agent_roles.json");
+            }
+            ExitCode::SUCCESS
+        }
+        AgentCommand::RolesValidate { json } => {
+            let loaded = match load_agent_roles(root) {
+                Ok(r) => r,
+                Err(e) => return agent_error(&e, *json),
+            };
+            let Some(roles) = loaded else {
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "file_exists": false,
+                            "note": "no .ai/agent_roles.json; defaults apply, nothing to validate",
+                            "router_reachable": false,
+                            "results": [],
+                        })
+                    );
+                } else {
+                    println!("○ No .ai/agent_roles.json — defaults apply, nothing to validate.");
+                }
+                return ExitCode::SUCCESS;
+            };
+            match fetch_v1_models_detailed_default(900) {
+                Ok(advertised) => {
+                    let results = validate_against_router(&roles, &advertised);
+                    let unknown = results
+                        .iter()
+                        .filter(|r| matches!(r, RoleValidation::UnknownModel { .. }))
+                        .count();
+                    if *json {
+                        let entries: Vec<serde_json::Value> = results
+                            .iter()
+                            .map(|v| match v {
+                                RoleValidation::Ok { role, model } => serde_json::json!({"role": role, "model": model, "status": "ok"}),
+                                RoleValidation::UnknownModel { role, model } => serde_json::json!({"role": role, "model": model, "status": "unknown", "reason": "not advertised by the Router"}),
+                            })
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "file_exists": true,
+                                "router_reachable": true,
+                                "results": entries,
+                            })
+                        );
+                    } else {
+                        for v in &results {
+                            match v {
+                                RoleValidation::Ok { role, model } => {
+                                    println!(
+                                        " {}✓ {:<7} → {}{}",
+                                        style.green, role, model, style.reset
+                                    )
+                                }
+                                RoleValidation::UnknownModel { role, model } => println!(
+                                    " {}✗ {:<7} → {} (not advertised by the Router){}",
+                                    style.red, role, model, style.reset
+                                ),
+                            }
+                        }
+                    }
+                    if unknown > 0 {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => {
+                    if *json {
+                        let entries: Vec<serde_json::Value> = roles
+                            .roles
+                            .iter()
+                            .map(|(role, entry)| {
+                                serde_json::json!({"role": role, "model": entry.model, "status": "unvalidated", "reason": format!("Router unreachable: {e}")})
+                            })
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "file_exists": true,
+                                "router_reachable": false,
+                                "results": entries,
+                            })
+                        );
+                    } else {
+                        println!(
+                            " {}⚠ Router unreachable ({e}): {} role(s) unvalidated.{}",
+                            style.yellow,
+                            roles.roles.len(),
+                            style.reset
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+            }
+        }
+        AgentCommand::Models { json, free_only } => {
+            let advertised = match fetch_v1_models_detailed_default(900) {
+                Ok(m) => m,
+                Err(e) => {
+                    return agent_error(
+                        &format!("Vibe Router did not answer GET /v1/models: {e}"),
+                        *json,
+                    )
+                }
+            };
+            let (host, port, _) = router_endpoint();
+            let mut entries: Vec<serde_json::Value> = Vec::new();
+            for m in &advertised {
+                let meta = metadata_for(m, &advertised);
+                if *free_only && !meta.free {
+                    continue;
+                }
+                entries.push(serde_json::to_value(&meta).unwrap_or_else(|_| {
+                    serde_json::json!({
+                        "id": m.id,
+                        "effort_levels": m.effort_levels,
+                        "members": m.members,
+                        "free": meta.free,
+                        "is_combo": meta.is_combo,
+                    })
+                }));
+            }
+            let total = entries.len();
+            let free_count = entries
+                .iter()
+                .filter(|e| e["free"].as_bool() == Some(true))
+                .count();
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "router": format!("{host}:{port}"),
+                        "total": total,
+                        "free_count": free_count,
+                        "models": entries,
+                    })
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!();
+            println!(
+                " {}🤖 ROUTER MODELS{}  {}·  {}:{}  {}({} free){}",
+                style.bold, style.reset, style.dim, host, port, style.dim, free_count, style.reset
+            );
+            println!();
+            for e in &entries {
+                let id = e["id"].as_str().unwrap_or("?");
+                let free = e["free"].as_bool().unwrap_or(false);
+                let combo = e["is_combo"].as_bool().unwrap_or(false);
+                println!(
+                    " {} {}{}{}",
+                    if free { "🆓" } else { "  " },
+                    id,
+                    if combo { "  (combo)" } else { "" },
+                    if free { "  · free" } else { "" }
+                );
+            }
+            println!();
+            ExitCode::SUCCESS
+        }
+        AgentCommand::Run {
+            task,
+            file,
+            mode,
+            max_steps,
+            run_timeout_ms,
+            max_cost_micros,
+            offline_mock,
+            role_model,
+            stream_jsonl,
+            run_id,
+            json,
+        } => {
+            let task_text = match (task.as_deref(), file.as_deref()) {
+                (Some(t), None) => t.to_string(),
+                (None, Some(f)) => match std::fs::read_to_string(f) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return agent_error(&format!("cannot read {}: {e}", f.display()), *json)
+                    }
+                },
+                (Some(_), Some(_)) => {
+                    return agent_error("pass exactly one of --task or --file", *json);
+                }
+                (None, None) => return agent_error("pass --task <text> or --file <path>", *json),
+            };
+            let mode = match mode.parse::<ExecutionMode>() {
+                Ok(m) => m,
+                Err(e) => return agent_error(&e, *json),
+            };
+            let mut overrides = std::collections::BTreeMap::new();
+            for item in role_model {
+                let Some((role_name, model_id)) = item.split_once('=') else {
+                    return agent_error(
+                        &format!("--role-model `{item}` must be `role=model`"),
+                        *json,
+                    );
+                };
+                let Some(role) = Role::parse(role_name.trim()) else {
+                    return agent_error(
+                        &format!("unknown role `{}` in --role-model", role_name.trim()),
+                        *json,
+                    );
+                };
+                if model_id.trim().is_empty() {
+                    return agent_error(&format!("empty model in --role-model `{item}`"), *json);
+                }
+                overrides.insert(role.as_str().to_string(), RoleModel::new(model_id.trim()));
+            }
+            let req = AgentRunRequest {
+                task: task_text,
+                mode,
+                role_overrides: overrides,
+                max_steps: *max_steps,
+                run_timeout_ms: *run_timeout_ms,
+                max_cost_micros: *max_cost_micros,
+                offline_mock: *offline_mock,
+                effort: ReasoningEffort::Auto,
+                run_id: run_id.clone(),
+            };
+            let sink = stream_sink(*stream_jsonl);
+            let result = run_agent_task_with_sink(root, req, sink);
+            finish_run(&result, mode, *json, *stream_jsonl, style)
+        }
+        AgentCommand::Status { run_id, json } => {
+            let record = match load_record(root, run_id) {
+                Ok(r) => r,
+                Err(e) => return agent_error_structured(&e, *json),
+            };
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&record).unwrap_or_default()
+                );
+            } else {
+                let status = record.effective_status(now_ms());
+                let elapsed = record
+                    .finished_at_ms
+                    .unwrap_or_else(now_ms)
+                    .saturating_sub(record.created_at_ms);
+                println!();
+                println!(
+                    " {}run {}{}  {}·  {}{}",
+                    style.bold,
+                    run_id,
+                    style.reset,
+                    style.dim,
+                    status.as_str(),
+                    style.reset
+                );
+                println!("   task: {}", record.task);
+                println!(
+                    "   step {} · {} patch(es) · {} verification(s) · {} µ$ · {} ms",
+                    record.current_step,
+                    record.patches,
+                    record.verifications,
+                    record.cost_micros,
+                    elapsed
+                );
+                if let Some(action) = &record.current_action {
+                    println!("   current: {action}");
+                }
+                if !record.models_used.is_empty() {
+                    let models: Vec<String> = record
+                        .models_used
+                        .iter()
+                        .map(|(role, model)| format!("{role}={model}"))
+                        .collect();
+                    println!("   models: {}", models.join(", "));
+                }
+                if let Some(error) = &record.error {
+                    println!("   error: {error}");
+                }
+                if record.resumes > 0 {
+                    println!("   resumed {} time(s)", record.resumes);
+                }
+                println!();
+            }
+            ExitCode::SUCCESS
+        }
+        AgentCommand::Logs { run_id, tail, json } => {
+            let (events, skipped) = match read_events(root, run_id) {
+                Ok(v) => v,
+                Err(e) => return agent_error_structured(&e, *json),
+            };
+            let events: Vec<AgentEvent> = match tail {
+                Some(n) => {
+                    let total = events.len();
+                    events.into_iter().skip(total.saturating_sub(*n)).collect()
+                }
+                None => events,
+            };
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&events).unwrap_or_default()
+                );
+            } else {
+                for event in &events {
+                    println!("{}", event.to_json_line());
+                }
+                if skipped > 0 {
+                    eprintln!("({skipped} malformed log line(s) skipped)");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        AgentCommand::Resume {
+            run_id,
+            max_steps,
+            run_timeout_ms,
+            max_cost_micros,
+            stream_jsonl,
+            json,
+        } => {
+            let mode = match load_record(root, run_id) {
+                Ok(r) => match r.mode.parse::<ExecutionMode>() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return agent_error(
+                            &format!("run record {run_id} has an unknown mode: {e}"),
+                            *json,
+                        )
+                    }
+                },
+                Err(e) => return agent_error_structured(&e, *json),
+            };
+            let sink = stream_sink(*stream_jsonl);
+            let result = resume_agent_run(
+                root,
+                run_id,
+                ResumeRequest {
+                    max_steps: *max_steps,
+                    run_timeout_ms: *run_timeout_ms,
+                    max_cost_micros: *max_cost_micros,
+                },
+                sink,
+            );
+            finish_run(&result, mode, *json, *stream_jsonl, style)
+        }
+        AgentCommand::Cancel { run_id, json } => match request_cancel(root, run_id) {
+            Ok(CancelOutcome::Requested) => {
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"run_id": run_id, "cancelled": false, "status": "requested", "detail": "cancel marker written; the run stops at the next step boundary"})
+                    );
+                } else {
+                    println!(
+                        "○ Cancel requested for {run_id} — it stops at the next step boundary."
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Ok(CancelOutcome::FinalizedCancelled) => {
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"run_id": run_id, "cancelled": true, "status": "cancelled", "detail": "the run's process is presumed dead; the stale run was finalized as cancelled"})
+                    );
+                } else {
+                    println!("✓ {run_id} was stale and is now finalized as cancelled.");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => agent_error_structured(&e, *json),
+        },
+        AgentCommand::Doctor { json } => {
+            let checks = run_doctor_checks(root);
+            let failed = checks.iter().any(|c| c.status == "fail");
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "checks": checks,
+                        "failed": failed,
+                    })
+                );
+            } else {
+                println!();
+                for check in &checks {
+                    let mark = match check.status {
+                        "pass" => "✓",
+                        "warn" => "⚠",
+                        _ => "✗",
+                    };
+                    println!(" {} {} — {}", mark, check.name, check.detail);
+                    if let Some(fix) = &check.fix {
+                        println!("     fix: {fix}");
+                    }
+                }
+                println!();
+            }
+            if failed {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        AgentCommand::Recommend { role, top, json } => {
+            let Some(parsed) = Role::parse(role) else {
+                return agent_error(&unknown_role_message(role), *json);
+            };
+            let advertised = match fetch_v1_models_detailed_default(900) {
+                Ok(m) => m,
+                Err(e) => {
+                    return agent_error_structured(
+                        &router_unreachable_error(&format!(
+                            "Vibe Router did not answer GET /v1/models: {e}"
+                        )),
+                        *json,
+                    )
+                }
+            };
+            let recs = recommend(&parsed, &advertised, *top);
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "role": role,
+                        "recommendations": recs,
+                    })
+                );
+            } else {
+                println!();
+                println!(
+                    " {}recommendations for {}{}  {}·  {} model(s) in the live pool{}",
+                    style.bold,
+                    role,
+                    style.reset,
+                    style.dim,
+                    advertised.len(),
+                    style.reset
+                );
+                println!();
+                for rec in &recs {
+                    println!(
+                        " {}. {} {}{}",
+                        rec.rank,
+                        rec.id,
+                        if rec.free { "· free" } else { "" },
+                        match rec.context_tokens_curated {
+                            Some(n) => format!(" · ~{n} ctx"),
+                            None => String::new(),
+                        }
+                    );
+                    for reason in &rec.reasons {
+                        println!("    · {reason}");
+                    }
+                }
+                println!();
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> ExitCode {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let (router_host, router_port, router_path) = parse_env_router_endpoint();
+    let addr_str = format!("{router_host}:{router_port}");
+    let endpoint = format!("http://{addr_str}{router_path}");
+    let is_alive = addr_str
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+        .map(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok())
+        .unwrap_or(false);
+
+    let mut started = false;
+    if !is_alive {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                candidates.push(parent.join("vibe-router.exe"));
+                candidates.push(parent.join("vibe-router"));
+            }
+        }
+        candidates.push(
+            root.join("portable_data")
+                .join("bin")
+                .join("vibe-router.exe"),
+        );
+        candidates.push(root.join("portable_data").join("bin").join("vibe-router"));
+        for dir in [
+            "../Vibe Router",
+            "../Vibe_Router",
+            "../../Vibe Router",
+            "../../Vibe_Router",
+        ] {
+            candidates.push(root.join(dir).join("target/release/vibe-router.exe"));
+            candidates.push(root.join(dir).join("target/release/vibe-router"));
+        }
+
+        let router_bin = candidates.into_iter().find(|p| p.exists());
+        if let Some(bin) = router_bin {
+            let prof = profile.unwrap_or("auto");
+            let _ = std::process::Command::new(bin)
+                .arg("serve")
+                .arg("--profile")
+                .arg(prof)
+                .spawn();
+
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(100));
+                if addr_str
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut a| a.next())
+                    .map(|addr| {
+                        TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
+                    })
+                    .unwrap_or(false)
+                {
+                    started = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let auth = va_core::router_client::RouterAuth::discover(Some(root));
+    let final_alive = addr_str
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+        .map(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok())
+        .unwrap_or(false);
+
+    let (local_node, spawned_local) = ensure_vibe_local(root);
+    let lan_workers = discover_lan_workers(discovery_port(), 200);
+
+    if json {
+        let payload = serde_json::json!({
+            "status": if final_alive { "live" } else { "offline" },
+            "endpoint": endpoint,
+            "spawned_router": started,
+            "has_auth": !auth.is_empty(),
+            "ready": true,
+            "mode": if final_alive { "vibe-link" } else { "standalone-offline" },
+            "vibe_local": local_node.as_ref().map(|node| serde_json::json!({
+                "status": "live",
+                "endpoint": node.endpoint,
+                "backend": node.backend,
+                "device": node.device,
+                "models": node.models,
+                "spawned": spawned_local,
+            })).unwrap_or_else(|| serde_json::json!({
+                "status": "offline",
+                "endpoint": format!("http://{}:{}", local_endpoint().0, local_endpoint().1),
+                "spawned": spawned_local,
+            })),
+            "lan_workers": lan_workers.iter().map(|w| serde_json::json!({
+                "host": w.host,
+                "port": w.port,
+                "endpoint": w.endpoint,
+                "backend": w.backend,
+                "device": w.device,
+                "models": w.models,
+            })).collect::<Vec<_>>()
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    println!();
+    println!(
+        " {}⚡ VIBE ASSEMBLY READY{}  {}·  {}{}",
+        style.bold,
+        style.reset,
+        style.dim,
+        root.display(),
+        style.reset
+    );
+    if final_alive {
+        println!(
+            "   {}Router:{}     {}🟢 LIVE ({}){}",
+            style.dim, style.reset, style.green, endpoint, style.reset
+        );
+        let (auth_message, auth_color) = if auth.is_empty() {
+            (
+                "Open local mode (no token configured; set VIBE_ROUTER_TOKEN if router auth is enabled)",
+                style.yellow,
+            )
+        } else {
+            ("Authenticated (token configured)", style.green)
+        };
+        println!(
+            "   {}Auth:{}       {}{}{}",
+            style.dim, style.reset, auth_color, auth_message, style.reset
+        );
+        println!(
+            "   {}Synergy:{}    {}Vibe-Link active (cost telemetry + failure failover){}",
+            style.dim, style.reset, style.green, style.reset
+        );
+    } else {
+        println!("   {}Router:{}     {}⚠ Standalone mode (router offline - local knowledge auto-combo ready){}", style.dim, style.reset, style.yellow, style.reset);
+    }
+    if let Some(node) = &local_node {
+        let backend = node.backend.as_deref().unwrap_or("cpu");
+        println!(
+            "   {}Local:{}      {}🟢 LIVE ({}, {}, {} model(s), $0/local){}",
+            style.dim,
+            style.reset,
+            style.green,
+            node.endpoint,
+            backend,
+            node.models.len(),
+            style.reset
+        );
+    } else {
+        let (host, port) = local_endpoint();
+        println!(
+            "   {}Local:{}      {}⚠ Vibe Local offline ({host}:{port}){}",
+            style.dim, style.reset, style.yellow, style.reset
+        );
+    }
+    if !lan_workers.is_empty() {
+        let listed = lan_workers
+            .iter()
+            .map(|w| {
+                format!(
+                    "{}:{} ({})",
+                    w.host,
+                    w.port,
+                    w.backend.as_deref().unwrap_or("cpu")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "   {}LAN workers:{} {}🟢 {} Pocket Worker(s): {}{}",
+            style.dim,
+            style.reset,
+            style.green,
+            lan_workers.len(),
+            listed,
+            style.reset
+        );
+    }
+    println!();
+    ExitCode::SUCCESS
+}
+
+/// Probe Vibe Local; when offline, try to spawn `vibe-local serve` from a
+/// sibling release build and wait briefly for the port to open.
+fn ensure_vibe_local(root: &Path) -> (Option<LocalNodeStatus>, bool) {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let (host, port) = local_endpoint();
+    if let Some(node) = probe_vibe_local(&host, port, 300) {
+        return (Some(node), false);
+    }
+
+    // Only a loopback node can be spawned by this machine; a remote
+    // VIBE_LOCAL_HOST must be started by its own operator.
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return (None, false);
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("vibe-local.exe"));
+            candidates.push(parent.join("vibe-local"));
+        }
+    }
+    candidates.push(
+        root.join("portable_data")
+            .join("bin")
+            .join("vibe-local.exe"),
+    );
+    candidates.push(root.join("portable_data").join("bin").join("vibe-local"));
+    for dir in [
+        "../Vibe_Local",
+        "../Vibe Local",
+        "../../Vibe_Local",
+        "../../Vibe Local",
+    ] {
+        candidates.push(root.join(dir).join("target/release/vibe-local.exe"));
+        candidates.push(root.join(dir).join("target/release/vibe-local"));
+    }
+
+    let Some(bin) = candidates.into_iter().find(|p| p.exists()) else {
+        return (None, false);
+    };
+    let mut command = std::process::Command::new(bin);
+    command.arg("serve");
+    // Honor a non-default VIBE_LOCAL_PORT; the node defaults to 20129.
+    if port != va_core::local_node::DEFAULT_LOCAL_PORT {
+        command.arg("--port").arg(port.to_string());
+    }
+    if command.spawn().is_err() {
+        return (None, false);
+    }
+
+    let addr_str = format!("{host}:{port}");
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_millis(100));
+        let open = addr_str
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut a| a.next())
+            .map(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok())
+            .unwrap_or(false);
+        if open {
+            return (probe_vibe_local(&host, port, 300), true);
+        }
+    }
+    (None, true)
+}
+
+const DEFAULT_MODEL_COMBO: &str = "\
+# Vibe Assembly offline model fallback (auto-combo seed)
+# One model id/alias per line; comments and `role=model` overrides are ignored
+# by the allocator. The router maps these aliases when it is online.
+gpt-4o-mini
+claude-3-5-sonnet
+deepseek-chat
+gemini-2.0-flash
+";
+
+/// Seed `.ai/model_combo.txt` from the example, or a sensible default.
+/// Seed `.ai/model_combo.txt` from the example (or the built-in default)
+/// when it does not exist yet. Public so the human CLI's `run --auto-combo`
+/// path can use the same seed as the agent `init`.
+pub fn seed_model_combo(root: &Path) {
+    let ai = root.join(".ai");
+    let combo = ai.join("model_combo.txt");
+    if combo.exists() {
+        return;
+    }
+    let example = ai.join("model_combo.example.txt");
+    let body =
+        std::fs::read_to_string(&example).unwrap_or_else(|_| DEFAULT_MODEL_COMBO.to_string());
+    let _ = std::fs::create_dir_all(&ai);
+    let _ = std::fs::write(&combo, body);
+}

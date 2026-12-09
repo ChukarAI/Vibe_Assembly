@@ -7,6 +7,13 @@
 //! through the loop with cost/deadline/recursion guards). The older tools
 //! are unchanged except `vibe_assembly_auto_combo` (real model pool, no
 //! invented ids) and `vibe_assembly_repomap` (`format: "json"`).
+//!
+//! ADR-024 additions: `run_task` streams events as `notifications/message`
+//! when `stream_events` is true and otherwise returns the full event log
+//! in the result; `vibe_assembly_agent_runs` (status / logs / cancel /
+//! resume by run id), `vibe_assembly_agent_doctor` (the pre-flight
+//! check), and `vibe_assembly_recommend_models` (per-role picks from the
+//! live pool).
 //! * `vibe_assembly_list_blocks`: returns hash-anchored code blocks for a file.
 //! * `vibe_assembly_patch_block`: applies deterministic hash-anchored edits with 1-hop recovery.
 //! * `vibe_assembly_judge_diff`: evaluates a unified diff against anti-slop and minimalism rules.
@@ -23,16 +30,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use va_core::agent_roles::{
-    is_free_model, load_agent_roles, parse_agent_roles, save_agent_roles, serialize_agent_roles,
-    validate_against_router, AgentRoles, RoleModel,
+    load_agent_roles, parse_agent_roles, save_agent_roles, serialize_agent_roles,
+    validate_against_router, AgentRoles, RoleModel, RoleScope,
 };
 use va_core::knowledge::{auto_combo, Role};
+use va_core::model_recommend::{metadata_for, recommend};
 use va_core::modes::{ExecutionMode, ReasoningEffort};
 use va_core::router_client::{
     available_model_pool, fetch_v1_models_detailed_default, router_endpoint,
 };
 use va_core::runtime::AtomicStateSync;
-use va_harness::agent_run::{run_agent_task, AgentRunRequest};
+use va_harness::agent_events::AgentEvent;
+use va_harness::agent_run::{
+    resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
+};
+use va_harness::agent_runs::{load_record, now_ms, read_events, request_cancel, CancelOutcome};
 use va_harness::computer_use::{
     ComputerAction, ComputerUseRunner, DryRunDriver, PolicyDecision, SafetyPolicy, ScreenRect,
     ScreenshotScale, TargetContext,
@@ -43,6 +55,8 @@ use va_harness::patcher::{apply_patch, segment_blocks, short_hash, PatchOp};
 use va_harness::repomap::RepoMap;
 use va_harness::review::parse_unified_diff;
 use va_harness::session::{NodeKind, Session};
+
+use crate::doctor::run_doctor_checks;
 use va_harness::tournament::{CandidatePatch, SpeculativeTournament};
 
 #[derive(Debug, Deserialize)]
@@ -230,9 +244,47 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                             "max_cost_micros": { "type": "integer", "description": "Spend cap in micro-dollars for this run (0 = no cap)" },
                             "offline_mock": { "type": "boolean", "description": "Deterministic offline synthesis; never calls the Router (default false)" },
                             "role_models": { "type": "object", "description": "Ephemeral per-role overrides for this run only: {role: model-id}" },
-                            "role_effort": { "type": "object", "description": "Ephemeral per-role reasoning effort for this run only: {role: auto|minimal|low|medium|high|xhigh}" }
+                            "role_effort": { "type": "object", "description": "Ephemeral per-role reasoning effort for this run only: {role: auto|minimal|low|medium|high|xhigh}" },
+                            "run_id": { "type": "string", "description": "Caller-supplied run id (refused when it already exists; otherwise one is assigned and returned)" },
+                            "stream_events": { "type": "boolean", "description": "Stream run events as notifications/message lines while the run executes (default false; without it the full event log is returned in the result)" }
                         },
                         "required": ["task"]
+                    }
+                },
+                {
+                    "name": "vibe_assembly_agent_runs",
+                    "description": "Inspect, cancel, or resume agent runs by id. status: state, current step, cost so far, elapsed, models used. logs: the run's event log (optionally the last N). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["status", "logs", "cancel", "resume"], "description": "What to do with the run" },
+                            "run_id": { "type": "string", "description": "Run id (run-...)" },
+                            "tail": { "type": "integer", "description": "For logs: only the last N events" },
+                            "max_steps": { "type": "integer", "description": "For resume: step cap for the resumed segment" },
+                            "run_timeout_ms": { "type": "integer", "description": "For resume: wall-clock deadline in milliseconds" },
+                            "max_cost_micros": { "type": "integer", "description": "For resume: spend cap in micro-dollars" }
+                        },
+                        "required": ["action", "run_id"]
+                    }
+                },
+                {
+                    "name": "vibe_assembly_agent_doctor",
+                    "description": "Pre-flight check for the agent surface: workspace initialised, role map parses, caps set, depth sane, Router reachable, mapped models resolvable against the live pool, Vibe Local reachable. Each check reports pass/warn/fail with a fix.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {}
+                    }
+                },
+                {
+                    "name": "vibe_assembly_recommend_models",
+                    "description": "Recommend models for one planner role from the live Router pool, best first, with the reason stated for each pick. Ranking is ordinal and transparent (capability, then free, then context for boss/code/agent; free first for debug/judge/chat). No prices are invented: the Router publishes none, so price is always reported unknown.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "role": { "type": "string", "enum": ["boss", "code", "debug", "judge", "agent", "chat"], "description": "Planner role to recommend for" },
+                            "top_n": { "type": "integer", "description": "How many recommendations (default 5)" }
+                        },
+                        "required": ["role"]
                     }
                 },
                 {
@@ -399,6 +451,31 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
     };
 
     serde_json::to_string(&resp).ok()
+}
+
+/// A structured `AgentError` as a JSON-RPC error object: the short
+/// message stays in `message` (JSON-RPC shape), the full structured
+/// error — code, fix, suggestions, alternatives — rides in `data`,
+/// which is standard-compliant and additive.
+fn agent_error_json(err: &va_core::agent_errors::AgentError) -> Value {
+    let doc = err.to_json();
+    json!({
+        "code": -32602,
+        "message": err.to_string(),
+        "data": doc["error"],
+    })
+}
+
+/// One run event as an MCP `notifications/message` line: the event
+/// itself rides in `params.data` so a client can replay the stream.
+fn mcp_event_notification(event: &AgentEvent) -> String {
+    let data: Value = serde_json::from_str(&event.to_json_line()).unwrap_or(Value::Null);
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": { "level": "info", "data": data }
+    })
+    .to_string()
 }
 
 /// One tool result carrying a JSON document as its text content.
@@ -779,9 +856,12 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                 json!({"code": -32602, "message": format!("Role `{key}` must be an object with a `model` string")})
                             })?;
                             for ekey in entry_obj.keys() {
-                                if !matches!(ekey.as_str(), "model" | "effort") {
+                                if !matches!(
+                                    ekey.as_str(),
+                                    "model" | "effort" | "max_cost_micros" | "tools"
+                                ) {
                                     return Err(
-                                        json!({"code": -32602, "message": format!("Unknown key `{ekey}` in role `{key}` (expected model|effort)")}),
+                                        json!({"code": -32602, "message": format!("Unknown key `{ekey}` in role `{key}` (expected model|effort|max_cost_micros|tools)")}),
                                     );
                                 }
                             }
@@ -803,6 +883,39 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                 None => ReasoningEffort::Auto,
                             };
                             roles.set_role(role, model.trim(), effort);
+                            // Per-role cap and tool scope: set_role preserves
+                            // the existing ones, so apply them after it.
+                            if let Some(cap) = entry_obj.get("max_cost_micros") {
+                                let n = cap.as_u64().ok_or_else(|| {
+                                    json!({"code": -32602, "message": format!("Role `{key}` `max_cost_micros` must be a non-negative integer")})
+                                })?;
+                                if let Some(entry) = roles.roles.get_mut(role.as_str()) {
+                                    entry.max_cost_micros = Some(n);
+                                }
+                            }
+                            if let Some(tools) = entry_obj.get("tools") {
+                                let obj = tools.as_object().ok_or_else(|| {
+                                    json!({"code": -32602, "message": format!("Role `{key}` `tools` must be an object {{patch, verify}}")})
+                                })?;
+                                let mut scope = RoleScope::read_only();
+                                for (tkey, tval) in obj {
+                                    let b = tval.as_bool().ok_or_else(|| {
+                                        json!({"code": -32602, "message": format!("Role `{key}` `tools.{tkey}` must be a boolean")})
+                                    })?;
+                                    match tkey.as_str() {
+                                        "patch" => scope.patch = b,
+                                        "verify" => scope.verify = b,
+                                        other => {
+                                            return Err(
+                                                json!({"code": -32602, "message": format!("Unknown tool `{other}` in role `{key}` (expected patch|verify)")}),
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(entry) = roles.roles.get_mut(role.as_str()) {
+                                    entry.tools = Some(scope);
+                                }
+                            }
                         }
                     }
                     if let Some(obj) = args.get("limits").and_then(|v| v.as_object()) {
@@ -849,16 +962,18 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             let (host, port, _) = router_endpoint();
             let mut entries: Vec<Value> = Vec::new();
             for m in &advertised {
-                let free = is_free_model(&m.id, &advertised);
-                if free_only && !free {
+                let meta = metadata_for(m, &advertised);
+                if free_only && !meta.free {
                     continue;
                 }
-                entries.push(json!({
-                    "id": m.id,
-                    "effort_levels": m.effort_levels,
-                    "members": m.members,
-                    "free": free,
-                    "is_combo": m.members.is_some(),
+                entries.push(serde_json::to_value(&meta).unwrap_or_else(|_| {
+                    json!({
+                        "id": m.id,
+                        "effort_levels": m.effort_levels,
+                        "members": m.members,
+                        "free": meta.free,
+                        "is_combo": meta.is_combo,
+                    })
                 }));
             }
             let total = entries.len();
@@ -916,6 +1031,14 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                         .effort = effort;
                 }
             }
+            let run_id = args
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let stream = args
+                .get("stream_events")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let req = AgentRunRequest {
                 task,
                 mode,
@@ -931,14 +1054,155 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 effort: ReasoningEffort::Auto,
+                run_id,
             };
-            let result = run_agent_task(r, req);
+            // Streaming writes notifications/message lines straight to
+            // stdout as the run emits them. The sink captures nothing, so
+            // it satisfies the 'static bound on EventSink; the server is
+            // single-threaded, so no line can interleave with the response.
+            let sink = if stream {
+                Some(Box::new(|event: &AgentEvent, _session: &Session| {
+                    let note = mcp_event_notification(event);
+                    let mut out = std::io::stdout();
+                    use std::io::Write;
+                    let _ = out.write_all(note.as_bytes());
+                    let _ = out.write_all(b"\n");
+                    let _ = out.flush();
+                }) as va_harness::agent_events::EventSink)
+            } else {
+                None
+            };
+            let result = run_agent_task_with_sink(r, req, sink);
             let is_error = result.status != "ok";
-            let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+            // Without streaming the caller still gets the whole story:
+            // the result plus the run's event log.
+            let mut doc = serde_json::to_value(&result).unwrap_or(Value::Null);
+            if !stream {
+                if let Ok((events, _)) = read_events(r, &result.run_id) {
+                    doc["events"] = serde_json::to_value(&events).unwrap_or(Value::Null);
+                }
+            }
+            let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
             Ok(json!({
                 "content": [{ "type": "text", "text": text }],
                 "isError": is_error
             }))
+        }
+        "vibe_assembly_agent_runs" => {
+            let r = root.ok_or_else(|| {
+                json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
+            })?;
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let run_id = args
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(
+                    || json!({"code": -32602, "message": "Missing required argument `run_id`" }),
+                )?
+                .to_string();
+            match action {
+                "status" => {
+                    let record = load_record(r, &run_id).map_err(|e| agent_error_json(&e))?;
+                    let mut doc = serde_json::to_value(&record).unwrap_or(Value::Null);
+                    doc["effective_status"] = json!(record.effective_status(now_ms()).as_str());
+                    Ok(tool_text(&doc))
+                }
+                "logs" => {
+                    let (events, skipped) =
+                        read_events(r, &run_id).map_err(|e| agent_error_json(&e))?;
+                    let events: Vec<AgentEvent> = match args.get("tail").and_then(|v| v.as_u64()) {
+                        Some(n) => {
+                            let total = events.len();
+                            events
+                                .into_iter()
+                                .skip(total.saturating_sub(n as usize))
+                                .collect()
+                        }
+                        None => events,
+                    };
+                    Ok(tool_text(&json!({
+                        "run_id": run_id,
+                        "events": events,
+                        "malformed_lines_skipped": skipped,
+                    })))
+                }
+                "cancel" => match request_cancel(r, &run_id) {
+                    Ok(CancelOutcome::Requested) => Ok(tool_text(&json!({
+                        "run_id": run_id,
+                        "cancelled": false,
+                        "status": "requested",
+                        "detail": "cancel marker written; the run stops at the next step boundary",
+                    }))),
+                    Ok(CancelOutcome::FinalizedCancelled) => Ok(tool_text(&json!({
+                        "run_id": run_id,
+                        "cancelled": true,
+                        "status": "cancelled",
+                        "detail": "the run's process is presumed dead; the stale run was finalized as cancelled",
+                    }))),
+                    Err(e) => Err(agent_error_json(&e)),
+                },
+                "resume" => {
+                    let result = resume_agent_run(
+                        r,
+                        &run_id,
+                        ResumeRequest {
+                            max_steps: args
+                                .get("max_steps")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n as u32),
+                            run_timeout_ms: args.get("run_timeout_ms").and_then(|v| v.as_u64()),
+                            max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
+                        },
+                        None,
+                    );
+                    let is_error = result.status != "ok";
+                    let mut doc = serde_json::to_value(&result).unwrap_or(Value::Null);
+                    if let Ok((events, _)) = read_events(r, &result.run_id) {
+                        doc["events"] = serde_json::to_value(&events).unwrap_or(Value::Null);
+                    }
+                    Ok(json!({
+                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&doc).unwrap_or_default() }],
+                        "isError": is_error
+                    }))
+                }
+                _ => Err(
+                    json!({"code": -32602, "message": "Invalid `action` (expected status|logs|cancel|resume)"}),
+                ),
+            }
+        }
+        "vibe_assembly_agent_doctor" => {
+            let r = root.ok_or_else(|| {
+                json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
+            })?;
+            let checks = run_doctor_checks(r);
+            let failed = checks.iter().any(|c| c.status == "fail");
+            Ok(tool_text(&json!({
+                "checks": checks,
+                "failed": failed,
+            })))
+        }
+        "vibe_assembly_recommend_models" => {
+            let role_name = args
+                .get("role")
+                .and_then(|v| v.as_str())
+                .ok_or_else(
+                    || json!({"code": -32602, "message": "Missing required argument `role`" }),
+                )?
+                .to_string();
+            let Some(role) = Role::parse(&role_name) else {
+                return Err(agent_error_json(&va_core::agent_errors::unknown_role(
+                    &role_name,
+                )));
+            };
+            let advertised = fetch_v1_models_detailed_default(900).map_err(|e| {
+                json!({"code": -32000, "message": format!("Vibe Router did not answer GET /v1/models: {e}")})
+            })?;
+            let top_n = args.get("top_n").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+            let recs = recommend(&role, &advertised, top_n);
+            Ok(tool_text(&json!({
+                "role": role_name,
+                "recommendations": recs,
+            })))
         }
         "vibe_assembly_repomap" => {
             let budget = args
@@ -1316,6 +1580,13 @@ fn parse_hash_val(text: &str, source: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
+    // Tests share one process and one environment: a run raises
+    // `VIBE_ASSEMBLY_DEPTH` while it executes, so every test that runs
+    // a task takes this lock for its whole duration — otherwise a mock
+    // run executing while another run holds the raised depth would be
+    // refused spuriously as "nested". (Same guard as va-harness.)
+    static RUN_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_mcp_initialize() {
         let req = json!({
@@ -1358,6 +1629,9 @@ mod tests {
         assert!(names.contains(&"vibe_assembly_agent_roles"));
         assert!(names.contains(&"vibe_assembly_router_models"));
         assert!(names.contains(&"vibe_assembly_run_task"));
+        assert!(names.contains(&"vibe_assembly_agent_runs"));
+        assert!(names.contains(&"vibe_assembly_agent_doctor"));
+        assert!(names.contains(&"vibe_assembly_recommend_models"));
         assert!(names.contains(&"vibe_assembly_repomap"));
         assert!(names.contains(&"vibe_assembly_diagnose_blocks"));
         assert!(names.contains(&"vibe_assembly_tournament_step"));
@@ -1724,6 +1998,7 @@ mod tests {
 
     #[test]
     fn mcp_run_task_offline_mock_chat_returns_an_answer() {
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let root = mcp_temp_root("run-task");
         let resp = call_tool(
             &root,
@@ -1737,6 +2012,121 @@ mod tests {
         assert!(doc["answer"].as_str().unwrap().contains("Offline mock"));
         assert_eq!(doc["cost_micros"], 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_run_task_returns_the_event_log_without_streaming() {
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = mcp_temp_root("run-task-events");
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_run_task",
+            json!({"task": "what does this repo do?", "mode": "chat", "offline_mock": true}),
+        );
+        assert_eq!(resp["result"]["isError"], false);
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["status"], "ok");
+        let events = doc["events"].as_array().expect("events in the result");
+        assert!(
+            events.iter().any(|e| e["type"] == "run_started"),
+            "log must carry run_started: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e["type"] == "run_finished"),
+            "log must carry run_finished: {events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_agent_runs_status_logs_and_cancel() {
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = mcp_temp_root("agent-runs");
+        // A finished mock run, then status + logs + a cancel refusal.
+        let run = call_tool(
+            &root,
+            "vibe_assembly_run_task",
+            json!({"task": "say hello", "mode": "chat", "offline_mock": true, "run_id": "run-mcp-1"}),
+        );
+        let doc = tool_doc(&run);
+        assert_eq!(doc["run_id"], "run-mcp-1");
+        let status = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "status", "run_id": "run-mcp-1"}),
+        );
+        assert_eq!(status["result"]["isError"], false);
+        let doc = tool_doc(&status);
+        assert_eq!(doc["status"], "ok");
+        assert_eq!(doc["effective_status"], "ok");
+        let logs = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "logs", "run_id": "run-mcp-1", "tail": 2}),
+        );
+        let doc = tool_doc(&logs);
+        assert_eq!(doc["events"].as_array().unwrap().len(), 2);
+        let cancel = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "cancel", "run_id": "run-mcp-1"}),
+        );
+        assert_eq!(cancel["error"]["code"], -32602);
+        assert!(
+            cancel["error"]["data"]["code"] == "run_not_running",
+            "cancel of a finished run is a structured error: {cancel}"
+        );
+        let unknown = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "status", "run_id": "run-nope"}),
+        );
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert_eq!(unknown["error"]["data"]["code"], "unknown_run");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_agent_doctor_reports_checks() {
+        let root = mcp_temp_root("doctor");
+        let resp = call_tool(&root, "vibe_assembly_agent_doctor", json!({}));
+        assert_eq!(resp["result"]["isError"], false);
+        let doc = tool_doc(&resp);
+        let checks = doc["checks"].as_array().unwrap();
+        let names: Vec<&str> = checks.iter().filter_map(|c| c["name"].as_str()).collect();
+        for want in [
+            "workspace_initialised",
+            "role_map_valid",
+            "caps_set",
+            "depth_sane",
+            "router_reachable",
+            "models_resolvable",
+            "vibe_local_reachable",
+        ] {
+            assert!(names.contains(&want), "missing check {want}: {names:?}");
+        }
+        // No Router in this environment: the router checks fail, honestly.
+        assert_eq!(doc["failed"], true);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_event_notification_envelope_shape() {
+        let event = AgentEvent::new(
+            "run-x".to_string(),
+            1,
+            42,
+            va_harness::agent_events::AgentEventKind::StepStarted {
+                action: "Patch".to_string(),
+                role: Some("code".to_string()),
+            },
+        );
+        let line = mcp_event_notification(&event);
+        let note: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(note["method"], "notifications/message");
+        assert_eq!(note["params"]["level"], "info");
+        assert_eq!(note["params"]["data"]["run_id"], "run-x");
+        assert_eq!(note["params"]["data"]["type"], "step_started");
     }
 
     #[test]
