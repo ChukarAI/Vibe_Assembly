@@ -1,15 +1,15 @@
 //! Agent role map: which model (and reasoning effort) drives each planner
 //! role when an external agent drives Assembly.
 //!
-//! The file is `.ai/agent_roles.json`, schema version 2:
+//! The file is `.ai/agent_roles.json`, schema version 3:
 //!
 //! ```json
 //! {
-//!   "version": 2,
+//!   "version": 3,
 //!   "roles": {
-//!     "boss":  { "model": "gpt-5.2", "effort": "high", "max_cost_micros": 500000, "tools": { "patch": false, "verify": false } },
-//!     "code":  { "model": "claude-sonnet-4.6" },
-//!     "debug": { "model": "deepseek-r1:free" }
+//!     "boss":  { "model": "external" },
+//!     "code":  { "model": "claude-sonnet-4.6", "fallbacks": ["qwen3-coder:free", "deepseek-chat"] },
+//!     "debug": { "model": "deepseek-r1:free", "max_cost_micros": 500000, "tools": { "patch": false, "verify": false } }
 //!   },
 //!   "limits": {
 //!     "max_steps": 50,
@@ -31,6 +31,18 @@
 //! per-role cap; the run-wide cap still applies) and an optional `tools`
 //! scope (`patch` = apply file patches, `verify` = run verification /
 //! shell commands; a missing key in `tools` means the role default).
+//! Version 3 adds two things. First, a role's `model` may be the literal
+//! `"external"`: the calling agent does that role itself (it IS the Boss,
+//! or it drives that role some other way), so Assembly never calls a
+//! model for it — a run step that would need that role's model fails
+//! closed with `role_external`, and validation skips the role entirely.
+//! Second, a role may declare an ordered `fallbacks` list: when the
+//! primary model fails with a rate-limit / unreachable / 5xx-class error,
+//! the run tries the next model in the list and only fails closed when
+//! the chain is exhausted. Fallbacks are validated against the Router
+//! pool exactly like primaries; auth failures (401/403), scope denials
+//! and cost caps never fall back. An external role cannot have fallbacks
+//! (there is no model call to fail).
 //!
 //! `max_cost_micros: 0` in `limits` means "no cost cap" (the historical
 //! behaviour, still honoured when an operator sets it explicitly); the
@@ -50,8 +62,17 @@ use crate::runtime::AtomicStateSync;
 /// File name (inside `.ai/`) holding the agent role map.
 pub const AGENT_ROLES_FILE: &str = "agent_roles.json";
 /// The schema version this build writes. Version 1 files still read
-/// (they carry no per-role caps or tool scopes).
-pub const AGENT_ROLES_VERSION: u32 = 2;
+/// (they carry no per-role caps or tool scopes); version 2 files still
+/// read (they carry no external roles or fallbacks).
+pub const AGENT_ROLES_VERSION: u32 = 3;
+/// The `model` value that marks a role as caller-supplied: the outer
+/// agent does this role itself, so Assembly never calls a model for it.
+/// Reserved: no real model id is exactly `external`.
+pub const EXTERNAL_MODEL: &str = "external";
+/// Maximum fallback models per role. A longer chain is a runaway in
+/// disguise: every failed candidate costs a full completion attempt
+/// (up to the 180 s planner timeout) before the next one is tried.
+pub const MAX_FALLBACKS: usize = 5;
 
 /// Environment variable carrying the Assembly nesting depth. `0` (or
 /// absent) means "called directly by an outer agent"; each agent run sets
@@ -132,6 +153,7 @@ impl RoleScope {
 /// One role's model assignment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleModel {
+    /// Model id, or [`EXTERNAL_MODEL`] when the caller does this role.
     pub model: String,
     pub effort: ReasoningEffort,
     /// Per-role spend cap in micro-dollars, when set. `None` means "no
@@ -141,6 +163,11 @@ pub struct RoleModel {
     /// Per-role tool scope override, when set. `None` means the role's
     /// default scope (see [`RoleScope::default_for`]).
     pub tools: Option<RoleScope>,
+    /// Ordered fallback models, tried in order when the primary fails
+    /// with a rate-limit / unreachable / 5xx-class error. Empty means
+    /// "no fallback: a failed primary fails the run". Never set on an
+    /// external role (there is no model call to fail).
+    pub fallbacks: Vec<String>,
 }
 
 impl RoleModel {
@@ -150,7 +177,14 @@ impl RoleModel {
             effort: ReasoningEffort::Auto,
             max_cost_micros: None,
             tools: None,
+            fallbacks: Vec::new(),
         }
+    }
+
+    /// Whether this assignment is caller-supplied: the outer agent does
+    /// this role, so Assembly must never call a model for it.
+    pub fn is_external(&self) -> bool {
+        self.model == EXTERNAL_MODEL
     }
 
     /// The effective tool scope for this assignment: the explicit override
@@ -219,17 +253,37 @@ impl AgentRoles {
         }
     }
 
-    /// Set a role's model and effort, preserving any per-role cap and tool
-    /// scope the entry already has (the caller did not mention them).
+    /// Set a role's model and effort, preserving any per-role cap, tool
+    /// scope and fallback chain the entry already has (the caller did not
+    /// mention them). Setting the model to [`EXTERNAL_MODEL`] clears the
+    /// fallback chain: an external role makes no model calls, so there is
+    /// nothing to fall back from.
     pub fn set_role(&mut self, role: Role, model: impl Into<String>, effort: ReasoningEffort) {
+        let model = model.into();
         let existing = self.roles.get(role.as_str());
+        let fallbacks = if model == EXTERNAL_MODEL {
+            Vec::new()
+        } else {
+            existing.map(|e| e.fallbacks.clone()).unwrap_or_default()
+        };
         let entry = RoleModel {
-            model: model.into(),
+            model,
             effort,
             max_cost_micros: existing.and_then(|e| e.max_cost_micros),
             tools: existing.and_then(|e| e.tools),
+            fallbacks,
         };
         self.roles.insert(role.as_str().to_string(), entry);
+    }
+
+    /// Replace a role's fallback chain (an empty list clears it). The
+    /// caller must have validated the ids (non-empty, no whitespace, no
+    /// duplicates, none equal to the primary); `parse_agent_roles`
+    /// re-checks on the round-trip before anything lands on disk.
+    pub fn set_fallbacks(&mut self, role: Role, fallbacks: Vec<String>) {
+        if let Some(entry) = self.roles.get_mut(role.as_str()) {
+            entry.fallbacks = fallbacks;
+        }
     }
 }
 
@@ -255,9 +309,11 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
     })?;
     // Version 1 files still read: their role entries carry no per-role
     // cap or tool scope, so the run-wide cap and the role defaults apply.
-    if version != 1 && version != u64::from(AGENT_ROLES_VERSION) {
+    // Version 2 files still read: they carry no external roles or
+    // fallbacks.
+    if version != 1 && version != 2 && version != u64::from(AGENT_ROLES_VERSION) {
         return Err(format!(
-            "invalid {AGENT_ROLES_FILE}: unsupported version {version} (expected 1 or {AGENT_ROLES_VERSION})"
+            "invalid {AGENT_ROLES_FILE}: unsupported version {version} (expected 1, 2 or {AGENT_ROLES_VERSION})"
         ));
     }
 
@@ -275,12 +331,18 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                 format!("invalid {AGENT_ROLES_FILE}: role `{key}` must be an object")
             })?;
             for ekey in entry_obj.keys() {
-                if !matches!(
+                let known = matches!(
                     ekey.as_str(),
                     "model" | "effort" | "max_cost_micros" | "tools"
-                ) {
+                ) || (version == u64::from(AGENT_ROLES_VERSION) && ekey == "fallbacks");
+                if !known {
                     return Err(format!(
-                        "invalid {AGENT_ROLES_FILE}: unknown key `{ekey}` in role `{key}`"
+                        "invalid {AGENT_ROLES_FILE}: unknown key `{ekey}` in role `{key}`{}",
+                        if ekey == "fallbacks" {
+                            " (fallbacks need schema version 3)"
+                        } else {
+                            ""
+                        }
                     ));
                 }
             }
@@ -299,6 +361,15 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
             if model.chars().any(char::is_whitespace) {
                 return Err(format!(
                     "invalid {AGENT_ROLES_FILE}: role `{key}` model `{model}` contains whitespace"
+                ));
+            }
+            // The `external` marker is a version 3 feature: an older file
+            // that happens to say it gets a clear error, not a confusing
+            // "unknown model" at validation time.
+            let is_external = model == EXTERNAL_MODEL;
+            if is_external && version != u64::from(AGENT_ROLES_VERSION) {
+                return Err(format!(
+                    "invalid {AGENT_ROLES_FILE}: role `{key}` uses the `external` marker, which needs schema version {AGENT_ROLES_VERSION}"
                 ));
             }
             let effort = match entry_obj.get("effort") {
@@ -349,6 +420,60 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                 }
                 None => None,
             };
+            let fallbacks = match entry_obj.get("fallbacks") {
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        format!(
+                            "invalid {AGENT_ROLES_FILE}: role `{key}` `fallbacks` must be an array of model ids"
+                        )
+                    })?;
+                    if arr.len() > MAX_FALLBACKS {
+                        return Err(format!(
+                            "invalid {AGENT_ROLES_FILE}: role `{key}` has {} fallbacks (max {MAX_FALLBACKS})",
+                            arr.len()
+                        ));
+                    }
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let id = item.as_str().ok_or_else(|| {
+                            format!(
+                                "invalid {AGENT_ROLES_FILE}: role `{key}` `fallbacks` entries must be strings"
+                            )
+                        })?;
+                        let id = id.trim();
+                        if id.is_empty() {
+                            return Err(format!(
+                                "invalid {AGENT_ROLES_FILE}: role `{key}` has an empty fallback model"
+                            ));
+                        }
+                        if id.chars().any(char::is_whitespace) {
+                            return Err(format!(
+                                "invalid {AGENT_ROLES_FILE}: role `{key}` fallback `{id}` contains whitespace"
+                            ));
+                        }
+                        if id == model {
+                            return Err(format!(
+                                "invalid {AGENT_ROLES_FILE}: role `{key}` fallback `{id}` duplicates the primary model"
+                            ));
+                        }
+                        if list.iter().any(|m: &String| m == id) {
+                            return Err(format!(
+                                "invalid {AGENT_ROLES_FILE}: role `{key}` fallback `{id}` is listed twice"
+                            ));
+                        }
+                        list.push(id.to_string());
+                    }
+                    // An external role makes no model calls, so a fallback
+                    // chain on it is a contradiction, not a spare.
+                    if is_external && !list.is_empty() {
+                        return Err(format!(
+                            "invalid {AGENT_ROLES_FILE}: role `{key}` is external and cannot have fallbacks"
+                        ));
+                    }
+                    list
+                }
+                None => Vec::new(),
+            };
             out.roles.insert(
                 role.as_str().to_string(),
                 RoleModel {
@@ -356,6 +481,7 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                     effort,
                     max_cost_micros,
                     tools,
+                    fallbacks,
                 },
             );
         }
@@ -436,6 +562,18 @@ pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
             t.insert("verify".to_string(), Value::Bool(tools.verify));
             e.insert("tools".to_string(), Value::Object(t));
         }
+        if !entry.fallbacks.is_empty() {
+            e.insert(
+                "fallbacks".to_string(),
+                Value::Array(
+                    entry
+                        .fallbacks
+                        .iter()
+                        .map(|m| Value::String(m.clone()))
+                        .collect(),
+                ),
+            );
+        }
         roles_json.insert(role.clone(), Value::Object(e));
     }
     let mut limits = serde_json::Map::new();
@@ -479,38 +617,61 @@ pub fn save_agent_roles(root: &Path, roles: &AgentRoles) -> Result<(), String> {
 }
 
 /// One role's validation outcome against a live Router model list.
+/// External roles produce no entry at all: there is no model to check.
+/// Fallbacks get their own variants so a caller can tell a bad primary
+/// from a bad fallback in the chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoleValidation {
     /// The model is advertised by the Router.
     Ok { role: String, model: String },
     /// The model is not in the advertised list.
     UnknownModel { role: String, model: String },
+    /// A fallback model is advertised by the Router.
+    OkFallback { role: String, model: String },
+    /// A fallback model is not in the advertised list.
+    UnknownFallback { role: String, model: String },
 }
 
-/// Check every mapped role against the Router's advertised models.
-/// Returns one entry per mapped role, in role order.
+/// Check every mapped role (and every fallback in its chain) against the
+/// Router's advertised models. Returns one entry per checked model, in
+/// role order, primaries before their fallbacks. External roles are
+/// skipped: the caller supplies them, so there is nothing to validate.
 pub fn validate_against_router(
     roles: &AgentRoles,
     advertised: &[GatewayModel],
 ) -> Vec<RoleValidation> {
     let ids: std::collections::HashSet<&str> = advertised.iter().map(|m| m.id.as_str()).collect();
-    roles
-        .roles
-        .iter()
-        .map(|(role, entry)| {
-            if ids.contains(entry.model.as_str()) {
-                RoleValidation::Ok {
+    let mut out = Vec::new();
+    for (role, entry) in &roles.roles {
+        if entry.is_external() {
+            continue;
+        }
+        if ids.contains(entry.model.as_str()) {
+            out.push(RoleValidation::Ok {
+                role: role.clone(),
+                model: entry.model.clone(),
+            });
+        } else {
+            out.push(RoleValidation::UnknownModel {
+                role: role.clone(),
+                model: entry.model.clone(),
+            });
+        }
+        for fallback in &entry.fallbacks {
+            if ids.contains(fallback.as_str()) {
+                out.push(RoleValidation::OkFallback {
                     role: role.clone(),
-                    model: entry.model.clone(),
-                }
+                    model: fallback.clone(),
+                });
             } else {
-                RoleValidation::UnknownModel {
+                out.push(RoleValidation::UnknownFallback {
                     role: role.clone(),
-                    model: entry.model.clone(),
-                }
+                    model: fallback.clone(),
+                });
             }
-        })
-        .collect()
+        }
+    }
+    out
 }
 
 /// Free-model detection for Router-advertised ids: the `:free` suffix
@@ -608,10 +769,11 @@ mod tests {
         assert_eq!(parsed.role_scope("boss"), RoleScope::read_only());
         assert_eq!(parsed.role_scope("debug"), RoleScope::new(true, true));
         assert_eq!(parsed.role_scope("judge"), RoleScope::read_only());
-        // Round-trip through the writer keeps version 2 and the new keys.
+        // Round-trip through the writer keeps the entries and upgrades
+        // the document to the current version (3).
         let reparsed = parse_agent_roles(&serialize_agent_roles(&parsed)).unwrap();
         assert_eq!(parsed, reparsed);
-        assert!(serialize_agent_roles(&parsed).contains("\"version\": 2"));
+        assert!(serialize_agent_roles(&parsed).contains("\"version\": 3"));
     }
 
     #[test]
@@ -622,6 +784,130 @@ mod tests {
         assert_eq!(parsed.roles["boss"].max_cost_micros, None);
         assert_eq!(parsed.roles["boss"].tools, None);
         assert_eq!(parsed.role_scope("boss"), RoleScope::read_only());
+    }
+
+    #[test]
+    fn version_three_adds_external_roles_and_fallback_chains() {
+        let parsed = parse_agent_roles(
+            r#"{"version": 3, "roles": {
+                "boss": {"model": "external"},
+                "code": {"model": "claude-sonnet-4.6", "fallbacks": ["qwen3-coder:free", "deepseek-chat"]},
+                "debug": {"model": "deepseek-r1:free"}
+            }}"#,
+        )
+        .unwrap();
+        assert!(parsed.roles["boss"].is_external());
+        assert!(parsed.roles["code"].fallbacks == vec!["qwen3-coder:free", "deepseek-chat"]);
+        assert!(parsed.roles["debug"].fallbacks.is_empty());
+        assert!(!parsed.roles["code"].is_external());
+        // Round-trip through the writer keeps version 3 and the new keys.
+        let reparsed = parse_agent_roles(&serialize_agent_roles(&parsed)).unwrap();
+        assert_eq!(parsed, reparsed);
+        assert!(serialize_agent_roles(&parsed).contains("\"version\": 3"));
+        assert!(serialize_agent_roles(&parsed).contains("\"external\""));
+    }
+
+    #[test]
+    fn version_three_rejects_bad_external_and_fallback_combinations() {
+        for (doc, needle) in [
+            // Fallbacks are a version 3 feature.
+            (
+                r#"{"version": 2, "roles": {"code": {"model": "x", "fallbacks": ["y"]}}}"#,
+                "fallbacks need schema version 3",
+            ),
+            // The external marker is a version 3 feature too.
+            (
+                r#"{"version": 1, "roles": {"boss": {"model": "external"}}}"#,
+                "needs schema version 3",
+            ),
+            (
+                r#"{"version": 2, "roles": {"boss": {"model": "external"}}}"#,
+                "needs schema version 3",
+            ),
+            // An external role makes no model calls, so it cannot have a
+            // chain to fall back from.
+            (
+                r#"{"version": 3, "roles": {"boss": {"model": "external", "fallbacks": ["y"]}}}"#,
+                "cannot have fallbacks",
+            ),
+            // A fallback equal to the primary is a no-op, not a chain.
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "fallbacks": ["x"]}}}"#,
+                "duplicates the primary",
+            ),
+            // The same fallback twice is a config mistake, not a chain.
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "fallbacks": ["y", "y"]}}}"#,
+                "listed twice",
+            ),
+            // Six fallbacks is over the cap.
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "fallbacks": ["a", "b", "c", "d", "e", "f"]}}}"#,
+                "max 5",
+            ),
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "fallbacks": "y"}}}"#,
+                "must be an array",
+            ),
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "fallbacks": [""]}}}"#,
+                "empty fallback",
+            ),
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "fallbacks": ["a b"]}}}"#,
+                "contains whitespace",
+            ),
+        ] {
+            let err = parse_agent_roles(doc).unwrap_err();
+            assert!(err.contains(needle), "doc {doc} -> {err}");
+        }
+    }
+
+    #[test]
+    fn set_role_preserves_fallbacks_but_clears_them_on_external() {
+        let mut roles = parse_agent_roles(
+            r#"{"version": 3, "roles": {"code": {"model": "a", "fallbacks": ["b", "c"]}}}"#,
+        )
+        .unwrap();
+        roles.set_role(Role::Code, "d", ReasoningEffort::Auto);
+        assert_eq!(roles.roles["code"].fallbacks, vec!["b", "c"]);
+        roles.set_role(Role::Code, EXTERNAL_MODEL, ReasoningEffort::Auto);
+        assert!(roles.roles["code"].is_external());
+        assert!(roles.roles["code"].fallbacks.is_empty());
+        roles.set_fallbacks(Role::Code, vec!["z".to_string()]);
+        assert_eq!(roles.roles["code"].fallbacks, vec!["z"]);
+    }
+
+    #[test]
+    fn router_validation_skips_external_and_checks_fallbacks() {
+        let roles = parse_agent_roles(
+            r#"{"version": 3, "roles": {
+                "boss": {"model": "external"},
+                "code": {"model": "claude-sonnet-4.6", "fallbacks": ["qwen3-coder:free", "nope-model"]},
+                "debug": {"model": "ghost"}
+            }}"#,
+        )
+        .unwrap();
+        let advertised = vec![
+            GatewayModel {
+                id: "claude-sonnet-4.6".to_string(),
+                effort_levels: None,
+                members: None,
+            },
+            GatewayModel {
+                id: "qwen3-coder:free".to_string(),
+                effort_levels: None,
+                members: None,
+            },
+        ];
+        let results = validate_against_router(&roles, &advertised);
+        // No entry for the external boss; code primary ok, first fallback
+        // ok, second fallback unknown; debug primary unknown.
+        assert_eq!(results.len(), 4);
+        assert!(matches!(results[0], RoleValidation::Ok { .. }));
+        assert!(matches!(results[1], RoleValidation::OkFallback { .. }));
+        assert!(matches!(results[2], RoleValidation::UnknownFallback { .. }));
+        assert!(matches!(results[3], RoleValidation::UnknownModel { .. }));
     }
 
     #[test]
@@ -684,7 +970,7 @@ mod tests {
                 r#"{"version": 1, "surprise": true}"#,
                 "unknown top-level key",
             ),
-            (r#"{"version": 3}"#, "unsupported version"),
+            (r#"{"version": 4}"#, "unsupported version"),
             (r#"{"roles": {}}"#, "`version` is required"),
             (r#"{"version": 1, "limits": {"max_steps": 0}}"#, "max_steps"),
             (
