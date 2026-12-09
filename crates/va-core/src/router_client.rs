@@ -1299,13 +1299,21 @@ pub fn router_endpoint() -> (String, u16, String) {
 }
 
 fn fetch_v1_models_body(timeout_ms: u64) -> Result<String, String> {
+    fetch_v1_models_body_with_auth(&RouterAuth::discover(None), timeout_ms)
+}
+
+/// The same `GET /v1/models` fetch with an explicit [`RouterAuth`].
+/// Per-call credentials (ADR-026) ride here: the caller supplies the
+/// auth for this one call instead of the environment-discovered one, so
+/// a run can use a token that is never written to disk or config.
+fn fetch_v1_models_body_with_auth(auth: &RouterAuth, timeout_ms: u64) -> Result<String, String> {
     let (host, port, _) = router_endpoint();
     let timeout = Duration::from_millis(timeout_ms);
     let (status, _headers, body) = http_get(
         &host,
         port,
         "/v1/models",
-        &RouterAuth::discover(None),
+        auth,
         &RequestContext::default(),
         timeout,
     )?;
@@ -1328,6 +1336,16 @@ pub fn fetch_v1_models_default(timeout_ms: u64) -> Result<Vec<String>, String> {
 /// (`effort_levels`, combo `models`) preserved; see `GatewayModel`.
 pub fn fetch_v1_models_detailed_default(timeout_ms: u64) -> Result<Vec<GatewayModel>, String> {
     parse_v1_models_detailed(&fetch_v1_models_body(timeout_ms)?)
+}
+
+/// The same detailed catalogue fetch with an explicit [`RouterAuth`]
+/// (per-call credentials, ADR-026). The auth is used for this one HTTP
+/// exchange only and is never stored anywhere by this function.
+pub fn fetch_v1_models_detailed_with_auth(
+    auth: &RouterAuth,
+    timeout_ms: u64,
+) -> Result<Vec<GatewayModel>, String> {
+    parse_v1_models_detailed(&fetch_v1_models_body_with_auth(auth, timeout_ms)?)
 }
 
 /// Parse an OpenAI-style provider base URL into (host, port, path prefix,
@@ -1861,6 +1879,89 @@ mod tests {
         assert!(models.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    // The models fetch reads its endpoint from the environment, so the
+    // test that points it at a fake server holds this lock for its whole
+    // duration — otherwise a parallel test could observe the redirected
+    // endpoint mid-flight.
+    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A fake `GET /v1/models` endpoint that records the request head it
+    /// saw and answers with `body`. Returns the port and a handle to the
+    /// recorded head.
+    fn run_recording_models_server(
+        body: &'static str,
+    ) -> (
+        u16,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<String>>,
+    ) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: std::sync::Arc<std::sync::Mutex<String>> =
+            std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_in_thread = seen.clone();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            *seen_in_thread.lock().unwrap() = String::from_utf8_lossy(&head).into_owned();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        (port, handle, seen)
+    }
+
+    #[test]
+    fn per_call_auth_is_sent_on_the_models_fetch() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let body = r#"{"data":[{"id":"model-a"},{"id":"model-b"}]}"#;
+        let (port, server, seen) = run_recording_models_server(body);
+        let prev_host = std::env::var("VIBE_ROUTER_HOST").ok();
+        let prev_port = std::env::var("VIBE_ROUTER_PORT").ok();
+        std::env::set_var("VIBE_ROUTER_HOST", "127.0.0.1");
+        std::env::set_var("VIBE_ROUTER_PORT", port.to_string());
+        let auth = RouterAuth {
+            bearer: Some("per-call-token".to_string()),
+            api_key: Some("per-call-key".to_string()),
+        };
+        let models = fetch_v1_models_detailed_with_auth(&auth, 5_000).unwrap();
+        server.join().expect("fake server thread");
+        match prev_host {
+            Some(v) => std::env::set_var("VIBE_ROUTER_HOST", v),
+            None => std::env::remove_var("VIBE_ROUTER_HOST"),
+        }
+        match prev_port {
+            Some(v) => std::env::set_var("VIBE_ROUTER_PORT", v),
+            None => std::env::remove_var("VIBE_ROUTER_PORT"),
+        }
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["model-a", "model-b"]
+        );
+        let head = seen.lock().unwrap();
+        assert!(
+            head.contains("Authorization: Bearer per-call-token"),
+            "per-call bearer must ride the request: {head}"
+        );
+        assert!(
+            head.contains("X-API-Key: per-call-key"),
+            "per-call api key must ride the request: {head}"
+        );
     }
 
     #[test]
