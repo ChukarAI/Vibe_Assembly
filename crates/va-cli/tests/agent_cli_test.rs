@@ -35,6 +35,32 @@ fn json_of(stdout: &str) -> serde_json::Value {
 }
 
 #[test]
+fn cli_version_starts_on_a_1mib_main_stack() {
+    // Regression guard for the Windows CI stack overflow (0c92780): the
+    // debug build of the clap command tree needs ~1.3 MiB of stack at
+    // parse time, more than the 1 MiB main-thread stack Windows gives a
+    // process — every CLI invocation, even `--version`, aborted before
+    // doing anything. The fix runs `main` on a worker thread with an
+    // explicit 8 MiB stack (va_core::process::run_with_large_stack); a
+    // spawned child gets a 1 MiB main stack on Windows by PE default,
+    // so starting the binary at all is the guard.
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .arg("--version")
+        .output()
+        .expect("run vibe-assembly --version");
+    assert!(
+        output.status.success(),
+        "vibe-assembly --version failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.starts_with("vibe-assembly "),
+        "unexpected --version output: {stdout}"
+    );
+}
+
+#[test]
 fn fresh_init_models_json_works() {
     let (base, root) = fresh_workspace("models");
     // Regression guard for F4: `models` used to fail on a fresh workspace

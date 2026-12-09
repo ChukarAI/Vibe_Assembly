@@ -356,6 +356,15 @@ fn agent_style(p: &Palette) -> va_agent::Style {
 }
 
 fn main() -> ExitCode {
+    // The debug build of the clap command tree needs ~1.3 MiB of stack
+    // at parse time (see va_core::process::MAIN_STACK_SIZE), more than
+    // the 1 MiB main-thread stack Windows gives a process — running the
+    // whole program on the real main thread overflowed it. Everything
+    // below runs on a worker thread with an explicit 8 MiB stack.
+    va_core::process::run_with_large_stack(real_main)
+}
+
+fn real_main() -> ExitCode {
     let cli = Cli::parse();
 
     let start = cli

@@ -61,6 +61,15 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    // Same reason as the human CLI (see va_core::process::MAIN_STACK_SIZE):
+    // the agent command tree's derive-generated builder needs ~0.8 MiB of
+    // stack at parse time in debug builds, one more wave of agent commands
+    // away from the 1 MiB main-thread stack Windows gives a process.
+    // Everything below runs on a worker thread with an explicit 8 MiB stack.
+    va_core::process::run_with_large_stack(real_main)
+}
+
+fn real_main() -> ExitCode {
     let cli = Cli::parse();
     let start = cli
         .root
