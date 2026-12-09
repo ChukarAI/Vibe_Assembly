@@ -334,6 +334,7 @@ Chat / Architect remains a hard read-only boundary.
 | `profile` | Display detected hardware capabilities and storage strategy |
 | `session` | Inspect or mutate the transactional session DAG |
 | `mcp` | Start the Model Context Protocol server over stdio |
+| `agent` | Agent-facing surface: per-role model map, Router model discovery, structured runs (all with `--json`) |
 | `patch` | Apply a hash-anchored patch by block hash |
 | `blocks` | List block hashes in a file |
 | `harness inspect` | Show the c1..c8 surfaces, per-task overlays, and EXPERIENCE.md lessons |
@@ -507,6 +508,122 @@ deterministic and independent; `--judge-model` is reported for audit and display
 | `VIBE_LOCAL_HOST` / `VIBE_LOCAL_PORT` | Local node address (default `127.0.0.1:20129`) |
 | `VIBE_LOCAL_DISCOVERY_PORT` | LAN UDP discovery port (default `20131`) |
 | `VIBE_LOCAL_TOKEN` | Sent as `X-Vibe-Local-Token` and `Authorization: Bearer` |
+
+## Assembly as an agent's tool
+
+An external agent (Muse, a Hermes agent, any other agent) can install Assembly
+on its own server and drive it as its harness instead of calling model APIs
+directly. Assembly owns the routing; the outer agent owns the search for the
+right model per role and delegates tasks to Assembly's planner roles. The
+surface is MCP-first — the MCP server already speaks JSON-RPC over stdio and
+fails closed — with the CLI `agent` group as a thin second surface over the
+exact same functions, so the two cannot drift. (ADR-023; the dogfooding
+critique is `vibe-assembly-agent-tool-critique-2026-12-09.md`.)
+
+**Install.** Download `vibe-assembly-cli-<platform>-<arch>` from a release,
+put it on `PATH`, and check it answers:
+
+```bash
+vibe-assembly --version   # vibe-assembly 2.7.1 (or later)
+```
+
+**Bootstrap a workspace.** The readiness probe is `up --json`; a fresh
+workspace is `init` (which seeds `.ai/model_knowledge.json`, so `models`
+works offline) followed by `doctor`:
+
+```bash
+vibe-assembly up --json
+vibe-assembly init demo
+vibe-assembly --root demo doctor
+```
+
+**Configure the roles.** The per-role model map is `.ai/agent_roles.json`
+(version 1): each of the six roles — `boss`, `code`, `debug`, `judge`,
+`agent`, `chat` — maps to a model id and a reasoning effort, plus run limits.
+Put the strongest model on Boss, a coder on Code, a cheap model on Chat:
+
+```json
+{
+  "version": 1,
+  "roles": {
+    "boss": { "model": "gpt-5", "effort": "high" },
+    "code": { "model": "qwen3-coder", "effort": "medium" },
+    "chat": { "model": "gemini-2.0-flash", "effort": "low" }
+  },
+  "limits": {
+    "max_steps": 50,
+    "max_cost_micros": 0,
+    "run_timeout_ms": 900000,
+    "max_depth": 1
+  }
+}
+```
+
+Set it from the CLI (`roles-set` round-trips through the strict parser, so
+the file on disk is valid by construction) or write the file by hand —
+an invalid file refuses every run, fail-closed:
+
+```bash
+vibe-assembly agent roles-set --role boss --model gpt-5 --effort high
+vibe-assembly agent roles-set --role code --model qwen3-coder --max-steps 30
+vibe-assembly agent roles --json
+vibe-assembly agent roles-validate --json   # ok / unknown / unvalidated per role
+```
+
+**Discover models.** The outer agent searches the internet and checks the
+Router's live list; Assembly exposes the list, it does not rank it:
+
+```bash
+vibe-assembly agent models --json            # effort_levels, members, free flags
+vibe-assembly agent models --json --free-only
+```
+
+**Drive it.** One task, one mode, one structured result. `chat` is a single
+read-only ask; `code` / `web` / `debug` run the full Boss → Code → Verify →
+Debug → Judge loop with the role map applied:
+
+```bash
+vibe-assembly agent run --task "Add a health endpoint." --mode code --json
+vibe-assembly agent run --file task.md --mode chat --offline-mock --json
+```
+
+The result carries `status` (`ok` | `stagnation` | `error` |
+`router_unreachable` | `refused`), `mode`, `models_used`, `steps`, `patches`,
+`verifications`, `judge_rejections`, `cost_micros`, `duration_ms`,
+`files_touched`, and `answer` / `error`. Exit codes: 0 ok, 3 stagnation,
+1 anything else. The session is persisted to `.ai/session.jsonl`, so the
+run is a durable artifact, not just stdout.
+
+The same surface exists as MCP tools over stdio (`vibe-assembly mcp`):
+`vibe_assembly_agent_roles` (get / validate / set), `vibe_assembly_router_models`,
+`vibe_assembly_run_task` (blocks until the run finishes), plus the fixed
+`vibe_assembly_auto_combo` (now allocates from the real pool — live Router
+models, else `.ai/model_combo.txt`, plus Vibe Local when the Router is
+offline — and reports `source` + `models_available`) and
+`vibe_assembly_repomap` with `format: "json"`.
+
+**Limits an agent must know.**
+
+- Every run is pre-flighted unless `--offline-mock`: the Router must answer
+  `GET /v1/models` and every mapped model must be advertised, or the run is
+  refused before any work starts. A Router that is down returns
+  `router_unreachable`; a role map with an unvalidated model is not a
+  reason to fail — validation degrades to `unvalidated` when the Router
+  cannot be reached.
+- Runs are bounded by step cap, wall-clock deadline, and cost cap
+  (`max_cost_micros`, 0 = no cap — the default is deliberately fail-open so
+  existing runs do not start failing; set a real cap for unattended agents).
+  There is no token cap yet.
+- The depth guard (`VIBE_ASSEMBLY_DEPTH`, default max 1) refuses an
+  Assembly run nested inside another Assembly run. It is a recursion
+  tripwire, not a sandbox: run Assembly in its own container or VM if you
+  want isolation. The Computer Use policy is dry-run only — no live OS
+  input injection.
+- Router credentials are environment-first (`VIBE_ROUTER_TOKEN` /
+  `VIBE_ROUTER_API_KEY`); Assembly never logs a key and never accepts one
+  per call. A keyless local Router needs no token.
+- `agent run` is synchronous and blocks until the run finishes; there is no
+  live event stream yet.
 
 ## Context safety
 
