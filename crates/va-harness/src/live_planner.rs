@@ -60,7 +60,16 @@ pub struct LivePlannerConfig {
     /// model id). Consulted by `resolve_model` after the pinned `--model`
     /// and before the per-mode file: an explicit operator choice for a
     /// role always wins over the allocator and the router assignment.
+    /// A value of `"external"` means the caller does this role itself —
+    /// see `complete`: no model is ever called for that role.
     pub role_models: BTreeMap<String, String>,
+    /// Per-role fallback chains from `.ai/agent_roles.json` (role slug ->
+    /// ordered model ids). When a completion for the role fails with a
+    /// rate-limit / unreachable / 5xx-class error, `complete` tries the
+    /// next model in the chain instead of failing the run. Empty means
+    /// "no fallback". Ignored when a pinned `--model` is set (the pin
+    /// wins entirely) and for external roles (which never call a model).
+    pub role_fallbacks: BTreeMap<String, Vec<String>>,
     /// Per-role reasoning effort, same precedence as `role_models`.
     pub role_effort: BTreeMap<String, ReasoningEffort>,
     /// Cumulative spend cap in micro-dollars; 0 = no cap. Enforced before
@@ -114,6 +123,7 @@ impl LivePlannerConfig {
             language: LanguageLens::Auto,
             model: None,
             role_models: BTreeMap::new(),
+            role_fallbacks: BTreeMap::new(),
             role_effort: BTreeMap::new(),
             max_cost_micros: 0,
             role_cost_caps: BTreeMap::new(),
@@ -162,6 +172,14 @@ pub struct LiveRouterPlanner {
     pub last_backend: Option<String>,
     /// Resolved role → model map, cached after the first assignment query.
     models: BTreeMap<String, String>,
+    /// Roles that fell back mid-run: role → the fallback model now in
+    /// use. Consulted by `resolve_model` before the role map, so a
+    /// fallback is sticky for the rest of the run — a later step does not
+    /// silently return to the primary that just failed. (A plain cache
+    /// check cannot do this: the assignment branch caches *all* roles at
+    /// once, and the role map must still win over the allocator for a
+    /// role that never fell back.)
+    fallback_models: BTreeMap<String, String>,
     /// Cumulative Router spend for this planner (micro-dollars), summed
     /// over every completion that reported cost telemetry.
     total_cost_micros: u64,
@@ -220,6 +238,7 @@ impl LiveRouterPlanner {
             last_tok_per_sec: None,
             last_backend: None,
             models: BTreeMap::new(),
+            fallback_models: BTreeMap::new(),
             total_cost_micros: initial_cost,
             role_cost_spent: BTreeMap::new(),
             event_sink: None,
@@ -533,6 +552,15 @@ impl LiveRouterPlanner {
             self.models.insert(role.to_string(), model.clone());
             return model;
         }
+        // A role that fell back mid-run stays on its fallback: the
+        // primary just failed, so returning to it would repeat the
+        // failure on the next step. Checked before the role map, which
+        // still wins for a role that never fell back.
+        if let Some(model) = self.fallback_models.get(role) {
+            let model = model.clone();
+            self.models.insert(role.to_string(), model.clone());
+            return model;
+        }
         // The agent role map (`.ai/agent_roles.json`) is an explicit
         // operator choice for this role; it wins over the allocator, the
         // router assignment, and the per-mode file alike.
@@ -614,118 +642,187 @@ impl LiveRouterPlanner {
         user_prompt: &str,
         session: &Session,
     ) -> Result<String, EngineError> {
-        let model = self.resolve_model(role);
+        // An external role is done by the calling agent, not by a model:
+        // Assembly never places a completion for it. This fires before
+        // any network call, so an external Boss refuses fast even when
+        // the Router is down — the refusal is about the role, not the
+        // network. (A pinned `--model` never overrides this: the role
+        // map's explicit `external` is the operator's statement that
+        // the caller owns the role.)
+        if self.config.role_models.get(role).map(String::as_str)
+            == Some(va_core::agent_roles::EXTERNAL_MODEL)
+        {
+            return Err(EngineError::Aborted(format!(
+                "role `{role}` is external: planning/execution for this role is done by the calling agent, not by a model call inside Assembly — set a model for `{role}` in .ai/agent_roles.json, or have the caller perform this step"
+            )));
+        }
         let messages = [
             ChatMessage::system(self.system_prompt()),
             ChatMessage::user(user_prompt),
         ];
-        let mut retried = false;
+        // Candidates in order: the resolved primary, then the role's
+        // fallback chain. A pinned `--model` wins entirely, so it has no
+        // chain (the pin is the operator's whole answer for the role).
+        let primary = self.resolve_model(role);
+        let mut candidates = vec![primary];
+        if self.config.model.is_none() {
+            if let Some(chain) = self.config.role_fallbacks.get(role) {
+                candidates.extend(chain.iter().cloned());
+            }
+        }
+        // The map parser already rejects duplicates, but a per-call
+        // override can reintroduce one; trying the same model twice in
+        // a row would only repeat the same failure.
+        candidates.dedup();
+        let mut tried: Vec<String> = Vec::new();
+        let mut candidate = 0;
         loop {
-            // Caps and cancel: checked before every completion (including
-            // the retry), so a run that already spent its budget — or was
-            // cancelled — places no further calls. A single call can still
-            // overshoot its cap: its price is only known after it returns.
-            self.check_caps(role, session)?;
-            let ctx = RequestContext {
-                role: Some(role.to_string()),
-                node_id: session.head(),
-                profile: Some(self.config.mode.as_str().to_string()),
-                is_retry: retried || !self.last_diagnostics.is_empty(),
-                reasoning_effort: self.effort_for(role),
-            };
-            // The wire format selects the client: OpenAI chat completions
-            // for the router / local nodes / OpenAI-shaped providers, the
-            // Anthropic Messages client for direct Anthropic providers.
-            // `tls` picks the WinHTTP HTTPS transport in either case.
-            let completion = match self.config.wire_format {
-                WireFormat::Anthropic => {
-                    let key = self
-                        .config
-                        .auth
-                        .api_key
-                        .as_deref()
-                        .or(self.config.auth.bearer.as_deref())
-                        .unwrap_or("");
-                    anthropic_chat_completion(
+            let model = candidates[candidate].clone();
+            tried.push(model.clone());
+            let mut retried = false;
+            let outcome = loop {
+                // Caps and cancel: checked before every completion
+                // (including the retry and every fallback attempt), so a
+                // run that already spent its budget — or was cancelled —
+                // places no further calls. A single call can still
+                // overshoot its cap: its price is only known after it
+                // returns.
+                self.check_caps(role, session)?;
+                let ctx = RequestContext {
+                    role: Some(role.to_string()),
+                    node_id: session.head(),
+                    profile: Some(self.config.mode.as_str().to_string()),
+                    is_retry: retried || !self.last_diagnostics.is_empty(),
+                    reasoning_effort: self.effort_for(role),
+                };
+                // The wire format selects the client: OpenAI chat
+                // completions for the router / local nodes / OpenAI-shaped
+                // providers, the Anthropic Messages client for direct
+                // Anthropic providers. `tls` picks the WinHTTP HTTPS
+                // transport in either case.
+                let completion = match self.config.wire_format {
+                    WireFormat::Anthropic => {
+                        let key = self
+                            .config
+                            .auth
+                            .api_key
+                            .as_deref()
+                            .or(self.config.auth.bearer.as_deref())
+                            .unwrap_or("");
+                        anthropic_chat_completion(
+                            &self.config.router_host,
+                            self.config.router_port,
+                            &self.config.router_path,
+                            self.config.tls,
+                            key,
+                            &ctx,
+                            &model,
+                            &messages,
+                            self.config.temperature,
+                            self.config.max_tokens,
+                            self.config.timeout_ms,
+                        )
+                    }
+                    WireFormat::OpenAi if self.config.tls => chat_completion_tls(
                         &self.config.router_host,
                         self.config.router_port,
                         &self.config.router_path,
-                        self.config.tls,
-                        key,
+                        &self.config.auth,
                         &ctx,
                         &model,
                         &messages,
                         self.config.temperature,
                         self.config.max_tokens,
                         self.config.timeout_ms,
-                    )
+                    ),
+                    WireFormat::OpenAi => chat_completion(
+                        &self.config.router_host,
+                        self.config.router_port,
+                        &self.config.router_path,
+                        &self.config.auth,
+                        &ctx,
+                        &model,
+                        &messages,
+                        self.config.temperature,
+                        self.config.max_tokens,
+                        self.config.timeout_ms,
+                    ),
+                };
+                match completion {
+                    Ok(result) => {
+                        if let Some(cost) = result.telemetry.cost_micros {
+                            self.last_cost_micros = cost;
+                            self.total_cost_micros = self.total_cost_micros.saturating_add(cost);
+                            let entry = self.role_cost_spent.entry(role.to_string()).or_insert(0);
+                            *entry = entry.saturating_add(cost);
+                            let role_total = self.role_cost_spent.get(role).copied().unwrap_or(0);
+                            self.emit(
+                                AgentEventKind::Completion {
+                                    role: role.to_string(),
+                                    model: model.clone(),
+                                    cost_micros: cost,
+                                    total_cost_micros: self.total_cost_micros,
+                                    role_total_cost_micros: role_total,
+                                },
+                                session,
+                            );
+                        }
+                        if let Some(latency) = result.telemetry.latency_ms {
+                            self.last_latency_ms = latency;
+                        }
+                        if let Some(tps) = result.telemetry.tok_per_sec {
+                            self.last_tok_per_sec = Some(tps);
+                        }
+                        if let Some(backend) = &result.telemetry.backend {
+                            self.last_backend = Some(backend.clone());
+                        }
+                        break Ok(result.content);
+                    }
+                    Err(e) => {
+                        let retryable =
+                            !e.contains("401") && !e.contains("403") && !e.contains("HTTP 4");
+                        if retried || !retryable {
+                            break Err(e);
+                        }
+                        // One transparent retry for transport / 5xx faults;
+                        // the second request carries X-Vibe-Retry: 1.
+                        retried = true;
+                    }
                 }
-                WireFormat::OpenAi if self.config.tls => chat_completion_tls(
-                    &self.config.router_host,
-                    self.config.router_port,
-                    &self.config.router_path,
-                    &self.config.auth,
-                    &ctx,
-                    &model,
-                    &messages,
-                    self.config.temperature,
-                    self.config.max_tokens,
-                    self.config.timeout_ms,
-                ),
-                WireFormat::OpenAi => chat_completion(
-                    &self.config.router_host,
-                    self.config.router_port,
-                    &self.config.router_path,
-                    &self.config.auth,
-                    &ctx,
-                    &model,
-                    &messages,
-                    self.config.temperature,
-                    self.config.max_tokens,
-                    self.config.timeout_ms,
-                ),
             };
-            match completion {
-                Ok(result) => {
-                    if let Some(cost) = result.telemetry.cost_micros {
-                        self.last_cost_micros = cost;
-                        self.total_cost_micros = self.total_cost_micros.saturating_add(cost);
-                        let entry = self.role_cost_spent.entry(role.to_string()).or_insert(0);
-                        *entry = entry.saturating_add(cost);
-                        let role_total = self.role_cost_spent.get(role).copied().unwrap_or(0);
+            match outcome {
+                Ok(content) => return Ok(content),
+                Err(e) => {
+                    // Fallback, and only for the failures it is for:
+                    // rate-limits, unreachable endpoints, 5xx. Auth
+                    // failures, other 4xx, scope denials and cost caps
+                    // never fall back — another model on the same
+                    // endpoint would fail the same way, or the failure
+                    // is about the run, not the model.
+                    if completion_failure_is_fallback_eligible(&e)
+                        && candidate + 1 < candidates.len()
+                    {
+                        let next = candidates[candidate + 1].clone();
                         self.emit(
-                            AgentEventKind::Completion {
+                            AgentEventKind::FallbackUsed {
                                 role: role.to_string(),
-                                model: model.clone(),
-                                cost_micros: cost,
-                                total_cost_micros: self.total_cost_micros,
-                                role_total_cost_micros: role_total,
+                                failed_model: model.clone(),
+                                reason: e.clone(),
+                                next_model: next.clone(),
                             },
                             session,
                         );
+                        // Sticky: later steps resolve to the fallback,
+                        // not back to the primary that just failed.
+                        self.fallback_models.insert(role.to_string(), next.clone());
+                        self.models.insert(role.to_string(), next);
+                        candidate += 1;
+                        continue;
                     }
-                    if let Some(latency) = result.telemetry.latency_ms {
-                        self.last_latency_ms = latency;
-                    }
-                    if let Some(tps) = result.telemetry.tok_per_sec {
-                        self.last_tok_per_sec = Some(tps);
-                    }
-                    if let Some(backend) = &result.telemetry.backend {
-                        self.last_backend = Some(backend.clone());
-                    }
-                    return Ok(result.content);
-                }
-                Err(e) => {
-                    let retryable =
-                        !e.contains("401") && !e.contains("403") && !e.contains("HTTP 4");
-                    if retried || !retryable {
-                        return Err(EngineError::Aborted(format!(
-                            "Vibe Router chat completion failed: {e}"
-                        )));
-                    }
-                    // One transparent retry for transport / 5xx faults; the
-                    // second request carries X-Vibe-Retry: 1.
-                    retried = true;
+                    let tried_list = tried.join(", ");
+                    return Err(EngineError::Aborted(format!(
+                        "Vibe Router chat completion failed (tried {tried_list}): {e}"
+                    )));
                 }
             }
         }
@@ -1250,6 +1347,25 @@ impl Planner for LiveRouterPlanner {
     }
 }
 
+/// Whether a completion failure may try the next model in the role's
+/// fallback chain. Only the failures a different model could plausibly
+/// survive: rate-limits (HTTP 429), server errors (5xx), and transport
+/// failures (the Router unreachable mid-run, a reset connection, a
+/// timeout). Auth failures (401/403) and other 4xx never fall back — the
+/// same credentials and the same endpoint would fail the same way — and
+/// neither do scope denials or cost caps, which are about the run, not
+/// the model. Matched on the router client's error strings (see
+/// `va-core::router_client`: `chat completion failed with HTTP {status}`
+/// and `connect: {io error}`).
+fn completion_failure_is_fallback_eligible(err: &str) -> bool {
+    err.contains("HTTP 429")
+        || err.contains("HTTP 5")
+        || err.contains("connect:")
+        || err.contains("timed out")
+        || err.contains("connection reset")
+        || err.contains("broken pipe")
+}
+
 /// Extract the first JSON object from model prose or fenced code.
 fn extract_json(text: &str) -> Option<Value> {
     let cleaned = va_core::router_client::strip_think_blocks(text);
@@ -1466,6 +1582,208 @@ mod tests {
             Err(EngineError::Cancelled { .. }) => {}
             other => panic!("expected Cancelled, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_eligibility_classifies_router_errors() {
+        // Rate-limit, server errors, transport failures: fall back.
+        assert!(completion_failure_is_fallback_eligible(
+            "chat completion failed with HTTP 429: rate limited"
+        ));
+        assert!(completion_failure_is_fallback_eligible(
+            "chat completion failed with HTTP 500: upstream error"
+        ));
+        assert!(completion_failure_is_fallback_eligible(
+            "chat completion failed with HTTP 503: overloaded"
+        ));
+        assert!(completion_failure_is_fallback_eligible(
+            "connect: Connection refused (os error 111)"
+        ));
+        assert!(completion_failure_is_fallback_eligible("read: timed out"));
+        assert!(completion_failure_is_fallback_eligible(
+            "connection reset by peer"
+        ));
+        // Auth and other client errors: never fall back — another model
+        // on the same endpoint would fail the same way.
+        assert!(!completion_failure_is_fallback_eligible(
+            "gateway returned 401 - set VIBE_ROUTER_TOKEN"
+        ));
+        assert!(!completion_failure_is_fallback_eligible(
+            "provider returned 403 - check the API key saved for this provider"
+        ));
+        assert!(!completion_failure_is_fallback_eligible(
+            "chat completion failed with HTTP 404: model not found"
+        ));
+        assert!(!completion_failure_is_fallback_eligible(
+            "chat completion failed with HTTP 400: bad request"
+        ));
+    }
+
+    #[test]
+    fn complete_refuses_an_external_role_without_touching_the_network() {
+        let root = temp_root("external-complete");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config
+            .role_models
+            .insert("boss".to_string(), "external".to_string());
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        // No Router is running in this test: if the guard did not fire,
+        // the error would be a connect failure, not `role_external`.
+        match planner.complete("boss", "plan this", &session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(msg.contains("is external"), "message: {msg}");
+                assert!(msg.contains("calling agent"), "message: {msg}");
+            }
+            other => panic!("expected Aborted(role_external), got {other:?}"),
+        }
+        // The guard is per role: a mapped model role is unaffected.
+        let mut config = LivePlannerConfig::default_for(&root);
+        config
+            .role_models
+            .insert("boss".to_string(), "external".to_string());
+        config
+            .role_models
+            .insert("code".to_string(), "some-model".to_string());
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner.total_cost_micros = 0;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A minimal fake Router: answers each accepted connection with the
+    /// next scripted `(status, body)` pair, then closes. The client sends
+    /// one request per connection (`Connection: close`), so one accept
+    /// per completion attempt is enough.
+    fn run_fake_router(responses: Vec<(u16, &'static str)>) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                // Read the request head, then the declared body, so the
+                // client never blocks on a half-read request.
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head_text = String::from_utf8_lossy(&head).to_string();
+                let content_len = head_text
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body_buf = vec![0u8; content_len];
+                let _ = stream.read_exact(&mut body_buf);
+                let reason = match status {
+                    200 => "OK",
+                    429 => "Too Many Requests",
+                    _ => "Error",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn complete_falls_back_on_429_and_stays_on_the_fallback() {
+        let root = temp_root("fallback-429");
+        let ok_body = r#"{"choices":[{"message":{"content":"done"}}],"model":"fallback-model"}"#;
+        let (port, server) = run_fake_router(vec![
+            (429, r#"{"error":{"message":"rate limited"}}"#),
+            (200, ok_body),
+        ]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let events: std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let capture = events.clone();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(Box::new(
+            move |event, _session| {
+                capture.borrow_mut().push(event.kind.clone());
+            },
+        ));
+        let session = Session::new();
+        let answer = planner
+            .complete("code", "do the thing", &session)
+            .expect("the fallback model answers");
+        assert_eq!(answer, "done");
+        server.join().expect("fake Router thread");
+        // The switch was announced, and the run stays on the fallback:
+        // a later resolution for the same role returns it, not the
+        // primary that just failed.
+        let kinds = events.borrow();
+        assert!(
+            kinds.iter().any(|k| matches!(
+                k,
+                AgentEventKind::FallbackUsed {
+                    role,
+                    failed_model,
+                    next_model,
+                    ..
+                } if role == "code" && failed_model == "primary-model" && next_model == "fallback-model"
+            )),
+            "events: {kinds:?}"
+        );
+        assert_eq!(planner.active_model("code"), "fallback-model");
+        assert_eq!(
+            planner.models_used().get("code").map(|s| s.as_str()),
+            Some("fallback-model")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_fails_closed_when_the_chain_is_exhausted() {
+        let root = temp_root("fallback-exhausted");
+        let (port, server) = run_fake_router(vec![
+            (429, r#"{"error":{"message":"rate limited"}}"#),
+            (503, r#"{"error":{"message":"overloaded"}}"#),
+        ]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        match planner.complete("code", "do the thing", &session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(msg.contains("primary-model"), "message: {msg}");
+                assert!(msg.contains("fallback-model"), "message: {msg}");
+            }
+            other => panic!("expected Aborted, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

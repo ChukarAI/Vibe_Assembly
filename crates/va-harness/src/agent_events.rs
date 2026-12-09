@@ -87,6 +87,17 @@ pub enum AgentEventKind {
         total_cost_micros: u64,
         role_total_cost_micros: u64,
     },
+    /// A role's primary model failed with a rate-limit / unreachable /
+    /// 5xx-class error and the run switched to the next model in the
+    /// role's fallback chain. The run continues with the new model for
+    /// the rest of the run (sticky per role); the chain is exhausted only
+    /// when no candidate is left, which fails the run.
+    FallbackUsed {
+        role: String,
+        failed_model: String,
+        reason: String,
+        next_model: String,
+    },
     CostExceeded {
         role: Option<String>,
         spent_micros: u64,

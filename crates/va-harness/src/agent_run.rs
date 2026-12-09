@@ -707,6 +707,25 @@ fn make_sink(state: Rc<RefCell<SinkState>>) -> EventSink {
     Box::new(move |event, session| forward_event(&state, event, session))
 }
 
+/// Whether every role this run will use is external (map or override).
+/// An unmapped role counts as NOT external: the allocator may still pick
+/// a model for it, so the run may still need the Router.
+fn roles_all_external(req: &AgentRunRequest, roles: &AgentRoles) -> bool {
+    let used_roles: &[&str] = if req.mode == ExecutionMode::Chat {
+        &["chat"]
+    } else {
+        &["boss", "code", "debug"]
+    };
+    used_roles
+        .iter()
+        .all(|role| match req.role_overrides.get(*role) {
+            Some(o) if !o.model.trim().is_empty() => {
+                o.model.trim() == va_core::agent_roles::EXTERNAL_MODEL
+            }
+            _ => roles.roles.get(*role).is_some_and(|m| m.is_external()),
+        })
+}
+
 /// Pre-run cost estimate. Honest by construction:
 /// - offline mock: 0 (no Router calls are made);
 /// - every model the run will use is free: 0;
@@ -732,6 +751,9 @@ fn estimate_cost(
             _ => roles.roles.get(*role).map(|m| m.model.clone()),
         };
         match model {
+            // An external role costs nothing: the caller supplies it, so
+            // Assembly places no Router call for it.
+            Some(m) if m == va_core::agent_roles::EXTERNAL_MODEL => {}
             Some(m) => models.push(m),
             None => {
                 return (
@@ -740,6 +762,12 @@ fn estimate_cost(
                 );
             }
         }
+    }
+    if models.is_empty() {
+        return (
+            Some(0),
+            "every role this run uses is external — the caller supplies them, so Assembly makes no Router calls".to_string(),
+        );
     }
     if models.iter().all(|m| is_free_model(m, advertised)) {
         (
@@ -820,8 +848,11 @@ fn execute_run(
     }
 
     // Pre-flight + model validation against the live Router list.
+    // Skipped when every role this run will use is external: the run
+    // will never call the Router, so demanding it answer first would
+    // refuse a run that needs nothing from it.
     let mut advertised: Vec<GatewayModel> = Vec::new();
-    if !req.offline_mock {
+    if !req.offline_mock && !roles_all_external(&req, &roles) {
         match fetch_v1_models_detailed_default(900) {
             Ok(list) => {
                 advertised = list;
@@ -833,7 +864,13 @@ fn execute_run(
                             "role `{role}` maps to `{model}`, which the Router does not advertise"
                         ))
                         }
-                        va_core::agent_roles::RoleValidation::Ok { .. } => None,
+                        va_core::agent_roles::RoleValidation::UnknownFallback { role, model } => {
+                            Some(format!(
+                                "role `{role}` fallback `{model}` is not advertised by the Router"
+                            ))
+                        }
+                        va_core::agent_roles::RoleValidation::Ok { .. }
+                        | va_core::agent_roles::RoleValidation::OkFallback { .. } => None,
                     })
                     .collect();
                 if !bad.is_empty() {
@@ -914,6 +951,11 @@ fn execute_run(
     config.initial_cost_micros = base.cost_micros;
     for (role, entry) in &roles.roles {
         config.role_models.insert(role.clone(), entry.model.clone());
+        if !entry.fallbacks.is_empty() {
+            config
+                .role_fallbacks
+                .insert(role.clone(), entry.fallbacks.clone());
+        }
         if entry.effort != ReasoningEffort::Auto {
             config.role_effort.insert(role.clone(), entry.effort);
         }
@@ -1083,6 +1125,10 @@ fn error_kind_for(e: &EngineError) -> String {
         "scope_denied".to_string()
     } else if text.contains("cancelled") {
         "cancelled".to_string()
+    } else if text.contains("is external") {
+        // The planner refused a step that needs a caller-supplied role
+        // (see `LiveRouterPlanner::complete`).
+        "role_external".to_string()
     } else {
         "error".to_string()
     }
@@ -1507,6 +1553,104 @@ mod tests {
         assert_eq!(record.resumes, 1);
         assert_eq!(record.status, crate::agent_runs::RunStatus::Ok);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_boss_does_not_block_an_offline_mock_run() {
+        // The mock never calls a model, so an external Boss is fine here
+        // — and the run reports the role honestly as `external`.
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("external-mock");
+        let roles = parse_agent_roles(
+            r#"{"version": 3, "roles": {"boss": {"model": "external"}, "code": {"model": "mapped-code-model", "fallbacks": ["other-model"]}}}"#,
+        )
+        .unwrap();
+        va_core::agent_roles::save_agent_roles(&root, &roles).unwrap();
+        let result = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "add nothing".to_string(),
+                mode: ExecutionMode::Code,
+                offline_mock: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.status, "ok", "error: {:?}", result.error);
+        assert_eq!(
+            result.models_used.get("boss").map(|s| s.as_str()),
+            Some("external")
+        );
+        assert_eq!(
+            result.models_used.get("code").map(|s| s.as_str()),
+            Some("mapped-code-model")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_external_live_run_skips_the_router_preflight() {
+        // No Router is running in this test. If the pre-flight ran, the
+        // run would refuse as `router_unreachable`; with every used role
+        // external it must reach the planner instead and fail closed as
+        // `role_external` — the step belongs to the caller.
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("all-external-live");
+        let roles = parse_agent_roles(
+            r#"{"version": 3, "roles": {"boss": {"model": "external"}, "code": {"model": "external"}, "debug": {"model": "external"}}}"#,
+        )
+        .unwrap();
+        va_core::agent_roles::save_agent_roles(&root, &roles).unwrap();
+        let result = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "add nothing".to_string(),
+                mode: ExecutionMode::Code,
+                offline_mock: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.status, "error", "error: {:?}", result.error);
+        assert_eq!(result.error_kind.as_deref(), Some("role_external"));
+        assert!(
+            result.error.unwrap().contains("is external"),
+            "the error must name the external role"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn estimate_is_zero_when_every_used_role_is_external() {
+        let roles =
+            parse_agent_roles(r#"{ "version": 3, "roles": { "chat": { "model": "external" } } }"#)
+                .unwrap();
+        let req = AgentRunRequest {
+            task: "x".to_string(),
+            mode: ExecutionMode::Chat,
+            offline_mock: false,
+            ..Default::default()
+        };
+        let (estimate, basis) = estimate_cost(&req, &roles, &[]);
+        assert_eq!(estimate, Some(0));
+        assert!(basis.contains("external"), "basis: {basis}");
+        // Mixed: an external role costs nothing, a mapped paid role is
+        // still unknown-priced — the estimate never invents a number.
+        let mixed = parse_agent_roles(
+            r#"{ "version": 3, "roles": { "boss": { "model": "external" }, "code": { "model": "paid-model" }, "debug": { "model": "free-model:free" } } }"#,
+        )
+        .unwrap();
+        let req = AgentRunRequest {
+            task: "x".to_string(),
+            mode: ExecutionMode::Code,
+            offline_mock: false,
+            ..Default::default()
+        };
+        let advertised = vec![GatewayModel {
+            id: "free-model:free".to_string(),
+            effort_levels: None,
+            members: None,
+        }];
+        let (estimate, _) = estimate_cost(&req, &mixed, &advertised);
+        assert_eq!(estimate, None);
     }
 
     #[test]
