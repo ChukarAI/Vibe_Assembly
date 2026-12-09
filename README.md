@@ -544,22 +544,24 @@ vibe-assembly-agent doctor --json
 ```
 
 **Configure the roles.** The per-role model map is `.ai/agent_roles.json`
-(version 2): each of the six roles — `boss`, `code`, `debug`, `judge`,
-`agent`, `chat` — maps to a model id and a reasoning effort, plus run limits.
-Each role may also declare its own cost cap (`max_cost_micros`) and the tools
-it may use (`tools: {patch, verify}`); a missing key means the role default.
+(version 3; v1/v2 files still load, the writer writes v3): each of the six
+roles — `boss`, `code`, `debug`, `judge`, `agent`, `chat` — maps to a model
+id and a reasoning effort, plus run limits. Each role may also declare its
+own cost cap (`max_cost_micros`) and the tools it may use
+(`tools: {patch, verify}`); a missing key means the role default.
 Put the strongest model on Boss, a coder on Code, a cheap model on Chat:
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "roles": {
     "boss": { "model": "gpt-5", "effort": "high" },
     "code": {
       "model": "qwen3-coder",
       "effort": "medium",
       "max_cost_micros": 500000,
-      "tools": { "patch": true, "verify": false }
+      "tools": { "patch": true, "verify": false },
+      "fallbacks": ["qwen3-coder-free", "deepseek-chat"]
     },
     "chat": { "model": "gemini-2.0-flash", "effort": "low" }
   },
@@ -580,9 +582,32 @@ an invalid file refuses every run, fail-closed:
 vibe-assembly-agent roles-set --role boss --model gpt-5 --effort high
 vibe-assembly-agent roles-set --role code --model qwen3-coder --max-steps 30
 vibe-assembly-agent roles-set --role code --model qwen3-coder --role-cap-micros 500000 --tools patch
+vibe-assembly-agent roles-set --role code --model qwen3-coder --fallbacks qwen3-coder-free,deepseek-chat
 vibe-assembly-agent roles --json
 vibe-assembly-agent roles-validate --json   # ok / unknown / unvalidated per role
 ```
+
+**External roles.** A role may be `external` instead of a model — the
+caller does that role, Assembly never calls a model for it. That is the
+deployment where a strong outer agent IS the Boss (planning happens
+outside), and the mirror of a weak outer agent driving Assembly with a
+strong user-bought Boss model. Set it with `roles-set --role boss
+--external` (clears any fallback chain); a run step that would need an
+external role's model fails closed with `error_kind: "role_external"`.
+`recommend` skips external roles, and validation never asks the Router
+about them. The default is unchanged: boss stays a model unless you set
+it external.
+
+**Fallback chains.** Each role may list ordered `fallbacks` (up to 5).
+When the primary fails with a rate-limit / unreachable / 429-class error,
+the run tries the next model in the chain and emits a `fallback_used`
+event (role, failed model, reason, next model); only when the chain is
+exhausted does it fail closed. A fallback that succeeds is sticky for the
+rest of the run, and cost is tracked per model actually used. Fallbacks are
+validated against the Router pool exactly like primaries — an unknown model
+in the chain is rejected at set/validate time, never silently skipped at
+run time. Fallback never applies to `scope_denied`, `cost_exceeded`, or
+validation errors.
 
 Tool scopes (enforced in the engine, the thing that touches disk/shell):
 `patch` = writes, `verify` = shell. Defaults: boss read-only, code write /
@@ -619,6 +644,7 @@ vibe-assembly-agent cancel run-9f2c41ab77      # stop a running run
 
 The result carries `status` (`ok` | `stagnation` | `error` |
 `router_unreachable` | `refused` | `cancelled`), `mode`, `run_id`, `models_used`, `steps`, `patches`,
+`error_kind` (`role_external` when a step needed an external role's model, `router_unreachable`, `cost_exceeded`, `scope_denied`, …),
 `verifications`, `judge_rejections`, `cost_micros`, `duration_ms`,
 `files_touched`, `estimated_cost_micros` + `cost_estimate_basis` (0 only when
 every model is free or the run is offline-mock; otherwise `null` — unknown,
