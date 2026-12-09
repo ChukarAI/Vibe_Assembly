@@ -1,0 +1,172 @@
+//! Integration tests for the `agent` command group (ADR-023): the
+//! scriptable surface an external agent drives — role maps, Router model
+//! discovery, structured runs. Everything here runs offline (no Router);
+//! the Router-dependent paths are covered by the MCP unit tests, which
+//! assert the unreachable case explicitly.
+
+use std::path::Path;
+use std::process::Command;
+
+fn run_cli(cwd: &Path, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("run vibe-assembly");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+fn fresh_workspace(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = std::env::temp_dir().join(format!("va-agent-cli-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (ok, out, err) = run_cli(&base, &["init", "demo"]);
+    assert!(ok, "init failed: {out} {err}");
+    let root = base.join("demo");
+    (base, root)
+}
+
+fn json_of(stdout: &str) -> serde_json::Value {
+    serde_json::from_str(stdout).unwrap_or_else(|e| panic!("stdout is not JSON: {e}\n{stdout}"))
+}
+
+#[test]
+fn fresh_init_models_json_works() {
+    let (base, root) = fresh_workspace("models");
+    // Regression guard for F4: `models` used to fail on a fresh workspace
+    // because init never seeded .ai/model_knowledge.json.
+    assert!(root.join(".ai").join("model_knowledge.json").is_file());
+    let (ok, out, err) = run_cli(&root, &["models", "--json"]);
+    assert!(ok, "models --json failed: {out} {err}");
+    let doc = json_of(&out);
+    assert_eq!(doc["live"], false);
+    assert!(
+        doc["assignments"]["boss"]["model"].as_str().is_some(),
+        "offline allocation must assign a boss: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn agent_roles_round_trip() {
+    let (base, root) = fresh_workspace("roles");
+    let (ok, out, _) = run_cli(&root, &["agent", "roles", "--json"]);
+    assert!(ok, "roles --json failed: {out}");
+    assert_eq!(json_of(&out)["file_exists"], false);
+
+    let (ok, out, err) = run_cli(
+        &root,
+        &[
+            "agent",
+            "roles-set",
+            "--role",
+            "boss",
+            "--model",
+            "gpt-5",
+            "--effort",
+            "high",
+        ],
+    );
+    assert!(ok, "roles-set failed: {out} {err}");
+
+    // The file on disk must be the strict format (valid by construction).
+    let text = std::fs::read_to_string(root.join(".ai").join("agent_roles.json")).unwrap();
+    assert!(text.contains("gpt-5"), "saved role map: {text}");
+
+    // Re-setting the model without --effort preserves the effort.
+    let (ok, _, err) = run_cli(
+        &root,
+        &["agent", "roles-set", "--role", "boss", "--model", "gpt-5.1"],
+    );
+    assert!(ok, "roles-set (effort-preserving) failed: {err}");
+    let (ok, out, _) = run_cli(&root, &["agent", "roles", "--json"]);
+    assert!(ok, "roles --json failed: {out}");
+    let doc = json_of(&out);
+    assert_eq!(doc["roles"]["boss"]["model"], "gpt-5.1");
+    assert_eq!(doc["roles"]["boss"]["effort"], "high");
+
+    // Unknown roles fail closed, never silently accepted.
+    let (ok, _, err) = run_cli(
+        &root,
+        &["agent", "roles-set", "--role", "bogus", "--model", "x"],
+    );
+    assert!(!ok, "unknown role must fail");
+    assert!(err.contains("unknown role"), "stderr: {err}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn agent_roles_validate_offline_is_unvalidated() {
+    let (base, root) = fresh_workspace("validate");
+    let (ok, _, err) = run_cli(
+        &root,
+        &[
+            "agent",
+            "roles-set",
+            "--role",
+            "code",
+            "--model",
+            "qwen3-coder",
+        ],
+    );
+    assert!(ok, "roles-set failed: {err}");
+    // The Router is offline in the test sandbox: validation degrades to
+    // "unvalidated" and still exits 0 — it must not fail a run that
+    // cannot know.
+    let (ok, out, err) = run_cli(&root, &["agent", "roles-validate", "--json"]);
+    assert!(ok, "roles-validate failed: {out} {err}");
+    let doc = json_of(&out);
+    assert_eq!(doc["router_reachable"], false);
+    assert_eq!(doc["results"][0]["status"], "unvalidated");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn agent_run_offline_mock_chat_json() {
+    let (base, root) = fresh_workspace("run");
+    let (ok, out, err) = run_cli(
+        &root,
+        &[
+            "agent",
+            "run",
+            "--task",
+            "Say hello in one sentence.",
+            "--mode",
+            "chat",
+            "--offline-mock",
+            "--json",
+        ],
+    );
+    assert!(ok, "agent run failed: {out} {err}");
+    let doc = json_of(&out);
+    assert_eq!(doc["status"], "ok");
+    assert_eq!(doc["mode"], "chat");
+    assert_eq!(doc["cost_micros"], 0);
+    assert!(
+        doc["answer"]
+            .as_str()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false),
+        "chat answer missing: {out}"
+    );
+    // A run with no task is a JSON error, not a bare exit code.
+    let (ok, out, _) = run_cli(&root, &["agent", "run", "--mode", "chat", "--json"]);
+    assert!(!ok, "run without a task must fail");
+    assert_eq!(json_of(&out)["status"], "error");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn agent_models_offline_is_json_error() {
+    let (base, root) = fresh_workspace("models-offline");
+    let (ok, out, _) = run_cli(&root, &["agent", "models", "--json"]);
+    assert!(!ok, "agent models must fail with the Router offline");
+    let doc = json_of(&out);
+    assert_eq!(doc["status"], "error");
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -1,6 +1,12 @@
 //! Built-in JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio.
 //!
-//! Exposes Vibe Assembly's native tools to external agents (Hermes Agent, Claude Code, etc.):
+//! Exposes Vibe Assembly's native tools to external agents (Hermes Agent, Claude Code, etc.).
+//! Agent-facing additions (ADR-023): `vibe_assembly_agent_roles`
+//! (the per-role model map), `vibe_assembly_router_models` (live Router
+//! catalogue with free flags), and `vibe_assembly_run_task` (one task
+//! through the loop with cost/deadline/recursion guards). The older tools
+//! are unchanged except `vibe_assembly_auto_combo` (real model pool, no
+//! invented ids) and `vibe_assembly_repomap` (`format: "json"`).
 //! * `vibe_assembly_list_blocks`: returns hash-anchored code blocks for a file.
 //! * `vibe_assembly_patch_block`: applies deterministic hash-anchored edits with 1-hop recovery.
 //! * `vibe_assembly_judge_diff`: evaluates a unified diff against anti-slop and minimalism rules.
@@ -16,9 +22,17 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use va_core::knowledge::auto_combo;
-use va_core::router_client::fetch_default;
+use va_core::agent_roles::{
+    is_free_model, load_agent_roles, parse_agent_roles, save_agent_roles, serialize_agent_roles,
+    validate_against_router, AgentRoles, RoleModel,
+};
+use va_core::knowledge::{auto_combo, Role};
+use va_core::modes::{ExecutionMode, ReasoningEffort};
+use va_core::router_client::{
+    available_model_pool, fetch_v1_models_detailed_default, router_endpoint,
+};
 use va_core::runtime::AtomicStateSync;
+use va_harness::agent_run::{run_agent_task, AgentRunRequest};
 use va_harness::computer_use::{
     ComputerAction, ComputerUseRunner, DryRunDriver, PolicyDecision, SafetyPolicy, ScreenRect,
     ScreenshotScale, TargetContext,
@@ -168,16 +182,57 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_auto_combo",
-                    "description": "Compute optimal 6-role model allocation for Boss, Code, Debug, Judge, Chat, Agent.",
+                    "description": "Compute optimal 6-role model allocation for Boss, Code, Debug, Judge, Chat, Agent. The model pool is the live Router's models when reachable, else .ai/model_combo.txt plus Vibe Local; the result names its source and never invents models.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "models": {
                                 "type": "array",
                                 "items": { "type": "string" },
-                                "description": "Optional list of model IDs; if omitted queries live router"
+                                "description": "Optional list of model IDs; if omitted uses the real available pool (live router, else combo file)"
                             }
                         }
+                    }
+                },
+                {
+                    "name": "vibe_assembly_agent_roles",
+                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth). `validate` also checks every mapped model against the Router's live advertised list when reachable.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["get", "validate", "set"], "description": "get: show the effective map; validate: check it against the live Router list; set: persist roles/limits" },
+                            "roles": { "type": "object", "description": "For set: {role: {model, effort?}} — only the given roles change" },
+                            "limits": { "type": "object", "description": "For set: {max_steps?, max_cost_micros?, run_timeout_ms?, max_depth?}" }
+                        },
+                        "required": ["action"]
+                    }
+                },
+                {
+                    "name": "vibe_assembly_router_models",
+                    "description": "List the models the configured Vibe Router advertises right now (GET /v1/models) with effort_levels, combo members, and free flags (a model is free when its id ends in :free or it is a member of the daily-free/free combo). Use this to choose per-role models before writing the role map.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "free_only": { "type": "boolean", "description": "Only list free models (default false)" }
+                        }
+                    }
+                },
+                {
+                    "name": "vibe_assembly_run_task",
+                    "description": "Run one task through Assembly's Observe -> Think -> Patch -> Verify -> Debug -> Judge loop in the given mode (code, web, chat, debug), with the agent role map applied. Chat mode is a single read-only ask. The run enforces the recursion guard, a cost cap, and a wall-clock deadline, pre-flights the Router, and returns a structured result (status, models used, steps, patches, cost, duration, files touched). This call blocks until the run finishes; set max_steps / run_timeout_ms to bound it.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "task": { "type": "string", "description": "Task text (required)" },
+                            "mode": { "type": "string", "enum": ["code", "web", "chat", "debug"], "description": "Execution mode (default code)" },
+                            "max_steps": { "type": "integer", "description": "Step cap for this run (overrides the role-map limit)" },
+                            "run_timeout_ms": { "type": "integer", "description": "Wall-clock deadline for this run in milliseconds" },
+                            "max_cost_micros": { "type": "integer", "description": "Spend cap in micro-dollars for this run (0 = no cap)" },
+                            "offline_mock": { "type": "boolean", "description": "Deterministic offline synthesis; never calls the Router (default false)" },
+                            "role_models": { "type": "object", "description": "Ephemeral per-role overrides for this run only: {role: model-id}" },
+                            "role_effort": { "type": "object", "description": "Ephemeral per-role reasoning effort for this run only: {role: auto|minimal|low|medium|high|xhigh}" }
+                        },
+                        "required": ["task"]
                     }
                 },
                 {
@@ -194,6 +249,11 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                                 "type": "array",
                                 "items": { "type": "string" },
                                 "description": "Priority file paths to render first"
+                            },
+                            "format": {
+                                "type": "string",
+                                "enum": ["text", "json"],
+                                "description": "text (default): human rendering; json: the structured map, same shape as `vibe-assembly repomap --json`"
                             }
                         }
                     }
@@ -339,6 +399,24 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
     };
 
     serde_json::to_string(&resp).ok()
+}
+
+/// One tool result carrying a JSON document as its text content.
+fn tool_text(doc: &Value) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(doc).unwrap_or_default()
+        }],
+        "isError": false
+    })
+}
+
+/// The agent role map as a JSON document (roles + limits, no file I/O).
+/// Shared with the CLI through `va_core::agent_roles::to_json` so the two
+/// surfaces cannot drift.
+fn agent_roles_json(roles: &AgentRoles) -> Value {
+    va_core::agent_roles::to_json(roles)
 }
 
 fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, Value> {
@@ -580,27 +658,28 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             }
         }
         "vibe_assembly_auto_combo" => {
-            let models: Vec<String> =
-                if let Some(arr) = args.get("models").and_then(|v| v.as_array()) {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                } else {
-                    let gw = fetch_default();
-                    if gw.is_live() {
-                        gw.model_names()
-                    } else {
-                        vec![
-                            "claude-opus".into(),
-                            "qwen3-coder".into(),
-                            "deepseek-r1".into(),
-                            "gemini-2.0-flash".into(),
-                        ]
-                    }
-                };
+            // The pool is the real available set: live Router models, else
+            // the combo file plus Vibe Local. It used to fall back to a
+            // hardcoded list of models the workspace may not have at all.
+            let (models, source) = if let Some(arr) = args.get("models").and_then(|v| v.as_array())
+            {
+                let list: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect();
+                (list, "caller-supplied".to_string())
+            } else {
+                let r = root.unwrap_or_else(|| Path::new("."));
+                available_model_pool(r)
+            };
+            if models.is_empty() {
+                return Err(
+                    json!({"code": -32000, "message": "No models available - Vibe Router is offline, .ai/model_combo.txt is missing, and no Vibe Local node answered"}),
+                );
+            }
 
             let assignments = auto_combo(&models, 0.5);
-            let mut out_map = BTreeMap::new();
+            let mut out_map = serde_json::Map::new();
             for a in assignments {
                 out_map.insert(
                     a.role.as_str().to_string(),
@@ -610,6 +689,8 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     }),
                 );
             }
+            out_map.insert("source".to_string(), json!(source));
+            out_map.insert("models_available".to_string(), json!(models.len()));
 
             Ok(json!({
                 "content": [{
@@ -617,6 +698,246 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     "text": serde_json::to_string_pretty(&out_map).unwrap_or_default()
                 }],
                 "isError": false
+            }))
+        }
+        "vibe_assembly_agent_roles" => {
+            let r = root.ok_or_else(|| {
+                json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
+            })?;
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            match action {
+                "get" => {
+                    let loaded =
+                        load_agent_roles(r).map_err(|e| json!({"code": -32000, "message": e}))?;
+                    let (roles, file_exists) = match loaded {
+                        Some(roles) => (roles, true),
+                        None => (AgentRoles::default(), false),
+                    };
+                    let mut out = agent_roles_json(&roles);
+                    out["file_exists"] = json!(file_exists);
+                    Ok(tool_text(&out))
+                }
+                "validate" => {
+                    let loaded =
+                        load_agent_roles(r).map_err(|e| json!({"code": -32000, "message": e}))?;
+                    let Some(roles) = loaded else {
+                        return Ok(tool_text(&json!({
+                            "file_exists": false,
+                            "note": "no .ai/agent_roles.json; defaults apply, nothing to validate",
+                            "router_reachable": false,
+                            "results": []
+                        })));
+                    };
+                    match fetch_v1_models_detailed_default(900) {
+                        Ok(advertised) => {
+                            let results: Vec<Value> =
+                                validate_against_router(&roles, &advertised)
+                                    .into_iter()
+                                    .map(|v| match v {
+                                        va_core::agent_roles::RoleValidation::Ok {
+                                            role,
+                                            model,
+                                        } => json!({"role": role, "model": model, "status": "ok"}),
+                                        va_core::agent_roles::RoleValidation::UnknownModel {
+                                            role,
+                                            model,
+                                        } => json!({"role": role, "model": model, "status": "unknown", "reason": "not advertised by the Router"}),
+                                    })
+                                    .collect();
+                            Ok(tool_text(&json!({
+                                "file_exists": true,
+                                "router_reachable": true,
+                                "results": results
+                            })))
+                        }
+                        Err(e) => {
+                            let results: Vec<Value> = roles
+                                .roles
+                                .iter()
+                                .map(|(role, entry)| {
+                                    json!({"role": role, "model": entry.model, "status": "unvalidated", "reason": format!("Router unreachable: {e}")})
+                                })
+                                .collect();
+                            Ok(tool_text(&json!({
+                                "file_exists": true,
+                                "router_reachable": false,
+                                "results": results
+                            })))
+                        }
+                    }
+                }
+                "set" => {
+                    let mut roles = load_agent_roles(r)
+                        .map_err(|e| json!({"code": -32000, "message": e}))?
+                        .unwrap_or_default();
+                    if let Some(obj) = args.get("roles").and_then(|v| v.as_object()) {
+                        for (key, entry) in obj {
+                            let role = Role::parse(key).ok_or_else(|| {
+                                json!({"code": -32602, "message": format!("Unknown role `{key}` (expected boss|code|debug|judge|agent|chat)")})
+                            })?;
+                            let entry_obj = entry.as_object().ok_or_else(|| {
+                                json!({"code": -32602, "message": format!("Role `{key}` must be an object with a `model` string")})
+                            })?;
+                            for ekey in entry_obj.keys() {
+                                if !matches!(ekey.as_str(), "model" | "effort") {
+                                    return Err(
+                                        json!({"code": -32602, "message": format!("Unknown key `{ekey}` in role `{key}` (expected model|effort)")}),
+                                    );
+                                }
+                            }
+                            let model = entry_obj
+                                .get("model")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| {
+                                    json!({"code": -32602, "message": format!("Role `{key}` needs a `model` string")})
+                                })?;
+                            let effort = match entry_obj.get("effort") {
+                                Some(v) => {
+                                    let s = v.as_str().ok_or_else(|| {
+                                        json!({"code": -32602, "message": format!("Role `{key}` `effort` must be a string")})
+                                    })?;
+                                    s.parse::<ReasoningEffort>().map_err(|e| {
+                                        json!({"code": -32602, "message": format!("Role `{key}`: {e}")})
+                                    })?
+                                }
+                                None => ReasoningEffort::Auto,
+                            };
+                            roles.set_role(role, model.trim(), effort);
+                        }
+                    }
+                    if let Some(obj) = args.get("limits").and_then(|v| v.as_object()) {
+                        for (key, v) in obj {
+                            let n = v.as_u64().ok_or_else(|| {
+                                json!({"code": -32602, "message": format!("Limit `{key}` must be a non-negative integer")})
+                            })?;
+                            match key.as_str() {
+                                "max_steps" => roles.limits.max_steps = n as u32,
+                                "max_cost_micros" => roles.limits.max_cost_micros = n,
+                                "run_timeout_ms" => roles.limits.run_timeout_ms = n,
+                                "max_depth" => roles.limits.max_depth = n as u32,
+                                other => {
+                                    return Err(
+                                        json!({"code": -32602, "message": format!("Unknown limit `{other}` (expected max_steps|max_cost_micros|run_timeout_ms|max_depth)")}),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // Round-trip through the strict parser: the file that
+                    // lands on disk is guaranteed valid by construction.
+                    let checked = parse_agent_roles(&serialize_agent_roles(&roles))
+                        .map_err(|e| json!({"code": -32602, "message": e}))?;
+                    save_agent_roles(r, &checked)
+                        .map_err(|e| json!({"code": -32000, "message": e}))?;
+                    let mut out = agent_roles_json(&checked);
+                    out["file_exists"] = json!(true);
+                    Ok(tool_text(&out))
+                }
+                _ => Err(
+                    json!({"code": -32602, "message": "Invalid `action` (expected get|validate|set)"}),
+                ),
+            }
+        }
+        "vibe_assembly_router_models" => {
+            let free_only = args
+                .get("free_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let advertised = fetch_v1_models_detailed_default(900).map_err(|e| {
+                json!({"code": -32000, "message": format!("Vibe Router did not answer GET /v1/models: {e}")})
+            })?;
+            let (host, port, _) = router_endpoint();
+            let mut entries: Vec<Value> = Vec::new();
+            for m in &advertised {
+                let free = is_free_model(&m.id, &advertised);
+                if free_only && !free {
+                    continue;
+                }
+                entries.push(json!({
+                    "id": m.id,
+                    "effort_levels": m.effort_levels,
+                    "members": m.members,
+                    "free": free,
+                    "is_combo": m.members.is_some(),
+                }));
+            }
+            let total = entries.len();
+            let free_count = entries
+                .iter()
+                .filter(|e| e["free"].as_bool() == Some(true))
+                .count();
+            Ok(tool_text(&json!({
+                "router": format!("{host}:{port}"),
+                "total": total,
+                "free_count": free_count,
+                "models": entries
+            })))
+        }
+        "vibe_assembly_run_task" => {
+            let r = root.ok_or_else(|| {
+                json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
+            })?;
+            let task = args
+                .get("task")
+                .and_then(|v| v.as_str())
+                .ok_or_else(
+                    || json!({"code": -32602, "message": "Missing required argument `task`"}),
+                )?
+                .to_string();
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("code")
+                .parse::<ExecutionMode>()
+                .map_err(|e| json!({"code": -32602, "message": e}))?;
+            let mut overrides: BTreeMap<String, RoleModel> = BTreeMap::new();
+            if let Some(obj) = args.get("role_models").and_then(|v| v.as_object()) {
+                for (key, v) in obj {
+                    let model = v.as_str().ok_or_else(|| {
+                        json!({"code": -32602, "message": format!("role_models `{key}` must be a model id string")})
+                    })?;
+                    overrides.insert(key.clone(), RoleModel::new(model));
+                }
+            }
+            if let Some(obj) = args.get("role_effort").and_then(|v| v.as_object()) {
+                for (key, v) in obj {
+                    let s = v.as_str().ok_or_else(|| {
+                        json!({"code": -32602, "message": format!("role_effort `{key}` must be an effort string")})
+                    })?;
+                    let effort = s.parse::<ReasoningEffort>().map_err(
+                        |e| json!({"code": -32602, "message": format!("role_effort `{key}`: {e}")}),
+                    )?;
+                    // Effort-only override: the model comes from the role
+                    // map (run_agent_task fills it in, and refuses when the
+                    // map has no model for the role either).
+                    overrides
+                        .entry(key.clone())
+                        .or_insert_with(|| RoleModel::new(""))
+                        .effort = effort;
+                }
+            }
+            let req = AgentRunRequest {
+                task,
+                mode,
+                role_overrides: overrides,
+                max_steps: args
+                    .get("max_steps")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
+                run_timeout_ms: args.get("run_timeout_ms").and_then(|v| v.as_u64()),
+                max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
+                offline_mock: args
+                    .get("offline_mock")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                effort: ReasoningEffort::Auto,
+            };
+            let result = run_agent_task(r, req);
+            let is_error = result.status != "ok";
+            let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": is_error
             }))
         }
         "vibe_assembly_repomap" => {
@@ -636,6 +957,21 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
 
             let r = root.unwrap_or_else(|| Path::new("."));
             let repomap = RepoMap::scan(r);
+            let format = args
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("text");
+            if format == "json" {
+                // Structured map, same shape as `vibe-assembly repomap --json`.
+                return Ok(tool_text(
+                    &serde_json::to_value(&repomap).unwrap_or(Value::Null),
+                ));
+            }
+            if format != "text" {
+                return Err(
+                    json!({"code": -32602, "message": "Invalid `format` (expected text|json)"}),
+                );
+            }
             let rendered = repomap.render_within_budget(budget, &priority_files);
 
             Ok(json!({
@@ -1019,6 +1355,9 @@ mod tests {
         assert!(names.contains(&"vibe_assembly_judge_diff"));
         assert!(names.contains(&"vibe_assembly_session_dag"));
         assert!(names.contains(&"vibe_assembly_auto_combo"));
+        assert!(names.contains(&"vibe_assembly_agent_roles"));
+        assert!(names.contains(&"vibe_assembly_router_models"));
+        assert!(names.contains(&"vibe_assembly_run_task"));
         assert!(names.contains(&"vibe_assembly_repomap"));
         assert!(names.contains(&"vibe_assembly_diagnose_blocks"));
         assert!(names.contains(&"vibe_assembly_tournament_step"));
@@ -1298,5 +1637,156 @@ mod tests {
         let resp_str = handle_mcp_request(&req, None).expect("must produce response");
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         assert_eq!(resp["result"]["isError"], false);
+    }
+
+    /// Parse the JSON document a tool returns as its text content.
+    fn tool_doc(resp: &Value) -> Value {
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn mcp_agent_roles_get_set_validate_round_trip() {
+        let root = mcp_temp_root("roles");
+        let get = call_tool(&root, "vibe_assembly_agent_roles", json!({"action": "get"}));
+        assert_eq!(get["result"]["isError"], false);
+        let doc = tool_doc(&get);
+        assert_eq!(doc["file_exists"], false);
+        assert_eq!(doc["limits"]["max_steps"], 50);
+        assert_eq!(doc["limits"]["max_depth"], 1);
+
+        let set = call_tool(
+            &root,
+            "vibe_assembly_agent_roles",
+            json!({
+                "action": "set",
+                "roles": {
+                    "boss": {"model": "gpt-5.2", "effort": "high"},
+                    "code": {"model": "claude-sonnet-4.6"}
+                },
+                "limits": {"max_cost_micros": 123}
+            }),
+        );
+        assert_eq!(set["result"]["isError"], false);
+        let doc = tool_doc(&set);
+        assert_eq!(doc["file_exists"], true);
+        assert_eq!(doc["roles"]["boss"]["model"], "gpt-5.2");
+        assert_eq!(doc["roles"]["boss"]["effort"], "high");
+        assert_eq!(doc["roles"]["code"]["effort"], "auto");
+        assert_eq!(doc["limits"]["max_cost_micros"], 123);
+
+        // The file on disk parses with the strict validator.
+        let on_disk = std::fs::read_to_string(root.join(".ai").join("agent_roles.json")).unwrap();
+        assert!(on_disk.contains("gpt-5.2"));
+
+        // Unknown role is a clean -32602, and the file is untouched.
+        let bad = call_tool(
+            &root,
+            "vibe_assembly_agent_roles",
+            json!({"action": "set", "roles": {"wizard": {"model": "x"}}}),
+        );
+        assert_eq!(bad["error"]["code"], -32602);
+
+        // No Router in the test sandbox: validation degrades to
+        // "unvalidated", it does not fail.
+        let validate = call_tool(
+            &root,
+            "vibe_assembly_agent_roles",
+            json!({"action": "validate"}),
+        );
+        assert_eq!(validate["result"]["isError"], false);
+        let doc = tool_doc(&validate);
+        assert_eq!(doc["router_reachable"], false);
+        assert_eq!(doc["results"].as_array().unwrap().len(), 2);
+        assert!(doc["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] == "unvalidated"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_router_models_unreachable_is_a_clean_error() {
+        let root = mcp_temp_root("router-models");
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_router_models",
+            json!({"free_only": true}),
+        );
+        assert_eq!(resp["error"]["code"], -32000);
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("/v1/models"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_run_task_offline_mock_chat_returns_an_answer() {
+        let root = mcp_temp_root("run-task");
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_run_task",
+            json!({"task": "what does this repo do?", "mode": "chat", "offline_mock": true}),
+        );
+        assert_eq!(resp["result"]["isError"], false);
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["status"], "ok");
+        assert_eq!(doc["mode"], "chat");
+        assert!(doc["answer"].as_str().unwrap().contains("Offline mock"));
+        assert_eq!(doc["cost_micros"], 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_run_task_requires_a_task() {
+        let root = mcp_temp_root("run-task-empty");
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_run_task",
+            json!({"mode": "chat", "offline_mock": true}),
+        );
+        assert_eq!(resp["error"]["code"], -32602);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_auto_combo_uses_the_combo_file_not_invented_models() {
+        let root = mcp_temp_root("auto-combo");
+        std::fs::write(
+            root.join(".ai").join("model_combo.txt"),
+            "gemini-2.0-flash\ndeepseek-chat\n",
+        )
+        .unwrap();
+        let resp = call_tool(&root, "vibe_assembly_auto_combo", json!({}));
+        assert_eq!(resp["result"]["isError"], false);
+        let doc = tool_doc(&resp);
+        assert!(doc["source"].as_str().unwrap().contains("model_combo.txt"));
+        assert_eq!(doc["models_available"], 2);
+        for role in ["boss", "code", "debug", "judge", "agent", "chat"] {
+            let model = doc[role]["model"].as_str().unwrap();
+            assert!(
+                ["gemini-2.0-flash", "deepseek-chat"].contains(&model),
+                "role {role} got invented model {model}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_repomap_json_format_is_structured() {
+        let root = mcp_temp_root("repomap-json");
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_repomap",
+            json!({"max_tokens": 512, "format": "json"}),
+        );
+        assert_eq!(resp["result"]["isError"], false);
+        let doc = tool_doc(&resp);
+        assert!(doc.get("files").is_some(), "json repomap must carry files");
+        let bad = call_tool(&root, "vibe_assembly_repomap", json!({"format": "yaml"}));
+        assert_eq!(bad["error"]["code"], -32602);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
