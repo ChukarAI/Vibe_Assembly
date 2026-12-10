@@ -578,6 +578,7 @@ pub fn run_plan(
             max_steps: base.max_steps,
             run_timeout_ms: base.run_timeout_ms,
             max_cost_micros: base.max_cost_micros,
+            max_tokens: base.max_tokens,
             offline_mock: base.offline_mock,
             effort: base.effort,
             run_id: None,
@@ -878,6 +879,7 @@ pub fn preview_plan_steps(
             max_steps: base.max_steps,
             run_timeout_ms: base.run_timeout_ms,
             max_cost_micros: base.max_cost_micros,
+            max_tokens: base.max_tokens,
             offline_mock: base.offline_mock,
             effort: base.effort,
             run_id: None,
@@ -1033,6 +1035,7 @@ mod tests {
                 max_cost_micros: None,
                 tools: None,
                 fallbacks: Vec::new(),
+                max_tokens: None,
             },
         );
         let base = AgentRunRequest {
@@ -1042,6 +1045,7 @@ mod tests {
             max_steps: None,
             run_timeout_ms: None,
             max_cost_micros: None,
+            max_tokens: None,
             offline_mock: true,
             effort: ReasoningEffort::Auto,
             run_id: None,
@@ -1087,6 +1091,7 @@ mod tests {
             max_steps: None,
             run_timeout_ms: None,
             max_cost_micros: None,
+            max_tokens: None,
             offline_mock: true,
             effort: ReasoningEffort::Auto,
             run_id: None,
@@ -1125,6 +1130,7 @@ mod tests {
                 max_cost_micros: None,
                 tools: None,
                 fallbacks: Vec::new(),
+                max_tokens: None,
             },
         );
         let base = AgentRunRequest {
@@ -1134,6 +1140,7 @@ mod tests {
             max_steps: None,
             run_timeout_ms: None,
             max_cost_micros: None,
+            max_tokens: None,
             offline_mock: true,
             effort: ReasoningEffort::Auto,
             run_id: None,
@@ -1168,6 +1175,7 @@ mod tests {
             max_steps: None,
             run_timeout_ms: None,
             max_cost_micros: None,
+            max_tokens: None,
             offline_mock: true,
             effort: ReasoningEffort::Auto,
             run_id: None,

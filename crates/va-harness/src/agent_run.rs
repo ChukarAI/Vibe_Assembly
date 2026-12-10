@@ -34,7 +34,9 @@ use va_core::agent_roles::{
 };
 use va_core::knowledge::context_window_tokens;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
-use va_core::router_client::{fetch_v1_models_detailed_with_auth, GatewayModel, RouterAuth};
+use va_core::router_client::{
+    fetch_v1_models_detailed_with_auth, validate_max_tokens, GatewayModel, RouterAuth,
+};
 use va_core::runtime::AtomicStateSync;
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
@@ -59,6 +61,13 @@ pub struct AgentRunRequest {
     pub max_steps: Option<u32>,
     pub run_timeout_ms: Option<u64>,
     pub max_cost_micros: Option<u64>,
+    /// Per-call output cap (`max_tokens`) for every model call in this
+    /// run (ADR-027): the highest-precedence override — it wins over
+    /// the role map's per-role value, which wins over the 16384 default.
+    /// `None` means "no per-call override". Validated 1..=131072 in
+    /// `merge_roles` before any model call; out-of-range input is an
+    /// `invalid_limit` refusal, never a silent clamp.
+    pub max_tokens: Option<u32>,
     pub offline_mock: bool,
     /// Run-wide reasoning effort; a role map entry wins for its role.
     pub effort: ReasoningEffort,
@@ -86,6 +95,7 @@ impl Default for AgentRunRequest {
             max_steps: None,
             run_timeout_ms: None,
             max_cost_micros: None,
+            max_tokens: None,
             offline_mock: false,
             effort: ReasoningEffort::Auto,
             run_id: None,
@@ -103,6 +113,9 @@ pub struct ResumeRequest {
     pub max_steps: Option<u32>,
     pub run_timeout_ms: Option<u64>,
     pub max_cost_micros: Option<u64>,
+    /// Per-call output cap for the resumed segment (same handling as
+    /// `AgentRunRequest::max_tokens`).
+    pub max_tokens: Option<u32>,
     /// Per-call Router credentials for the resumed segment (ADR-026).
     pub router_auth: Option<RouterAuth>,
     /// How long to wait (ms) for the workspace run lock.
@@ -277,6 +290,15 @@ pub(crate) fn merge_roles(root: &Path, req: &AgentRunRequest) -> Result<AgentRol
     }
     if let Some(cap) = req.max_cost_micros {
         roles.limits.max_cost_micros = cap;
+    }
+    if let Some(n) = req.max_tokens {
+        if let Err(e) = validate_max_tokens(n) {
+            return Err(AgentError::new(
+                "invalid_limit",
+                e,
+                "pass --max-tokens within 1..=131072, or set it per role in .ai/agent_roles.json",
+            ));
+        }
     }
     Ok(roles)
 }
@@ -568,6 +590,17 @@ pub fn resume_agent_run(
     if let Some(cap) = resume.max_cost_micros {
         roles.limits.max_cost_micros = cap;
     }
+    if let Some(n) = resume.max_tokens {
+        if let Err(e) = validate_max_tokens(n) {
+            let mut r = AgentRunResult::refused_err(
+                mode.as_str(),
+                run_id,
+                AgentError::new("invalid_limit", e, "pass --max-tokens within 1..=131072"),
+            );
+            r.duration_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+    }
     if record.steps >= roles.limits.max_steps {
         let mut r = AgentRunResult::refused_err(
             mode.as_str(),
@@ -660,6 +693,7 @@ pub fn resume_agent_run(
         max_steps: Some(roles.limits.max_steps),
         run_timeout_ms: Some(roles.limits.run_timeout_ms),
         max_cost_micros: Some(roles.limits.max_cost_micros),
+        max_tokens: resume.max_tokens,
         offline_mock: record.offline_mock,
         effort: ReasoningEffort::Auto,
         run_id: Some(run_id.to_string()),
@@ -856,6 +890,11 @@ pub struct PreviewRole {
     pub fallbacks: Vec<String>,
     pub tools: PreviewTools,
     pub role_cap_micros: Option<u64>,
+    /// The output cap (`max_tokens`) this role's model calls would
+    /// carry: per-call override > the role's map value > the 16384
+    /// default (ADR-027). Always concrete — a preview that reports a
+    /// cap must report the one the run would actually send.
+    pub max_tokens: u32,
 }
 
 /// A role's tool scope, as the preview reports it.
@@ -983,6 +1022,14 @@ pub fn preview_agent_run(
                 .unwrap_or_default()
         };
         let scope = roles.role_scope(role);
+        // The cap the run would actually send for this role (ADR-027):
+        // the per-call override first, then the role's map value, then
+        // the default. `merge_roles` already validated the per-call
+        // value, and the map parser validated the role value.
+        let max_tokens = req
+            .max_tokens
+            .or_else(|| roles.role_max_tokens(role))
+            .unwrap_or(va_core::router_client::DEFAULT_MAX_TOKENS);
         preview_roles.push(PreviewRole {
             role: role.to_string(),
             model,
@@ -993,6 +1040,7 @@ pub fn preview_agent_run(
                 verify: scope.verify,
             },
             role_cap_micros: roles.role_cap(role),
+            max_tokens,
         });
     }
     // Validation against the live Router list — skipped exactly when a
@@ -1317,6 +1365,13 @@ fn execute_run(
     config.reasoning_effort = req.effort;
     config.max_cost_micros = roles.limits.max_cost_micros;
     config.initial_cost_micros = base.cost_micros;
+    // Output cap (ADR-027): the per-call override rides in
+    // `config.max_tokens`; per-role values ride in
+    // `config.role_max_tokens`; the planner resolves the effective
+    // value per role at every call (override > role > 16384 default),
+    // so the repair re-prompt and the debug rewrite get the same cap
+    // as the call they follow.
+    config.max_tokens = req.max_tokens;
     for (role, entry) in &roles.roles {
         config.role_models.insert(role.clone(), entry.model.clone());
         if !entry.fallbacks.is_empty() {
@@ -1329,6 +1384,9 @@ fn execute_run(
         }
         if let Some(cap) = roles.role_cap(role) {
             config.role_cost_caps.insert(role.clone(), cap);
+        }
+        if let Some(n) = roles.role_max_tokens(role) {
+            config.role_max_tokens.insert(role.clone(), n);
         }
     }
     let mut planner = LiveRouterPlanner::with_config(config)
@@ -1944,6 +2002,116 @@ mod tests {
             preview_agent_run(&root, &bad_role).unwrap_err().code,
             "unknown_role"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_rejects_out_of_range_max_tokens() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("preview-bad-tokens");
+        for bad in [0, 131_073, u32::MAX] {
+            let req = AgentRunRequest {
+                task: "x".to_string(),
+                mode: ExecutionMode::Chat,
+                max_tokens: Some(bad),
+                ..Default::default()
+            };
+            let err = preview_agent_run(&root, &req).unwrap_err();
+            assert_eq!(err.code, "invalid_limit", "max_tokens {bad}: {err:?}");
+            assert!(
+                err.message.contains("1..=131072"),
+                "message: {}",
+                err.message
+            );
+        }
+        // The boundary values are accepted (the preview refuses later
+        // only if the Router is unreachable — offline mock skips that).
+        for ok in [1, 131_072] {
+            let req = AgentRunRequest {
+                task: "x".to_string(),
+                mode: ExecutionMode::Chat,
+                offline_mock: true,
+                max_tokens: Some(ok),
+                ..Default::default()
+            };
+            assert!(preview_agent_run(&root, &req).is_ok(), "max_tokens {ok}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_reports_the_effective_max_tokens_per_role() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("preview-max-tokens");
+        let roles = parse_agent_roles(
+            r#"{"version": 3, "roles": {
+                "boss": {"model": "boss-model"},
+                "code": {"model": "code-model", "max_tokens": 8192},
+                "debug": {"model": "debug-model"}
+            }}"#,
+        )
+        .unwrap();
+        va_core::agent_roles::save_agent_roles(&root, &roles).unwrap();
+        // No per-call override: the code role reports its map value,
+        // the other roles report the default.
+        let req = AgentRunRequest {
+            task: "fix the bug".to_string(),
+            mode: ExecutionMode::Code,
+            offline_mock: true,
+            ..Default::default()
+        };
+        let preview = preview_agent_run(&root, &req).unwrap();
+        let by_role: std::collections::BTreeMap<&str, u32> = preview
+            .roles
+            .iter()
+            .map(|r| (r.role.as_str(), r.max_tokens))
+            .collect();
+        assert_eq!(by_role["code"], 8192);
+        assert_eq!(by_role["boss"], va_core::router_client::DEFAULT_MAX_TOKENS);
+        assert_eq!(by_role["debug"], va_core::router_client::DEFAULT_MAX_TOKENS);
+        // A per-call override wins over the map for every role.
+        let req = AgentRunRequest {
+            task: "fix the bug".to_string(),
+            mode: ExecutionMode::Code,
+            offline_mock: true,
+            max_tokens: Some(4096),
+            ..Default::default()
+        };
+        let preview = preview_agent_run(&root, &req).unwrap();
+        assert!(
+            preview.roles.iter().all(|r| r.max_tokens == 4096),
+            "roles: {:?}",
+            preview.roles
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_refuses_out_of_range_max_tokens_before_any_call() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("run-bad-tokens");
+        for bad in [0, 200_000] {
+            let result = run_agent_task(
+                &root,
+                AgentRunRequest {
+                    task: "x".to_string(),
+                    mode: ExecutionMode::Chat,
+                    offline_mock: true,
+                    max_tokens: Some(bad),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(result.status, "refused", "max_tokens {bad}: {result:?}");
+            assert_eq!(result.error_kind.as_deref(), Some("invalid_limit"));
+            assert!(
+                result.error.as_deref().unwrap_or("").contains("1..=131072"),
+                "error: {:?}",
+                result.error
+            );
+            // Refused before any work: the run id exists only in the
+            // refusal — no record was ever written for it.
+            assert!(!crate::agent_runs::record_path(&root, &result.run_id).exists());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

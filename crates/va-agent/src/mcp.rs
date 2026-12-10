@@ -223,7 +223,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_roles",
-                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), and a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
+                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error, and a role may declare an optional \"max_tokens\" output cap (1..=131072) that wins over the 16384 default for that role. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -255,6 +255,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                             "max_steps": { "type": "integer", "description": "Step cap for this run (overrides the role-map limit)" },
                             "run_timeout_ms": { "type": "integer", "description": "Wall-clock deadline for this run in milliseconds" },
                             "max_cost_micros": { "type": "integer", "description": "Spend cap in micro-dollars for this run (0 = no cap)" },
+                            "max_tokens": { "type": "integer", "description": "Per-call output cap in tokens for every model call in this run (1..=131072). Wins over the role map's per-role value, which wins over the 16384 default" },
                             "offline_mock": { "type": "boolean", "description": "Deterministic offline synthesis; never calls the Router (default false)" },
                             "role_models": { "type": "object", "description": "Ephemeral per-role overrides for this run only: {role: model-id}" },
                             "role_effort": { "type": "object", "description": "Ephemeral per-role reasoning effort for this run only: {role: auto|minimal|low|medium|high|xhigh}" },
@@ -282,6 +283,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                             "max_steps": { "type": "integer", "description": "For run: step cap for each model step" },
                             "run_timeout_ms": { "type": "integer", "description": "For run: wall-clock deadline in milliseconds for each model step" },
                             "max_cost_micros": { "type": "integer", "description": "For run: spend cap in micro-dollars for each model step" },
+                            "max_tokens": { "type": "integer", "description": "For run: per-call output cap in tokens for each model step (1..=131072; same precedence as run_task max_tokens)" },
                             "offline_mock": { "type": "boolean", "description": "For run: deterministic offline synthesis for model steps; never calls the Router (default false)" },
                             "role_models": { "type": "object", "description": "For run: ephemeral per-role overrides for the plan's model steps: {role: model-id}" },
                             "role_effort": { "type": "object", "description": "For run: ephemeral per-role reasoning effort for the plan's model steps: {role: auto|minimal|low|medium|high|xhigh}" },
@@ -309,6 +311,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                             "max_steps": { "type": "integer", "description": "For resume: step cap for the resumed segment" },
                             "run_timeout_ms": { "type": "integer", "description": "For resume: wall-clock deadline in milliseconds" },
                             "max_cost_micros": { "type": "integer", "description": "For resume: spend cap in micro-dollars" },
+                            "max_tokens": { "type": "integer", "description": "For resume: per-call output cap in tokens for the resumed segment (1..=131072; same precedence as run_task max_tokens)" },
                             "router_token": { "type": "string", "description": "For resume: Router bearer token for THIS resume only (same handling as run_task router_token)" },
                             "router_api_key": { "type": "string", "description": "For resume: Router API key for THIS resume only (same handling as run_task router_api_key)" },
                             "wait_ms": { "type": "integer", "description": "For resume: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" }
@@ -577,6 +580,23 @@ fn mcp_role_overrides(args: &Value) -> Result<BTreeMap<String, RoleModel>, Value
         }
     }
     Ok(overrides)
+}
+
+/// Parse the optional per-call `max_tokens` MCP param. The value must
+/// be a JSON integer that fits in u32; a float, a string, or a number
+/// above u32::MAX is a -32602 error, not a silent truncation. The
+/// 1..=131072 range itself is validated once, in `merge_roles` /
+/// `resume_agent_run`, so the range message stays in one place.
+fn mcp_max_tokens(args: &Value) -> Result<Option<u32>, Value> {
+    match args.get("max_tokens") {
+        Some(v) => {
+            let n = v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| {
+                json!({"code": -32602, "message": "max_tokens must be an integer in 1..=131072"})
+            })?;
+            Ok(Some(n))
+        }
+        None => Ok(None),
+    }
 }
 
 /// Parse a plan's `steps` MCP param into validated step records.
@@ -982,10 +1002,15 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                             for ekey in entry_obj.keys() {
                                 if !matches!(
                                     ekey.as_str(),
-                                    "model" | "effort" | "max_cost_micros" | "tools" | "fallbacks"
+                                    "model"
+                                        | "effort"
+                                        | "max_cost_micros"
+                                        | "max_tokens"
+                                        | "tools"
+                                        | "fallbacks"
                                 ) {
                                     return Err(
-                                        json!({"code": -32602, "message": format!("Unknown key `{ekey}` in role `{key}` (expected model|effort|max_cost_micros|tools|fallbacks)")}),
+                                        json!({"code": -32602, "message": format!("Unknown key `{ekey}` in role `{key}` (expected model|effort|max_cost_micros|max_tokens|tools|fallbacks)")}),
                                     );
                                 }
                             }
@@ -1034,6 +1059,23 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                 })?;
                                 if let Some(entry) = roles.roles.get_mut(role.as_str()) {
                                     entry.max_cost_micros = Some(n);
+                                }
+                            }
+                            if let Some(v) = entry_obj.get("max_tokens") {
+                                // The strict round-trip below validates
+                                // the value (1..=131072, fail-closed);
+                                // storing it unchecked here keeps this
+                                // block parallel to max_cost_micros. The
+                                // u32 conversion is checked, never a
+                                // truncating cast.
+                                let n = v.as_u64().ok_or_else(|| {
+                                    json!({"code": -32602, "message": format!("Role `{key}` `max_tokens` must be a non-negative integer")})
+                                })?;
+                                let n = u32::try_from(n).map_err(|_| {
+                                    json!({"code": -32602, "message": format!("Role `{key}` `max_tokens` must be 1..=131072")})
+                                })?;
+                                if let Some(entry) = roles.roles.get_mut(role.as_str()) {
+                                    entry.max_tokens = Some(n);
                                 }
                             }
                             if let Some(tools) = entry_obj.get("tools") {
@@ -1170,6 +1212,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     .map(|n| n as u32),
                 run_timeout_ms: args.get("run_timeout_ms").and_then(|v| v.as_u64()),
                 max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
+                max_tokens: mcp_max_tokens(args)?,
                 offline_mock: args
                     .get("offline_mock")
                     .and_then(|v| v.as_bool())
@@ -1316,6 +1359,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                 .map(|n| n as u32),
                             run_timeout_ms: args.get("run_timeout_ms").and_then(|v| v.as_u64()),
                             max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
+                            max_tokens: mcp_max_tokens(args)?,
                             router_auth: mcp_router_auth(args),
                             wait_ms: args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0),
                         },
@@ -1353,6 +1397,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                         .map(|n| n as u32),
                     run_timeout_ms: args.get("run_timeout_ms").and_then(|v| v.as_u64()),
                     max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
+                    max_tokens: mcp_max_tokens(args)?,
                     offline_mock: args
                         .get("offline_mock")
                         .and_then(|v| v.as_bool())
@@ -2368,6 +2413,65 @@ mod tests {
             events.iter().any(|e| e["type"] == "run_finished"),
             "log must carry run_finished: {events:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_run_task_max_tokens_out_of_range_is_a_refusal() {
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = mcp_temp_root("run-task-tokens");
+        for bad in [0, 200_000] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_run_task",
+                json!({"task": "what does this repo do?", "mode": "chat", "offline_mock": true, "max_tokens": bad}),
+            );
+            assert_eq!(resp["result"]["isError"], true, "max_tokens {bad}: {resp}");
+            let doc = tool_doc(&resp);
+            assert_eq!(doc["status"], "refused");
+            assert_eq!(doc["error_kind"], "invalid_limit");
+            assert!(doc["error"].as_str().unwrap().contains("1..=131072"));
+        }
+        // A non-integer is a -32602 at the tool layer, before any run.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_run_task",
+            json!({"task": "x", "mode": "chat", "offline_mock": true, "max_tokens": "8192"}),
+        );
+        assert_eq!(resp["error"]["code"], -32602, "resp: {resp}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_agent_roles_set_round_trips_max_tokens() {
+        let root = mcp_temp_root("roles-tokens");
+        let set = call_tool(
+            &root,
+            "vibe_assembly_agent_roles",
+            json!({
+                "action": "set",
+                "roles": {
+                    "code": {"model": "claude-sonnet-4.6", "max_tokens": 8192}
+                }
+            }),
+        );
+        assert_eq!(set["result"]["isError"], false, "resp: {set}");
+        let doc = tool_doc(&set);
+        assert_eq!(doc["roles"]["code"]["max_tokens"], 8192);
+        let on_disk = std::fs::read_to_string(root.join(".ai").join("agent_roles.json")).unwrap();
+        assert!(on_disk.contains("\"max_tokens\": 8192"));
+        // Out-of-range values are refused by the strict round-trip
+        // parse, and the file is untouched.
+        for bad in [0, 200_000] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "roles": {"code": {"model": "claude-sonnet-4.6", "max_tokens": bad}}}),
+            );
+            assert_eq!(resp["error"]["code"], -32602, "max_tokens {bad}: {resp}");
+        }
+        let on_disk = std::fs::read_to_string(root.join(".ai").join("agent_roles.json")).unwrap();
+        assert!(on_disk.contains("\"max_tokens\": 8192"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

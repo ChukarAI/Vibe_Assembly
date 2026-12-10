@@ -235,7 +235,7 @@ fn print_preview(preview: &va_harness::agent_run::AgentRunPreview, json: bool) -
                 .unwrap_or_default();
             let external = if role.external { " [external]" } else { "" };
             println!(
-                "   {}: {}{}{} · tools: {}{}{}",
+                "   {}: {}{}{} · tools: {}{}{} · max_tokens {}",
                 role.role,
                 if role.model.is_empty() {
                     "(no model mapped)"
@@ -251,6 +251,7 @@ fn print_preview(preview: &va_harness::agent_run::AgentRunPreview, json: bool) -
                 },
                 if role.tools.verify { "+verify" } else { "" },
                 cap,
+                role.max_tokens,
             );
         }
         println!(
@@ -589,6 +590,10 @@ pub enum AgentCommand {
         /// (0 = no per-role cap; the run-wide cap still applies)
         #[arg(long)]
         role_cap_micros: Option<u64>,
+        /// Per-role output cap in tokens for the --role being set
+        /// (1..=131072; wins over the 16384 default for that role only)
+        #[arg(long)]
+        max_tokens: Option<u32>,
         /// Per-role tool scope for the --role being set: comma list of
         /// `patch` and/or `verify` (`none` = read-only)
         #[arg(long)]
@@ -632,6 +637,14 @@ pub enum AgentCommand {
         /// Spend cap in micro-dollars (0 = no cap)
         #[arg(long)]
         max_cost_micros: Option<u64>,
+        /// Per-call output cap in tokens for every model call in this
+        /// run (1..=131072): wins over the role map's per-role value,
+        /// which wins over the 16384 default. A reasoning model that
+        /// burns its budget on thinking truncates its JSON reply, so
+        /// raise this for reasoning models; a model that stops early
+        /// spends nothing extra.
+        #[arg(long)]
+        max_tokens: Option<u32>,
         /// Deterministic offline synthesis; never calls the Router
         #[arg(long)]
         offline_mock: bool,
@@ -707,6 +720,10 @@ pub enum AgentCommand {
         /// (0 = no cap)
         #[arg(long)]
         max_cost_micros: Option<u64>,
+        /// Per-call output cap in tokens for each model step preview
+        /// (1..=131072; same precedence as `run --max-tokens`)
+        #[arg(long)]
+        max_tokens: Option<u32>,
         /// Deterministic offline synthesis for model step previews;
         /// never calls the Router
         #[arg(long)]
@@ -751,6 +768,10 @@ pub enum AgentCommand {
         /// Spend cap in micro-dollars for each model step (0 = no cap)
         #[arg(long)]
         max_cost_micros: Option<u64>,
+        /// Per-call output cap in tokens for each model step
+        /// (1..=131072; same precedence as `run --max-tokens`)
+        #[arg(long)]
+        max_tokens: Option<u32>,
         /// Deterministic offline synthesis for model steps; never calls
         /// the Router
         #[arg(long)]
@@ -856,6 +877,10 @@ pub enum AgentCommand {
         /// Spend cap in micro-dollars (0 = no cap)
         #[arg(long)]
         max_cost_micros: Option<u64>,
+        /// Per-call output cap in tokens for the resumed segment
+        /// (1..=131072; same precedence as `run --max-tokens`)
+        #[arg(long)]
+        max_tokens: Option<u32>,
         /// Stream run events as JSONL on stdout while the run executes
         #[arg(long)]
         stream_jsonl: bool,
@@ -951,6 +976,9 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 if let Some(cap) = entry.max_cost_micros {
                     extras.push_str(&format!(" · cap {cap} µ$"));
                 }
+                if let Some(n) = entry.max_tokens {
+                    extras.push_str(&format!(" · max_tokens {n}"));
+                }
                 if let Some(tools) = entry.tools {
                     extras.push_str(&format!(" · tools {}", scope_label(tools)));
                 }
@@ -997,6 +1025,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             run_timeout_ms,
             max_depth,
             role_cap_micros,
+            max_tokens,
             tools,
             json,
         } => {
@@ -1103,6 +1132,25 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     );
                 };
                 entry.max_cost_micros = Some(*cap);
+                changed = true;
+            }
+            if let Some(n) = max_tokens {
+                let Some(role_name) = role.as_deref() else {
+                    return agent_error("--role is required together with --max-tokens", *json);
+                };
+                let Some(parsed) = Role::parse(role_name) else {
+                    return agent_error(&unknown_role_message(role_name), *json);
+                };
+                let Some(entry) = roles.roles.get_mut(parsed.as_str()) else {
+                    return agent_error(
+                        &format!("role `{role_name}` has no model yet — pass --model too"),
+                        *json,
+                    );
+                };
+                // The round-trip parse below validates the value
+                // (1..=131072, fail-closed); storing it unchecked here
+                // keeps this block parallel to --role-cap-micros.
+                entry.max_tokens = Some(*n);
                 changed = true;
             }
             if let Some(tools) = tools {
@@ -1335,6 +1383,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             max_steps,
             run_timeout_ms,
             max_cost_micros,
+            max_tokens,
             offline_mock,
             role_model,
             stream_jsonl,
@@ -1373,6 +1422,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 max_steps: *max_steps,
                 run_timeout_ms: *run_timeout_ms,
                 max_cost_micros: *max_cost_micros,
+                max_tokens: *max_tokens,
                 offline_mock: *offline_mock,
                 effort: ReasoningEffort::Auto,
                 run_id: run_id.clone(),
@@ -1405,6 +1455,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             max_steps,
             run_timeout_ms,
             max_cost_micros,
+            max_tokens,
             offline_mock,
             role_model,
             router_token,
@@ -1427,6 +1478,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 max_steps: *max_steps,
                 run_timeout_ms: *run_timeout_ms,
                 max_cost_micros: *max_cost_micros,
+                max_tokens: *max_tokens,
                 offline_mock: *offline_mock,
                 effort: ReasoningEffort::Auto,
                 run_id: None,
@@ -1497,6 +1549,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             max_steps,
             run_timeout_ms,
             max_cost_micros,
+            max_tokens,
             offline_mock,
             role_model,
             router_token,
@@ -1515,6 +1568,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 max_steps: *max_steps,
                 run_timeout_ms: *run_timeout_ms,
                 max_cost_micros: *max_cost_micros,
+                max_tokens: *max_tokens,
                 offline_mock: *offline_mock,
                 effort: ReasoningEffort::Auto,
                 run_id: None,
@@ -1726,6 +1780,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             max_steps,
             run_timeout_ms,
             max_cost_micros,
+            max_tokens,
             stream_jsonl,
             router_token,
             router_api_key,
@@ -1752,6 +1807,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     max_steps: *max_steps,
                     run_timeout_ms: *run_timeout_ms,
                     max_cost_micros: *max_cost_micros,
+                    max_tokens: *max_tokens,
                     router_auth: router_auth_from_flags(router_token, router_api_key),
                     wait_ms: wait_ms.unwrap_or(0),
                 },

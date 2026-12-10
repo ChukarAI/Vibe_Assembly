@@ -33,6 +33,37 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 400;
 pub const DEFAULT_CHAT_PATH: &str = "/v1/chat/completions";
 /// Chat completions are slow on free tiers; the assignment probe stays short.
 pub const DEFAULT_CHAT_TIMEOUT_MS: u64 = 180_000;
+/// Default per-call output cap (`max_tokens`) sent when the caller sets
+/// none: 16_384 tokens (ADR-027). The old default of 4096 was proven too
+/// small live: in the 2026-12-09 NVIDIA trial Nemotron 3 Lightning, a
+/// reasoning model, burned the whole 4096-token budget on reasoning
+/// alone and its patch JSON came back truncated mid-object, aborting the
+/// run — while a light-reasoning model (Super VL) used only ~66-76
+/// reasoning tokens and completed in a few hundred output tokens. 16384
+/// is 4x the old default: room for a reasoning trace of several thousand
+/// tokens plus a full JSON reply (a block patch is ~50-150 tokens; a
+/// whole-file rewrite of up to 4 KiB is ~1,000-1,300 tokens) with margin.
+/// The cap is a ceiling, not a target: a model that stops early spends
+/// nothing extra, and the run-wide cost cap plus the step cap still bound
+/// total spend.
+pub const DEFAULT_MAX_TOKENS: u32 = 16_384;
+/// Upper bound for an explicit `max_tokens`: 131_072 tokens. 128k is the
+/// largest per-call output any current frontier model offers (GPT-5:
+/// 128k; Claude/Gemini: 64k), so anything above it is certainly a
+/// mistake, not a legitimate request. Out-of-range input is an error,
+/// never a silent clamp.
+pub const MAX_MAX_TOKENS: u32 = 131_072;
+
+/// Fail-closed validation for an explicit `max_tokens`: 1..=MAX_MAX_TOKENS.
+/// Zero is not "unlimited" (an unset value means the default); negative
+/// values cannot reach here (the type is unsigned) but a JSON/CLI caller
+/// that supplies one fails at its own parse layer.
+pub fn validate_max_tokens(value: u32) -> Result<u32, String> {
+    if value == 0 || value > MAX_MAX_TOKENS {
+        return Err(format!("max_tokens must be 1..={MAX_MAX_TOKENS}"));
+    }
+    Ok(value)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouterStatus {
@@ -663,9 +694,10 @@ fn chat_completion_impl(
 /// Build the Anthropic Messages payload. System-role messages move into
 /// the top-level `system` field (the Messages API rejects a system entry
 /// inside `messages`); the rest keep their roles verbatim. `max_tokens`
-/// is required by the API, so an unset value defaults to 4096. There is
-/// deliberately no `reasoning_effort`: the declared ladder is an
-/// OpenAI-shape concept and Anthropic rejects unknown fields.
+/// is required by the API, so an unset value defaults to
+/// [`DEFAULT_MAX_TOKENS`]. There is deliberately no `reasoning_effort`:
+/// the declared ladder is an OpenAI-shape concept and Anthropic rejects
+/// unknown fields.
 pub fn anthropic_payload(
     model: &str,
     messages: &[ChatMessage],
@@ -689,7 +721,7 @@ pub fn anthropic_payload(
     let mut payload = serde_json::json!({
         "model": model,
         "messages": turns,
-        "max_tokens": max_tokens.unwrap_or(4096),
+        "max_tokens": max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
         "temperature": temperature,
     });
     if !system_parts.is_empty() {
@@ -1470,7 +1502,10 @@ mod tests {
         let payload = anthropic_payload("claude-sonnet-4-5", &messages, 0.7, None);
         assert_eq!(payload["model"], "claude-sonnet-4-5");
         // max_tokens is required by the Messages API: default fills in.
-        assert_eq!(payload["max_tokens"], 4096);
+        // The default is DEFAULT_MAX_TOKENS (16384, ADR-027), not the
+        // old 4096 — a reasoning model burned 4096 on reasoning alone
+        // in the 2026-12-09 live trial.
+        assert_eq!(payload["max_tokens"], DEFAULT_MAX_TOKENS);
         assert_eq!(payload["system"], "Be terse.\n\nAlso be kind.");
         let turns = payload["messages"].as_array().unwrap();
         assert_eq!(turns.len(), 2);
@@ -1485,6 +1520,20 @@ mod tests {
 
         let no_system = anthropic_payload("m", &[ChatMessage::user("hi")], 0.0, None);
         assert!(no_system.get("system").is_none());
+    }
+
+    #[test]
+    fn validate_max_tokens_rejects_zero_and_absurd_values() {
+        assert_eq!(validate_max_tokens(1), Ok(1));
+        assert_eq!(validate_max_tokens(4096), Ok(4096));
+        assert_eq!(
+            validate_max_tokens(DEFAULT_MAX_TOKENS),
+            Ok(DEFAULT_MAX_TOKENS)
+        );
+        assert_eq!(validate_max_tokens(MAX_MAX_TOKENS), Ok(MAX_MAX_TOKENS));
+        assert!(validate_max_tokens(0).is_err());
+        assert!(validate_max_tokens(MAX_MAX_TOKENS + 1).is_err());
+        assert!(validate_max_tokens(u32::MAX).is_err());
     }
 
     #[test]

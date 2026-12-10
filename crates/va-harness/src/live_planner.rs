@@ -94,7 +94,16 @@ pub struct LivePlannerConfig {
     /// Deterministic local synthesis. Never enabled for a real live run.
     pub offline_mock: bool,
     pub temperature: f32,
+    /// Per-call output cap (`max_tokens`) for every model call in this
+    /// run: the highest-precedence override (CLI `--max-tokens`, MCP
+    /// `max_tokens`). `None` means "no per-call override".
     pub max_tokens: Option<u32>,
+    /// Per-role output caps from `.ai/agent_roles.json` (role slug ->
+    /// tokens). A role's own value wins over the default below; the
+    /// per-call `max_tokens` above wins over both. Every value in this
+    /// map was validated 1..=131072 when the role map was read, so the
+    /// planner trusts it without re-checking.
+    pub role_max_tokens: BTreeMap<String, u32>,
     pub context: ContextWindowConfig,
     /// Explicit task text from `vibe-assembly prompt/chat`.
     pub task_prompt: Option<String>,
@@ -133,6 +142,7 @@ impl LivePlannerConfig {
             offline_mock: false,
             temperature: 0.2,
             max_tokens: None,
+            role_max_tokens: BTreeMap::new(),
             context: ContextWindowConfig::default(),
             task_prompt: None,
             wire_format: WireFormat::OpenAi,
@@ -435,6 +445,24 @@ impl LiveRouterPlanner {
             .unwrap_or(self.config.reasoning_effort)
     }
 
+    /// The output cap for one role's model call, resolved in precedence
+    /// order (ADR-027): the per-call override first, then the role's own
+    /// map value, then [`DEFAULT_MAX_TOKENS`]. The result is always a
+    /// concrete number: every model call the planner places carries an
+    /// explicit `max_tokens`, so no provider silently applies its own
+    /// small default (that is what truncated Lightning's patch JSON in
+    /// the 2026-12-09 live trial, when the wire carried `null`). The
+    /// JSON-repair re-prompt goes through `complete`, so it gets the
+    /// same cap as the call it repairs; the debug rewrite path is the
+    /// same call too. Effort is deliberately not consulted here:
+    /// effort says how much a model thinks, this caps total output.
+    fn effective_max_tokens(&self, role: &str) -> u32 {
+        self.config
+            .max_tokens
+            .or_else(|| self.config.role_max_tokens.get(role).copied())
+            .unwrap_or(va_core::router_client::DEFAULT_MAX_TOKENS)
+    }
+
     /// Access the generated repository symbol map text.
     pub fn repomap(&self) -> Option<&str> {
         self.repomap_rendered.as_deref()
@@ -733,7 +761,7 @@ impl LiveRouterPlanner {
                             &model,
                             &messages,
                             self.config.temperature,
-                            self.config.max_tokens,
+                            Some(self.effective_max_tokens(role)),
                             self.config.timeout_ms,
                         )
                     }
@@ -746,7 +774,7 @@ impl LiveRouterPlanner {
                         &model,
                         &messages,
                         self.config.temperature,
-                        self.config.max_tokens,
+                        Some(self.effective_max_tokens(role)),
                         self.config.timeout_ms,
                     ),
                     WireFormat::OpenAi => chat_completion(
@@ -758,7 +786,7 @@ impl LiveRouterPlanner {
                         &model,
                         &messages,
                         self.config.temperature,
-                        self.config.max_tokens,
+                        Some(self.effective_max_tokens(role)),
                         self.config.timeout_ms,
                     ),
                 };
@@ -2312,6 +2340,117 @@ mod tests {
             "detail: {}",
             repairs[0].3
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_max_tokens_resolves_per_call_then_role_then_default() {
+        let root = temp_root("max-tokens-precedence");
+        // Nothing set: the default (16384, ADR-027).
+        let config = LivePlannerConfig::default_for(&root);
+        let planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(
+            planner.effective_max_tokens("code"),
+            va_core::router_client::DEFAULT_MAX_TOKENS
+        );
+        // A role's own map value wins over the default, for that role
+        // only; other roles still get the default.
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.role_max_tokens.insert("code".to_string(), 8192);
+        let planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(planner.effective_max_tokens("code"), 8192);
+        assert_eq!(
+            planner.effective_max_tokens("debug"),
+            va_core::router_client::DEFAULT_MAX_TOKENS
+        );
+        // The per-call override wins over the role's value.
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.max_tokens = Some(4096);
+        config.role_max_tokens.insert("code".to_string(), 8192);
+        let planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(planner.effective_max_tokens("code"), 4096);
+        assert_eq!(planner.effective_max_tokens("debug"), 4096);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_sends_the_resolved_max_tokens_on_the_wire() {
+        // The 2026-12-09 live trial failed because the wire carried
+        // `max_tokens: null` and the provider applied its own small
+        // default; every planner call now carries an explicit number.
+        for (role_cap, per_call, expected) in [
+            (None, None, va_core::router_client::DEFAULT_MAX_TOKENS),
+            (Some(8192), None, 8192),
+            (Some(8192), Some(4096), 4096),
+        ] {
+            let root = temp_root("max-tokens-wire");
+            let (port, server, bodies) =
+                run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+            let mut config = LivePlannerConfig::default_for(&root);
+            config.router_host = "127.0.0.1".to_string();
+            config.router_port = port;
+            config.timeout_ms = 5_000;
+            config
+                .role_models
+                .insert("code".to_string(), "code-model".to_string());
+            if let Some(n) = role_cap {
+                config.role_max_tokens.insert("code".to_string(), n);
+            }
+            config.max_tokens = per_call;
+            let mut planner = LiveRouterPlanner::with_config(config);
+            let session = Session::new();
+            let answer = planner
+                .complete("code", "do the thing", &session)
+                .expect("the fake Router answers");
+            assert_eq!(answer, r#"{"done":true}"#);
+            server.join().expect("fake Router thread");
+            let bodies = bodies.lock().expect("request recorder");
+            assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+            let sent: serde_json::Value =
+                serde_json::from_str(&bodies[0]).expect("the request is JSON");
+            assert_eq!(
+                sent["max_tokens"], expected,
+                "role_cap {role_cap:?} per_call {per_call:?}: {}",
+                bodies[0]
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn json_repair_reprompt_uses_the_same_max_tokens_cap() {
+        // The repair re-prompt is a second `complete` call, so it
+        // resolves the cap the same way — it must not silently fall
+        // back to a smaller budget and truncate the corrected JSON.
+        let root = temp_root("max-tokens-repair");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MALFORMED_MISSING_BRACKET)),
+            (200, chat_body(r#"{"done":true}"#)),
+        ]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config
+            .role_models
+            .insert("code".to_string(), "code-model".to_string());
+        config
+            .role_models
+            .insert("debug".to_string(), "debug-model".to_string());
+        config.role_max_tokens.insert("code".to_string(), 8192);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        let value = planner
+            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .expect("the repair output parses");
+        assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        for (i, body) in bodies.iter().enumerate() {
+            let sent: serde_json::Value = serde_json::from_str(body).expect("the request is JSON");
+            assert_eq!(sent["max_tokens"], 8192, "request {i}: {body}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

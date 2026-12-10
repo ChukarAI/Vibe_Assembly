@@ -11,6 +11,11 @@
 //! Everything in this crate reuses `va-core` and `va-harness` — no
 //! engine or planner code is duplicated.
 
+// The `tools/list` schema in `mcp.rs` is one large `json!` literal;
+// serde_json's macro recursion limit (128) is too small for it since
+// the max_tokens properties (ADR-027) joined the schemas.
+#![recursion_limit = "256"]
+
 pub mod commands;
 pub mod doctor;
 pub mod mcp;

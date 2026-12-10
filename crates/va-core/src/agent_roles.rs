@@ -9,7 +9,7 @@
 //!   "roles": {
 //!     "boss":  { "model": "external" },
 //!     "code":  { "model": "claude-sonnet-4.6", "fallbacks": ["qwen3-coder:free", "deepseek-chat"] },
-//!     "debug": { "model": "deepseek-r1:free", "max_cost_micros": 500000, "tools": { "patch": false, "verify": false } }
+//!     "debug": { "model": "deepseek-r1:free", "max_cost_micros": 500000, "max_tokens": 8192, "tools": { "patch": false, "verify": false } }
 //!   },
 //!   "limits": {
 //!     "max_steps": 50,
@@ -31,7 +31,7 @@
 //! per-role cap; the run-wide cap still applies) and an optional `tools`
 //! scope (`patch` = apply file patches, `verify` = run verification /
 //! shell commands; a missing key in `tools` means the role default).
-//! Version 3 adds two things. First, a role's `model` may be the literal
+//! Version 3 adds three things. First, a role's `model` may be the literal
 //! `"external"`: the calling agent does that role itself (it IS the Boss,
 //! or it drives that role some other way), so Assembly never calls a
 //! model for it — a run step that would need that role's model fails
@@ -42,7 +42,12 @@
 //! the chain is exhausted. Fallbacks are validated against the Router
 //! pool exactly like primaries; auth failures (401/403), scope denials
 //! and cost caps never fall back. An external role cannot have fallbacks
-//! (there is no model call to fail).
+//! (there is no model call to fail). Third, a role may declare an
+//! optional `max_tokens` output cap for its model calls (ADR-027):
+//! validated 1..=131072, it wins over the 16384 default for that role
+//! only, and a per-call `--max-tokens` / `max_tokens` override wins over
+//! it. Effort is untouched by this: effort says how much a model thinks,
+//! max_tokens caps how much it may output in total.
 //!
 //! `max_cost_micros: 0` in `limits` means "no cost cap" (the historical
 //! behaviour, still honoured when an operator sets it explicitly); the
@@ -56,7 +61,7 @@ use serde_json::Value;
 
 use crate::knowledge::Role;
 use crate::modes::ReasoningEffort;
-use crate::router_client::GatewayModel;
+use crate::router_client::{validate_max_tokens, GatewayModel};
 use crate::runtime::AtomicStateSync;
 
 /// File name (inside `.ai/`) holding the agent role map.
@@ -168,6 +173,11 @@ pub struct RoleModel {
     /// "no fallback: a failed primary fails the run". Never set on an
     /// external role (there is no model call to fail).
     pub fallbacks: Vec<String>,
+    /// Per-role output cap in tokens for this role's model calls, when
+    /// set. `None` means the run default applies (see
+    /// [`crate::router_client::DEFAULT_MAX_TOKENS`]); a per-call
+    /// override wins over this value. Validated 1..=131072 on read.
+    pub max_tokens: Option<u32>,
 }
 
 impl RoleModel {
@@ -178,6 +188,7 @@ impl RoleModel {
             max_cost_micros: None,
             tools: None,
             fallbacks: Vec::new(),
+            max_tokens: None,
         }
     }
 
@@ -239,6 +250,11 @@ impl AgentRoles {
             .filter(|c| *c > 0)
     }
 
+    /// The per-role output cap for a role, when the map sets one.
+    pub fn role_max_tokens(&self, role: &str) -> Option<u32> {
+        self.model_for(role).and_then(|m| m.max_tokens)
+    }
+
     /// The effective tool scope for a role: the map's override when set,
     /// else the role's default. Unmapped roles get their default too —
     /// the scope only matters once the role acts.
@@ -254,10 +270,10 @@ impl AgentRoles {
     }
 
     /// Set a role's model and effort, preserving any per-role cap, tool
-    /// scope and fallback chain the entry already has (the caller did not
-    /// mention them). Setting the model to [`EXTERNAL_MODEL`] clears the
-    /// fallback chain: an external role makes no model calls, so there is
-    /// nothing to fall back from.
+    /// scope, output cap and fallback chain the entry already has (the
+    /// caller did not mention them). Setting the model to
+    /// [`EXTERNAL_MODEL`] clears the fallback chain: an external role
+    /// makes no model calls, so there is nothing to fall back from.
     pub fn set_role(&mut self, role: Role, model: impl Into<String>, effort: ReasoningEffort) {
         let model = model.into();
         let existing = self.roles.get(role.as_str());
@@ -272,6 +288,7 @@ impl AgentRoles {
             max_cost_micros: existing.and_then(|e| e.max_cost_micros),
             tools: existing.and_then(|e| e.tools),
             fallbacks,
+            max_tokens: existing.and_then(|e| e.max_tokens),
         };
         self.roles.insert(role.as_str().to_string(), entry);
     }
@@ -331,15 +348,18 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                 format!("invalid {AGENT_ROLES_FILE}: role `{key}` must be an object")
             })?;
             for ekey in entry_obj.keys() {
+                let v3_only = matches!(ekey.as_str(), "fallbacks" | "max_tokens");
                 let known = matches!(
                     ekey.as_str(),
                     "model" | "effort" | "max_cost_micros" | "tools"
-                ) || (version == u64::from(AGENT_ROLES_VERSION) && ekey == "fallbacks");
+                ) || (version == u64::from(AGENT_ROLES_VERSION) && v3_only);
                 if !known {
                     return Err(format!(
                         "invalid {AGENT_ROLES_FILE}: unknown key `{ekey}` in role `{key}`{}",
                         if ekey == "fallbacks" {
                             " (fallbacks need schema version 3)"
+                        } else if ekey == "max_tokens" {
+                            " (max_tokens needs schema version 3)"
                         } else {
                             ""
                         }
@@ -390,6 +410,30 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                         "invalid {AGENT_ROLES_FILE}: role `{key}` `max_cost_micros` must be a non-negative integer"
                     )
                 })?),
+                None => None,
+            };
+            // Per-role output cap (ADR-027): validated fail-closed
+            // against the same bounds as every other max_tokens input.
+            // A non-integer (including a negative number, which JSON
+            // parses as signed) is a schema error, not a silent default.
+            let max_tokens = match entry_obj.get("max_tokens") {
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| {
+                        format!(
+                            "invalid {AGENT_ROLES_FILE}: role `{key}` `max_tokens` must be a non-negative integer"
+                        )
+                    })?;
+                    let n = u32::try_from(n).map_err(|_| {
+                        format!(
+                            "invalid {AGENT_ROLES_FILE}: role `{key}` `max_tokens` must be 1..={}",
+                            crate::router_client::MAX_MAX_TOKENS
+                        )
+                    })?;
+                    Some(
+                        validate_max_tokens(n)
+                            .map_err(|e| format!("invalid {AGENT_ROLES_FILE}: role `{key}` {e}"))?,
+                    )
+                }
                 None => None,
             };
             let tools = match entry_obj.get("tools") {
@@ -482,6 +526,7 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                     max_cost_micros,
                     tools,
                     fallbacks,
+                    max_tokens,
                 },
             );
         }
@@ -542,8 +587,8 @@ pub fn to_json(roles: &AgentRoles) -> Value {
 /// Serialize the role map in canonical form (sorted roles, stable keys).
 /// The effort is always written, even when `auto`: an explicit value is
 /// easier for an operator (or an agent) to read and to diff than an
-/// absent one. Per-role caps and tool scopes are written only when set,
-/// so a plain map stays minimal.
+/// absent one. Per-role caps, output caps and tool scopes are written
+/// only when set, so a plain map stays minimal.
 pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
     let mut roles_json = serde_json::Map::new();
     for (role, entry) in &roles.roles {
@@ -555,6 +600,9 @@ pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
         );
         if let Some(cap) = entry.max_cost_micros {
             e.insert("max_cost_micros".to_string(), Value::from(cap));
+        }
+        if let Some(n) = entry.max_tokens {
+            e.insert("max_tokens".to_string(), Value::from(n));
         }
         if let Some(tools) = entry.tools {
             let mut t = serde_json::Map::new();
@@ -805,6 +853,88 @@ mod tests {
         assert_eq!(parsed, reparsed);
         assert!(serialize_agent_roles(&parsed).contains("\"version\": 3"));
         assert!(serialize_agent_roles(&parsed).contains("\"external\""));
+    }
+
+    #[test]
+    fn version_three_adds_per_role_max_tokens() {
+        let parsed = parse_agent_roles(
+            r#"{"version": 3, "roles": {
+                "boss": {"model": "gpt-5.2", "max_tokens": 8192},
+                "code": {"model": "claude-sonnet-4.6"},
+                "debug": {"model": "deepseek-r1:free", "max_tokens": 131072}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.roles["boss"].max_tokens, Some(8192));
+        assert_eq!(parsed.roles["code"].max_tokens, None);
+        assert_eq!(parsed.roles["debug"].max_tokens, Some(131_072));
+        assert_eq!(parsed.role_max_tokens("boss"), Some(8192));
+        assert_eq!(parsed.role_max_tokens("code"), None);
+        assert_eq!(parsed.role_max_tokens("missing"), None);
+        // Round-trip through the writer keeps the values.
+        let reparsed = parse_agent_roles(&serialize_agent_roles(&parsed)).unwrap();
+        assert_eq!(parsed, reparsed);
+        assert!(serialize_agent_roles(&parsed).contains("\"max_tokens\": 8192"));
+        // A map without the key stays minimal: no max_tokens written.
+        let plain = parse_agent_roles(
+            r#"{"version": 3, "roles": {"code": {"model": "claude-sonnet-4.6"}}}"#,
+        )
+        .unwrap();
+        assert!(!serialize_agent_roles(&plain).contains("max_tokens"));
+    }
+
+    #[test]
+    fn version_three_rejects_bad_max_tokens() {
+        for (doc, needle) in [
+            // Zero is not "unlimited": an unset value means the default.
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "max_tokens": 0}}}"#,
+                "max_tokens must be 1..=131072",
+            ),
+            // Above the bound is an error, never a silent clamp.
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "max_tokens": 131073}}}"#,
+                "max_tokens must be 1..=131072",
+            ),
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "max_tokens": 4294967296}}}"#,
+                "`max_tokens` must be 1..=131072",
+            ),
+            // A negative number fails at the schema layer, not as a
+            // silently reinterpreted value.
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "max_tokens": -1}}}"#,
+                "must be a non-negative integer",
+            ),
+            // A non-integer is a schema error too.
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "max_tokens": "8192"}}}"#,
+                "must be a non-negative integer",
+            ),
+            // max_tokens is a version 3 feature.
+            (
+                r#"{"version": 2, "roles": {"code": {"model": "x", "max_tokens": 8192}}}"#,
+                "max_tokens needs schema version 3",
+            ),
+            (
+                r#"{"version": 1, "roles": {"code": {"model": "x", "max_tokens": 8192}}}"#,
+                "max_tokens needs schema version 3",
+            ),
+        ] {
+            let err = parse_agent_roles(doc).unwrap_err();
+            assert!(err.contains(needle), "doc {doc} -> {err}");
+        }
+    }
+
+    #[test]
+    fn set_role_preserves_per_role_max_tokens() {
+        let mut roles = parse_agent_roles(
+            r#"{"version": 3, "roles": {"code": {"model": "a", "max_tokens": 8192}}}"#,
+        )
+        .unwrap();
+        roles.set_role(Role::Code, "b", ReasoningEffort::Auto);
+        assert_eq!(roles.roles["code"].model, "b");
+        assert_eq!(roles.roles["code"].max_tokens, Some(8192));
     }
 
     #[test]
