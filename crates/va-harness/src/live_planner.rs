@@ -1795,6 +1795,10 @@ impl Planner for LiveRouterPlanner {
 /// plain-TCP read path normalizes the latter to the former, and the
 /// classifier accepts the raw spelling too, so the fallback chain walks
 /// even if the raw string ever surfaces from another read site.
+/// Protocol-level null content also falls back (ADR-032): a model that
+/// emits nothing (`"content":null`, e.g. after burning its budget on
+/// reasoning) is a per-model failure, not a run-ending one — the next
+/// model in the chain gets the call.
 fn completion_failure_is_fallback_eligible(err: &str) -> bool {
     err.contains("HTTP 429")
         || err.contains("HTTP 5")
@@ -1803,6 +1807,7 @@ fn completion_failure_is_fallback_eligible(err: &str) -> bool {
         || err.contains("Resource temporarily unavailable")
         || err.contains("connection reset")
         || err.contains("broken pipe")
+        || err.contains("no assistant content")
 }
 
 /// The exact patch JSON schema the Code/Debug roles must return. The
@@ -2157,6 +2162,16 @@ mod tests {
         assert!(completion_failure_is_fallback_eligible(
             "read: timed out (Resource temporarily unavailable (os error 11))"
         ));
+        // Protocol-level null content: a model that emits nothing is a
+        // per-model failure, so the fallback chain walks (ADR-032).
+        assert!(completion_failure_is_fallback_eligible(
+            "chat completion contained no assistant content"
+        ));
+        // The exact string the live resume run died with: both models
+        // tried, the second returning null content.
+        assert!(completion_failure_is_fallback_eligible(
+            "aborted: Vibe Router chat completion failed (tried minimaxai/minimax-m3.1-flash, nvidia/nemotron-3.5-super-vl-120b-a12b): chat completion contained no assistant content"
+        ));
         // Auth and other client errors: never fall back — another model
         // on the same endpoint would fail the same way.
         assert!(!completion_failure_is_fallback_eligible(
@@ -2339,6 +2354,103 @@ mod tests {
             Err(EngineError::Aborted(msg)) => {
                 assert!(msg.contains("primary-model"), "message: {msg}");
                 assert!(msg.contains("fallback-model"), "message: {msg}");
+            }
+            other => panic!("expected Aborted, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_falls_back_on_null_content_and_stays_on_the_fallback() {
+        // Resume-run shape (run-39b56d52e3eb43b0, step 6, 2026-12-10):
+        // minimax timed out, Super VL answered with protocol-level
+        // null content, and the run aborted because the classifier did
+        // not match it (ADR-032). The null error is retryable, so the
+        // primary is tried twice (the transparent same-model retry),
+        // then the chain walks to the fallback.
+        let root = temp_root("fallback-null-content");
+        let null_body = r#"{"choices":[{"message":{"content":null,"role":"assistant"},"finish_reason":"length"}],"model":"primary-model"}"#;
+        let patch_body = r#"{"choices":[{"message":{"content":"{\"patches\":[],\"done\":true}"}}],"model":"fallback-model"}"#;
+        let (port, server) =
+            run_fake_router(vec![(200, null_body), (200, null_body), (200, patch_body)]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let events: std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let capture = events.clone();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(Box::new(
+            move |event, _session| {
+                capture.borrow_mut().push(event.kind.clone());
+            },
+        ));
+        let session = Session::new();
+        let answer = planner
+            .complete("code", "do the thing", &session)
+            .expect("the fallback model answers");
+        assert_eq!(answer, r#"{"patches":[],"done":true}"#);
+        server.join().expect("fake Router thread");
+        // The switch was announced, and the run stays on the fallback.
+        let kinds = events.borrow();
+        assert!(
+            kinds.iter().any(|k| matches!(
+                k,
+                AgentEventKind::FallbackUsed {
+                    role,
+                    failed_model,
+                    next_model,
+                    ..
+                } if role == "code" && failed_model == "primary-model" && next_model == "fallback-model"
+            )),
+            "events: {kinds:?}"
+        );
+        assert_eq!(planner.active_model("code"), "fallback-model");
+        assert_eq!(
+            planner.models_used().get("code").map(|s| s.as_str()),
+            Some("fallback-model")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_fails_closed_when_every_candidate_returns_null_content() {
+        // Null on the primary (tried twice: the transparent same-model
+        // retry) and null on the fallback (also twice): the chain is
+        // exhausted, so the run aborts — but honestly, naming every
+        // model tried and the condition.
+        let root = temp_root("fallback-null-exhausted");
+        let null_body = r#"{"choices":[{"message":{"content":null,"role":"assistant"},"finish_reason":"length"}],"model":"m"}"#;
+        let (port, server) = run_fake_router(vec![
+            (200, null_body),
+            (200, null_body),
+            (200, null_body),
+            (200, null_body),
+        ]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        match planner.complete("code", "do the thing", &session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(msg.contains("primary-model"), "message: {msg}");
+                assert!(msg.contains("fallback-model"), "message: {msg}");
+                assert!(msg.contains("no assistant content"), "message: {msg}");
             }
             other => panic!("expected Aborted, got {other:?}"),
         }
