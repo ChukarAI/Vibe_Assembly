@@ -211,6 +211,13 @@ pub struct LiveRouterPlanner {
     plan_targets: Vec<Target>,
     boss_done: bool,
     verification_emitted: bool,
+    /// Whether the canonical verification (see
+    /// `canonical_verification_command`) has already run since the
+    /// last patch: the canonical gate must run on the final file state
+    /// before a run may finish `ok` (ADR-028). Reset wherever
+    /// `verification_emitted` is reset — a new patch, a failure, or a
+    /// new task invalidates a previous canonical pass.
+    canonical_verification_emitted: bool,
     /// Patch actions produced by one Code response.
     pending_actions: VecDeque<Action>,
     /// The last block we patched, as `(file, signature)`. The signature lets
@@ -269,6 +276,7 @@ impl LiveRouterPlanner {
             plan_targets: Vec::new(),
             boss_done: false,
             verification_emitted: false,
+            canonical_verification_emitted: false,
             pending_actions: VecDeque::new(),
             last_patch: None,
             failed_verifications: BTreeMap::new(),
@@ -480,6 +488,7 @@ impl LiveRouterPlanner {
         self.plan_targets.clear();
         self.boss_done = false;
         self.verification_emitted = false;
+        self.canonical_verification_emitted = false;
         self.pending_actions.clear();
         self.last_diagnostics.clear();
         self.last_patch = None;
@@ -1239,6 +1248,7 @@ impl LiveRouterPlanner {
         }
         self.plan_targets.clear();
         self.verification_emitted = false;
+        self.canonical_verification_emitted = false;
         self.pending_actions.extend(patches);
         self.pending_actions
             .pop_front()
@@ -1349,18 +1359,61 @@ impl LiveRouterPlanner {
         }))
     }
 
+    /// The workspace language's canonical verification command: the one
+    /// command that must pass on the final file state before a run may
+    /// finish `ok`. It comes from the workspace itself
+    /// (`LanguageLens::verification_command`), never from the model's
+    /// plan text. It is always non-empty today: an undetectable
+    /// language resolves to Rust and falls back to `cargo check
+    /// --all-targets`, which fails on a non-Rust workspace — fail-closed
+    /// by a failing command, not by silence (ADR-028).
+    fn canonical_verification_command(&self) -> String {
+        self.language().verification_command(&self.config.repo_root)
+    }
+
     fn next_terminal_action(&mut self) -> Result<Action, EngineError> {
         // The terminal verification is Debug's job; Done uses no tool.
         self.action_role = Some("debug".to_string());
-        if !self.verification_emitted {
-            self.verification_emitted = true;
-            let command =
-                self.config.verification_command.clone().unwrap_or_else(|| {
-                    self.language().verification_command(&self.config.repo_root)
-                });
-            if !command.trim().is_empty() {
-                return Ok(Action::Verify { command });
+        let canonical = self.canonical_verification_command();
+        if canonical.trim().is_empty() {
+            // Fail closed: no canonical verification can be determined
+            // for this workspace, so the run must not finish `ok` on a
+            // model-planned check alone. Unreachable with the current
+            // language set (every lens returns a command); kept as
+            // defense-in-depth against a future lens returning "" —
+            // an empty command through `sh -c` would exit 0 and pass.
+            return Err(EngineError::Aborted(
+                "no canonical verification command for this workspace language — refusing to finish ok".to_string(),
+            ));
+        }
+        // The model's own planned verification still runs first, as an
+        // extra check — but it is never the sole gate for `ok`. Run 13
+        // (2026-12-10 live trial) is the proof of why: the plan's
+        // `cat src/lib.rs` passed while the file had an unclosed
+        // delimiter, and the run declared success on the broken file.
+        let planned = self
+            .config
+            .verification_command
+            .as_ref()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        if let Some(cmd) = planned {
+            if cmd != canonical && !self.verification_emitted {
+                self.verification_emitted = true;
+                return Ok(Action::Verify { command: cmd });
             }
+        }
+        // The gate: the canonical verification runs on the final file
+        // state, every time, whatever the model planned. When the plan
+        // already was the canonical command this is the single verify
+        // the old code emitted — no double-run. When the model planned
+        // something else, the run pays exactly one extra canonical
+        // check. A failure here goes through the engine's normal
+        // verification-failure path (debug gets the stderr, the run
+        // stays resumable), so the gate never aborts a recoverable run.
+        if !self.canonical_verification_emitted {
+            self.canonical_verification_emitted = true;
+            return Ok(Action::Verify { command: canonical });
         }
         Ok(Action::Done)
     }
@@ -1635,6 +1688,7 @@ impl Planner for LiveRouterPlanner {
         }
         self.reflect(failure);
         self.verification_emitted = false;
+        self.canonical_verification_emitted = false;
         true
     }
 }
@@ -2838,6 +2892,262 @@ mod tests {
             Action::Rewrite { content, .. } => assert_eq!(content, FIXED_LIB),
             other => panic!("expected a Rewrite action, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The terminal gate (ADR-028): the model's own planned check may
+    /// still run, but `Done` is unreachable until the canonical
+    /// verification for the workspace language has run.
+    fn terminal_planner(root: &Path, planned: Option<&str>) -> LiveRouterPlanner {
+        let mut config = LivePlannerConfig::default_for(root);
+        config.language = LanguageLens::Rust;
+        config.verification_command = planned.map(str::to_string);
+        LiveRouterPlanner::with_config(config)
+    }
+
+    /// The next terminal action must be this Verify command.
+    fn expect_terminal_verify(planner: &mut LiveRouterPlanner, command: &str) {
+        match planner.next_terminal_action() {
+            Ok(Action::Verify { command: got }) => {
+                assert_eq!(got, command, "terminal verify command");
+            }
+            other => panic!("expected Verify({command}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn terminal_gate_runs_model_check_then_canonical_before_done() {
+        // The run-13 shape: the Boss planned `cat src/lib.rs`.
+        let root = temp_root("terminal-gate-cat");
+        let mut planner = terminal_planner(&root, Some("cat src/lib.rs"));
+        expect_terminal_verify(&mut planner, "cat src/lib.rs");
+        expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        assert!(
+            matches!(planner.next_terminal_action(), Ok(Action::Done)),
+            "Done only after the canonical gate"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_gate_runs_canonical_once_when_plan_matches_it() {
+        // The old behavior, preserved exactly: a plan whose
+        // verification IS the canonical command pays no double-run.
+        let root = temp_root("terminal-gate-same");
+        let mut planner = terminal_planner(&root, Some("cargo check --all-targets"));
+        expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_gate_runs_canonical_when_no_plan_command() {
+        let root = temp_root("terminal-gate-none");
+        let mut planner = terminal_planner(&root, None);
+        expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_gate_reruns_after_new_patches() {
+        // Exhaust the terminal sequence, then produce a new patch:
+        // the canonical gate must run again on the new file state,
+        // not stay satisfied from before the patch.
+        let root = temp_root("terminal-gate-reset");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), ADD_ONLY_LIB).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Add a greet function.").unwrap();
+        let reply = one_patch_reply(
+            ADD_ONLY_LIB,
+            "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}",
+        );
+        let (port, server, _bodies) = run_fake_router_capturing(vec![(200, chat_body(&reply))]);
+        let (mut planner, _events) = repair_planner(&root, port);
+        planner.config.language = LanguageLens::Rust;
+        planner.config.verification_command = Some("cat src/lib.rs".to_string());
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        expect_terminal_verify(&mut planner, "cat src/lib.rs");
+        expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Ok(Action::Patch { .. }) => {}
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        expect_terminal_verify(&mut planner, "cat src/lib.rs");
+        expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A real Cargo project in a temp root, so `cargo check
+    /// --all-targets` is a meaningful canonical gate (not a missing
+    /// manifest error).
+    fn cargo_project_root(tag: &str, lib: &str) -> PathBuf {
+        let root = temp_root(tag);
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"greet\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), lib).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Add a greet function.").unwrap();
+        root
+    }
+
+    /// A planner for the gate tests: boss/code/debug all mapped so no
+    /// assignment fetch is attempted, pointed at the fake Router.
+    fn gate_planner(root: &Path, port: u16) -> LiveRouterPlanner {
+        let (mut planner, _events) = repair_planner(root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        planner
+    }
+
+    /// The starting file for the gate tests: `add` only, no `greet`.
+    const ADD_ONLY_LIB: &str = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq!(result, 4);\n    }\n}\n";
+
+    /// The run-13 shape as a patch replacement for the first block:
+    /// adds `greet` and a second tests module that never closes, so
+    /// the file has an unclosed delimiter after the patch applies.
+    const BROKEN_REPLACEMENT: &str = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\npub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn greet_returns_hello() {\n        assert_eq!(greet(\"World\"), \"Hello, World!\");\n    }\n";
+
+    /// A one-patch reply for the first block of `lib`.
+    fn one_patch_reply(lib: &str, replacement: &str) -> String {
+        let block = segment_blocks(lib).first().cloned().unwrap();
+        let short = format!("{:04X}", (block.hash >> 48) as u16);
+        format!(
+            "{{\"patches\":[{{\"file\":\"src/lib.rs\",\"target_hash\":\"{short}\",\"replacement\":{}}}],\"done\":false,\"abort\":null}}",
+            serde_json::to_string(replacement).unwrap(),
+        )
+    }
+
+    #[test]
+    fn canonical_gate_blocks_ok_on_broken_file_and_debug_recovers() {
+        // The run-13 incident, replayed against a fake Router: the
+        // Boss plans `cat src/lib.rs` as the verification, the Code
+        // patch leaves an unclosed delimiter, and the run must NOT
+        // finish ok on the `cat` pass — the canonical gate
+        // (`cargo check --all-targets`) must fail, Debug must get the
+        // stderr, and only a fixed file may finish ok.
+        let root = cargo_project_root("gate-run13", ADD_ONLY_LIB);
+        let boss = r#"{"files":["src/lib.rs"],"verify":"cat src/lib.rs","done":false}"#;
+        let code = one_patch_reply(ADD_ONLY_LIB, BROKEN_REPLACEMENT);
+        let debug = rewrite_reply(FIXED_LIB);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(boss)),
+            (200, chat_body(&code)),
+            (200, chat_body(&debug)),
+        ]);
+        let mut planner = gate_planner(&root, port);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        let records = engine
+            .run(&mut session, &mut planner)
+            .expect("the run recovers and finishes ok");
+        server.join().expect("fake Router thread");
+        // Exactly three model calls: Boss, Code, Debug-rewrite.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        // Debug got the compiler's stderr, like any other
+        // verification failure: the gate failure is resumable.
+        assert!(
+            user_prompt_of(&bodies[2]).contains("unclosed delimiter"),
+            "debug prompt must carry the gate failure: {}",
+            user_prompt_of(&bodies[2])
+        );
+        // The step sequence is the whole point: `cat` passes on the
+        // broken file, the canonical gate fails, the rewrite fixes it,
+        // and only then does the canonical gate pass and Done follow.
+        let steps: Vec<(String, bool)> = records
+            .iter()
+            .map(|r| (r.action.clone(), r.verified))
+            .collect();
+        assert_eq!(
+            steps,
+            vec![
+                ("patch src/lib.rs".to_string(), true),
+                ("verify `cat src/lib.rs`".to_string(), true),
+                ("verify `cargo check --all-targets`".to_string(), false),
+                ("rewrite src/lib.rs".to_string(), true),
+                ("verify `cat src/lib.rs`".to_string(), true),
+                ("verify `cargo check --all-targets`".to_string(), true),
+                ("done".to_string(), true),
+            ],
+            "steps: {steps:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            FIXED_LIB
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonical_gate_unchanged_when_plan_is_canonical() {
+        // The runs 8/11/12 shape: the Boss plans the canonical
+        // command itself. The run must behave exactly as before: one
+        // verification, then Done — no double-run.
+        let root = cargo_project_root("gate-canonical", ADD_ONLY_LIB);
+        let boss = r#"{"files":["src/lib.rs"],"verify":"cargo check --all-targets","done":false}"#;
+        let blocks = segment_blocks(ADD_ONLY_LIB);
+        // Block boundaries are indent-based: the `#[test]` after the
+        // blank line starts a new block, so the file has THREE blocks
+        // ([add], [cfg/mod/use], [test fn + closing brace]) — not two.
+        // Patching blocks[1] (the `mod tests {` header alone) would
+        // mangle the file; the second patch targets blocks[2].
+        assert_eq!(blocks.len(), 3, "blocks: {blocks:?}");
+        let short = |b: &crate::patcher::Block| format!("{:04X}", (b.hash >> 48) as u16);
+        let add_plus_greet = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\npub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}";
+        let tests_both_tail = "    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq!(result, 4);\n    }\n\n    #[test]\n    fn greet_returns_hello() {\n        assert_eq!(greet(\"World\"), \"Hello, World!\");\n    }\n}";
+        let code = format!(
+            "{{\"patches\":[{{\"file\":\"src/lib.rs\",\"target_hash\":\"{s0}\",\"replacement\":{r0}}},{{\"file\":\"src/lib.rs\",\"target_hash\":\"{s1}\",\"replacement\":{r1}}}],\"done\":false,\"abort\":null}}",
+            s0 = short(&blocks[0]),
+            r0 = serde_json::to_string(add_plus_greet).unwrap(),
+            s1 = short(&blocks[2]),
+            r1 = serde_json::to_string(tests_both_tail).unwrap(),
+        );
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(boss)), (200, chat_body(&code))]);
+        let mut planner = gate_planner(&root, port);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        let records = engine
+            .run(&mut session, &mut planner)
+            .expect("the canonical plan finishes ok");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let steps: Vec<(String, bool)> = records
+            .iter()
+            .map(|r| (r.action.clone(), r.verified))
+            .collect();
+        assert_eq!(
+            steps,
+            vec![
+                ("patch src/lib.rs".to_string(), true),
+                ("patch src/lib.rs".to_string(), true),
+                ("verify `cargo check --all-targets`".to_string(), true),
+                ("done".to_string(), true),
+            ],
+            "steps: {steps:?}"
+        );
+        let after = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        assert!(after.contains("pub fn greet"), "file: {after}");
+        assert!(after.contains("greet_returns_hello"), "file: {after}");
+        assert_eq!(
+            after.matches('{').count(),
+            after.matches('}').count(),
+            "file must balance: {after}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

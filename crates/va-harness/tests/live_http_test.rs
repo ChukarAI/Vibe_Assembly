@@ -22,6 +22,17 @@ fn temp_repo(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::create_dir_all(dir.join(".ai")).unwrap();
+    // The fixture must be a real cargo project: the canonical
+    // verification gate (ADR-028) runs `cargo check --all-targets`
+    // for Rust workspaces, and it fails closed on a repo without a
+    // Cargo.toml. The Boss plans in these tests use that canonical
+    // command, so the gate adds no extra check and the old
+    // assertions (two model calls, one verification) still hold.
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
     dir
 }
 
@@ -118,7 +129,7 @@ fn live_planner_boss_code_verify_against_real_http() {
     let (port, roles, server) = mock_router(move |role| {
         match role {
         "boss" => format!(
-            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"exit 0\",\"done\":false}}"
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"cargo check --all-targets\",\"done\":false}}"
         ),
         _ => "{\"patches\":[{\"file\":\"src/lib.rs\",\"target_hash\":\"SHORT\",\"replacement\":\"pub fn greet() {\\n    println!(\\\"hello from the live planner\\\");\\n}\"}],\"done\":false}".replace("SHORT", &short),
     }
@@ -132,7 +143,7 @@ fn live_planner_boss_code_verify_against_real_http() {
     config.timeout_ms = 5_000;
     config.mode = ExecutionMode::Code;
     config.language = LanguageLens::Rust;
-    config.verification_command = Some("exit 0".to_string());
+    config.verification_command = Some("cargo check --all-targets".to_string());
     config.task_prompt = Some("Greet the user from the live planner.".to_string());
     let mut planner = LiveRouterPlanner::with_config(config);
 
@@ -202,7 +213,7 @@ fn live_planner_applies_multiple_patches_to_the_same_file() {
             format!(
                 "{{\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short_one}\"}},\
                  {{\"file\":\"src/lib.rs\",\"block_hash\":\"{short_two}\"}}],\
-                 \"verify\":\"exit 0\",\"done\":false}}"
+                 \"verify\":\"cargo check --all-targets\",\"done\":false}}"
             )
         } else {
             format!(
@@ -223,7 +234,7 @@ fn live_planner_applies_multiple_patches_to_the_same_file() {
     config.timeout_ms = 5_000;
     config.mode = ExecutionMode::Code;
     config.language = LanguageLens::Rust;
-    config.verification_command = Some("exit 0".to_string());
+    config.verification_command = Some("cargo check --all-targets".to_string());
     config.task_prompt = Some("Return ten and twenty.".to_string());
     let mut planner = LiveRouterPlanner::with_config(config);
 
@@ -268,7 +279,7 @@ fn live_planner_telemetry_accepts_vr_alias_headers() {
             (
                 "boss",
                 format!(
-                    "{{\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"exit 0\"}}"
+                    "{{\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"cargo check --all-targets\"}}"
                 ),
             ),
             (
@@ -315,7 +326,7 @@ fn live_planner_telemetry_accepts_vr_alias_headers() {
     config.timeout_ms = 5_000;
     config.mode = ExecutionMode::Code;
     config.language = LanguageLens::Rust;
-    config.verification_command = Some("exit 0".to_string());
+    config.verification_command = Some("cargo check --all-targets".to_string());
     config.task_prompt = Some("Return 42.".to_string());
     let mut planner = LiveRouterPlanner::with_config(config);
     let mut session = Session::new();
@@ -434,7 +445,7 @@ fn live_planner_config_effort_reaches_every_router_call() {
                 .unwrap_or_default();
             let content = if role == "boss" {
                 format!(
-                    "{{\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"exit 0\"}}"
+                    "{{\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"cargo check --all-targets\"}}"
                 )
             } else {
                 format!(
@@ -461,7 +472,7 @@ fn live_planner_config_effort_reaches_every_router_call() {
     config.timeout_ms = 5_000;
     config.mode = ExecutionMode::Code;
     config.language = LanguageLens::Rust;
-    config.verification_command = Some("exit 0".to_string());
+    config.verification_command = Some("cargo check --all-targets".to_string());
     config.task_prompt = Some("Return two.".to_string());
     config.reasoning_effort = ReasoningEffort::XHigh;
     let mut planner = LiveRouterPlanner::with_config(config);
@@ -512,7 +523,7 @@ fn vibe_local_telemetry_headers_reach_the_planner() {
                 .unwrap_or_default();
             let content = if role == "boss" {
                 format!(
-                    "{{\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"exit 0\"}}"
+                    "{{\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"cargo check --all-targets\"}}"
                 )
             } else {
                 format!(
@@ -541,7 +552,7 @@ fn vibe_local_telemetry_headers_reach_the_planner() {
     config.timeout_ms = 5_000;
     config.mode = ExecutionMode::Code;
     config.language = LanguageLens::Rust;
-    config.verification_command = Some("exit 0".to_string());
+    config.verification_command = Some("cargo check --all-targets".to_string());
     config.task_prompt = Some("Return eight.".to_string());
     let mut planner = LiveRouterPlanner::with_config(config);
     assert_eq!(planner.last_tok_per_sec, None);
