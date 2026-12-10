@@ -247,6 +247,21 @@ pub struct LiveRouterPlanner {
     offline_patched: bool,
 }
 
+/// What one code/debug role's JSON reply asks the run to do next.
+enum CodeOutcome {
+    /// `done:true` — the ticket is complete; the run moves to the
+    /// terminal verification sequence.
+    Done,
+    /// An explicit non-empty `abort` string — a deliberate model
+    /// decision; respected immediately, never re-prompted.
+    Abort(String),
+    /// One or more patch/rewrite actions to apply.
+    Actions(Vec<Action>),
+    /// Valid JSON that carries no action at all: no patches, no
+    /// rewrite, done is not true, no abort string.
+    Empty,
+}
+
 impl LiveRouterPlanner {
     pub fn new(repo_root: &Path) -> Self {
         Self::with_config(LivePlannerConfig::default_for(repo_root))
@@ -1195,15 +1210,70 @@ impl LiveRouterPlanner {
         let value = self.complete_json(role, &prompt, self.patch_schema(), session, "code")?;
         self.last_diagnostics.clear();
         self.last_failure_detail = None;
+        let mut outcome = self.interpret_code_value(&value)?;
+        if matches!(outcome, CodeOutcome::Empty) {
+            // The reply parsed but carried no action — no patches, no
+            // rewrite, done was not true, no abort string. Re-prompt
+            // the same role exactly once (ADR-030): a model that
+            // answers with an empty action gets one second chance to
+            // do the work, say it is done, or abort with a reason.
+            // The re-prompt goes through `complete_json`, so a
+            // malformed reply still gets its one JSON repair, and cost
+            // caps, cancel, the fallback chain and max_tokens all
+            // apply by construction. Exactly one re-prompt per
+            // `code_action` call — the same budget as JSON repair.
+            let detail = empty_action_detail(&value);
+            let reprompt = format!(
+                "Your previous reply contained no patches, no rewrite, and done was not true ({detail}), so the run cannot proceed. Reply with ONLY JSON using exactly this schema:\n\
+                 {}\n\
+                 Return either one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. Do not reply with empty patches and done:false. No prose, no markdown fences, no commentary.",
+                self.patch_schema(),
+            );
+            let value =
+                self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
+            outcome = self.interpret_code_value(&value)?;
+            self.emit(
+                AgentEventKind::EmptyAction {
+                    role: role.to_string(),
+                    attempt: 1,
+                    succeeded: !matches!(outcome, CodeOutcome::Empty),
+                    detail,
+                },
+                session,
+            );
+        }
+        match outcome {
+            CodeOutcome::Done => {
+                self.plan_targets.clear();
+                self.next_terminal_action()
+            }
+            CodeOutcome::Abort(reason) => Ok(Action::Abort { reason }),
+            CodeOutcome::Actions(patches) => {
+                self.plan_targets.clear();
+                self.verification_emitted = false;
+                self.canonical_verification_emitted = false;
+                self.pending_actions.extend(patches);
+                self.pending_actions
+                    .pop_front()
+                    .ok_or_else(|| EngineError::Aborted("empty patch queue".to_string()))
+            }
+            CodeOutcome::Empty => Ok(Action::Abort {
+                reason: "code returned neither patches nor done:true".to_string(),
+            }),
+        }
+    }
+
+    /// Interpret one code/debug reply: done, an explicit abort, the
+    /// patch/rewrite actions it carries, or Empty when it carries
+    /// nothing usable. Shared by the first reply and the one
+    /// empty-action re-prompt, so both attempts parse identically.
+    fn interpret_code_value(&mut self, value: &Value) -> Result<CodeOutcome, EngineError> {
         if value.get("done").and_then(Value::as_bool) == Some(true) {
-            self.plan_targets.clear();
-            return self.next_terminal_action();
+            return Ok(CodeOutcome::Done);
         }
         if let Some(reason) = value.get("abort").and_then(Value::as_str) {
             if !reason.trim().is_empty() {
-                return Ok(Action::Abort {
-                    reason: reason.to_string(),
-                });
+                return Ok(CodeOutcome::Abort(reason.to_string()));
             }
         }
 
@@ -1216,7 +1286,7 @@ impl LiveRouterPlanner {
                 }
             }
         } else if value.get("target_hash").is_some() {
-            if let Some(action) = self.parse_patch(&value)? {
+            if let Some(action) = self.parse_patch(value)? {
                 patches.push(action);
             }
         }
@@ -1242,17 +1312,9 @@ impl LiveRouterPlanner {
         }
 
         if patches.is_empty() {
-            return Ok(Action::Abort {
-                reason: "code returned neither patches nor done:true".to_string(),
-            });
+            return Ok(CodeOutcome::Empty);
         }
-        self.plan_targets.clear();
-        self.verification_emitted = false;
-        self.canonical_verification_emitted = false;
-        self.pending_actions.extend(patches);
-        self.pending_actions
-            .pop_front()
-            .ok_or_else(|| EngineError::Aborted("empty patch queue".to_string()))
+        Ok(CodeOutcome::Actions(patches))
     }
 
     fn parse_patch(&mut self, item: &Value) -> Result<Option<Action>, EngineError> {
@@ -1787,6 +1849,22 @@ fn parse_failure_kind(text: &str) -> String {
         return "unbalanced braces/brackets in the JSON".to_string();
     }
     "the reply is not valid JSON (check quotes, commas and escaping)".to_string()
+}
+
+/// A short, honest classification of what an empty code/debug reply
+/// contained, for the re-prompt and the `EmptyAction` event. It names
+/// the shape, never more than the value shows: JSON null, an empty
+/// patches array, patches that carried no usable patch (missing file,
+/// block hash, or replacement), or no patches at all.
+fn empty_action_detail(value: &Value) -> String {
+    if value.is_null() {
+        return "the reply was JSON null".to_string();
+    }
+    match value.get("patches").and_then(Value::as_array) {
+        Some(list) if list.is_empty() => "the patches array was empty".to_string(),
+        Some(_) => "the patches carried no usable patch".to_string(),
+        None => "the reply had no patches, no rewrite, and done was not true".to_string(),
+    }
 }
 
 /// Extract the first JSON object from model prose or fenced code.
@@ -2644,6 +2722,304 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The trial lib and a valid patch reply for it, as the model
+    /// would send it (same fixture as
+    /// `code_action_repairs_malformed_patch_json_and_applies_the_patch`).
+    /// Returns the temp root, the short hash of the first block, and
+    /// the valid patch JSON (built by hand, not `json!`: key order
+    /// must be exact — see that test).
+    fn patch_lib_root(tag: &str) -> (PathBuf, String, String) {
+        let root = temp_root(tag);
+        let lib = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq!(result, 4);\n    }\n}\n";
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), lib).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Add a greet function.").unwrap();
+        let block = segment_blocks(lib).first().cloned().unwrap();
+        let short = format!("{:04X}", (block.hash >> 48) as u16);
+        let replacement =
+            "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}";
+        let valid = format!(
+            "{{\"patches\":[{{\"file\":\"src/lib.rs\",\"target_hash\":\"{short}\",\"replacement\":{}}}],\"done\":false,\"abort\":null}}",
+            serde_json::to_string(replacement).unwrap(),
+        );
+        (root, short, valid)
+    }
+
+    /// The live-trial empty action: valid JSON, no patches, no done.
+    const EMPTY_ACTION: &str = r#"{"patches":[],"done":false,"abort":null}"#;
+
+    fn empty_action_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(String, u32, bool, String)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::EmptyAction {
+                    role,
+                    attempt,
+                    succeeded,
+                    detail,
+                } => Some((role.clone(), *attempt, *succeeded, detail.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A planner for the patch fixture, with plan targets on src/lib.rs.
+    fn patch_lib_planner(
+        root: &Path,
+        port: u16,
+    ) -> (
+        LiveRouterPlanner,
+        std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) {
+        let (mut planner, events) = repair_planner(root, port);
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        (planner, events)
+    }
+
+    #[test]
+    fn empty_patches_first_then_real_patch_on_reprompt() {
+        let (root, _short, valid) = patch_lib_root("empty-then-patch");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the re-prompt patch yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        // The second request is the empty-action re-prompt, not a
+        // JSON repair: it names the missing patches and the schema,
+        // and offers the abort way out.
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("contained no patches"),
+            "re-prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains("abort"),
+            "re-prompt must offer the abort way out: {prompt}"
+        );
+        assert!(
+            !prompt.contains("corrected"),
+            "re-prompt is not a JSON repair: {prompt}"
+        );
+        let empties = empty_action_events(&events);
+        assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(empties[0].0, "code");
+        assert_eq!(empties[0].1, 1);
+        assert!(empties[0].2);
+        assert!(empties[0].3.contains("empty"), "detail: {}", empties[0].3);
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+                let after = crate::patcher::apply_patch(&lib, &op).expect("the patch applies");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_patches_twice_aborts_with_the_same_error() {
+        let (root, _short, _valid) = patch_lib_root("empty-twice");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(EMPTY_ACTION)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("empty twice still returns an action");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let empties = empty_action_events(&events);
+        assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
+        assert!(!empties[0].2, "the second empty reply must not succeed");
+        match action {
+            Action::Abort { reason } => assert_eq!(
+                reason, "code returned neither patches nor done:true",
+                "the abort error is unchanged"
+            ),
+            other => panic!("expected the same Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_abort_is_respected_without_a_reprompt() {
+        let (root, _short, _valid) = patch_lib_root("explicit-abort");
+        let abort_reply =
+            r#"{"patches":[],"done":false,"abort":"the ticket needs a file that does not exist"}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(abort_reply))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("an explicit abort returns an action");
+        server.join().expect("fake Router thread");
+        // Exactly one completion: the abort is a deliberate model
+        // decision and is never re-prompted.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert!(
+            empty_action_events(&events).is_empty(),
+            "no empty-action event for an explicit abort: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Abort { reason } => {
+                assert!(reason.contains("does not exist"), "abort reason: {reason}")
+            }
+            other => panic!("expected the explicit Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn done_on_reprompt_reaches_the_terminal_action() {
+        let (root, _short, _valid) = patch_lib_root("done-on-reprompt");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(r#"{"done":true}"#)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("done on the re-prompt reaches the terminal action");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert!(
+            empty_action_events(&events)
+                .iter()
+                .any(|(_, _, succeeded, _)| *succeeded),
+            "a successful empty-action event is expected: {:?}",
+            events.borrow()
+        );
+        // No boss plan was made, so the terminal action is the
+        // canonical verification (ADR-028); the temp repo has no
+        // detectable language, which resolves to Rust.
+        match action {
+            Action::Verify { command } => assert_eq!(command, "cargo check --all-targets"),
+            other => panic!("expected the canonical Verify, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewrite_on_reprompt_applies_after_failed_verification() {
+        let root = broken_lib_root("rewrite-on-reprompt");
+        let reply = rewrite_reply(FIXED_LIB);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(&reply)),
+        ]);
+        let (mut planner, events) = broken_lib_planner(&root, port);
+        fail_verification(&mut planner, RUSTC_UNCLOSED);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the rewrite on the re-prompt applies");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert!(
+            empty_action_events(&events)
+                .iter()
+                .any(|(_, _, succeeded, _)| *succeeded),
+            "a successful empty-action event is expected: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Rewrite { path, content, .. } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                assert_eq!(content, FIXED_LIB);
+            }
+            other => panic!("expected a Rewrite action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_string_content_is_repaired_by_the_parse_failure_path() {
+        let root = temp_root("empty-string-content");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body("")),
+            (200, chat_body(r#"{"done":true}"#)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        let session = Session::new();
+        let value = planner
+            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .expect("the repair output parses");
+        assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
+        server.join().expect("fake Router thread");
+        // Exactly two completions: the empty reply went down the
+        // parse-failure path and got its one JSON repair — no second
+        // mechanism is needed for empty content (ADR-030).
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert!(
+            json_repair_events(&events)
+                .iter()
+                .any(|(_, _, succeeded, _)| *succeeded),
+            "a successful repair event is expected: {:?}",
+            events.borrow()
+        );
+        assert!(
+            empty_action_events(&events).is_empty(),
+            "empty content is not an empty action: {:?}",
+            events.borrow()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn null_json_reply_gets_the_empty_action_reprompt() {
+        let (root, _short, valid) = patch_lib_root("null-reply");
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body("null")), (200, chat_body(&valid))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the re-prompt patch yields a patch");
+        server.join().expect("fake Router thread");
+        // The literal `null` parses as JSON null, so it never trips
+        // the parse-failure repair — it trips the empty-action
+        // re-prompt instead (ADR-030).
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert!(
+            json_repair_events(&events).is_empty(),
+            "no JSON repair for a reply that parses: {:?}",
+            events.borrow()
+        );
+        let empties = empty_action_events(&events);
+        assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
+        assert!(empties[0].2);
+        assert!(empties[0].3.contains("null"), "detail: {}", empties[0].3);
+        match action {
+            Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
     /// The live-trial shape (run 7): `mod tests` lost its closing `}`.
     const BROKEN_LIB: &str = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\npub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq!(result, 4);\n    }\n\n    #[test]\n    fn greet_returns_hello() {\n        assert_eq!(greet(\"World\"), \"Hello, World!\");\n    }\n";
     /// The same file with the missing delimiter restored.

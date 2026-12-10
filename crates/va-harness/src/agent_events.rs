@@ -110,6 +110,22 @@ pub enum AgentEventKind {
         succeeded: bool,
         detail: String,
     },
+    /// A role's JSON reply parsed but carried no action — no patches,
+    /// no rewrite, and done was not true — so the run re-prompted the
+    /// same role once and asked for patches, done:true, or an explicit
+    /// abort reason. `attempt` is always 1 today: exactly one
+    /// re-prompt per step, then the run aborts as before. `succeeded`
+    /// says whether the re-prompt reply carried an action; `detail`
+    /// names what the empty reply contained (see `empty_action_detail`
+    /// in `live_planner`). A distinct kind from `JsonRepair` on
+    /// purpose: the JSON was fine, the action was missing, and the log
+    /// should say so (ADR-030).
+    EmptyAction {
+        role: String,
+        attempt: u32,
+        succeeded: bool,
+        detail: String,
+    },
     CostExceeded {
         role: Option<String>,
         spent_micros: u64,

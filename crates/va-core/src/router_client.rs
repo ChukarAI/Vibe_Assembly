@@ -2099,4 +2099,20 @@ mod tests {
             "raw EAGAIN detail must be preserved: {err}"
         );
     }
+
+    #[test]
+    fn null_message_content_is_a_hard_error_not_an_empty_reply() {
+        // A choices entry whose message content is JSON null never
+        // reaches the planner as an empty string: parsing fails here
+        // with "no assistant content", so neither the JSON-repair
+        // re-prompt nor the empty-action re-prompt sees it (ADR-030).
+        // Recorded as a finding, not fixed here: the error reaches
+        // `complete()` as a transport error, and routing it to a
+        // re-prompt or the fallback chain would mean changing the
+        // fallback classifier, which ADR-030 leaves alone.
+        let body = r#"{"choices":[{"message":{"content":null,"role":"assistant"},"finish_reason":"length"}],"model":"m"}"#;
+        let err = parse_chat_completion(body, &BTreeMap::new())
+            .expect_err("null content must fail parsing");
+        assert!(err.contains("no assistant content"), "error: {err}");
+    }
 }
