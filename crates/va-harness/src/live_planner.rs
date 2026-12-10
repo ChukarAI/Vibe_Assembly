@@ -1095,8 +1095,14 @@ impl LiveRouterPlanner {
     }
 
     fn code_prompt(&self, session: &Session) -> Result<String, EngineError> {
+        // Rewrite candidates are computed up front: a target file that
+        // is already offered as a rewrite shows its full content in
+        // the rewrite section below, so it needs no separate reference
+        // inline (ADR-031).
+        let rewrite_files = self.rewrite_candidates();
         let targets = self.plan_targets.clone();
         let mut block_sections = String::new();
+        let mut reference_sections = String::new();
         for target in &targets {
             let full = self.config.repo_root.join(&target.file);
             let content = std::fs::read_to_string(&full).map_err(|e| {
@@ -1134,6 +1140,24 @@ impl LiveRouterPlanner {
             if emitted == 0 {
                 block_sections.push_str("[no matching block - re-read the file map]\n");
             }
+            // Full-file reference inline (ADR-031): the block sections
+            // above show only the block being edited, so a model that
+            // must reuse the file's API — struct fields, method
+            // signatures, dispatch code — is otherwise blind to it.
+            // Small target files are inlined whole, after the blocks,
+            // so the block hashes the patch schema needs stay
+            // prominent. The content is already read above, so there
+            // is no separate read to fail; files over the cap, and
+            // files already shown whole as a rewrite offer, are
+            // skipped and keep today's blocks-only behavior.
+            if content.len() <= REFERENCE_MAX_BYTES && !rewrite_files.contains(&target.file) {
+                reference_sections.push_str(&format!(
+                    "\nFULL FILE {} ({} bytes — full content for reference: struct fields, method signatures, and dispatch code the patch must reuse)\n---\n{}\n---\n",
+                    target.file.display(),
+                    content.len(),
+                    content
+                ));
+            }
         }
         let (surface, _) = session
             .context_surface_with_budget(&self.config.context)
@@ -1159,7 +1183,6 @@ impl LiveRouterPlanner {
         // corrected file. Block sections above stay for reference —
         // the file is small, so showing it twice costs little and
         // the full text is what a rewrite needs.
-        let rewrite_files = self.rewrite_candidates();
         let mut rewrite_sections = String::new();
         for file in &rewrite_files {
             let full = self.config.repo_root.join(file);
@@ -1175,21 +1198,23 @@ impl LiveRouterPlanner {
         let rewrite_rules = if rewrite_files.is_empty() {
             String::new()
         } else {
-            "\n- Whole-file rewrite is available ONLY for the file(s) shown under FULL FILE above: return the COMPLETE corrected file in \"rewrite\" (every line, including the parts you do not change). Never drop existing functions or tests — a rewrite that loses code is worse than the breakage.\n- Use either \"patches\" or \"rewrite\" for a file, never both for the same file. Patches for other files may accompany a rewrite.\n- Never rewrite a file that is not listed under FULL FILE above.\n".to_string()
+            "\n- Whole-file rewrite is available ONLY for the file(s) shown under FULL FILE with the rewrite-mode note above: return the COMPLETE corrected file in \"rewrite\" (every line, including the parts you do not change). Never drop existing functions or tests — a rewrite that loses code is worse than the breakage.\n- Use either \"patches\" or \"rewrite\" for a file, never both for the same file. Patches for other files may accompany a rewrite.\n- Never rewrite a file that is not listed under FULL FILE with the rewrite-mode note above.\n".to_string()
         };
 
         Ok(format!(
-            "TASK\n{}\n\nEXACT BLOCKS TO EDIT\n{}{}\n\nSESSION CONTEXT\n{}\n{}\
+            "TASK\n{}\n\nEXACT BLOCKS TO EDIT\n{}{}{}\n\nSESSION CONTEXT\n{}\n{}\
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
              Rules:\n\
              - Address the block by the short hash shown above; never by line number.\n\
              - `replacement` must be the complete new block text, preserving indentation.\n\
+             - A FULL FILE section marked \"for reference\" shows the whole target file so the patch can reuse its structs, methods, and dispatch code; it is not a rewrite offer — patch the EXACT BLOCKS above.\n\
              - Author real code. Never emit placeholders such as `todo!()`.\n\
              - If no change is needed, reply {{\"done\":true}}.\n{}",
             self.task_text(),
             block_sections,
             rewrite_sections,
+            reference_sections,
             surface.render_with_working_set(&working_set),
             diagnostics,
             self.patch_schema(),
@@ -1810,6 +1835,23 @@ const REWRITE_MAX_BYTES: usize = 4096;
 /// separate detector — rustc reports it as a verification failure,
 /// so it is counted here too.
 const REWRITE_AFTER_FAILED_VERIFICATIONS: u32 = 1;
+
+/// Per-file byte cap for the full-file reference inline in the code
+/// prompt (2026-12-10, ADR-031). The prompt otherwise shows only the
+/// block(s) being edited, so the model cannot see the API surface it
+/// must reuse — struct fields, method signatures, dispatch code —
+/// and a live run aborted on exactly that complaint. 16 KiB is ~400
+/// lines, ~4k tokens at ~4 bytes per token: the real files in the
+/// live test (todo lib.rs 7,491 bytes, main.rs 2,046 bytes) fit with
+/// headroom, while a huge file cannot blow up the prompt. This is a
+/// read-only reference, not a rewrite offer, so the cap is separate
+/// from — and deliberately larger than — REWRITE_MAX_BYTES: a
+/// 16 KiB rewrite would risk silently dropping code and would eat
+/// most of the output budget, but 16 KiB of input context is cheap
+/// against the 16384-token output cap. Files over the cap keep
+/// today's behavior (blocks only). The cap is per file; a plan
+/// targeting several large files inlines each one under the cap.
+const REFERENCE_MAX_BYTES: usize = 16 * 1024;
 
 /// Verification stderr shown to the Debug role, capped in chars
 /// (not bytes, so a multi-byte character is never split). The raw
@@ -3207,8 +3249,13 @@ mod tests {
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
         let prompt = user_prompt_of(&bodies[0]);
+        // No rewrite offer: the rewrite-mode marker must be absent.
+        // (The file is under REFERENCE_MAX_BYTES, so it still gets
+        // a "for reference" full-file inline — that is not a rewrite
+        // offer, and the v2 schema assertion below is the check that
+        // no rewrite is available.)
         assert!(
-            !prompt.contains("FULL FILE"),
+            !prompt.contains("rewrite mode:"),
             "large files must not get a rewrite offer: {prompt}"
         );
         assert!(
@@ -3230,6 +3277,94 @@ mod tests {
             other => panic!("expected Aborted(rewrite cap), got {other:?}"),
         }
         server.join().expect("fake Router thread");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_prompt_inlines_full_file_for_small_targets() {
+        // ADR-031: the prompt must show the whole target file, not
+        // only the block being edited, so the model can see the API
+        // surface it must reuse. Target a single block, then assert
+        // a definition from a *different* block reaches the model —
+        // that can only come from the reference inline.
+        let root = broken_lib_root("reference-small");
+        assert!(
+            BROKEN_LIB.len() <= REFERENCE_MAX_BYTES,
+            "fixture must be under the cap"
+        );
+        let first = segment_blocks(BROKEN_LIB)
+            .first()
+            .expect("fixture has blocks")
+            .clone();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = repair_planner(&root, port);
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: Some(first.hash),
+        }];
+        let session = Session::new();
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[0]);
+        // Block sections still present, with the hash the patch
+        // schema needs.
+        assert!(
+            prompt.contains("BLOCK hash="),
+            "prompt must keep the block sections: {prompt}"
+        );
+        assert!(
+            prompt.contains("FULL FILE src/lib.rs (")
+                && prompt.contains("full content for reference:"),
+            "prompt must inline the whole target file for reference: {prompt}"
+        );
+        assert!(
+            prompt.contains("greet_returns_hello"),
+            "reference inline must show API outside the targeted block: {prompt}"
+        );
+        // And it is not a rewrite offer.
+        assert!(
+            !prompt.contains("rewrite mode:"),
+            "reference inline is not a rewrite offer: {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_prompt_skips_full_file_for_large_targets() {
+        // Same fixture, padded past the reference cap: the prompt
+        // keeps the block sections but inlines nothing whole.
+        let root = temp_root("reference-large");
+        let mut large = BROKEN_LIB.to_string();
+        while large.len() <= REFERENCE_MAX_BYTES {
+            large.push_str("// padding to push the file over the reference cap\n");
+        }
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), &large).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Add a greet function.").unwrap();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        let session = Session::new();
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[0]);
+        assert!(
+            prompt.contains("BLOCK hash="),
+            "large files still get their block sections: {prompt}"
+        );
+        assert!(
+            !prompt.contains("full content for reference:"),
+            "large files must not be inlined whole: {prompt}"
+        );
+        assert!(
+            !prompt.contains("rewrite mode:"),
+            "large files must not get a rewrite offer either: {prompt}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
