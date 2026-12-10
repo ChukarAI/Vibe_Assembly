@@ -519,9 +519,20 @@ fn http_request_ex(
         .map_err(|e| format!("write: {e}"))?;
 
     let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read: {e}"))?;
+    stream.read_to_end(&mut buf).map_err(|e| {
+        // Linux spells a SO_RCVTIMEO expiry as EAGAIN/WouldBlock
+        // ("Resource temporarily unavailable"), not TimedOut, so
+        // normalize it to the timeout spelling the fallback classifier
+        // matches on (ADR-029). The socket always has a read timeout
+        // set and is blocking, so WouldBlock here can only mean the
+        // timeout fired; the raw detail is kept in parens for diagnosis.
+        // No retry loop: re-reading would defeat the timeout bound.
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            format!("read: timed out ({e})")
+        } else {
+            format!("read: {e}")
+        }
+    })?;
     let text = String::from_utf8_lossy(&buf).to_string();
 
     let (head, raw_body) = text
@@ -2029,5 +2040,63 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "Authorization" && v == "Bearer t"));
         assert!(h.iter().any(|(k, v)| k == "X-API-Key" && v == "k"));
+    }
+
+    /// A local server that accepts one connection, reads the request
+    /// head, then stays silent for `silence` — the shape of an
+    /// upstream that goes quiet between response chunks during a long
+    /// generation (ADR-029). Returns the port and the server thread.
+    fn run_silent_server(silence: Duration) -> (u16, std::thread::JoinHandle<()>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            // Drain the request head so the client is not left writing
+            // into a socket nobody reads.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            std::thread::sleep(silence);
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn silent_server_read_timeout_is_normalized_to_timed_out() {
+        // The client gives up after 200 ms; the server stays silent
+        // for 2 s. On Linux the SO_RCVTIMEO expiry surfaces as
+        // EAGAIN/WouldBlock, which the read path normalizes to the
+        // timeout spelling the fallback classifier matches on.
+        let (port, server) = run_silent_server(Duration::from_secs(2));
+        let err = http_request(
+            "GET",
+            "127.0.0.1",
+            port,
+            "/v1/models",
+            &RouterAuth::default(),
+            &RequestContext::default(),
+            None,
+            Duration::from_millis(200),
+        )
+        .expect_err("a silent server must fail the read");
+        server.join().expect("silent server thread");
+        assert!(
+            err.contains("timed out"),
+            "read timeout must use the timeout spelling: {err}"
+        );
+        // The raw Linux detail is kept for diagnosis.
+        #[cfg(target_os = "linux")]
+        assert!(
+            err.contains("Resource temporarily unavailable (os error 11)"),
+            "raw EAGAIN detail must be preserved: {err}"
+        );
     }
 }

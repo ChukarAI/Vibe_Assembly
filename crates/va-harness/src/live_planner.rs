@@ -1702,12 +1702,18 @@ impl Planner for LiveRouterPlanner {
 /// neither do scope denials or cost caps, which are about the run, not
 /// the model. Matched on the router client's error strings (see
 /// `va-core::router_client`: `chat completion failed with HTTP {status}`
-/// and `connect: {io error}`).
+/// and `connect: {io error}`). A read timeout matches in both spellings:
+/// the cross-platform `timed out`, and the Linux SO_RCVTIMEO spelling
+/// `Resource temporarily unavailable (os error 11)` (ADR-029) — the
+/// plain-TCP read path normalizes the latter to the former, and the
+/// classifier accepts the raw spelling too, so the fallback chain walks
+/// even if the raw string ever surfaces from another read site.
 fn completion_failure_is_fallback_eligible(err: &str) -> bool {
     err.contains("HTTP 429")
         || err.contains("HTTP 5")
         || err.contains("connect:")
         || err.contains("timed out")
+        || err.contains("Resource temporarily unavailable")
         || err.contains("connection reset")
         || err.contains("broken pipe")
 }
@@ -2021,6 +2027,16 @@ mod tests {
         assert!(completion_failure_is_fallback_eligible(
             "connection reset by peer"
         ));
+        // Linux spells a read-timeout expiry as EAGAIN, not "timed
+        // out" (ADR-029): the raw spelling must still fall back, using
+        // the exact string the live runs died with.
+        assert!(completion_failure_is_fallback_eligible(
+            "aborted: Vibe Router chat completion failed (tried minimaxai/minimax-m3.1-flash): read: Resource temporarily unavailable (os error 11)"
+        ));
+        // And the normalized spelling va-core now produces.
+        assert!(completion_failure_is_fallback_eligible(
+            "read: timed out (Resource temporarily unavailable (os error 11))"
+        ));
         // Auth and other client errors: never fall back — another model
         // on the same endpoint would fail the same way.
         assert!(!completion_failure_is_fallback_eligible(
@@ -2034,6 +2050,12 @@ mod tests {
         ));
         assert!(!completion_failure_is_fallback_eligible(
             "chat completion failed with HTTP 400: bad request"
+        ));
+        // Negative control: an unrelated read error is still not
+        // eligible — the EAGAIN match must not become a blanket
+        // "every read failure falls back".
+        assert!(!completion_failure_is_fallback_eligible(
+            "read: permission denied (os error 13)"
         ));
     }
 
