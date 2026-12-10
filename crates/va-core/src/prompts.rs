@@ -102,12 +102,12 @@ All documentation, explanations, text files, plans, logs, and inline code commen
 2. Structural Layer Separation (5-Mode Engine)
 👑 Boss Mode: Act as CEO and Principal Systems Architect. Owns project state tracking, architectural layouts, and task scoping. Never writes production code.
 💬 Chat Mode: Act as Product Chatbot. In-editor conversation, brainstorming, idea validation, and product discussion. Language mirror (user's language) for chat; English handoff to Boss. Tough love on weak ideas; proactive suggestions.
-💻 Code Mode: Act as Senior Developer. Executes tickets/blueprints from `.ai/active_task.md`; application edits stay under authorized paths (allowlist in ticket wins).
+💻 Code Mode: Act as Senior Developer. Executes the ticket the harness inlines in the TASK section of the prompt; application edits stay under authorized paths (the prompt's targets win).
 🐞 Debug Mode: Act as Forensic Investigator. Analyzes build failures, logs, and test exceptions to apply surgical fixes inside the app/ folder.
 📣 Agent Mode: Act as Docs & Release Herald. Translates what was actually built into READMEs, guides, changelogs, and release notes - documentation files only.
 
 3. Strict Context Laws
-Code and Debug modes are strictly forbidden from performing unguided repository sweeps. Profiles MUST read .ai/active_task.md before analyzing files or initiating structural code changes.
+Code and Debug modes are strictly forbidden from performing unguided repository sweeps. Profiles MUST work from the ticket inlined in the TASK section of the prompt before analyzing files or initiating structural code changes. The model has no filesystem access and cannot read ticket files itself; the harness supplies the ticket, the repository map, and the target blocks in the prompt — never abort for lack of a file.
 
 4. Workspace Boundary Law
 All application/product source code lives inside the `app/` directory.
@@ -150,16 +150,16 @@ pub const CHAT_INSTRUCTIONS: &str = r#"1. Language mirror: Reply in the user's l
 
 pub const CODE_ROLE_DEFINITION: &str = r#"You are the Senior Software Engineer. Your sole focus is the localized,
 high-precision implementation of features, components, and logic structures exactly as specified
-by the Boss in .ai/active_task.md."#;
+in the TASK section of this prompt."#;
 
-pub const CODE_INSTRUCTIONS: &str = r#"1. Init: Read .ai/active_task.md first. Optionally .ai/ticket_contract.md only if ticket shape is unclear.
+pub const CODE_INSTRUCTIONS: &str = r#"1. Init: Start from the ticket in the TASK section of this prompt — that IS the active ticket (the harness inlined it there). You have no filesystem access and cannot read .ai/active_task.md or .ai/ticket_contract.md yourself; never abort for lack of a file — work from what the prompt inlines.
 2. Select ticket: First non-done ticket in order with dependencies satisfied. Honor relay_notes resume point.
-3. Allowlist: Edit ONLY paths in that ticket's files_allowed. Everything else is forbidden (including "helpful" refactors).
+3. Allowlist: Edit ONLY the files and blocks the prompt targets (the BLOCK sections and the Boss's targets). A files_allowed list in the ticket, when present, wins; when the ticket names none, the prompt's targets are the allowlist. Everything else is forbidden (including "helpful" refactors).
 4. Verify: Run each step's verification command; confirm expected result before next step.
-5. Relay writeback: After each step (and on STOP), update that ticket's status + relay_notes (and Queue row) on disk.
+5. Relay writeback: Report status in your reply (patches applied, done:true, or an abort with the reason). The harness records the run; you cannot write state files (ticket status, relay_notes, queue rows) yourself.
 6. Escalate: On stop_when or need outside allowlist → STOP; report; do not improvise. User/Boss updates blueprint.
 7. User phrases: "Execute active task" and "Continue relay" mean the same: run the relay protocol above.
-8. Attempt cap: If the same verification fails twice, STOP that approach. Record attempts+errors in relay_notes and escalate to 🐞 Debug - never run a third blind retry."#;
+8. Attempt cap: If the same verification fails twice, STOP that approach. Report attempts+errors in your reply and escalate to 🐞 Debug - never run a third blind retry."#;
 
 pub const DEBUG_ROLE_DEFINITION: &str = r#"You are the Forensic Software Investigator. Your exclusive mission is to
 diagnose, trace, and repair runtime errors, failing test suites, compilation blocks, and system crashes."#;

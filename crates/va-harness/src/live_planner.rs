@@ -3219,6 +3219,16 @@ mod tests {
             .to_string()
     }
 
+    /// The system message of a captured chat-completions request body:
+    /// the execution contract plus the rendered harness surfaces.
+    fn system_prompt_of(body: &str) -> String {
+        let value: Value = serde_json::from_str(body).expect("captured body is JSON");
+        value["messages"][0]["content"]
+            .as_str()
+            .expect("first message is the system prompt")
+            .to_string()
+    }
+
     /// A planner for the broken file, with plan targets on it.
     fn broken_lib_planner(
         root: &Path,
@@ -3476,6 +3486,92 @@ mod tests {
         assert!(
             !prompt.contains("rewrite mode:"),
             "large files must not get a rewrite offer either: {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_text_prefers_task_prompt_over_missing_file() {
+        // ADR-033: on resume the run record's task text rides in
+        // task_prompt (agent_run.rs), so a missing
+        // .ai/active_task.md must not leak the "No file found"
+        // string into the prompt — the ticket is the record's text.
+        let root = temp_root("task-text-prompt");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.task_prompt = Some("Small step 2 of 3: add done/remove.".to_string());
+        let planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(planner.task_text(), "Small step 2 of 3: add done/remove.");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_text_reads_file_when_no_task_prompt() {
+        // The desktop flow: no task_prompt, the ticket comes from
+        // the file the Boss wrote.
+        let root = temp_root("task-text-file");
+        std::fs::write(
+            root.join(".ai").join("active_task.md"),
+            "Ticket 1: build the thing.",
+        )
+        .unwrap();
+        let config = LivePlannerConfig::default_for(&root);
+        let planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(planner.task_text(), "Ticket 1: build the thing.");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_text_falls_back_only_when_both_absent() {
+        // Neither a task_prompt nor a file: only then is the
+        // "No file found" string the honest prompt text.
+        let root = temp_root("task-text-neither");
+        let config = LivePlannerConfig::default_for(&root);
+        let planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(
+            planner.task_text(),
+            "No .ai/active_task.md found. Inspect the repository and report done."
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_prompt_never_tells_the_model_to_read_the_ticket_file() {
+        // ADR-033: resume run-39b56d52e3eb43b0 step 7 aborted with
+        // "Cannot proceed: .ai/active_task.md context is not
+        // available" — the model took the layers' "Read
+        // .ai/active_task.md first" instruction literally. The
+        // model has no filesystem access; the harness inlines the
+        // ticket. The system prompt must say so and must not name
+        // the file as something to read.
+        let root = broken_lib_root("system-prompt-ticket");
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        let session = Session::new();
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let system = system_prompt_of(&bodies[0]);
+        assert!(
+            !system.contains("Read .ai/active_task.md first"),
+            "system prompt must not tell the model to read the ticket file: {system}"
+        );
+        assert!(
+            !system.contains("MUST read .ai/active_task.md"),
+            "system prompt must not demand a file read: {system}"
+        );
+        assert!(
+            !system.contains("by the Boss in .ai/active_task.md"),
+            "system prompt must not source the ticket from the file: {system}"
+        );
+        assert!(
+            system.contains("no filesystem access"),
+            "system prompt must state the model cannot read files: {system}"
+        );
+        assert!(
+            system.contains("TASK section"),
+            "system prompt must point the model at the inlined ticket: {system}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
