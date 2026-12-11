@@ -373,6 +373,22 @@ pub fn load_checkpoint_session(root: &Path, run_id: &str) -> Result<Session, Age
     })
 }
 
+/// Whether `agent resume <run-id>` could actually restore this run:
+/// the checkpoint session file exists and parses. The record's
+/// `checkpoints` vec alone cannot answer this — the session file is
+/// written beside the record on every finished step, but that write
+/// is best-effort (`let _ =`) and the file can be deleted or corrupted
+/// afterwards while the record keeps listing the checkpoint; and the
+/// reverse diverges too (a crash between the session write and the
+/// record write, or the chat-mode success path that saves a session
+/// without pushing a record checkpoint, leaves a session file the
+/// record never lists). Resume never consults the vec — it loads the
+/// file (`resume_agent_run`) — so this applies resume's own
+/// predicate: the file must load (ADR-040).
+pub fn has_usable_checkpoint(root: &Path, run_id: &str) -> bool {
+    load_checkpoint_session(root, run_id).is_ok()
+}
+
 /// What `agent cancel` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelOutcome {
@@ -678,9 +694,41 @@ pub struct RunSummary {
     pub error_kind: Option<String>,
     /// What is left open, as actionable items (empty means finished).
     pub open_items: Vec<String>,
+    /// True only when the run can actually be resumed: a resumable
+    /// status AND a checkpoint session file that loads (ADR-040). A
+    /// run that died before its first checkpoint has a resumable
+    /// status but nothing to resume from.
     pub resumable: bool,
     pub events_seen: usize,
     pub events_skipped: usize,
+    /// Wall-clock run time from the record, in milliseconds.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub duration_ms: u64,
+    /// How many times this run has been resumed (record counter, one
+    /// per real resume — see ADR-038).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resumes: u32,
+    /// JSON-repair re-prompts, counted from the event log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub json_repairs: u32,
+    /// Empty-action re-prompts, counted from the event log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub empty_actions: u32,
+    /// Code-read rounds, counted from the event log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub code_reads: u32,
+    /// Deadline-reserve trips, counted from the event log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deadline_warnings: u32,
+}
+
+/// `skip_serializing_if` for the new summary counters: a zero count
+/// is omitted, so MCP output for a run without repairs, reads, or
+/// resumes is byte-identical to before (ADR-038 did the same for
+/// `auto_resume_attempts`). `#[serde(default)]` on the same fields
+/// lets old serialized summaries still parse.
+fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
+    *n == T::default()
 }
 
 /// Build the digest for a finished (or in-flight) run. The record is
@@ -697,6 +745,10 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut fallback_detail: Vec<String> = Vec::new();
     let mut scope_denials = 0u32;
     let mut cost_exceeded_events = 0u32;
+    let mut json_repairs = 0u32;
+    let mut empty_actions = 0u32;
+    let mut code_reads = 0u32;
+    let mut deadline_warnings = 0u32;
     for event in &events {
         match &event.kind {
             AgentEventKind::FallbackUsed {
@@ -713,10 +765,29 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             }
             AgentEventKind::ScopeDenied { .. } => scope_denials += 1,
             AgentEventKind::CostExceeded { .. } => cost_exceeded_events += 1,
+            AgentEventKind::JsonRepair { .. } => json_repairs += 1,
+            AgentEventKind::EmptyAction { .. } => empty_actions += 1,
+            AgentEventKind::CodeRead { .. } => code_reads += 1,
+            AgentEventKind::DeadlineWarning { .. } => deadline_warnings += 1,
             _ => {}
         }
     }
-    let resumable = record.is_resumable(now);
+    // Honest resumable (ADR-040): the status alone is not enough — a
+    // run that died before its first checkpoint has a resumable
+    // status but nothing to resume from, and `resume` refuses on the
+    // missing session file. The claim must match resume's own
+    // predicate: a resumable status AND a session file that loads.
+    let status_resumable = record.is_resumable(now);
+    let resumable = status_resumable && has_usable_checkpoint(root, run_id);
+    // What the operator does after fixing the cause: resume when a
+    // usable checkpoint exists, start a fresh run when it does not.
+    // A resumable status with no checkpoint must never be told to
+    // resume — that is the lie this ADR fixes.
+    let next_step = if resumable {
+        "resume".to_string()
+    } else {
+        "start a fresh run (no checkpoint was saved, so this run cannot be resumed)".to_string()
+    };
     let mut open_items: Vec<String> = Vec::new();
     match status {
         RunStatus::Ok => {}
@@ -725,31 +796,45 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                 .to_string(),
         ),
         RunStatus::Error => match record.error_kind.as_deref() {
-            Some("cost_cap_exceeded") => open_items.push(
-                "raise the cap (roles-set --max-cost-micros / --role-cap-micros) and resume"
-                    .to_string(),
-            ),
-            Some("scope_denied") => {
-                open_items.push("fix the role scope in .ai/agent_roles.json and resume".to_string())
-            }
-            Some("role_external") => open_items
-                .push("the caller must perform the external role's step, then resume".to_string()),
+            Some("cost_cap_exceeded") => open_items.push(format!(
+                "raise the cap (roles-set --max-cost-micros / --role-cap-micros) and {next_step}"
+            )),
+            Some("scope_denied") => open_items.push(format!(
+                "fix the role scope in .ai/agent_roles.json and {next_step}"
+            )),
+            Some("role_external") => open_items.push(format!(
+                "the caller must perform the external role's step, then {next_step}"
+            )),
             Some("deadline_exceeded") => {
-                open_items.push("raise the run timeout and resume".to_string())
+                open_items.push(format!("raise the run timeout and {next_step}"))
             }
-            _ => open_items.push("fix the cause, then resume the run".to_string()),
+            _ => open_items.push(format!("fix the cause, then {next_step}")),
         },
         RunStatus::RouterUnreachable => {
-            open_items.push("start Vibe Router (va-agent up) and resume".to_string())
+            open_items.push(format!("start Vibe Router (va-agent up) and {next_step}"))
         }
         RunStatus::Refused => {
             open_items.push("fix the refusal cause and start a fresh run".to_string())
         }
         RunStatus::Cancelled => {
-            open_items.push("resume to continue, or leave the run cancelled".to_string())
+            if resumable {
+                open_items.push("resume to continue, or leave the run cancelled".to_string())
+            } else {
+                open_items.push(
+                    "no checkpoint was saved, so this run cannot be resumed — start a fresh run if the work is still wanted"
+                        .to_string(),
+                )
+            }
         }
         RunStatus::Interrupted => {
-            open_items.push("resume to continue from the last checkpoint".to_string())
+            if resumable {
+                open_items.push("resume to continue from the last checkpoint".to_string())
+            } else {
+                open_items.push(
+                    "no checkpoint was saved, so this run cannot be resumed — start a fresh run if the work is still wanted"
+                        .to_string(),
+                )
+            }
         }
         RunStatus::Running => open_items.push("run is still in flight".to_string()),
     }
@@ -815,6 +900,21 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if cost_exceeded_events > 0 {
         lines.push(format!("cost-cap trips: {cost_exceeded_events}"));
     }
+    if record.resumes > 0 {
+        lines.push(format!("resumed {} time(s)", record.resumes));
+    }
+    if json_repairs > 0 {
+        lines.push(format!("json repairs: {json_repairs}"));
+    }
+    if empty_actions > 0 {
+        lines.push(format!("empty-action re-prompts: {empty_actions}"));
+    }
+    if code_reads > 0 {
+        lines.push(format!("code reads: {code_reads}"));
+    }
+    if deadline_warnings > 0 {
+        lines.push(format!("deadline warnings: {deadline_warnings}"));
+    }
     if events.is_empty() {
         lines.push("events: no event log recorded for this run".to_string());
     } else if skipped > 0 {
@@ -845,6 +945,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         "resumable: {}",
         if resumable {
             format!("yes — agent resume {}", record.run_id)
+        } else if status_resumable {
+            "no — no checkpoint was saved (resume would refuse)".to_string()
         } else {
             "no".to_string()
         }
@@ -875,6 +977,12 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         resumable,
         events_seen: events.len(),
         events_skipped: skipped,
+        duration_ms: record.duration_ms,
+        resumes: record.resumes,
+        json_repairs,
+        empty_actions,
+        code_reads,
+        deadline_warnings,
     })
 }
 
@@ -1124,12 +1232,198 @@ mod tests {
         record.error = Some("cost cap exceeded for role `code`".to_string());
         record.error_kind = Some("cost_cap_exceeded".to_string());
         save_record(&root, &record).unwrap();
+        // A checkpoint exists, so this failed run genuinely is
+        // resumable (ADR-040) and the open item may say so.
+        save_checkpoint_session(&root, "run-fail", &Session::new()).unwrap();
         let summary = summarize_run(&root, "run-fail").unwrap();
         assert!(summary.resumable);
         assert!(summary
             .open_items
             .iter()
             .any(|i| i.contains("raise the cap")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_of_error_run_without_checkpoint_is_not_resumable() {
+        let root = temp_root("summary-no-checkpoint");
+        let mut record = RunRecord::new("run-fail", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.error = Some("cost cap exceeded for role `code`".to_string());
+        record.error_kind = Some("cost_cap_exceeded".to_string());
+        save_record(&root, &record).unwrap();
+        let summary = summarize_run(&root, "run-fail").unwrap();
+        // The status alone says resumable, but resume would refuse —
+        // no session file was ever written — so the summary must not
+        // claim it, and must not tell the operator to resume.
+        assert!(!summary.resumable);
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.contains("resumable: no — no checkpoint was saved")));
+        assert!(summary
+            .open_items
+            .iter()
+            .any(|i| i.contains("start a fresh run")));
+        assert!(!summary.open_items.iter().any(|i| i.contains("and resume")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_ignores_a_record_checkpoint_with_no_session_file() {
+        let root = temp_root("summary-stale-checkpoint");
+        let mut record = RunRecord::new("run-fail", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.error = Some("boom".to_string());
+        record.checkpoints.push(RunCheckpoint {
+            step: 1,
+            session_head: Some(1),
+            at_ms: 10,
+        });
+        save_record(&root, &record).unwrap();
+        // The record lists a checkpoint, but the session file is gone
+        // (deleted, or its best-effort write failed) — resume refuses,
+        // so the summary must not claim resumable. The record vec is
+        // not the predicate; the file is.
+        assert!(!summarize_run(&root, "run-fail").unwrap().resumable);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_is_resumable_when_only_the_session_file_exists() {
+        let root = temp_root("summary-file-only-checkpoint");
+        let mut record = RunRecord::new("run-fail", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.error = Some("boom".to_string());
+        save_record(&root, &record).unwrap();
+        save_checkpoint_session(&root, "run-fail", &Session::new()).unwrap();
+        let summary = summarize_run(&root, "run-fail").unwrap();
+        // The record lists no checkpoint at all — only the file exists
+        // (a crash between the session write and the record write, or
+        // the chat-mode success path) — but resume loads the file and
+        // works, so the summary claims resumable.
+        assert!(summary.resumable);
+        assert!(summary.lines.iter().any(|l| l.contains("resumable: yes")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_counts_repairs_reads_and_deadline_warnings() {
+        let root = temp_root("summary-counts");
+        let mut record = RunRecord::new("run-counts", "do a thing", "code");
+        record.status = RunStatus::Ok;
+        record.duration_ms = 1234;
+        record.resumes = 2;
+        save_record(&root, &record).unwrap();
+        append_event(
+            &root,
+            "run-counts",
+            &AgentEvent::new(
+                "run-counts",
+                1,
+                10,
+                AgentEventKind::JsonRepair {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: true,
+                    detail: "trailing comma".to_string(),
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-counts",
+            &AgentEvent::new(
+                "run-counts",
+                1,
+                11,
+                AgentEventKind::EmptyAction {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: false,
+                    detail: "empty object".to_string(),
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-counts",
+            &AgentEvent::new(
+                "run-counts",
+                1,
+                12,
+                AgentEventKind::CodeRead {
+                    role: "code".to_string(),
+                    round: 1,
+                    file: "src/a.rs".to_string(),
+                    block_hash: None,
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-counts",
+            &AgentEvent::new(
+                "run-counts",
+                1,
+                13,
+                AgentEventKind::DeadlineWarning { remaining_ms: 1000 },
+            ),
+        );
+        let summary = summarize_run(&root, "run-counts").unwrap();
+        assert_eq!(summary.json_repairs, 1);
+        assert_eq!(summary.empty_actions, 1);
+        assert_eq!(summary.code_reads, 1);
+        assert_eq!(summary.deadline_warnings, 1);
+        assert_eq!(summary.duration_ms, 1234);
+        assert_eq!(summary.resumes, 2);
+        assert!(summary.lines.iter().any(|l| l.contains("json repairs: 1")));
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.contains("empty-action re-prompts: 1")));
+        assert!(summary.lines.iter().any(|l| l.contains("code reads: 1")));
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.contains("deadline warnings: 1")));
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.contains("resumed 2 time(s)")));
+        // Old serialized summaries still parse: the new fields
+        // default to zero when absent.
+        let old = serde_json::json!({
+            "run_id": "run-old",
+            "status": "ok",
+            "headline": "run run-old — ok (code, 0 steps, 0 µ$, 0 ms)",
+            "lines": [],
+            "steps": 0,
+            "patches": 0,
+            "verifications": 0,
+            "judge_rejections": 0,
+            "cost_micros": 0,
+            "cost_by_role": {},
+            "models_used": {},
+            "files_touched": [],
+            "fallbacks_used": 0,
+            "fallback_detail": [],
+            "scope_denials": 0,
+            "cost_exceeded_events": 0,
+            "error": null,
+            "error_kind": null,
+            "open_items": [],
+            "resumable": false,
+            "events_seen": 0,
+            "events_skipped": 0
+        });
+        let parsed: RunSummary = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.duration_ms, 0);
+        assert_eq!(parsed.resumes, 0);
+        assert_eq!(parsed.json_repairs, 0);
+        assert_eq!(parsed.empty_actions, 0);
+        assert_eq!(parsed.code_reads, 0);
+        assert_eq!(parsed.deadline_warnings, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

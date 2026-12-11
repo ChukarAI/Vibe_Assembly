@@ -37,7 +37,7 @@ use va_harness::agent_run::{
 };
 use va_harness::agent_runs::{
     list_run_ids, load_record, now_ms, read_events, read_run_lock, request_cancel, summarize_run,
-    CancelOutcome,
+    CancelOutcome, RunRecord, RunSummary,
 };
 
 use crate::doctor::run_doctor_checks;
@@ -508,6 +508,139 @@ fn print_run_summary(result: &AgentRunResult, mode: ExecutionMode, style: &Style
     println!();
 }
 
+/// The human story for `agent runs show <run-id>` (ADR-040): the
+/// same `summarize_run` digest, told as a story instead of a compact
+/// digest — status, what the run did, what it cost, how long it took,
+/// what failed, and what is left open. Read-only; built from the
+/// record and the summary, never from a second log reader. Counts
+/// that come from the event log (repairs, reads, deadline warnings)
+/// are labelled as such when the log is missing or truncated, so a
+/// missing log reads as an undercount, not a zero.
+fn format_run_story(record: &RunRecord, summary: &RunSummary) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!(
+        "run {} — {} ({})",
+        record.run_id, summary.status, record.mode
+    ));
+    lines.push(format!("  task: {}", record.task));
+    lines.push(format!(
+        "  {} steps · {} patches · {} verifications · {} judge rejections",
+        summary.steps, summary.patches, summary.verifications, summary.judge_rejections
+    ));
+    lines.push(format!("  cost: {} µ$", summary.cost_micros));
+    if !summary.cost_by_role.is_empty() {
+        let parts: Vec<String> = summary
+            .cost_by_role
+            .iter()
+            .map(|(role, spent)| format!("{role} {spent} µ$"))
+            .collect();
+        lines.push(format!("  cost by role: {}", parts.join(", ")));
+    }
+    if summary.models_used.is_empty() {
+        lines.push("  models: none resolved".to_string());
+    } else {
+        let parts: Vec<String> = summary
+            .models_used
+            .iter()
+            .map(|(role, model)| format!("{role}={model}"))
+            .collect();
+        lines.push(format!("  models: {}", parts.join(", ")));
+    }
+    if summary.files_touched.is_empty() {
+        lines.push("  files touched: none".to_string());
+    } else {
+        lines.push(format!(
+            "  files touched ({}): {}",
+            summary.files_touched.len(),
+            summary.files_touched.join(", ")
+        ));
+    }
+    lines.push(format!("  duration: {} ms", summary.duration_ms));
+    if summary.fallbacks_used > 0 {
+        lines.push(format!(
+            "  fallbacks: {} ({})",
+            summary.fallbacks_used,
+            summary.fallback_detail.join("; ")
+        ));
+    }
+    if summary.json_repairs > 0 {
+        lines.push(format!("  json repairs: {}", summary.json_repairs));
+    }
+    if summary.empty_actions > 0 {
+        lines.push(format!(
+            "  empty-action re-prompts: {}",
+            summary.empty_actions
+        ));
+    }
+    if summary.code_reads > 0 {
+        lines.push(format!("  code reads: {}", summary.code_reads));
+    }
+    if summary.deadline_warnings > 0 {
+        lines.push(format!(
+            "  deadline warnings: {}",
+            summary.deadline_warnings
+        ));
+    }
+    if summary.scope_denials > 0 {
+        lines.push(format!("  scope denials: {}", summary.scope_denials));
+    }
+    if summary.cost_exceeded_events > 0 {
+        lines.push(format!(
+            "  cost-cap trips: {}",
+            summary.cost_exceeded_events
+        ));
+    }
+    if summary.resumes > 0 {
+        lines.push(format!("  resumed {} time(s)", summary.resumes));
+    }
+    if let Some(error) = &summary.error {
+        lines.push(format!(
+            "  error{}: {error}",
+            match &summary.error_kind {
+                Some(kind) => format!(" ({kind})"),
+                None => String::new(),
+            }
+        ));
+    }
+    // A resumable status with no usable checkpoint: say why, not
+    // just "no" — the operator needs to know resume would refuse.
+    let status_resumable = matches!(
+        summary.status.as_str(),
+        "interrupted" | "cancelled" | "error"
+    );
+    lines.push(format!(
+        "  resumable: {}",
+        if summary.resumable {
+            format!("yes — agent resume {}", record.run_id)
+        } else if status_resumable {
+            "no — no checkpoint was saved".to_string()
+        } else {
+            "no".to_string()
+        }
+    ));
+    if summary.open_items.is_empty() {
+        lines.push("  open items: none — run finished".to_string());
+    } else {
+        lines.push("  open items:".to_string());
+        for item in &summary.open_items {
+            lines.push(format!("    - {item}"));
+        }
+    }
+    // Honest limits: the repair/read/deadline counts come from the
+    // event log, so a missing or truncated log undercounts them.
+    if summary.events_seen == 0 {
+        lines.push(
+            "  note: no event log was recorded for this run — the repair, read and deadline counts above may undercount (they come from the log, not the record)".to_string(),
+        );
+    } else if summary.events_skipped > 0 {
+        lines.push(format!(
+            "  note: {} malformed line(s) were skipped in the event log — the counts above may undercount",
+            summary.events_skipped
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Drive one resume plus up to `max_auto_resumes` automatic retries
 /// (ADR-038). `result` is the first (in-process) resume; `retry`
 /// performs one further attempt — in the real handler it spawns a
@@ -625,6 +758,13 @@ pub enum RunsCommand {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Show one run as a human-readable story: status, steps, patches,
+    /// verifications, repairs, models, cost, duration, the final
+    /// error, and what is left open (ADR-040)
+    Show {
+        /// Run id (run-...)
+        run_id: String,
     },
 }
 
@@ -1713,6 +1853,18 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             Err(e) => agent_error_structured(&e, *json),
         },
         AgentCommand::Runs { action, json } => {
+            if let Some(RunsCommand::Show { run_id }) = action {
+                return match load_record(root, run_id) {
+                    Ok(record) => match summarize_run(root, run_id) {
+                        Ok(summary) => {
+                            println!("{}", format_run_story(&record, &summary));
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => agent_error_structured(&e, *json),
+                    },
+                    Err(e) => agent_error_structured(&e, *json),
+                };
+            }
             if let Some(RunsCommand::Summary {
                 run_id,
                 json: summary_json,
@@ -2366,8 +2518,12 @@ mod tests {
     use clap::Parser;
     use std::collections::BTreeMap;
     use va_core::modes::ExecutionMode;
+    use va_harness::agent_events::{AgentEvent, AgentEventKind};
     use va_harness::agent_run::{run_agent_task, AgentRunRequest};
-    use va_harness::agent_runs::load_record;
+    use va_harness::agent_runs::{
+        append_event, load_record, save_checkpoint_session, save_record, RunRecord, RunStatus,
+    };
+    use va_harness::session::Session;
 
     use crate::TEST_RUN_GUARD as RUN_GUARD;
 
@@ -2586,6 +2742,110 @@ mod tests {
             va_harness::agent_runs::RunStatus::Ok,
             "the resumed run completed"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runs_show_story_contains_status_steps_and_error() {
+        let root = temp_root("show-failed");
+        let mut record = RunRecord::new("run-show", "fix the thing", "code");
+        record.status = RunStatus::Error;
+        record.steps = 4;
+        record.patches = 2;
+        record.verifications = 1;
+        record.cost_micros = 420;
+        record.duration_ms = 1234;
+        record.error = Some("cost cap exceeded for role `code`".to_string());
+        record.error_kind = Some("cost_cap_exceeded".to_string());
+        save_record(&root, &record).unwrap();
+        save_checkpoint_session(&root, "run-show", &Session::new()).unwrap();
+        let summary = summarize_run(&root, "run-show").unwrap();
+        let story = format_run_story(&record, &summary);
+        assert!(story.contains("run run-show — error"), "{story}");
+        assert!(story.contains("4 steps"), "{story}");
+        assert!(
+            story.contains("cost cap exceeded for role `code`"),
+            "{story}"
+        );
+        assert!(story.contains("duration: 1234 ms"), "{story}");
+        assert!(story.contains("resumable: yes"), "{story}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runs_show_story_shows_repair_and_empty_action_counts() {
+        let root = temp_root("show-counts");
+        let record = RunRecord::new("run-show2", "do a thing", "code");
+        save_record(&root, &record).unwrap();
+        append_event(
+            &root,
+            "run-show2",
+            &AgentEvent::new(
+                "run-show2",
+                1,
+                10,
+                AgentEventKind::JsonRepair {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: true,
+                    detail: "trailing comma".to_string(),
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-show2",
+            &AgentEvent::new(
+                "run-show2",
+                1,
+                11,
+                AgentEventKind::EmptyAction {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: false,
+                    detail: "empty object".to_string(),
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-show2",
+            &AgentEvent::new(
+                "run-show2",
+                1,
+                12,
+                AgentEventKind::CodeRead {
+                    role: "code".to_string(),
+                    round: 1,
+                    file: "src/a.rs".to_string(),
+                    block_hash: None,
+                },
+            ),
+        );
+        let summary = summarize_run(&root, "run-show2").unwrap();
+        let story = format_run_story(&record, &summary);
+        assert!(story.contains("json repairs: 1"), "{story}");
+        assert!(story.contains("empty-action re-prompts: 1"), "{story}");
+        assert!(story.contains("code reads: 1"), "{story}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runs_show_story_says_no_checkpoint_when_there_is_none() {
+        let root = temp_root("show-no-checkpoint");
+        let mut record = RunRecord::new("run-show3", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.error = Some("boom".to_string());
+        save_record(&root, &record).unwrap();
+        let summary = summarize_run(&root, "run-show3").unwrap();
+        let story = format_run_story(&record, &summary);
+        assert!(
+            story.contains("resumable: no — no checkpoint was saved"),
+            "{story}"
+        );
+        // No event log was recorded either: the story says the
+        // log-derived counts may undercount instead of reading as zero.
+        assert!(story.contains("no event log was recorded"), "{story}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
