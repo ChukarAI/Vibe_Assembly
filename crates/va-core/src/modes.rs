@@ -311,7 +311,74 @@ impl LanguageLens {
         }
     }
 
-    /// `(banned token, human message)` pairs enforced by the judge.
+    /// Language-appropriate test command, if the language has a
+    /// universal one (ADR-039). `None` means the language has no
+    /// canonical test runner: the check gate alone stands and no
+    /// test verification is emitted. The model may still run tests
+    /// as its own planned check; only the *canonical* gate is
+    /// affected. `Auto` resolves exactly like
+    /// `verification_command`.
+    ///
+    /// Per-lens table:
+    /// - Rust: `cargo test` — every Cargo project has it.
+    /// - Go: `go test ./...` — the standard recursive runner.
+    /// - Python: `pytest -q` when the project signals pytest
+    ///   (`pytest.ini`, `conftest.py`, or `pyproject.toml` /
+    ///   `setup.cfg` mentioning pytest), else `python -m unittest`
+    ///   — the stdlib runner, always installed, exits 0 on an
+    ///   empty suite, so a test-less project still gates on
+    ///   `compileall` alone. It only collects `TestCase` classes,
+    ///   so pytest-style plain-function tests in an unmarked
+    ///   project are not run by the gate (an honest limit, not a
+    ///   silent pass: the marker check covers the common signal).
+    /// - TypeScript: `npm test` only when `package.json` has a
+    ///   `test` script — without one `npm test` exits 1, so
+    ///   emitting it would block `ok` on projects with no tests.
+    /// - C: none — no universal test runner exists.
+    pub fn test_command(self, root: &Path) -> Option<String> {
+        match self.resolve(root) {
+            LanguageLens::Rust => Some("cargo test".to_string()),
+            LanguageLens::Go => Some("go test ./...".to_string()),
+            LanguageLens::Python => {
+                if Self::python_uses_pytest(root) {
+                    Some("pytest -q".to_string())
+                } else {
+                    Some("python -m unittest".to_string())
+                }
+            }
+            LanguageLens::TypeScript => {
+                let manifest = std::fs::read_to_string(root.join("package.json")).ok()?;
+                let value: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+                match value
+                    .get("scripts")
+                    .and_then(|s| s.get("test"))
+                    .and_then(|t| t.as_str())
+                {
+                    Some(script) if !script.trim().is_empty() => Some("npm test".to_string()),
+                    _ => None,
+                }
+            }
+            LanguageLens::C => None,
+            LanguageLens::Auto => None,
+        }
+    }
+
+    /// Whether a Python workspace signals pytest as its test
+    /// runner: a pytest config file, a `conftest.py`, or a
+    /// packaging manifest that names pytest.
+    fn python_uses_pytest(root: &Path) -> bool {
+        if root.join("pytest.ini").exists() || root.join("conftest.py").exists() {
+            return true;
+        }
+        for manifest in ["pyproject.toml", "setup.cfg"] {
+            if let Ok(body) = std::fs::read_to_string(root.join(manifest)) {
+                if body.contains("pytest") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
     pub fn guardrails(self) -> Vec<(&'static str, &'static str)> {
         match self {
             LanguageLens::Rust => vec![
@@ -658,6 +725,97 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn language_test_command_table_is_pinned() {
+        // ADR-039: the per-lens canonical test commands. Rust and
+        // Go always have one; C has none; TypeScript only when a
+        // test script exists; Python picks pytest on a pytest
+        // signal, else the stdlib runner.
+        let dir = std::env::temp_dir().join("va_lens_test_table");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            LanguageLens::Rust.test_command(&dir),
+            Some("cargo test".to_string())
+        );
+        assert_eq!(
+            LanguageLens::Go.test_command(&dir),
+            Some("go test ./...".to_string())
+        );
+        assert_eq!(LanguageLens::C.test_command(&dir), None);
+        // TypeScript with no manifest: no test runner to call.
+        assert_eq!(LanguageLens::TypeScript.test_command(&dir), None);
+        // Python with no pytest signal: the stdlib runner.
+        assert_eq!(
+            LanguageLens::Python.test_command(&dir),
+            Some("python -m unittest".to_string())
+        );
+        // TypeScript with a test script: `npm test`.
+        std::fs::write(
+            dir.join("package.json"),
+            "{\"scripts\":{\"test\":\"jest\",\"build\":\"tsc\"}}",
+        )
+        .unwrap();
+        assert_eq!(
+            LanguageLens::TypeScript.test_command(&dir),
+            Some("npm test".to_string())
+        );
+        // …without one: no test gate, even with a manifest.
+        std::fs::write(
+            dir.join("package.json"),
+            "{\"scripts\":{\"build\":\"tsc\"}}",
+        )
+        .unwrap();
+        assert_eq!(LanguageLens::TypeScript.test_command(&dir), None);
+        // A malformed manifest fails closed to no test command,
+        // never to a guessed one.
+        std::fs::write(dir.join("package.json"), "{not json").unwrap();
+        assert_eq!(LanguageLens::TypeScript.test_command(&dir), None);
+        let _ = std::fs::remove_file(dir.join("package.json"));
+        // Python with a pytest signal: pytest, by marker file…
+        std::fs::write(dir.join("pytest.ini"), "[pytest]\n").unwrap();
+        assert_eq!(
+            LanguageLens::Python.test_command(&dir),
+            Some("pytest -q".to_string())
+        );
+        let _ = std::fs::remove_file(dir.join("pytest.ini"));
+        // …by conftest.py…
+        std::fs::write(dir.join("conftest.py"), "").unwrap();
+        assert_eq!(
+            LanguageLens::Python.test_command(&dir),
+            Some("pytest -q".to_string())
+        );
+        let _ = std::fs::remove_file(dir.join("conftest.py"));
+        // …and by a packaging manifest naming pytest.
+        std::fs::write(
+            dir.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths=[\"tests\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            LanguageLens::Python.test_command(&dir),
+            Some("pytest -q".to_string())
+        );
+        // A pyproject that never mentions pytest stays unittest.
+        std::fs::write(dir.join("pyproject.toml"), "[project]\nname=\"x\"\n").unwrap();
+        assert_eq!(
+            LanguageLens::Python.test_command(&dir),
+            Some("python -m unittest".to_string())
+        );
+        // Auto resolves like verification_command: a Cargo project
+        // gates on `cargo test`, a C project on check alone.
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        assert_eq!(
+            LanguageLens::Auto.test_command(&dir),
+            Some("cargo test".to_string())
+        );
+        let _ = std::fs::remove_file(dir.join("Cargo.toml"));
+        let _ = std::fs::remove_file(dir.join("pyproject.toml"));
+        std::fs::write(dir.join("Makefile"), "all:\n").unwrap();
+        assert_eq!(LanguageLens::Auto.test_command(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

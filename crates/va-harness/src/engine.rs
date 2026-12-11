@@ -808,7 +808,7 @@ impl Engine {
                         .map_err(|e| EngineError::Io(std::io::Error::other(e.to_string())))?;
                     let passed = res.success;
 
-                    let (detail, err_detail) = if !passed {
+                    let (detail, mut err_detail) = if !passed {
                         let pinned = crate::diagnostics::DiagnosticPinpointer::pin_from_output(
                             &self.repo,
                             &format!("{}\n{}", res.stdout, res.stderr),
@@ -829,6 +829,21 @@ impl Engine {
                             String::new(),
                         )
                     };
+                    // ADR-039: a failing test gate reports on stdout,
+                    // not stderr — `cargo test`, `go test`, `pytest`
+                    // and `npm test` all print the failure report to
+                    // stdout, and `cargo test` prints nothing at all
+                    // to stderr on a test failure. The failure detail
+                    // Debug receives is stderr-only today, so a test
+                    // failure would reach Debug as an empty "RAW
+                    // FAILURE OUTPUT" and the recovery would be blind.
+                    // Append the (sandbox-bounded) stdout after the
+                    // stderr, so the evidence travels with the
+                    // failure. Check failures are unchanged: their
+                    // stdout is empty, so nothing is appended.
+                    if !passed && !res.stdout.trim().is_empty() {
+                        err_detail.push_str(&format!("\n{}", res.stdout));
+                    }
 
                     session.push(NodeKind::Verification { passed, detail });
                     session.commit()?;

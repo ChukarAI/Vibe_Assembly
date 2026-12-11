@@ -223,6 +223,13 @@ pub struct LiveRouterPlanner {
     /// `verification_emitted` is reset — a new patch, a failure, or a
     /// new task invalidates a previous canonical pass.
     canonical_verification_emitted: bool,
+    /// Whether the canonical test command (see
+    /// `canonical_test_command`) has already run since the last
+    /// patch: the ADR-039 gate is check AND test, so the test pass
+    /// is tracked separately from the check pass and reset
+    /// wherever the check flags are reset. A lens with no test
+    /// command never sets this; the check alone stands.
+    canonical_test_emitted: bool,
     /// Patch actions produced by one Code response.
     pending_actions: VecDeque<Action>,
     /// The last block we patched, as `(file, signature)`. The signature lets
@@ -309,6 +316,7 @@ impl LiveRouterPlanner {
             boss_done: false,
             verification_emitted: false,
             canonical_verification_emitted: false,
+            canonical_test_emitted: false,
             pending_actions: VecDeque::new(),
             last_patch: None,
             failed_verifications: BTreeMap::new(),
@@ -545,6 +553,7 @@ impl LiveRouterPlanner {
         self.boss_done = false;
         self.verification_emitted = false;
         self.canonical_verification_emitted = false;
+        self.canonical_test_emitted = false;
         self.pending_actions.clear();
         self.last_diagnostics.clear();
         self.last_patch = None;
@@ -1379,6 +1388,7 @@ impl LiveRouterPlanner {
                 self.plan_targets.clear();
                 self.verification_emitted = false;
                 self.canonical_verification_emitted = false;
+                self.canonical_test_emitted = false;
                 self.pending_actions.extend(patches);
                 self.pending_actions
                     .pop_front()
@@ -1739,6 +1749,15 @@ impl LiveRouterPlanner {
         self.language().verification_command(&self.config.repo_root)
     }
 
+    /// The workspace language's canonical test command, if it has
+    /// one (ADR-039): `LanguageLens::test_command` against the repo
+    /// root. `None` means the lens has no universal test runner
+    /// (C, or TypeScript with no test script) and the check alone
+    /// stands — the gate degrades to ADR-028, never to no gate.
+    fn canonical_test_command(&self) -> Option<String> {
+        self.language().test_command(&self.config.repo_root)
+    }
+
     fn next_terminal_action(&mut self) -> Result<Action, EngineError> {
         // The terminal verification is Debug's job; Done uses no tool.
         self.action_role = Some("debug".to_string());
@@ -1765,23 +1784,47 @@ impl LiveRouterPlanner {
             .as_ref()
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty());
-        if let Some(cmd) = planned {
-            if cmd != canonical && !self.verification_emitted {
+        if let Some(cmd) = &planned {
+            if cmd != &canonical && !self.verification_emitted {
                 self.verification_emitted = true;
-                return Ok(Action::Verify { command: cmd });
+                return Ok(Action::Verify {
+                    command: cmd.clone(),
+                });
             }
         }
-        // The gate: the canonical verification runs on the final file
-        // state, every time, whatever the model planned. When the plan
-        // already was the canonical command this is the single verify
-        // the old code emitted — no double-run. When the model planned
-        // something else, the run pays exactly one extra canonical
-        // check. A failure here goes through the engine's normal
-        // verification-failure path (debug gets the stderr, the run
-        // stays resumable), so the gate never aborts a recoverable run.
+        // The gate (ADR-028, extended by ADR-039): the canonical
+        // check runs on the final file state, every time, whatever
+        // the model planned. When the plan already was the canonical
+        // command this is the single verify the old code emitted —
+        // no double-run. When the model planned something else, the
+        // run pays exactly one extra canonical check. A failure here
+        // goes through the engine's normal verification-failure path
+        // (debug gets the stderr, the run stays resumable), so the
+        // gate never aborts a recoverable run.
         if !self.canonical_verification_emitted {
             self.canonical_verification_emitted = true;
-            return Ok(Action::Verify { command: canonical });
+            return Ok(Action::Verify {
+                command: canonical.clone(),
+            });
+        }
+        // The second half of the ADR-039 gate: the canonical test
+        // command runs after the check, on the same final file
+        // state, before `Done`. Deduplicated exactly like the
+        // check: when the model already planned the test command it
+        // ran first as the extra check, and when the test command
+        // equals the check command (impossible today — no lens
+        // returns the same string for both — but guarded so the
+        // shape stays safe if one ever does) it already ran as the
+        // check. A lens with no test command skips this step and
+        // the check alone stands. A failing test gate is an
+        // ordinary verification failure, like a failing check.
+        if let Some(test) = self.canonical_test_command() {
+            let already_run = test == canonical
+                || (self.verification_emitted && planned.as_deref() == Some(test.as_str()));
+            if !self.canonical_test_emitted && !already_run {
+                self.canonical_test_emitted = true;
+                return Ok(Action::Verify { command: test });
+            }
         }
         Ok(Action::Done)
     }
@@ -2063,6 +2106,7 @@ impl Planner for LiveRouterPlanner {
         self.reflect(failure);
         self.verification_emitted = false;
         self.canonical_verification_emitted = false;
+        self.canonical_test_emitted = false;
         true
     }
 }
@@ -4386,10 +4430,13 @@ mod tests {
     #[test]
     fn terminal_gate_runs_model_check_then_canonical_before_done() {
         // The run-13 shape: the Boss planned `cat src/lib.rs`.
+        // ADR-039: the gate is check AND test, so the test step
+        // follows the canonical check before Done.
         let root = temp_root("terminal-gate-cat");
         let mut planner = terminal_planner(&root, Some("cat src/lib.rs"));
         expect_terminal_verify(&mut planner, "cat src/lib.rs");
         expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        expect_terminal_verify(&mut planner, "cargo test");
         assert!(
             matches!(planner.next_terminal_action(), Ok(Action::Done)),
             "Done only after the canonical gate"
@@ -4401,9 +4448,11 @@ mod tests {
     fn terminal_gate_runs_canonical_once_when_plan_matches_it() {
         // The old behavior, preserved exactly: a plan whose
         // verification IS the canonical command pays no double-run.
+        // ADR-039: the test gate still runs once after the check.
         let root = temp_root("terminal-gate-same");
         let mut planner = terminal_planner(&root, Some("cargo check --all-targets"));
         expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        expect_terminal_verify(&mut planner, "cargo test");
         assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4413,6 +4462,37 @@ mod tests {
         let root = temp_root("terminal-gate-none");
         let mut planner = terminal_planner(&root, None);
         expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        expect_terminal_verify(&mut planner, "cargo test");
+        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_gate_runs_model_test_once_when_plan_is_the_test_command() {
+        // ADR-039 dedup: a plan whose verification IS the canonical
+        // test command runs it once, first, as the model check —
+        // then the canonical check, and no second test run.
+        let root = temp_root("terminal-gate-test");
+        let mut planner = terminal_planner(&root, Some("cargo test"));
+        expect_terminal_verify(&mut planner, "cargo test");
+        expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_gate_check_only_when_lens_has_no_test_command() {
+        // ADR-039: a C workspace has no universal test runner, so
+        // the gate degrades to the ADR-028 check alone — no test
+        // verification is emitted and the run still finishes `ok`.
+        let root = temp_root("terminal-gate-no-test");
+        std::fs::write(root.join("Makefile"), "all:\n\techo ok\n").unwrap();
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.language = LanguageLens::C;
+        config.verification_command = Some("cat foo.c".to_string());
+        let mut planner = LiveRouterPlanner::with_config(config);
+        expect_terminal_verify(&mut planner, "cat foo.c");
+        expect_terminal_verify(&mut planner, "make");
         assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4440,6 +4520,7 @@ mod tests {
         }];
         expect_terminal_verify(&mut planner, "cat src/lib.rs");
         expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        expect_terminal_verify(&mut planner, "cargo test");
         assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
         let session = Session::new();
         match planner.code_action(&session) {
@@ -4449,6 +4530,7 @@ mod tests {
         server.join().expect("fake Router thread");
         expect_terminal_verify(&mut planner, "cat src/lib.rs");
         expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        expect_terminal_verify(&mut planner, "cargo test");
         assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4535,6 +4617,9 @@ mod tests {
         // The step sequence is the whole point: `cat` passes on the
         // broken file, the canonical gate fails, the rewrite fixes it,
         // and only then does the canonical gate pass and Done follow.
+        // ADR-039: the test gate runs after each check and passes —
+        // the fixture's own test passes, so the gate adds a passing
+        // step on both passes through the terminal sequence.
         let steps: Vec<(String, bool)> = records
             .iter()
             .map(|r| (r.action.clone(), r.verified))
@@ -4548,6 +4633,7 @@ mod tests {
                 ("rewrite src/lib.rs".to_string(), true),
                 ("verify `cat src/lib.rs`".to_string(), true),
                 ("verify `cargo check --all-targets`".to_string(), true),
+                ("verify `cargo test`".to_string(), true),
                 ("done".to_string(), true),
             ],
             "steps: {steps:?}"
@@ -4604,6 +4690,10 @@ mod tests {
                 ("patch src/lib.rs".to_string(), true),
                 ("patch src/lib.rs".to_string(), true),
                 ("verify `cargo check --all-targets`".to_string(), true),
+                // ADR-039: the plan was the canonical check, so the
+                // check runs once — and the test gate still runs
+                // once after it, before Done.
+                ("verify `cargo test`".to_string(), true),
                 ("done".to_string(), true),
             ],
             "steps: {steps:?}"
@@ -4615,6 +4705,90 @@ mod tests {
             after.matches('{').count(),
             after.matches('}').count(),
             "file must balance: {after}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonical_test_gate_blocks_ok_on_passing_check_and_debug_recovers() {
+        // ADR-039: the run-13 shape replayed against the TEST gate.
+        // The Code patch compiles — `cargo check --all-targets`
+        // passes — but its test asserts the wrong greeting, so
+        // `cargo test` must fail, Debug must get the test failure,
+        // and only a fixed file may finish `ok`. The run must NOT
+        // finish `ok` on the check pass: the failure is at the test
+        // step, not the check step.
+        let root = cargo_project_root("gate-test-fails", ADD_ONLY_LIB);
+        let boss = r#"{"files":["src/lib.rs"],"verify":"cat src/lib.rs","done":false}"#;
+        let blocks = segment_blocks(ADD_ONLY_LIB);
+        assert_eq!(blocks.len(), 3, "blocks: {blocks:?}");
+        let short = |b: &crate::patcher::Block| format!("{:04X}", (b.hash >> 48) as u16);
+        let add_plus_greet = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\npub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}";
+        let tests_wrong_tail = "    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq!(result, 4);\n    }\n\n    #[test]\n    fn greet_returns_hello() {\n        assert_eq!(greet(\"World\"), \"Hello, Mars!\");\n    }\n}";
+        let code = format!(
+            "{{\"patches\":[{{\"file\":\"src/lib.rs\",\"target_hash\":\"{s0}\",\"replacement\":{r0}}},{{\"file\":\"src/lib.rs\",\"target_hash\":\"{s1}\",\"replacement\":{r1}}}],\"done\":false,\"abort\":null}}",
+            s0 = short(&blocks[0]),
+            r0 = serde_json::to_string(add_plus_greet).unwrap(),
+            s1 = short(&blocks[2]),
+            r1 = serde_json::to_string(tests_wrong_tail).unwrap(),
+        );
+        let debug = rewrite_reply(FIXED_LIB);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(boss)),
+            (200, chat_body(&code)),
+            (200, chat_body(&debug)),
+        ]);
+        let mut planner = gate_planner(&root, port);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        let records = engine
+            .run(&mut session, &mut planner)
+            .expect("the run recovers and finishes ok");
+        server.join().expect("fake Router thread");
+        // Exactly three model calls: Boss, Code, Debug-rewrite.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        // Debug got the test failure, like any other verification
+        // failure: the gate failure is resumable, and the evidence
+        // is the test runner's output — `cargo test` reports on
+        // stdout, not stderr, so the prompt must carry the
+        // assertion's wrong value, not just the command name.
+        let debug_prompt = user_prompt_of(&bodies[2]);
+        assert!(
+            debug_prompt.contains("cargo test"),
+            "debug prompt must name the failing gate: {debug_prompt}"
+        );
+        assert!(
+            debug_prompt.contains("Hello, Mars!"),
+            "debug prompt must carry the test failure output: {debug_prompt}"
+        );
+        // The step sequence is the whole point: `cat` passes, the
+        // canonical check passes on the compiling file, the test
+        // gate fails, the rewrite fixes the assertion, and only
+        // then do check and test both pass before Done.
+        let steps: Vec<(String, bool)> = records
+            .iter()
+            .map(|r| (r.action.clone(), r.verified))
+            .collect();
+        assert_eq!(
+            steps,
+            vec![
+                ("patch src/lib.rs".to_string(), true),
+                ("patch src/lib.rs".to_string(), true),
+                ("verify `cat src/lib.rs`".to_string(), true),
+                ("verify `cargo check --all-targets`".to_string(), true),
+                ("verify `cargo test`".to_string(), false),
+                ("rewrite src/lib.rs".to_string(), true),
+                ("verify `cat src/lib.rs`".to_string(), true),
+                ("verify `cargo check --all-targets`".to_string(), true),
+                ("verify `cargo test`".to_string(), true),
+                ("done".to_string(), true),
+            ],
+            "steps: {steps:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            FIXED_LIB
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4849,8 +5023,15 @@ mod tests {
         );
         let second = planner.next_action(&session).expect("second action");
         assert!(
-            matches!(second, Action::Done),
-            "second action must be Done, got {second:?}"
+            matches!(&second, Action::Verify { command } if command == "cargo test"),
+            // ADR-039: the test gate runs after the check, so the
+            // second action is the test verify, not Done.
+            "second action must be the canonical test verify, got {second:?}"
+        );
+        let third = planner.next_action(&session).expect("third action");
+        assert!(
+            matches!(third, Action::Done),
+            "third action must be Done, got {third:?}"
         );
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");

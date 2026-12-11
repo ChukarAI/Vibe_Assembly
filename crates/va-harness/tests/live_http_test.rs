@@ -23,11 +23,13 @@ fn temp_repo(tag: &str) -> PathBuf {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::create_dir_all(dir.join(".ai")).unwrap();
     // The fixture must be a real cargo project: the canonical
-    // verification gate (ADR-028) runs `cargo check --all-targets`
-    // for Rust workspaces, and it fails closed on a repo without a
+    // verification gate (ADR-028, extended by ADR-039) runs
+    // `cargo check --all-targets` and then `cargo test` for Rust
+    // workspaces, and the check fails closed on a repo without a
     // Cargo.toml. The Boss plans in these tests use that canonical
-    // command, so the gate adds no extra check and the old
-    // assertions (two model calls, one verification) still hold.
+    // command, so the check adds no extra verification — but the
+    // test gate does: the runs below pay two verifications (check
+    // + test), not one.
     std::fs::write(
         dir.join("Cargo.toml"),
         "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -185,7 +187,7 @@ fn live_planner_boss_code_verify_against_real_http() {
 
     let stats = engine.stats();
     assert_eq!(stats.patches_applied, 1);
-    assert_eq!(stats.verifications_run, 1);
+    assert_eq!(stats.verifications_run, 2);
     assert!(session.replay(None).is_ok());
 
     let _ = std::fs::remove_dir_all(&repo);
@@ -258,7 +260,7 @@ fn live_planner_applies_multiple_patches_to_the_same_file() {
         "second patch missing:\n{updated}"
     );
     assert_eq!(engine.stats().patches_applied, 2);
-    assert_eq!(engine.stats().verifications_run, 1);
+    assert_eq!(engine.stats().verifications_run, 2);
     let _ = std::fs::remove_dir_all(&repo);
 }
 
