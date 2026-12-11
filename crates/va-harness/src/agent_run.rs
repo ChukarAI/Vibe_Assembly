@@ -1529,6 +1529,20 @@ fn execute_run(
             r.error_kind = Some("deadline_exceeded".to_string());
             r
         }
+        Err(EngineError::DeadlineReserve {
+            steps,
+            remaining_ms,
+        }) => {
+            // ADR-036: the reserve ends the run before new work starts
+            // rather than mid-step, but it is the same failure kind —
+            // the run ran out of time — so it keeps `deadline_exceeded`.
+            r.status = "error".to_string();
+            r.error = Some(format!(
+                "run stopped before starting new work with {remaining_ms} ms left after {steps} step(s)"
+            ));
+            r.error_kind = Some("deadline_exceeded".to_string());
+            r
+        }
         Err(e) => {
             r.status = "error".to_string();
             r.error = Some(e.to_string());
@@ -1546,6 +1560,9 @@ fn error_kind_for(e: &EngineError) -> String {
     if text.contains("cost cap exceeded") {
         "cost_cap_exceeded".to_string()
     } else if text.contains("deadline exceeded") {
+        "deadline_exceeded".to_string()
+    } else if text.contains("stopped before starting new work") {
+        // ADR-036 reserve message: same kind as a fired deadline.
         "deadline_exceeded".to_string()
     } else if text.contains("may not use tool") {
         "scope_denied".to_string()

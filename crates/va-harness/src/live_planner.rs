@@ -204,6 +204,11 @@ pub struct LiveRouterPlanner {
     event_clock: Option<std::time::Instant>,
     /// Cancel marker file; when it exists the next completion refuses.
     cancel_file: Option<std::path::PathBuf>,
+    /// The run's wall-clock deadline, handed over by the engine via
+    /// `Planner::set_deadline` (ADR-036). `None` means no deadline was
+    /// set — the historical behaviour, no reserve. The planner checks
+    /// the reserve against it before every completion.
+    deadline: Option<std::time::Instant>,
     /// The planner role that produced the last action, for the engine's
     /// per-role tool scoping (see `Planner::acting_role`).
     action_role: Option<String>,
@@ -287,6 +292,7 @@ impl LiveRouterPlanner {
             run_id: String::new(),
             event_clock: None,
             cancel_file: None,
+            deadline: None,
             action_role: None,
             plan_targets: Vec::new(),
             boss_done: false,
@@ -377,6 +383,30 @@ impl LiveRouterPlanner {
     /// `role`: run-wide cap, then the role's cap, then cancellation.
     /// Emits a `cost_exceeded` event on a cap trip so the run log shows
     /// which budget fired, for which role, at what spend.
+    /// Deadline reserve (ADR-036): refuse to start a model completion
+    /// when less than one per-call completion timeout
+    /// (`config.timeout_ms`, 180 s by default) remains before the run
+    /// deadline. A call started with less time than its own timeout
+    /// can only overrun the deadline — the evidence is todo step 2f,
+    /// which started 1 s before the deadline and burned a full
+    /// model-call chain past it. No deadline means no reserve (the
+    /// historical behaviour). `steps` is best-effort here — the engine
+    /// overwrites it with the completed step count when the error
+    /// surfaces from `next_action`; outside a run (`ask`) it is 0.
+    fn check_deadline_reserve(&self) -> Result<(), EngineError> {
+        let Some(deadline) = self.deadline else {
+            return Ok(());
+        };
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining < std::time::Duration::from_millis(self.config.timeout_ms) {
+            return Err(EngineError::DeadlineReserve {
+                steps: (self.step_index as u32).saturating_sub(1),
+                remaining_ms: remaining.as_millis() as u64,
+            });
+        }
+        Ok(())
+    }
+
     fn check_caps(&mut self, role: &str, session: &Session) -> Result<(), EngineError> {
         if self.cancel_requested() {
             return Err(EngineError::Cancelled {
@@ -720,6 +750,14 @@ impl LiveRouterPlanner {
                 "role `{role}` is external: planning/execution for this role is done by the calling agent, not by a model call inside Assembly — set a model for `{role}` in .ai/agent_roles.json, or have the caller perform this step"
             )));
         }
+        // Deadline reserve (ADR-036): refuse to start a completion when
+        // less than one per-call timeout remains. This sits before
+        // `resolve_model` on purpose — the assignment fetch is a network
+        // call too, and a refused step must not touch the network at
+        // all. The same check runs again inside the attempt loop, next
+        // to `check_caps`, so a retry or fallback after a long first
+        // call is gated as well.
+        self.check_deadline_reserve()?;
         let messages = [
             ChatMessage::system(self.system_prompt()),
             ChatMessage::user(user_prompt),
@@ -752,6 +790,10 @@ impl LiveRouterPlanner {
                 // overshoot its cap: its price is only known after it
                 // returns.
                 self.check_caps(role, session)?;
+                // Deadline reserve (ADR-036): same position, same
+                // reason — a retry or fallback started with less than
+                // one call timeout left can only overrun the deadline.
+                self.check_deadline_reserve()?;
                 let ctx = RequestContext {
                     role: Some(role.to_string()),
                     node_id: session.head(),
@@ -1670,6 +1712,12 @@ impl Planner for LiveRouterPlanner {
         self.action_role.as_deref()
     }
 
+    /// Store the run deadline the engine hands over, so `complete`
+    /// can enforce the reserve (ADR-036).
+    fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.deadline = deadline;
+    }
+
     fn next_action(&mut self, session: &Session) -> Result<Action, EngineError> {
         // Deterministic scripted actions (unit tests only).
         if let Some(actions) = &mut self.config.mock_actions {
@@ -2146,6 +2194,65 @@ mod tests {
             }
             other => panic!("expected CostCapExceeded, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_refuses_before_any_call_when_the_reserve_trips() {
+        let root = temp_root("reserve-complete");
+        let mut planner = LiveRouterPlanner::new(&root);
+        // Default per-call timeout is 180 s; a 60 s deadline leaves
+        // less than one call timeout, so the reserve must refuse before
+        // any network is attempted — no Router is running in this test,
+        // and a missed reserve would surface as a connect failure.
+        planner.set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        ));
+        let session = Session::new();
+        match planner.complete("code", "hello", &session) {
+            Err(EngineError::DeadlineReserve { remaining_ms, .. }) => {
+                assert!(
+                    remaining_ms > 0 && remaining_ms < 180_000,
+                    "the reserve must name the remaining ms, got {remaining_ms}"
+                );
+                let message = EngineError::DeadlineReserve {
+                    steps: 0,
+                    remaining_ms,
+                }
+                .to_string();
+                assert!(
+                    message.contains("stopped before starting new work"),
+                    "message: {message}"
+                );
+            }
+            other => panic!("expected DeadlineReserve, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deadline_reserve_needs_less_than_one_call_timeout() {
+        let root = temp_root("reserve-helper");
+        // No deadline: no reserve, whatever the timeout.
+        let plain = LiveRouterPlanner::new(&root);
+        assert!(plain.check_deadline_reserve().is_ok());
+
+        // Ample time: a 1 h deadline against the 180 s default timeout.
+        let mut ample = LiveRouterPlanner::new(&root);
+        ample.set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        ));
+        assert!(ample.check_deadline_reserve().is_ok());
+
+        // Less than one call timeout: trips.
+        let mut short = LiveRouterPlanner::new(&root);
+        short.set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        ));
+        assert!(matches!(
+            short.check_deadline_reserve(),
+            Err(EngineError::DeadlineReserve { .. })
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 

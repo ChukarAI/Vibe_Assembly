@@ -49,6 +49,15 @@ pub trait Planner {
     fn acting_role(&self) -> Option<&str> {
         None
     }
+
+    /// Hand the planner the run's wall-clock deadline, if one is set.
+    /// The engine calls this once before the first step; the default is
+    /// a no-op, so planners that never place model calls (scripted /
+    /// mock planners) ignore it. A planner that places model
+    /// completions uses it for the deadline reserve (ADR-036): it must
+    /// not start a completion when less than one per-call timeout
+    /// remains before the deadline.
+    fn set_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 }
 
 /// One unit of work the loop can perform.
@@ -107,6 +116,19 @@ pub enum EngineError {
     DeadlineExceeded {
         steps: u32,
     },
+    /// The run stopped cleanly *before* starting new model work: less
+    /// than one per-call completion timeout remained before the
+    /// deadline, so starting another completion could only overrun it
+    /// (ADR-036). `steps` is how many steps completed; `remaining_ms`
+    /// is how much time was left when the reserve tripped. Distinct
+    /// from `DeadlineExceeded`, which fires mid-step when the deadline
+    /// itself passes — the reserve ends the run before new work starts,
+    /// never mid-call. The agent-run layer maps this to the same
+    /// `deadline_exceeded` error kind.
+    DeadlineReserve {
+        steps: u32,
+        remaining_ms: u64,
+    },
     /// The run was cancelled through its cancel marker
     /// (`.ai/agent_runs/<id>.cancel`). `steps` is how many steps completed
     /// before the cancellation took effect at the next step boundary.
@@ -147,6 +169,10 @@ impl std::fmt::Display for EngineError {
             EngineError::DeadlineExceeded { steps } => write!(
                 f,
                 "run deadline exceeded after {steps} step(s); the step cap was not reached"
+            ),
+            EngineError::DeadlineReserve { steps, remaining_ms } => write!(
+                f,
+                "run stopped before starting new work with {remaining_ms} ms left after {steps} step(s); less than one per-call completion timeout remained before the deadline"
             ),
             EngineError::Cancelled { steps } => write!(
                 f,
@@ -495,6 +521,12 @@ impl Engine {
     ) -> Result<Vec<StepRecord>, EngineError> {
         let mut records = Vec::new();
 
+        // The planner owns model calls, so it owns the reserve check —
+        // but the engine owns the deadline. Hand it over once, up
+        // front (ADR-036); a planner that never calls a model ignores
+        // it via the trait default.
+        planner.set_deadline(self.deadline);
+
         while self.stats.steps < self.max_steps {
             if let Some(deadline) = self.deadline {
                 if std::time::Instant::now() >= deadline {
@@ -526,7 +558,27 @@ impl Engine {
                 let _ = self.reviewer.checkpoint();
             }
 
-            let action = planner.next_action(session)?;
+            // A reserve trip is the planner refusing to start new model
+            // work, not a step that failed: the step never started, so
+            // the completed count is one less than the in-progress
+            // counter, and the run log gets the warning event (ADR-036).
+            // Any other planner error propagates untouched.
+            let action = match planner.next_action(session) {
+                Ok(action) => action,
+                Err(EngineError::DeadlineReserve { remaining_ms, .. }) => {
+                    let steps = self.stats.steps.saturating_sub(1);
+                    self.emit(
+                        AgentEventKind::DeadlineWarning { remaining_ms },
+                        steps,
+                        session,
+                    );
+                    return Err(EngineError::DeadlineReserve {
+                        steps,
+                        remaining_ms,
+                    });
+                }
+                Err(e) => return Err(e),
+            };
             let label = describe(&action);
             self.current_role = planner.acting_role().map(str::to_string);
             self.emit(
@@ -1374,6 +1426,152 @@ mod tests {
             index: 0,
         };
         assert!(engine.run(&mut session, &mut planner).is_ok());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A planner that places a (fake) model completion on every step
+    /// and enforces the deadline reserve itself, mirroring what
+    /// `LiveRouterPlanner::complete` does — the engine side of the
+    /// seam (deadline delivery, warning event, completed-step count)
+    /// is what this tests, not the planner's own check.
+    struct ReservePlanner {
+        deadline: Option<std::time::Instant>,
+        timeout_ms: u64,
+        model_calls: u32,
+        script: Vec<Action>,
+        index: usize,
+    }
+
+    impl Planner for ReservePlanner {
+        fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+            self.deadline = deadline;
+        }
+
+        fn next_action(&mut self, _session: &Session) -> Result<Action, EngineError> {
+            if let Some(deadline) = self.deadline {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining < std::time::Duration::from_millis(self.timeout_ms) {
+                    return Err(EngineError::DeadlineReserve {
+                        steps: 0,
+                        remaining_ms: remaining.as_millis() as u64,
+                    });
+                }
+            }
+            self.model_calls += 1;
+            let action = self.script.get(self.index).cloned().unwrap_or(Action::Done);
+            self.index += 1;
+            Ok(action)
+        }
+    }
+
+    #[test]
+    fn reserve_stops_the_run_before_the_first_model_call() {
+        use crate::agent_events::AgentEventKind;
+        let repo = temp_repo("reserve");
+        let seen: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let capture = seen.clone();
+        let sink: crate::agent_events::EventSink = Box::new(move |event, _session| {
+            let kind = match &event.kind {
+                AgentEventKind::DeadlineWarning { .. } => "deadline_warning",
+                _ => "other",
+            };
+            capture.borrow_mut().push(kind.to_string());
+        });
+        let mut engine = Engine::new(&repo)
+            .with_max_steps(50)
+            .with_deadline(std::time::Duration::from_secs(2))
+            .with_run_id("run-reserve")
+            .with_event_sink(sink);
+        let mut session = Session::new();
+        // One per-call timeout of reserve: a 2 s deadline leaves less
+        // than the 5 s timeout, so the run must stop before any model
+        // call.
+        let mut planner = ReservePlanner {
+            deadline: None,
+            timeout_ms: 5000,
+            model_calls: 0,
+            script: vec![Action::Done],
+            index: 0,
+        };
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::DeadlineReserve {
+                steps,
+                remaining_ms,
+            }) => {
+                assert_eq!(steps, 0, "no step completed before the reserve tripped");
+                assert!(
+                    remaining_ms > 0 && remaining_ms < 5000,
+                    "the outcome must name the remaining ms, got {remaining_ms}"
+                );
+                let message = EngineError::DeadlineReserve {
+                    steps,
+                    remaining_ms,
+                }
+                .to_string();
+                assert!(
+                    message.contains(&remaining_ms.to_string()),
+                    "message must name the remaining ms: {message}"
+                );
+                assert!(
+                    message.contains("stopped before starting new work"),
+                    "message must say the run stopped before starting new work, not that it died mid-step: {message}"
+                );
+            }
+            other => panic!("expected DeadlineReserve, got {other:?}"),
+        }
+        assert_eq!(
+            planner.model_calls, 0,
+            "no model call may start once the reserve trips"
+        );
+        assert_eq!(
+            seen.borrow().clone(),
+            vec!["deadline_warning"],
+            "the reserve trip must emit the warning event"
+        );
+        // The step counter advanced for the step that never started an
+        // action; the completed count in the error above stays 0.
+        assert_eq!(engine.stats().steps, 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn ample_time_runs_normally_with_the_reserve_in_place() {
+        use crate::agent_events::AgentEventKind;
+        let repo = temp_repo("reserve-ok");
+        let seen: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let capture = seen.clone();
+        let sink: crate::agent_events::EventSink = Box::new(move |event, _session| {
+            let kind = match &event.kind {
+                AgentEventKind::DeadlineWarning { .. } => "deadline_warning",
+                _ => "other",
+            };
+            capture.borrow_mut().push(kind.to_string());
+        });
+        let mut engine = Engine::new(&repo)
+            .with_max_steps(50)
+            .with_deadline(std::time::Duration::from_secs(60))
+            .with_run_id("run-reserve-ok")
+            .with_event_sink(sink);
+        let mut session = Session::new();
+        let mut planner = ReservePlanner {
+            deadline: None,
+            timeout_ms: 1000,
+            model_calls: 0,
+            script: vec![Action::Done],
+            index: 0,
+        };
+        assert!(engine.run(&mut session, &mut planner).is_ok());
+        assert_eq!(
+            planner.model_calls, 1,
+            "the short run still places its model call"
+        );
+        assert!(
+            !seen.borrow().contains(&"deadline_warning".to_string()),
+            "no warning when ample time remains, got {:?}",
+            seen.borrow()
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 

@@ -138,6 +138,14 @@ pub enum AgentEventKind {
         reason: String,
     },
     CancelRequested,
+    /// The deadline reserve tripped (ADR-036): the run stopped before
+    /// starting new model work because less than one per-call
+    /// completion timeout remained. `remaining_ms` is how much time
+    /// was left when it tripped; the envelope's `step` is the
+    /// completed step count.
+    DeadlineWarning {
+        remaining_ms: u64,
+    },
     Checkpoint {
         session_head: Option<u64>,
     },
