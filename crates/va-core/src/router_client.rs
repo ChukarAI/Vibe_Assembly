@@ -417,6 +417,26 @@ pub fn discover_host_proxies() -> Vec<String> {
 
 /// Perform an HTTP/1.1 request and return `(status, headers, body)`.
 ///
+/// Map a body-read error to the timeout spelling the fallback classifier
+/// matches on, when it is one.
+///
+/// A SO_RCVTIMEO expiry surfaces as EAGAIN/`WouldBlock` on Linux and as
+/// WSAETIMEDOUT/`TimedOut` (os error 10060) on Windows (ADR-029/ADR-034).
+/// The socket always has a read timeout set and is blocking, so either
+/// kind on a body read can only mean the timeout fired; the raw detail is
+/// kept in parens for diagnosis. No retry loop: re-reading would defeat
+/// the timeout bound. This helper is body-read-only by construction: it
+/// is called only from the `read_to_end` site below, never from the
+/// connect path (whose errors carry the separate `connect:` prefix), so a
+/// connect timeout can never be relabeled as a read timeout.
+fn normalize_read_error(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut {
+        format!("read: timed out ({e})")
+    } else {
+        format!("read: {e}")
+    }
+}
+
 /// Routing is intentionally dependency-free: the gateway is a local
 /// OpenAI-compatible HTTP endpoint, so a raw `TcpStream` keeps the workspace
 /// offline-buildable and avoids pulling a full HTTP client. Direct
@@ -519,20 +539,9 @@ fn http_request_ex(
         .map_err(|e| format!("write: {e}"))?;
 
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| {
-        // Linux spells a SO_RCVTIMEO expiry as EAGAIN/WouldBlock
-        // ("Resource temporarily unavailable"), not TimedOut, so
-        // normalize it to the timeout spelling the fallback classifier
-        // matches on (ADR-029). The socket always has a read timeout
-        // set and is blocking, so WouldBlock here can only mean the
-        // timeout fired; the raw detail is kept in parens for diagnosis.
-        // No retry loop: re-reading would defeat the timeout bound.
-        if e.kind() == std::io::ErrorKind::WouldBlock {
-            format!("read: timed out ({e})")
-        } else {
-            format!("read: {e}")
-        }
-    })?;
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|e| normalize_read_error(&e))?;
     let text = String::from_utf8_lossy(&buf).to_string();
 
     let (head, raw_body) = text
@@ -2072,9 +2081,10 @@ mod tests {
     #[test]
     fn silent_server_read_timeout_is_normalized_to_timed_out() {
         // The client gives up after 200 ms; the server stays silent
-        // for 2 s. On Linux the SO_RCVTIMEO expiry surfaces as
-        // EAGAIN/WouldBlock, which the read path normalizes to the
-        // timeout spelling the fallback classifier matches on.
+        // for 2 s. The SO_RCVTIMEO expiry surfaces as EAGAIN/WouldBlock
+        // on Linux and as WSAETIMEDOUT/TimedOut (os error 10060) on
+        // Windows; the read path normalizes both to the timeout spelling
+        // the fallback classifier matches on (ADR-029/ADR-034).
         let (port, server) = run_silent_server(Duration::from_secs(2));
         let err = http_request(
             "GET",
@@ -2098,6 +2108,33 @@ mod tests {
             err.contains("Resource temporarily unavailable (os error 11)"),
             "raw EAGAIN detail must be preserved: {err}"
         );
+        // The raw Windows detail is kept for diagnosis.
+        #[cfg(target_os = "windows")]
+        assert!(
+            err.contains("(os error 10060)"),
+            "raw WSAETIMEDOUT detail must be preserved: {err}"
+        );
+    }
+
+    #[test]
+    fn read_error_normalization_maps_both_timeout_spellings() {
+        // Synthetic errors, so the mapping is proven on every platform
+        // regardless of which spelling the local OS produces: Linux
+        // gives WouldBlock, Windows gives TimedOut, both normalize.
+        for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::TimedOut] {
+            let err = normalize_read_error(&std::io::Error::new(kind, "boom"));
+            assert!(
+                err.starts_with("read: timed out ("),
+                "kind {kind:?} must normalize: {err}"
+            );
+            assert!(err.ends_with("boom)"), "raw detail kept: {err}");
+        }
+        // A non-timeout kind passes through unchanged — never relabeled.
+        let err = normalize_read_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert_eq!(err, "read: denied");
     }
 
     #[test]
