@@ -265,6 +265,17 @@ enum CodeOutcome {
     /// Valid JSON that carries no action at all: no patches, no
     /// rewrite, done is not true, no abort string.
     Empty,
+    /// A request to read a file (or one block of it) before patching
+    /// (ADR-037): the harness inlines the content and re-prompts the
+    /// same role. `block_hash` is the raw hash text the model sent
+    /// (`None` for a whole-file read); it is resolved — and
+    /// validated against the plan targets — by the read round, not
+    /// here, so a read combined with patches can be decided by
+    /// precedence first (patches win, see `interpret_code_value`).
+    Read {
+        file: PathBuf,
+        block_hash: Option<String>,
+    },
 }
 
 impl LiveRouterPlanner {
@@ -1290,6 +1301,7 @@ impl LiveRouterPlanner {
              - `replacement` must be the complete new block text, preserving indentation.\n\
              - A FULL FILE section marked \"for reference\" shows the whole target file so the patch can reuse its structs, methods, and dispatch code; it is not a rewrite offer — patch the EXACT BLOCKS above.\n\
              - Author real code. Never emit placeholders such as `todo!()`.\n\
+             - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. At most 2 read rounds per step, and only files in this step's plan may be read.\n\
              - If no change is needed, reply {{\"done\":true}}.\n{}",
             self.task_text(),
             block_sections,
@@ -1315,7 +1327,13 @@ impl LiveRouterPlanner {
         let value = self.complete_json(role, &prompt, self.patch_schema(), session, "code")?;
         self.last_diagnostics.clear();
         self.last_failure_detail = None;
+        // Read rounds are bounded per `code_action` call (ADR-037):
+        // the counter is created here and shared by the initial reply
+        // and the empty-action re-prompt below, so a later step gets
+        // its own two rounds.
+        let mut read_rounds = 0u32;
         let mut outcome = self.interpret_code_value(&value)?;
+        outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
         if matches!(outcome, CodeOutcome::Empty) {
             // The reply parsed but carried no action — no patches, no
             // rewrite, done was not true, no abort string. Re-prompt
@@ -1337,6 +1355,10 @@ impl LiveRouterPlanner {
             let value =
                 self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
             outcome = self.interpret_code_value(&value)?;
+            // A read request may also arrive on the re-prompt reply;
+            // it spends the same per-call read budget, not a fresh
+            // one (ADR-037).
+            outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
             self.emit(
                 AgentEventKind::EmptyAction {
                     role: role.to_string(),
@@ -1364,6 +1386,17 @@ impl LiveRouterPlanner {
             }
             CodeOutcome::Empty => Ok(Action::Abort {
                 reason: "code returned neither patches nor done:true".to_string(),
+            }),
+            // Unreachable: `handle_read_rounds` resolves every read
+            // request before this match, returning either a terminal
+            // outcome or an error. The arm exists so the match stays
+            // exhaustive — a read that somehow survived is a harness
+            // bug, and aborting honestly beats silently dropping it.
+            CodeOutcome::Read { file, .. } => Ok(Action::Abort {
+                reason: format!(
+                    "unresolved read request for {} reached the action match",
+                    file.display()
+                ),
             }),
         }
     }
@@ -1417,9 +1450,177 @@ impl LiveRouterPlanner {
         }
 
         if patches.is_empty() {
+            // A read request is honoured only when the reply carries
+            // nothing actionable (ADR-037): a reply that already has
+            // patches (or a rewrite) is progress, and the patches
+            // win over the read — the model asked for context it
+            // apparently did not need. The read is therefore parsed
+            // last, after done/abort/patches/rewrite.
+            if let Some(read) = value.get("read") {
+                if !read.is_null() {
+                    return self.parse_read_request(read);
+                }
+            }
             return Ok(CodeOutcome::Empty);
         }
         Ok(CodeOutcome::Actions(patches))
+    }
+
+    /// Parse a top-level `read` object (`{"file": ..., "block_hash":
+    /// ...}`) into a `CodeOutcome::Read`. Fail-closed on a missing
+    /// or empty `file`: the harness cannot inline nothing, and
+    /// silently treating it as an empty action would spend the one
+    /// empty-action re-prompt on a request that names no file. The
+    /// block hash is optional and carried as the raw text the model
+    /// sent — resolution and the in-target check happen in the read
+    /// round (`read_inline`), so a read combined with patches can be
+    /// decided by precedence first (see `interpret_code_value`).
+    fn parse_read_request(&self, item: &Value) -> Result<CodeOutcome, EngineError> {
+        let file = item
+            .get("file")
+            .or_else(|| item.get("path"))
+            .or_else(|| item.get("filename"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(PathBuf::from);
+        let Some(file) = file else {
+            return Err(EngineError::Aborted(
+                "code asked to read a file but named none — a read request must carry a non-empty \"file\"".to_string(),
+            ));
+        };
+        let block_hash = item
+            .get("block_hash")
+            .or_else(|| item.get("hash"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string);
+        Ok(CodeOutcome::Read { file, block_hash })
+    }
+
+    /// Render the content one read round inlines, reusing the ADR-031
+    /// mechanism: the whole file when it fits `REFERENCE_MAX_BYTES`,
+    /// else the requested block (resolved with the same
+    /// `lookup_block` the patch path uses, so a read and a patch
+    /// agree on what a hash names). Fail-closed, in order:
+    /// a file outside this step's plan targets is refused, naming
+    /// the rule; an unknown block hash falls back to the whole file
+    /// when it fits, and aborts naming the hash when it does not;
+    /// a whole-file read of a file over the cap aborts naming the
+    /// cap and telling the model to ask for one block instead.
+    /// A file that cannot be read aborts naming the read error —
+    /// the read round never inlines nothing.
+    fn read_inline(&self, file: &Path, block_hash: Option<&str>) -> Result<String, EngineError> {
+        if !self.plan_targets.iter().any(|t| t.file == file) {
+            return Err(EngineError::Aborted(format!(
+                "code asked to read {} but it is not in this step's plan targets — reads are limited to the files the Boss planned for this step",
+                file.display()
+            )));
+        }
+        let full = self.config.repo_root.join(file);
+        let content = std::fs::read_to_string(&full)
+            .map_err(|e| EngineError::Aborted(format!("cannot read {}: {e}", file.display())))?;
+        match block_hash {
+            Some(hash_text) => match lookup_block(&content, hash_text) {
+                Some((_hash, block)) => {
+                    let lines: Vec<&str> = content.lines().collect();
+                    let body = lines[block.start_line - 1..block.end_line].join("\n");
+                    Ok(format!(
+                        "READ BLOCK {} hash={:04X} lines={}-{}\n---\n{}\n---\n",
+                        file.display(),
+                        (block.hash >> 48) as u16,
+                        block.start_line,
+                        block.end_line,
+                        body
+                    ))
+                }
+                None => {
+                    if content.len() <= REFERENCE_MAX_BYTES {
+                        Ok(format!(
+                            "READ FILE {} ({} bytes — the requested block hash {hash_text} was not found, so the whole file is shown instead)\n---\n{}\n---\n",
+                            file.display(),
+                            content.len(),
+                            content
+                        ))
+                    } else {
+                        Err(EngineError::Aborted(format!(
+                            "code asked to read block hash `{hash_text}` in {} but no block has that hash, and the file ({} bytes) is over the {}-byte whole-file read cap",
+                            file.display(),
+                            content.len(),
+                            REFERENCE_MAX_BYTES
+                        )))
+                    }
+                }
+            },
+            None => {
+                if content.len() <= REFERENCE_MAX_BYTES {
+                    Ok(format!(
+                        "READ FILE {} ({} bytes)\n---\n{}\n---\n",
+                        file.display(),
+                        content.len(),
+                        content
+                    ))
+                } else {
+                    Err(EngineError::Aborted(format!(
+                        "code asked to read {} whole but the file ({} bytes) is over the {}-byte whole-file read cap — ask for one block by hash instead",
+                        file.display(),
+                        content.len(),
+                        REFERENCE_MAX_BYTES
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Drive read rounds until the outcome is no longer a read
+    /// request. `rounds` counts the rounds in this `code_action`
+    /// call and is shared across the initial reply and the
+    /// empty-action re-prompt, so the `MAX_READ_ROUNDS` bound is per
+    /// call, not per reply. Each round goes through `complete_json`,
+    /// so a malformed re-prompt reply still gets its one JSON
+    /// repair, and cost caps, cancel, the fallback chain, the
+    /// deadline reserve (checked inside `complete`, ADR-036) and
+    /// max_tokens all apply by construction — no separate
+    /// deadline-reserve interaction is needed. One `CodeRead` event
+    /// is emitted per round, recording the requested file (and block
+    /// when present). A third read request aborts naming the limit.
+    fn handle_read_rounds(
+        &mut self,
+        role: &str,
+        session: &Session,
+        mut outcome: CodeOutcome,
+        rounds: &mut u32,
+    ) -> Result<CodeOutcome, EngineError> {
+        while let CodeOutcome::Read { file, block_hash } = outcome {
+            *rounds += 1;
+            if *rounds > MAX_READ_ROUNDS {
+                return Err(EngineError::Aborted(format!(
+                    "code asked for a third read in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per step; patch with what has been shown, reply done:true, or abort with a reason"
+                )));
+            }
+            let inline = self.read_inline(&file, block_hash.as_deref())?;
+            self.emit(
+                AgentEventKind::CodeRead {
+                    role: role.to_string(),
+                    round: *rounds,
+                    file: file.display().to_string(),
+                    block_hash: block_hash.clone(),
+                },
+                session,
+            );
+            let reprompt = format!(
+                "Here is the content you asked to read:\n{inline}\n\
+                 Reply with ONLY JSON using exactly this schema:\n\
+                 {}\n\
+                 Return one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. You may ask to read again (at most {MAX_READ_ROUNDS} read rounds per step), but prefer patching with the content above. No prose, no markdown fences, no commentary.",
+                self.patch_schema(),
+            );
+            let value =
+                self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
+            outcome = self.interpret_code_value(&value)?;
+        }
+        Ok(outcome)
     }
 
     fn parse_patch(&mut self, item: &Value) -> Result<Option<Action>, EngineError> {
@@ -1906,8 +2107,24 @@ fn completion_failure_is_fallback_eligible(err: &str) -> bool {
 /// `REWRITE_MAX_BYTES`); a v1-shaped reply — no `rewrite` key — still
 /// parses under v2, and v1 readers ignore unknown fields, so old
 /// prompts and old responses stay valid.
-const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"done\":false,\"abort\":null}";
-const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"done\":false,\"abort\":null}";
+///
+/// Both variants also carry the optional top-level `read` object
+/// (ADR-037): a request for the harness to inline a file (or one
+/// block of it) and re-prompt the same role. Adding an optional field
+/// is backward-compatible the same way `rewrite` was — old readers
+/// ignore it, old replies without it still parse — so neither variant
+/// needs a version bump; the schema text is the version.
+const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"done\":false,\"abort\":null}";
+const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"done\":false,\"abort\":null}";
+
+/// Maximum model-driven read rounds per `code_action` call
+/// (2026-12-11, ADR-037). Two is enough for the live evidence —
+/// Minimax aborted because it could not see one file's API — and
+/// bounds the re-prompt chain: each round is a full completion, so
+/// an unbounded read loop would burn the cost cap asking for more
+/// context instead of patching. The counter resets on every new
+/// `code_action` call, so a later step gets its own two rounds.
+const MAX_READ_ROUNDS: u32 = 2;
 
 /// Maximum targets (file + block) and distinct files one Boss-planned
 /// step may carry (2026-12-11, ADR-035). The successful todo step 2
@@ -3328,6 +3545,354 @@ mod tests {
             Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
             other => panic!("expected a Patch action, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    fn code_read_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(String, u32, String, Option<String>)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::CodeRead {
+                    role,
+                    round,
+                    file,
+                    block_hash,
+                } => Some((role.clone(), *round, file.clone(), block_hash.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A read request for a file, as the model would send it.
+    fn read_reply(file: &str, block_hash: Option<&str>) -> String {
+        match block_hash {
+            Some(hash) => serde_json::json!({
+                "patches": [],
+                "read": {"file": file, "block_hash": hash},
+                "done": false,
+                "abort": null
+            })
+            .to_string(),
+            None => serde_json::json!({
+                "patches": [],
+                "read": {"file": file},
+                "done": false,
+                "abort": null
+            })
+            .to_string(),
+        }
+    }
+
+    #[test]
+    fn read_request_inlines_the_file_and_the_patch_applies() {
+        // ADR-037 end-to-end: the first reply asks to read the file
+        // the patch needs, the harness inlines it and re-prompts,
+        // and the second reply carries the patch.
+        let (root, _short, valid) = patch_lib_root("read-then-patch");
+        let read = read_reply("src/lib.rs", None);
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after the read yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        // The second request is the read re-prompt: it carries the
+        // inlined file, and it is neither a JSON repair nor an
+        // empty-action re-prompt.
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("READ FILE src/lib.rs"),
+            "re-prompt must inline the requested file: {prompt}"
+        );
+        assert!(
+            prompt.contains("pub fn add"),
+            "re-prompt must carry the file's content: {prompt}"
+        );
+        assert!(
+            !prompt.contains("corrected"),
+            "read re-prompt is not a JSON repair: {prompt}"
+        );
+        assert!(
+            !prompt.contains("contained no patches"),
+            "read re-prompt is not an empty-action re-prompt: {prompt}"
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(reads[0].0, "code");
+        assert_eq!(reads[0].1, 1);
+        assert_eq!(reads[0].2, "src/lib.rs");
+        assert_eq!(reads[0].3, None);
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+                let after = crate::patcher::apply_patch(&lib, &op).expect("the patch applies");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_of_a_block_inlines_only_that_block() {
+        let (root, short, valid) = patch_lib_root("read-block");
+        let read = read_reply("src/lib.rs", Some(&short));
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after the block read yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("READ BLOCK src/lib.rs"),
+            "re-prompt must inline the requested block: {prompt}"
+        );
+        assert!(
+            prompt.contains("pub fn add"),
+            "re-prompt must carry the block's content: {prompt}"
+        );
+        assert!(
+            !prompt.contains("READ FILE src/lib.rs"),
+            "a block read must not inline the whole file: {prompt}"
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(reads[0].1, 1);
+        assert_eq!(reads[0].2, "src/lib.rs");
+        assert_eq!(reads[0].3, Some(short));
+        match action {
+            Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_of_an_out_of_target_file_aborts_naming_the_rule() {
+        let (root, _short, _valid) = patch_lib_root("read-out-of-target");
+        let read = read_reply("src/other.rs", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&read))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(msg.contains("plan targets"), "message: {msg}");
+                assert!(msg.contains("src/other.rs"), "message: {msg}");
+            }
+            other => panic!("expected Aborted(plan targets), got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        // Bounded: exactly one completion — the refusal happens
+        // before any re-prompt, so no second request is placed.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert!(
+            code_read_events(&events).is_empty(),
+            "a refused read emits no CodeRead event: {:?}",
+            events.borrow()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn third_read_round_aborts_naming_the_limit() {
+        // Two reads succeed (each re-prompted with the inlined
+        // file); the third read request aborts instead of inlining.
+        let (root, _short, _valid) = patch_lib_root("read-third-round");
+        let read = read_reply("src/lib.rs", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read)),
+            (200, chat_body(&read)),
+            (200, chat_body(&read)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(msg.contains("third read"), "message: {msg}");
+                assert!(msg.contains("at most 2 read rounds"), "message: {msg}");
+            }
+            other => panic!("expected Aborted(read limit), got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 2, "events: {:?}", events.borrow());
+        assert_eq!(reads[0].1, 1);
+        assert_eq!(reads[1].1, 2);
+        assert!(reads.iter().all(|r| r.2 == "src/lib.rs"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patches_win_over_a_read_in_the_same_reply() {
+        // ADR-037 precedence: a reply carrying both patches and a
+        // read is progress — the patches apply and the read is
+        // ignored, not honoured. The read names a file outside the
+        // plan, which would abort on its own; that it does not abort
+        // here pins the precedence.
+        let (root, _short, valid) = patch_lib_root("read-with-patches");
+        let mut combined: serde_json::Value =
+            serde_json::from_str(&valid).expect("the patch reply parses");
+        combined["read"] = serde_json::json!({"file": "src/other.rs"});
+        let reply = combined.to_string();
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&reply))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patches in the combined reply yield a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert!(
+            code_read_events(&events).is_empty(),
+            "no read round for a reply that already patches: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+                let after = crate::patcher::apply_patch(&lib, &op).expect("the patch applies");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_with_a_missing_file_name_aborts_honestly() {
+        let (root, _short, _valid) = patch_lib_root("read-no-file");
+        let read = read_reply("", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&read))]);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(msg.contains("named none"), "message: {msg}");
+            }
+            other => panic!("expected Aborted(named none), got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unknown_block_hash_falls_back_to_the_whole_small_file() {
+        // ADR-037 edge case: an unknown hash on a file that fits the
+        // whole-file cap inlines the whole file instead of aborting.
+        let (root, _short, valid) = patch_lib_root("read-unknown-hash");
+        let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        let used: std::collections::HashSet<u16> = segment_blocks(&lib)
+            .iter()
+            .map(|b| (b.hash >> 48) as u16)
+            .collect();
+        let unknown = (0u16..=0xFFFF)
+            .find(|h| !used.contains(h))
+            .expect("a 4-hex hash the fixture does not use");
+        let read = read_reply("src/lib.rs", Some(&format!("{unknown:04X}")));
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the whole-file fallback lets the patch apply");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("READ FILE src/lib.rs"),
+            "unknown hash on a small file falls back to the whole file: {prompt}"
+        );
+        assert!(
+            prompt.contains("was not found"),
+            "the fallback must say the hash was not found: {prompt}"
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(reads[0].3, Some(format!("{unknown:04X}")));
+        match action {
+            Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn whole_file_read_of_a_large_file_aborts_naming_the_cap() {
+        // ADR-037 edge case (no block asked for): a file over the
+        // 16 KiB whole-file cap cannot be inlined whole, so the read
+        // aborts naming the cap instead of inlining nothing.
+        let root = temp_root("read-large-whole");
+        let mut large = String::new();
+        while large.len() <= REFERENCE_MAX_BYTES {
+            large.push_str("pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\n");
+        }
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), &large).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Add a greet function.").unwrap();
+        let read = read_reply("src/lib.rs", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&read))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(msg.contains("whole-file read cap"), "message: {msg}");
+                assert!(msg.contains("one block"), "message: {msg}");
+            }
+            other => panic!("expected Aborted(whole-file read cap), got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_prompt_tells_the_model_it_can_read() {
+        // ADR-037: the prompt must advertise the read request and
+        // its bound, or the model cannot know the mechanism exists.
+        let (root, _short, _valid) = patch_lib_root("read-prompt-rule");
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[0]);
+        assert!(
+            prompt.contains("\"read\""),
+            "prompt must advertise the read request: {prompt}"
+        );
+        assert!(
+            prompt.contains("At most 2 read rounds per step"),
+            "prompt must state the read bound: {prompt}"
+        );
+        assert!(
+            prompt.contains("\"read\":{\"file\""),
+            "prompt must use the schema carrying the read field: {prompt}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
     /// The live-trial shape (run 7): `mod tests` lost its closing `}`.
