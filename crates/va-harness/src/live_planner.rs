@@ -1036,13 +1036,51 @@ impl LiveRouterPlanner {
         // De-duplicate on (file, hash).
         let mut seen = std::collections::HashSet::new();
         targets.retain(|t| seen.insert((t.file.clone(), t.block_hash)));
+        // Cap the step (ADR-035): at most MAX_PLAN_TARGETS targets
+        // across at most MAX_PLAN_FILES distinct files, in the Boss's
+        // order. A target is kept only while the kept count is below
+        // the cap and its file is among the first distinct files seen;
+        // a target in a later file is skipped, not fatal — later
+        // targets in the first files are still collected, up to the
+        // cap. The remainder is NOT executed this step; it is left for
+        // the next planning round (see the `boss_done` assignment
+        // below), so no target is silently dropped.
+        let mut sliced = false;
+        let mut seen_files: Vec<PathBuf> = Vec::new();
+        let mut kept: Vec<Target> = Vec::new();
+        for target in targets {
+            if kept.len() >= MAX_PLAN_TARGETS {
+                sliced = true;
+                break;
+            }
+            if !seen_files.contains(&target.file) {
+                if seen_files.len() >= MAX_PLAN_FILES {
+                    sliced = true;
+                    continue;
+                }
+                seen_files.push(target.file.clone());
+            }
+            kept.push(target);
+        }
+        let targets = kept;
         if let Some(cmd) = value.get("verify").and_then(Value::as_str) {
             if !cmd.trim().is_empty() {
                 self.config.verification_command = Some(cmd.trim().to_string());
             }
         }
         self.plan_targets = targets;
-        self.boss_done = true;
+        // A sliced plan is not the whole step, so the run must re-plan
+        // once this slice's patches drain: `boss_done` stays false.
+        // This is load-bearing, not bookkeeping — on the success path
+        // nothing else resets `boss_done` (only `begin_task` and
+        // `on_failure` without a last patch do), so leaving it true
+        // here would end the run `Done` after the first slice with
+        // the rest of the task unplanned. With it false, the next
+        // `next_action` call re-plans after the slice's patches have
+        // drained, and the Boss — seeing the applied slice in the
+        // session context — plans the remainder. A whole plan keeps
+        // today's `boss_done = true`.
+        self.boss_done = !sliced;
         Ok(())
     }
 
@@ -1822,6 +1860,17 @@ fn completion_failure_is_fallback_eligible(err: &str) -> bool {
 /// prompts and old responses stay valid.
 const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"done\":false,\"abort\":null}";
 const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"done\":false,\"abort\":null}";
+
+/// Maximum targets (file + block) and distinct files one Boss-planned
+/// step may carry (2026-12-11, ADR-035). The successful todo step 2
+/// used 2 files, and 6 blocks fit a coherent small change: a function,
+/// its tests, and its call sites.
+///
+/// Above either cap the Boss is planning a whole task as one step,
+/// which is how the todo CLI got planned as a single 2-file step and
+/// needed manual bite-sized retries.
+const MAX_PLAN_TARGETS: usize = 6;
+const MAX_PLAN_FILES: usize = 2;
 
 /// Byte cap for whole-file rewrite mode (2026-12-09, live-trial fix).
 /// The trial files were ~200-500 bytes; 4 KiB is ~100 lines, so the
@@ -3888,6 +3937,253 @@ mod tests {
             after.matches('{').count(),
             after.matches('}').count(),
             "file must balance: {after}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Three small files for the boss-slice tests (ADR-035): four
+    /// top-level functions each, so a Boss plan can name 10 targets
+    /// across 3 files. Returns the root and, per file, the short
+    /// hashes of its blocks in order.
+    fn slice_fixture(tag: &str) -> (PathBuf, Vec<Vec<String>>) {
+        let root = cargo_project_root(tag, ADD_ONLY_LIB);
+        let mut hashes = Vec::new();
+        for (name, prefix) in [("a", "a"), ("b", "b"), ("c", "c")] {
+            let content = (1..=4)
+                .map(|i| format!("pub fn {prefix}{i}() -> u64 {{ {i} }}"))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+                + "\n";
+            std::fs::write(root.join("src").join(format!("{name}.rs")), &content).unwrap();
+            let blocks = segment_blocks(&content);
+            assert_eq!(blocks.len(), 4, "blocks in {name}.rs: {blocks:?}");
+            hashes.push(
+                blocks
+                    .iter()
+                    .map(|b| format!("{:04X}", (b.hash >> 48) as u16))
+                    .collect(),
+            );
+        }
+        (root, hashes)
+    }
+
+    /// A Boss plan naming the given (file, short-hash) targets in
+    /// order, verified by the canonical command.
+    fn boss_plan_json(targets: &[(&str, &str)]) -> String {
+        let list = targets
+            .iter()
+            .map(|(file, hash)| format!("{{\"file\":\"{file}\",\"block_hash\":\"{hash}\"}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{\"targets\":[{list}],\"verify\":\"cargo check --all-targets\",\"done\":false}}")
+    }
+
+    /// The 10-target plan the slice tests share: 4 targets in each of
+    /// `src/a.rs` and `src/b.rs`, 2 in `src/c.rs`, in Boss order.
+    fn ten_target_plan(hashes: &[Vec<String>]) -> Vec<(String, String)> {
+        let mut plan = Vec::new();
+        for (file, file_hashes) in [
+            ("src/a.rs", &hashes[0]),
+            ("src/b.rs", &hashes[1]),
+            ("src/c.rs", &hashes[2]),
+        ] {
+            for hash in file_hashes
+                .iter()
+                .take(if file == "src/c.rs" { 2 } else { 4 })
+            {
+                plan.push((file.to_string(), hash.clone()));
+            }
+        }
+        plan
+    }
+
+    /// `plan_targets` as (file, short-hash) pairs, for exact-slice
+    /// assertions without rebuilding full hashes.
+    fn target_pairs(targets: &[Target]) -> Vec<(String, String)> {
+        targets
+            .iter()
+            .map(|t| {
+                (
+                    t.file.display().to_string(),
+                    t.block_hash
+                        .map(|h| format!("{:04X}", (h >> 48) as u16))
+                        .unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn boss_plan_slices_a_plan_over_either_cap() {
+        // ADR-035: 10 targets across 3 files exceeds both caps. Only
+        // the first slice executes: the first 6 targets in Boss
+        // order, spanning the first 2 distinct files.
+        let (root, hashes) = slice_fixture("boss-slice");
+        let plan = ten_target_plan(&hashes);
+        let boss = boss_plan_json(
+            &plan
+                .iter()
+                .map(|(f, h)| (f.as_str(), h.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let (port, server, _bodies) = run_fake_router_capturing(vec![(200, chat_body(&boss))]);
+        let mut planner = gate_planner(&root, port);
+        let session = Session::new();
+        planner.boss_plan(&session).expect("boss plan parses");
+        server.join().expect("fake Router thread");
+        assert_eq!(
+            target_pairs(&planner.plan_targets),
+            plan[..6].to_vec(),
+            "first slice must be the first 6 targets in order"
+        );
+        assert!(
+            planner.plan_targets.iter().all(|t| t.block_hash.is_some()),
+            "slice hashes must resolve: {:?}",
+            planner.plan_targets
+        );
+        let mut files: Vec<&PathBuf> = planner.plan_targets.iter().map(|t| &t.file).collect();
+        files.sort();
+        files.dedup();
+        assert_eq!(files.len(), 2, "first slice spans 2 files: {files:?}");
+        // Load-bearing (ADR-035): a sliced plan must NOT mark the
+        // Boss done, or the run would end `Done` after the first
+        // slice with the remainder unplanned — on the success path
+        // nothing else resets `boss_done`.
+        assert!(
+            !planner.boss_done,
+            "a sliced plan must leave boss_done false so the next round re-plans"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_plan_replans_the_remainder_on_the_next_round() {
+        // ADR-035: the next `boss_plan` call re-derives `plan_targets`
+        // from the Boss's fresh reply — the remainder is planned, not
+        // silently dropped when the first slice ends.
+        let (root, hashes) = slice_fixture("boss-replan");
+        let plan = ten_target_plan(&hashes);
+        let big = boss_plan_json(
+            &plan
+                .iter()
+                .map(|(f, h)| (f.as_str(), h.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let remainder = boss_plan_json(
+            &plan[6..]
+                .iter()
+                .map(|(f, h)| (f.as_str(), h.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let (port, server, _bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&big)), (200, chat_body(&remainder))]);
+        let mut planner = gate_planner(&root, port);
+        let session = Session::new();
+        planner.boss_plan(&session).expect("first plan parses");
+        assert_eq!(planner.plan_targets.len(), 6);
+        assert!(!planner.boss_done, "a sliced plan must re-plan");
+        planner.boss_plan(&session).expect("second plan parses");
+        server.join().expect("fake Router thread");
+        assert_eq!(
+            target_pairs(&planner.plan_targets),
+            plan[6..].to_vec(),
+            "second round must plan the remainder, not the first slice again"
+        );
+        assert!(
+            planner.boss_done,
+            "the remainder is within the caps, so the Boss is done"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_plan_within_caps_executes_whole() {
+        // ADR-035: 3 targets across 2 files is within both caps — no
+        // slicing, and the Boss is done as before.
+        let (root, hashes) = slice_fixture("boss-whole");
+        let boss = boss_plan_json(&[
+            ("src/a.rs", hashes[0][0].as_str()),
+            ("src/a.rs", hashes[0][1].as_str()),
+            ("src/b.rs", hashes[1][0].as_str()),
+        ]);
+        let (port, server, _bodies) = run_fake_router_capturing(vec![(200, chat_body(&boss))]);
+        let mut planner = gate_planner(&root, port);
+        let session = Session::new();
+        planner.boss_plan(&session).expect("boss plan parses");
+        server.join().expect("fake Router thread");
+        assert_eq!(planner.plan_targets.len(), 3);
+        assert_eq!(
+            target_pairs(&planner.plan_targets),
+            vec![
+                ("src/a.rs".to_string(), hashes[0][0].clone()),
+                ("src/a.rs".to_string(), hashes[0][1].clone()),
+                ("src/b.rs".to_string(), hashes[1][0].clone()),
+            ]
+        );
+        assert!(planner.boss_done, "a whole plan marks the Boss done");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_plan_caps_are_pinned() {
+        // ADR-035: the caps are the design; a silent change must fail
+        // here, not ship as a bigger step.
+        assert_eq!(MAX_PLAN_TARGETS, 6);
+        assert_eq!(MAX_PLAN_FILES, 2);
+    }
+
+    #[test]
+    fn sliced_plan_replans_after_the_slice_drains() {
+        // ADR-035, proved at the run-loop level: after a sliced
+        // plan's Code step reports done, the next `next_action` call
+        // asks the Boss again instead of finishing `Done` — the
+        // remainder is planned on the next round, not dropped with the
+        // first slice. The Code role says done both rounds (no patches
+        // to apply); the point is the second Boss call, which the
+        // request bodies prove.
+        let (root, hashes) = slice_fixture("boss-replan-loop");
+        let plan = ten_target_plan(&hashes);
+        let big = boss_plan_json(
+            &plan
+                .iter()
+                .map(|(f, h)| (f.as_str(), h.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let remainder = boss_plan_json(
+            &plan[6..]
+                .iter()
+                .map(|(f, h)| (f.as_str(), h.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let code_done = r#"{"done":true}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&big)),
+            (200, chat_body(code_done)),
+            (200, chat_body(&remainder)),
+            (200, chat_body(code_done)),
+        ]);
+        let mut planner = gate_planner(&root, port);
+        let session = Session::new();
+        let first = planner.next_action(&session).expect("first action");
+        assert!(
+            matches!(&first, Action::Verify { command } if command == "cargo check --all-targets"),
+            "first action must be the canonical verify, got {first:?}"
+        );
+        let second = planner.next_action(&session).expect("second action");
+        assert!(
+            matches!(second, Action::Done),
+            "second action must be Done, got {second:?}"
+        );
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|b| b.contains("identify the files and exact blocks"))
+                .count(),
+            2,
+            "the Boss must be asked twice: {bodies:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
