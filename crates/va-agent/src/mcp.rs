@@ -1961,8 +1961,9 @@ mod tests {
     // `VIBE_ASSEMBLY_DEPTH` while it executes, so every test that runs
     // a task takes this lock for its whole duration — otherwise a mock
     // run executing while another run holds the raised depth would be
-    // refused spuriously as "nested". (Same guard as va-harness.)
-    static RUN_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // refused spuriously as "nested". (Same guard as va-harness; shared
+    // via the crate root so the commands tests use the same lock.)
+    use crate::TEST_RUN_GUARD as RUN_GUARD;
 
     #[test]
     fn test_mcp_initialize() {

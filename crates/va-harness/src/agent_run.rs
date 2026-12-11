@@ -169,6 +169,89 @@ pub struct AgentRunResult {
     pub cost_estimate_basis: Option<String>,
     /// Stagnation asked for a speculative-tournament escalation.
     pub escalate_tournament: bool,
+    /// How many CLI auto-resume attempts (ADR-038) produced this result:
+    /// 0 for a plain run/resume and for every MCP result (the MCP resume
+    /// action has no auto-resume). Omitted from JSON when 0, so MCP
+    /// output is byte-identical to before this field existed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub auto_resume_attempts: u32,
+}
+
+/// `skip_serializing_if` for [`AgentRunResult::auto_resume_attempts`].
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Decide whether a finished resume is worth retrying automatically
+/// (ADR-038). `error_kind` alone cannot decide: `error_kind_for`
+/// maps every transport/timeout/5xx/null-content failure and every
+/// genuine non-retryable failure to the same generic `"error"` kind,
+/// so retryability is decided from the final error TEXT against the
+/// fallback-eligible classes — the same classifier the planner's
+/// fallback chain uses
+/// (`live_planner::completion_failure_is_fallback_eligible`, the
+/// single source of truth; no second list is kept here).
+///
+/// The kind gate is belt-and-braces on top of the text match: a
+/// failure whose kind is already known non-retryable — cost cap,
+/// deadline (including the ADR-036 reserve wording, which maps to
+/// `deadline_exceeded`), scope denial, cancellation, an external role
+/// — is never retried even if its text happens to contain a
+/// retryable-looking substring, and neither is a pre-start refusal
+/// (its kind is an `AgentError` code such as `run_not_resumable` or
+/// `router_unreachable`, never `"error"`). Only a generic-`"error"`
+/// (or absent) kind with a retryable text retries.
+///
+/// The `aborted:` prefix is NOT the signal, in either direction. An
+/// explicit model abort (`CodeOutcome::Abort`) surfaces as
+/// `"aborted: <the model's own reason>"` — no retryable substring,
+/// so it is not retried. But the planner also wraps a failed
+/// completion chain as `EngineError::Aborted`
+/// (`"aborted: Vibe Router chat completion failed (tried …): …"`),
+/// and when the inner failure is a transport/timeout/5xx/null-content
+/// one that text DOES match the classifier, so it is retried: the
+/// inner failure class decides, never the prefix.
+pub fn should_auto_resume(error: Option<&str>, error_kind: Option<&str>) -> bool {
+    match error_kind {
+        Some(kind) if kind != "error" => return false,
+        _ => {}
+    }
+    match error {
+        Some(text) => crate::live_planner::completion_failure_is_fallback_eligible(text),
+        None => false,
+    }
+}
+
+/// Rebuild the terminal result for a run from its persisted record —
+/// what the CLI auto-resume parent (ADR-038) reports after a child
+/// resume process exits, since it must not parse the child's stdout.
+/// The status is the record's *effective* status, so a child killed
+/// mid-run (stale `running` record, no terminal error) reads as
+/// `interrupted` with no error, which `should_auto_resume` refuses
+/// to retry. Chat answers are not carried: chat runs cannot resume,
+/// so a resumed record never has one to report.
+pub fn result_from_record(record: &RunRecord) -> AgentRunResult {
+    let status = record.effective_status(now_ms());
+    AgentRunResult {
+        status: status.as_str().to_string(),
+        mode: record.mode.clone(),
+        run_id: record.run_id.clone(),
+        models_used: record.models_used.clone(),
+        steps: record.steps,
+        patches: record.patches,
+        verifications: record.verifications,
+        judge_rejections: record.judge_rejections,
+        cost_micros: record.cost_micros,
+        duration_ms: record.duration_ms,
+        files_touched: record.files_touched.clone(),
+        answer: None,
+        error: record.error.clone(),
+        error_kind: record.error_kind.clone(),
+        estimated_cost_micros: record.estimated_cost_micros,
+        cost_estimate_basis: record.cost_estimate_basis.clone(),
+        escalate_tournament: false,
+        auto_resume_attempts: 0,
+    }
 }
 
 impl AgentRunResult {
@@ -191,6 +274,7 @@ impl AgentRunResult {
             estimated_cost_micros: None,
             cost_estimate_basis: None,
             escalate_tournament: false,
+            auto_resume_attempts: 0,
         }
     }
 
@@ -1305,6 +1389,7 @@ fn execute_run(
                         estimated_cost_micros: None,
                         cost_estimate_basis: None,
                         escalate_tournament: false,
+                        auto_resume_attempts: 0,
                     };
                     return finalize_run(&state, &session, started, result);
                 }
@@ -1330,6 +1415,7 @@ fn execute_run(
                     estimated_cost_micros: None,
                     cost_estimate_basis: None,
                     escalate_tournament: false,
+                    auto_resume_attempts: 0,
                 };
                 return finalize_run(&state, &session, started, result);
             }
@@ -1602,6 +1688,7 @@ fn empty_result(
         estimated_cost_micros: estimate,
         cost_estimate_basis: basis,
         escalate_tournament: false,
+        auto_resume_attempts: 0,
     }
 }
 
@@ -2205,6 +2292,132 @@ mod tests {
         let record = crate::agent_runs::load_record(&root, &run_id).unwrap();
         assert_eq!(record.resumes, 1);
         assert_eq!(record.status, crate::agent_runs::RunStatus::Ok);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_resume_retries_only_the_fallback_eligible_classes() {
+        // The retryable set is the planner's fallback classifier, reused
+        // (ADR-038) — transport/timeout/5xx/null-content, whatever the
+        // error kind says, because those failures all land in the
+        // generic "error" kind.
+        for text in [
+            "chat completion failed with HTTP 429: rate limited",
+            "chat completion failed with HTTP 500: upstream error",
+            "chat completion failed with HTTP 503: overloaded",
+            "connect: Connection refused (os error 111)",
+            "read: timed out",
+            "read: Resource temporarily unavailable (os error 11)",
+            "connection reset by peer",
+            "broken pipe",
+            "chat completion contained no assistant content",
+        ] {
+            assert!(
+                should_auto_resume(Some(text), Some("error")),
+                "retryable: {text}"
+            );
+        }
+        // The planner wraps a failed completion chain as
+        // `EngineError::Aborted` — the "aborted:" prefix must not hide
+        // the retryable inner failure.
+        assert!(should_auto_resume(
+            Some("aborted: Vibe Router chat completion failed (tried minimaxai/minimax-m3.1-flash, nvidia/nemotron-3.5-super-vl-120b-a12b): chat completion contained no assistant content"),
+            Some("error"),
+        ));
+        // An explicit model abort carries the model's own reason, with
+        // no retryable substring: never retried, even though its kind
+        // is the same generic "error".
+        assert!(!should_auto_resume(
+            Some("aborted: the ticket needs a file that does not exist"),
+            Some("error"),
+        ));
+        assert!(!should_auto_resume(
+            Some("aborted: cannot proceed without the missing config"),
+            Some("error"),
+        ));
+        // Non-retryable shapes: auth/client errors, and the kinds the
+        // brief names — cost cap, deadline (including the ADR-036
+        // reserve wording), scope denial, cancellation, external role.
+        for text in [
+            "gateway returned 401 - set VIBE_ROUTER_TOKEN",
+            "chat completion failed with HTTP 404: model not found",
+            "cost cap exceeded",
+            "run deadline exceeded after 5 step(s); the step cap was not reached",
+            "run stopped before starting new work with 1000 ms left after 5 step(s); less than one per-call completion timeout remained before the deadline",
+            "role code may not use tool verify",
+            "run cancelled after 3 step(s)",
+            "role boss is external",
+        ] {
+            assert!(!should_auto_resume(Some(text), Some("error")), "not retryable: {text}");
+        }
+        // The kind gate: a retryable-looking text under a
+        // known-non-retryable kind is not retried, and neither is a
+        // pre-start refusal (an AgentError code, never "error").
+        assert!(!should_auto_resume(
+            Some("read: timed out"),
+            Some("deadline_exceeded"),
+        ));
+        assert!(!should_auto_resume(
+            Some("read: timed out"),
+            Some("cost_cap_exceeded"),
+        ));
+        assert!(!should_auto_resume(
+            Some("connect: Connection refused (os error 111)"),
+            Some("router_unreachable"),
+        ));
+        assert!(!should_auto_resume(
+            Some("run `run-x` is router_unreachable and cannot be resumed"),
+            Some("run_not_resumable"),
+        ));
+        // No error means nothing to retry.
+        assert!(!should_auto_resume(None, Some("error")));
+        assert!(!should_auto_resume(None, None));
+    }
+
+    #[test]
+    fn result_from_record_rebuilds_the_terminal_result() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("result-from-record");
+        let result = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "Say hello.".to_string(),
+                mode: ExecutionMode::Chat,
+                offline_mock: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.status, "ok");
+        let record = crate::agent_runs::load_record(&root, &result.run_id).unwrap();
+        let rebuilt = result_from_record(&record);
+        assert_eq!(rebuilt.status, "ok");
+        assert_eq!(rebuilt.run_id, result.run_id);
+        assert_eq!(rebuilt.mode, result.mode);
+        assert_eq!(rebuilt.steps, result.steps);
+        assert_eq!(rebuilt.cost_micros, result.cost_micros);
+        assert_eq!(rebuilt.error, None);
+        assert_eq!(rebuilt.auto_resume_attempts, 0);
+        // The count is omitted from JSON when 0 (MCP output
+        // byte-identical) and present when set.
+        let json = serde_json::to_string(&rebuilt).unwrap();
+        assert!(!json.contains("auto_resume_attempts"), "json: {json}");
+        let mut with_attempts = rebuilt.clone();
+        with_attempts.auto_resume_attempts = 2;
+        let json = serde_json::to_string(&with_attempts).unwrap();
+        assert!(json.contains("\"auto_resume_attempts\":2"), "json: {json}");
+        // A stale running record (child killed mid-run) reads as
+        // interrupted with no error — not retryable.
+        let mut stale = record.clone();
+        stale.status = crate::agent_runs::RunStatus::Running;
+        stale.last_heartbeat_ms = 0;
+        stale.error = None;
+        stale.error_kind = None;
+        let rebuilt = result_from_record(&stale);
+        assert_eq!(rebuilt.status, "interrupted");
+        assert!(!should_auto_resume(
+            rebuilt.error.as_deref(),
+            rebuilt.error_kind.as_deref()
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 

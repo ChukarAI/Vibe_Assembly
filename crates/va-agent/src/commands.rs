@@ -32,8 +32,8 @@ use va_harness::agent_plan::{
     submit_plan_step_outcome, PlanStepOutcome,
 };
 use va_harness::agent_run::{
-    preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, AgentRunResult,
-    ResumeRequest,
+    preview_agent_run, result_from_record, resume_agent_run, run_agent_task_with_sink,
+    should_auto_resume, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
     list_run_ids, load_record, now_ms, read_events, read_run_lock, request_cancel, summarize_run,
@@ -488,6 +488,12 @@ fn print_run_summary(result: &AgentRunResult, mode: ExecutionMode, style: &Style
             style.reset
         ),
     }
+    if result.auto_resume_attempts > 0 {
+        println!(
+            " {}auto-resumed {} time(s) after retryable failure(s){}",
+            style.dim, result.auto_resume_attempts, style.reset
+        );
+    }
     if let Some(answer) = &result.answer {
         println!("{answer}");
     }
@@ -500,6 +506,87 @@ fn print_run_summary(result: &AgentRunResult, mode: ExecutionMode, style: &Style
         );
     }
     println!();
+}
+
+/// Drive one resume plus up to `max_auto_resumes` automatic retries
+/// (ADR-038). `result` is the first (in-process) resume; `retry`
+/// performs one further attempt — in the real handler it spawns a
+/// plain-resume child and rebuilds the result from the run record.
+/// A `None` return means the attempt could not run at all (child
+/// failed to spawn, record unreadable, or the child was refused and
+/// the record did not move — see the `resumes` guard in the handler):
+/// the loop stops and the last result stands, with no attempt counted.
+/// Returns the final result and how many automatic attempts ran. The
+/// loop is bounded twice: by the `max_auto_resumes`
+/// cap, and by the child being a plain resume (no `--auto-resume`
+/// flag passed down), so a retry can never itself auto-resume.
+fn run_with_auto_resume<F>(
+    mut result: AgentRunResult,
+    max_auto_resumes: u8,
+    mut retry: F,
+) -> (AgentRunResult, u32)
+where
+    F: FnMut() -> Option<AgentRunResult>,
+{
+    let mut attempts = 0u32;
+    while attempts < u32::from(max_auto_resumes)
+        && should_auto_resume(result.error.as_deref(), result.error_kind.as_deref())
+    {
+        match retry() {
+            Some(next) => {
+                result = next;
+                attempts += 1;
+            }
+            None => break,
+        }
+    }
+    (result, attempts)
+}
+
+/// Spawn a plain `resume` of this same invocation (ADR-038): the
+/// current executable with this process's own arguments minus the
+/// `--auto-resume` flag, so the child is a plain resume — no
+/// recursion — with a fresh deadline, and its stdio silenced: the
+/// parent reports the final result, and the run record (not the
+/// child's stdout) is the source of truth afterwards. Returns false
+/// when the child could not be spawned; the exit code is ignored —
+/// the record decides.
+fn spawn_plain_resume_child() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let args = strip_auto_resume_flag(std::env::args().skip(1));
+    std::process::Command::new(exe)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+}
+
+/// Drop the `--auto-resume` flag (both `--auto-resume N` and
+/// `--auto-resume=N` spellings) from an argument list, so a spawned
+/// child replays the same invocation as a plain resume (ADR-038).
+/// Every other argument is passed through untouched, in order.
+fn strip_auto_resume_flag(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--auto-resume" {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--auto-resume=") {
+            continue;
+        }
+        out.push(arg);
+    }
+    out
 }
 
 /// Create a new Vibe Assembly workspace for agent use: the same
@@ -897,6 +984,11 @@ pub enum AgentCommand {
         /// `workspace_busy`. Default 0: refuse at once.
         #[arg(long)]
         wait_ms: Option<u64>,
+        /// Automatically resume again (0..=3 extra attempts) when the
+        /// resume ends on a retryable failure — transport/timeout/5xx/
+        /// null-content (ADR-038). Default 0: a plain resume, no retry.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=3), default_value_t = 0)]
+        auto_resume: u8,
         /// Emit machine-readable JSON (errors as JSON too)
         #[arg(long)]
         json: bool,
@@ -1785,6 +1877,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             router_token,
             router_api_key,
             wait_ms,
+            auto_resume,
             json,
         } => {
             let mode = match load_record(root, run_id) {
@@ -1800,7 +1893,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 Err(e) => return agent_error_structured(&e, *json),
             };
             let sink = stream_sink(*stream_jsonl);
-            let result = resume_agent_run(
+            let first = resume_agent_run(
                 root,
                 run_id,
                 ResumeRequest {
@@ -1813,6 +1906,31 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 },
                 sink,
             );
+            // Auto-resume (ADR-038): the first attempt runs in-process
+            // above; each retry spawns a plain `resume` child and the
+            // parent re-reads the run record for the outcome.
+            let (mut result, attempts) = run_with_auto_resume(first, *auto_resume, || {
+                // Snapshot the resume count first: a child that is
+                // refused (step cap reached, run no longer resumable)
+                // or dies before resuming leaves the record untouched,
+                // and the parent must not mistake the previous
+                // attempt's retryable error for the child's outcome —
+                // without this guard a refused child counts as a
+                // phantom attempt and the loop re-spawns on stale data
+                // until the cap. `resumes` increments exactly once per
+                // real resume, before any work runs, so it is the
+                // signal that the child actually resumed.
+                let before = load_record(root, run_id).ok().map(|r| r.resumes);
+                if !spawn_plain_resume_child() {
+                    return None;
+                }
+                let record = load_record(root, run_id).ok()?;
+                match before {
+                    Some(n) if record.resumes <= n => None,
+                    _ => Some(result_from_record(&record)),
+                }
+            });
+            result.auto_resume_attempts = attempts;
             finish_run(&result, mode, *json, *stream_jsonl, style)
         }
         AgentCommand::Cancel { run_id, json } => match request_cancel(root, run_id) {
@@ -2240,4 +2358,234 @@ pub fn seed_model_combo(root: &Path) {
         std::fs::read_to_string(&example).unwrap_or_else(|_| DEFAULT_MODEL_COMBO.to_string());
     let _ = std::fs::create_dir_all(&ai);
     let _ = std::fs::write(&combo, body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::collections::BTreeMap;
+    use va_core::modes::ExecutionMode;
+    use va_harness::agent_run::{run_agent_task, AgentRunRequest};
+    use va_harness::agent_runs::load_record;
+
+    use crate::TEST_RUN_GUARD as RUN_GUARD;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("va-auto-resume-test-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".ai")).unwrap();
+        dir
+    }
+
+    /// A terminal result with the given error text/kind, for driving
+    /// the loop without a run.
+    fn scripted_result(
+        status: &str,
+        error: Option<&str>,
+        error_kind: Option<&str>,
+    ) -> AgentRunResult {
+        AgentRunResult {
+            status: status.to_string(),
+            mode: "code".to_string(),
+            run_id: "run-test".to_string(),
+            models_used: BTreeMap::new(),
+            steps: 0,
+            patches: 0,
+            verifications: 0,
+            judge_rejections: 0,
+            cost_micros: 0,
+            duration_ms: 0,
+            files_touched: Vec::new(),
+            answer: None,
+            error: error.map(str::to_string),
+            error_kind: error_kind.map(str::to_string),
+            estimated_cost_micros: None,
+            cost_estimate_basis: None,
+            escalate_tournament: false,
+            auto_resume_attempts: 0,
+        }
+    }
+
+    fn retryable_result() -> AgentRunResult {
+        scripted_result("error", Some("read: timed out"), Some("error"))
+    }
+
+    fn ok_result() -> AgentRunResult {
+        scripted_result("ok", None, None)
+    }
+
+    fn abort_result() -> AgentRunResult {
+        scripted_result(
+            "error",
+            Some("aborted: the ticket needs a file that does not exist"),
+            Some("error"),
+        )
+    }
+
+    #[test]
+    fn auto_resume_retries_twice_then_succeeds() {
+        // The loop test the brief asks for: fail twice on a retryable
+        // error, then succeed. No subprocess is spawned here — the
+        // retry closure is the seam the real handler fills with
+        // spawn-a-plain-resume-child + reload-the-record, and the
+        // scripted closure stands in for two child attempts that each
+        // wrote a retryable failure, then one that succeeded.
+        let mut scripted = vec![retryable_result(), ok_result()].into_iter();
+        let (result, attempts) = run_with_auto_resume(retryable_result(), 3, || scripted.next());
+        assert_eq!(result.status, "ok");
+        assert_eq!(attempts, 2);
+        assert!(scripted.next().is_none(), "no further retry was made");
+    }
+
+    #[test]
+    fn auto_resume_does_not_retry_an_explicit_abort() {
+        let mut calls = 0;
+        let (result, attempts) = run_with_auto_resume(abort_result(), 3, || {
+            calls += 1;
+            Some(ok_result())
+        });
+        assert_eq!(attempts, 0);
+        assert_eq!(calls, 0, "an explicit abort must not spawn a retry");
+        assert_eq!(
+            result.error.as_deref(),
+            Some("aborted: the ticket needs a file that does not exist")
+        );
+    }
+
+    #[test]
+    fn auto_resume_zero_is_plain_resume() {
+        let mut calls = 0;
+        let (result, attempts) = run_with_auto_resume(retryable_result(), 0, || {
+            calls += 1;
+            Some(ok_result())
+        });
+        assert_eq!(attempts, 0);
+        assert_eq!(calls, 0, "N=0 must not retry even a retryable error");
+        assert_eq!(result.status, "error");
+    }
+
+    #[test]
+    fn auto_resume_stops_when_a_retry_cannot_run() {
+        // The retry closure returns None when the child could not be
+        // spawned or the record could not be re-read: the loop stops
+        // and the last result stands, with no attempt counted.
+        let (result, attempts) = run_with_auto_resume(retryable_result(), 3, || None);
+        assert_eq!(attempts, 0);
+        assert_eq!(result.status, "error");
+        assert_eq!(result.error.as_deref(), Some("read: timed out"));
+    }
+
+    #[test]
+    fn auto_resume_stops_at_the_cap() {
+        let mut calls = 0;
+        let (result, attempts) = run_with_auto_resume(retryable_result(), 3, || {
+            calls += 1;
+            Some(retryable_result())
+        });
+        assert_eq!(attempts, 3, "at most N additional attempts");
+        assert_eq!(calls, 3);
+        assert_eq!(result.status, "error", "still failing after the cap");
+    }
+
+    #[test]
+    fn strip_auto_resume_flag_drops_both_spellings() {
+        let args = ["agent", "resume", "run-1", "--auto-resume", "2", "--json"]
+            .iter()
+            .map(|s| s.to_string());
+        assert_eq!(
+            strip_auto_resume_flag(args),
+            vec!["agent", "resume", "run-1", "--json"]
+        );
+        let args = ["resume", "run-1", "--auto-resume=3", "--max-steps", "5"]
+            .iter()
+            .map(|s| s.to_string());
+        assert_eq!(
+            strip_auto_resume_flag(args),
+            vec!["resume", "run-1", "--max-steps", "5"]
+        );
+        let args = ["resume", "run-1"].iter().map(|s| s.to_string());
+        assert_eq!(strip_auto_resume_flag(args), vec!["resume", "run-1"]);
+    }
+
+    /// A minimal Parser around the real subcommand enum, so the
+    /// `--auto-resume` range is tested at parse time exactly as the
+    /// binaries parse it.
+    #[derive(clap::Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: AgentCommand,
+    }
+
+    fn parse_resume_auto_resume(args: &[&str]) -> Result<u8, clap::Error> {
+        let mut full = vec!["va"];
+        full.extend_from_slice(args);
+        let cli = TestCli::try_parse_from(full)?;
+        match cli.cmd {
+            AgentCommand::Resume { auto_resume, .. } => Ok(auto_resume),
+            _ => panic!("expected a resume subcommand"),
+        }
+    }
+
+    #[test]
+    fn resume_rejects_auto_resume_above_three_at_parse_time() {
+        let err = parse_resume_auto_resume(&["resume", "run-1", "--auto-resume", "4"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(
+            parse_resume_auto_resume(&["resume", "run-1", "--auto-resume", "3"]).unwrap(),
+            3
+        );
+        assert_eq!(
+            parse_resume_auto_resume(&["resume", "run-1"]).unwrap(),
+            0,
+            "no flag means plain resume"
+        );
+    }
+
+    #[test]
+    fn resume_with_auto_resume_zero_runs_plain_resume_once() {
+        // Handler-level: a real mock run, capped at 1 step so it ends
+        // in error and is resumable, resumed through `run_agent` with
+        // `--auto-resume 0` — exactly one resume, no child spawned.
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("handler-zero");
+        std::fs::write(root.join("README.md"), "# Title\n\nSome text.\n").unwrap();
+        let first = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "add nothing".to_string(),
+                mode: ExecutionMode::Code,
+                offline_mock: true,
+                max_steps: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(first.status, "error", "error: {:?}", first.error);
+        let run_id = first.run_id.clone();
+        let _ = run_agent(
+            &root,
+            &AgentCommand::Resume {
+                run_id: run_id.clone(),
+                max_steps: Some(5),
+                run_timeout_ms: None,
+                max_cost_micros: None,
+                max_tokens: None,
+                stream_jsonl: false,
+                router_token: None,
+                router_api_key: None,
+                wait_ms: None,
+                auto_resume: 0,
+                json: true,
+            },
+            &Style::plain(),
+        );
+        let record = load_record(&root, &run_id).unwrap();
+        assert_eq!(record.resumes, 1, "exactly one resume, no auto-retry");
+        assert_eq!(
+            record.status,
+            va_harness::agent_runs::RunStatus::Ok,
+            "the resumed run completed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -20,6 +20,16 @@ pub mod commands;
 pub mod doctor;
 pub mod mcp;
 
+/// Shared by the test modules that run real agent tasks: tests share
+/// one process and one environment, and a run raises
+/// `VIBE_ASSEMBLY_DEPTH` while it executes, so every test that runs a
+/// task takes this lock for its whole duration — otherwise a mock run
+/// executing while another run holds the raised depth would be refused
+/// spuriously as "nested". (Same guard as va-harness's `ENV_GUARD`,
+/// which is crate-private there.)
+#[cfg(test)]
+pub(crate) static TEST_RUN_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use commands::{run_agent, AgentCommand, Style};
 pub use doctor::{run_doctor_checks, DoctorCheck};
 pub use mcp::{handle_mcp_request, run_mcp_server};

@@ -2086,7 +2086,13 @@ impl Planner for LiveRouterPlanner {
 /// emits nothing (`"content":null`, e.g. after burning its budget on
 /// reasoning) is a per-model failure, not a run-ending one — the next
 /// model in the chain gets the call.
-fn completion_failure_is_fallback_eligible(err: &str) -> bool {
+///
+/// This is the single source of truth for the retryable failure classes
+/// (ADR-038): the CLI auto-resume decision (`should_auto_resume` in
+/// `agent_run`) calls this same function instead of keeping a second
+/// list, so a class added here is retried there and a class removed
+/// here stops being retried — the two can never drift apart.
+pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
     err.contains("HTTP 429")
         || err.contains("HTTP 5")
         || err.contains("connect:")
