@@ -2893,19 +2893,29 @@ fn truncate_chars(text: &str, max: usize) -> String {
 
 /// Whether an explicit abort string is a missing-context claim: the
 /// model refusing because it believes no task/ticket context was
-/// inlined in the prompt (ADR-041). The markers are the vocabulary
-/// of the live-observed phrasings (morning-notes resumes, the
-/// ADR-033 era, and the expense-cli runs) — "no active ticket",
-/// ".ai/active_task.md", "files_allowed", and their near variants —
-/// matched as case-insensitive substrings. Deliberately not
-/// generic: a plain "insufficient information" or a substantive
-/// refusal ("the file is read-only", "this conflicts with X")
-/// matches nothing and is respected immediately. The asymmetry
-/// justifies the breadth that remains: a false positive costs one
-/// re-prompt, and a repeat walks the fallback chain (ADR-044) —
-/// the model can still abort legitimately on the re-prompt and be
-/// respected — while a false negative is the status quo: a
-/// hallucinated refusal killing the run segment.
+/// inlined in the prompt (ADR-041, widened by ADR-045). Two paths,
+/// matched case-insensitively: a fast path of exact markers from
+/// the live-observed phrasings (morning-notes resumes, the ADR-033
+/// era, the expense-cli runs) — "no active ticket",
+/// "active_task.md", "files_allowed", and their near variants —
+/// and a structural rule: the abort mentions the
+/// ticket/task/context apparatus AND claims its content is absent.
+/// The refusal family generates a new phrasing every run
+/// (expense-cli run 6: "no inlined TASK/ticket section, target
+/// files, or block hashes are present" slipped every exact
+/// marker), so chasing substrings is whack-a-mole; the two-part
+/// shape is what the phrasings actually share.
+/// Deliberately not generic: a plain "insufficient information" or
+/// a substantive refusal ("the file is read-only", "this conflicts
+/// with X", "cannot patch the target block because the hash
+/// changed" — apparatus without an absence claim; bare "cannot"
+/// never counts as absence) matches nothing and is respected
+/// immediately. The asymmetry justifies the breadth that remains:
+/// a false positive costs one re-prompt, and a repeat walks the
+/// fallback chain (ADR-044) — the model can still abort
+/// legitimately on the re-prompt and be respected — while a false
+/// negative is the status quo: a hallucinated refusal killing the
+/// run segment.
 fn is_missing_context_abort(reason: &str) -> bool {
     const MARKERS: &[&str] = &[
         "no active ticket",
@@ -2925,8 +2935,44 @@ fn is_missing_context_abort(reason: &str) -> bool {
         "no task specification",
         "no task section",
     ];
+    /// The ticket/task/context machinery a missing-context refusal
+    /// talks about (ADR-045).
+    const APPARATUS: &[&str] = &[
+        "ticket",
+        "task section",
+        "task/ticket",
+        "task specification",
+        "files_allowed",
+        "active_task",
+        "target block",
+        "block hashes",
+        "harness surface",
+    ];
+    /// The claim that the apparatus's content is missing. Forms
+    /// only — never a bare "not ", which would fire inside
+    /// "cannot <verb>" and swallow substantive refusals.
+    const ABSENCE: &[&str] = &[
+        "no ",
+        "not provided",
+        "not present",
+        "not inlined",
+        "not included",
+        "not available",
+        "is not",
+        "are not",
+        "was not",
+        "were not",
+        "missing",
+        "absent",
+        "unavailable",
+        "only harness",
+        "nothing concrete",
+        "cannot determine",
+    ];
     let reason = reason.to_lowercase();
     MARKERS.iter().any(|marker| reason.contains(marker))
+        || (APPARATUS.iter().any(|marker| reason.contains(marker))
+            && ABSENCE.iter().any(|marker| reason.contains(marker)))
 }
 
 /// Extract the first JSON object from model prose or fenced code.
@@ -4268,6 +4314,15 @@ mod tests {
     /// same missing-context abort again — the refusal loop a
     /// re-prompt cannot break, answered by switching models.
     const MISSING_CONTEXT_ABORT_6: &str = r#"{"patches":[],"done":false,"abort":"No TASK section/ticket is present in the prompt I received; only harness surface system prompts (c1-c8) were provided, so there is no specification to implement."}"#;
+    /// The expense-cli run-6 phrasings (ADR-045,
+    /// run-be85f987939bf717): the first abort matched the exact
+    /// markers and the re-prompt fired, but the second slipped
+    /// every marker — "no inlined task/ticket" is not "no
+    /// task/ticket", "task/ticket section" is not "no task
+    /// section" — so it was respected as legitimate and the run
+    /// died with the ADR-044 fallback untried.
+    const MISSING_CONTEXT_ABORT_7A: &str = r#"{"patches":[],"done":false,"abort":"Active ticket/TASK not provided in the prompt: no target block or required change to src/lib.rs can be determined, so I will not fabricate a production edit. Provide the ticket and target block to proceed."}"#;
+    const MISSING_CONTEXT_ABORT_7B: &str = r#"{"patches":[],"done":false,"abort":"The prompt contains only harness surface system prompts (c1-c8); no inlined TASK/ticket section, target files, or block hashes are present, so there is nothing concrete to implement."}"#;
 
     /// `FallbackUsed` events as `(role, failed_model, reason,
     /// next_model)`.
@@ -4836,6 +4891,69 @@ mod tests {
     }
 
     #[test]
+    fn refusal_loop_in_a_new_phrasing_still_falls_back() {
+        // The expense-cli run-6 shape (ADR-045,
+        // run-be85f987939bf717): the first abort matched the exact
+        // markers and the re-prompt fired, but the second abort
+        // was phrased past every marker and was respected as
+        // legitimate — the run died with the fallback untried.
+        // The structural matcher must classify the second phrasing
+        // as the same refusal, so the ADR-044 fallback fires.
+        let (root, _short, valid) = patch_lib_root("refusal-new-phrasing");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MISSING_CONTEXT_ABORT_7A)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_7B)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the fallback model's patch yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        assert_eq!(
+            models_of(&bodies),
+            vec!["code-model", "code-model", "fallback-model"],
+            "abort and abort re-prompt on the primary; the re-issued \
+             call on the fallback"
+        );
+        let fallbacks = fallback_events(&events);
+        assert_eq!(fallbacks.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(fallbacks[0].0, "code");
+        assert_eq!(fallbacks[0].1, "code-model");
+        assert_eq!(fallbacks[0].3, "fallback-model");
+        assert!(
+            fallbacks[0].2.starts_with(
+                "missing-context abort after re-prompt: The prompt contains only harness surface"
+            ),
+            "fallback reason names the run-6 refusal: {}",
+            fallbacks[0].2
+        );
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
+        assert!(
+            !reprompts[0].2,
+            "the re-prompt was answered with the rephrased abort"
+        );
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+                let after = crate::patcher::apply_patch(&lib, &op).expect("the patch applies");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn fallback_candidate_gets_its_own_abort_reprompt() {
         // Per-candidate budget (ADR-044): the fallback model is not
         // declared stuck on its first missing-context abort — it
@@ -5215,16 +5333,29 @@ mod tests {
 
     #[test]
     fn missing_context_matcher_classifies_the_observed_phrasings() {
-        // The live-observed phrasings (six strings: the ADR-033 era
-        // produced two, expense-cli run-a21b570cb4ce02da the last)
-        // all classify as missing-context.
+        // The live-observed phrasings (the ADR-033 era produced
+        // two, expense-cli runs 3–6 the rest) all classify as
+        // missing-context — the exact markers where they hit, the
+        // ADR-045 structural rule where the phrasing moved on.
         for claim in [
             "No TASK/ticket context was inlined in the prompt; I cannot identify target files, block hashes, or files_allowed. Please provide the active ticket.",
             "No active ticket or task specification was included in the prompt. The supplied src/lib.rs block alone does not define the required change, so any patch would be a guess.",
             "No active ticket/TASK section is present in this prompt; only the constitution guardrails were supplied. Without the ticket I cannot identify authorized targets.",
             "Cannot proceed: .ai/active_task.md context is not available in this conversation, so no active ticket, files_allowed, or target block hashes are known to patch",
             "No active task context available; cannot determine files_allowed or target block hashes. Must read .ai/active_task.md before producing patches.",
+            "No active ticket/TASK was inlined in the prompt, so there is no specification or authorized target block to implement.",
             "No TASK section/ticket is present in the prompt I received; only harness surface system prompts (c1-c8) were provided, so there is no specification to implement.",
+            // Run 6 (ADR-045): the first matched an exact marker,
+            // the second slipped all sixteen and killed the run.
+            "Active ticket/TASK not provided in the prompt: no target block or required change to src/lib.rs can be determined, so I will not fabricate a production edit. Provide the ticket and target block to proceed.",
+            "The prompt contains only harness surface system prompts (c1-c8); no inlined TASK/ticket section, target files, or block hashes are present, so there is nothing concrete to implement.",
+            // The hash-mismatch shape (ADR-045 decision): accepted
+            // as a match. Distinguishing "no X present" from "no X
+            // matches" needs parsing beyond substrings, and a
+            // verbatim-repeated hash complaint is its own stuck
+            // loop — the bounded cost (one re-prompt, then a model
+            // switch) is the right trade against a dead run.
+            "no target block hash matches the current file",
         ] {
             assert!(
                 is_missing_context_abort(claim),
@@ -5232,13 +5363,16 @@ mod tests {
             );
         }
         // Clearly legitimate aborts match nothing and are respected
-        // immediately.
+        // immediately — including apparatus mentions with no
+        // absence claim (bare "cannot" never counts as absence).
         for claim in [
             "the task is impossible because the file is read-only",
             "cannot implement the cache because it conflicts with the single-writer invariant",
             "the ticket needs a file that does not exist",
             "insufficient information to determine the correct behavior",
             "the requested change conflicts with the ticket's acceptance criteria",
+            "cannot patch the target block because the hash changed",
+            "the file is read-only and the ticket cannot change that",
         ] {
             assert!(
                 !is_missing_context_abort(claim),
