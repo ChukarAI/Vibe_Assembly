@@ -152,9 +152,11 @@ pub enum AgentEventKind {
     /// A code/debug reply asked to read a file (or one block of it)
     /// instead of patching (ADR-037): the harness inlined the
     /// requested content and re-prompted the same role. `round` is
-    /// the 1-based read round within the step (at most 2);
-    /// `block_hash` is the requested short hash when the model asked
-    /// for one block, `None` for a whole-file read. A distinct kind
+    /// the 1-based read round for the answering model within the
+    /// step (at most 2 per model, ADR-046 — it restarts when a
+    /// fallback model takes over); `block_hash` is the requested
+    /// short hash when the model asked for one block, `None` for a
+    /// whole-file read. A distinct kind
     /// from `JsonRepair`/`EmptyAction` on purpose: the JSON was fine
     /// and an action was present — a read request — and the log
     /// should say so.

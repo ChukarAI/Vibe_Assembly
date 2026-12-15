@@ -1507,11 +1507,13 @@ impl LiveRouterPlanner {
         let mut value = self.complete_json(role, &prompt, self.patch_schema(), session, "code")?;
         self.last_diagnostics.clear();
         self.last_failure_detail = None;
-        // Read rounds are bounded per `code_action` call (ADR-037):
-        // the counter is created here and shared by the initial reply
-        // and every re-prompt below, so a later step gets its own two
-        // rounds.
-        let mut read_rounds = 0u32;
+        // Read rounds are bounded per `code_action` call (ADR-037)
+        // and per candidate model within it (ADR-046): the counter
+        // is created here, keyed by answering model, and shared by
+        // the initial reply and every re-prompt below, so a later
+        // step gets its own rounds and a fallback model is not
+        // charged for the refusing model's reads.
+        let mut read_rounds: Vec<(String, u32)> = Vec::new();
         let mut outcome = self.interpret_code_value(&value)?;
         outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
         // The two one-shot re-prompts — empty-action (ADR-030) and
@@ -1529,13 +1531,14 @@ impl LiveRouterPlanner {
         // model gets its own re-prompt before it is declared stuck,
         // and a model that repeats the provably-false claim after
         // its re-prompt walks the role's fallback chain instead of
-        // killing the step. The read-round budget stays shared per
-        // call across candidates too (ADR-044): it bounds the
-        // prompt cost of the step, and the re-issued call carries
-        // the original prompt with its exact blocks either way.
-        // The bound is therefore candidates × (one abort re-prompt)
-        // plus one empty re-prompt, the shared ≤2 read rounds, and
-        // one JSON repair per completion. `value` tracks the reply
+        // killing the step. The read-round budget is per candidate
+        // too (ADR-046): the fallback starts blind — it never saw
+        // the read content the refusing model asked for — so
+        // inheriting that model's spent rounds starved it before
+        // it had the context (expense-cli run 7). The bound is
+        // therefore candidates × (one abort re-prompt + ≤2 read
+        // rounds) plus one empty re-prompt, and one JSON repair
+        // per completion. `value` tracks the reply
         // the current outcome was interpreted from, so the
         // empty-action detail names what that reply contained.
         let mut empty_reprompt_used = false;
@@ -1564,8 +1567,8 @@ impl LiveRouterPlanner {
                     self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
                 outcome = self.interpret_code_value(&value)?;
                 // A read request may also arrive on the re-prompt
-                // reply; it spends the same per-call read budget, not
-                // a fresh one (ADR-037).
+                // reply; it spends the answering model's own read
+                // budget (ADR-046), not a fresh one.
                 outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
                 self.emit(
                     AgentEventKind::EmptyAction {
@@ -1634,8 +1637,8 @@ impl LiveRouterPlanner {
                         )?;
                         outcome = self.interpret_code_value(&value)?;
                         // A read request from the new model spends
-                        // the same shared per-call read budget
-                        // (ADR-044), not a fresh one.
+                        // its own read budget (ADR-046), not the
+                        // refusing model's leftovers.
                         outcome =
                             self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
                         continue;
@@ -1684,10 +1687,10 @@ impl LiveRouterPlanner {
             value = self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
             outcome = self.interpret_code_value(&value)?;
             // A read request may also arrive on the re-prompt reply;
-            // it spends the same per-call read budget, not a fresh
-            // one (ADR-037). An empty reply loops back to the
-            // empty-action budget above when that is still unspent
-            // (ADR-043).
+            // it spends the answering model's own read budget
+            // (ADR-046), not a fresh one. An empty reply loops back
+            // to the empty-action budget above when that is still
+            // unspent (ADR-043).
             outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
             let detail = truncate_chars(&claim, 200);
             self.emit(
@@ -2095,10 +2098,21 @@ impl LiveRouterPlanner {
     }
 
     /// Drive read rounds until the outcome is no longer a read
-    /// request. `rounds` counts the rounds in this `code_action`
-    /// call and is shared across the initial reply and the
-    /// empty-action re-prompt, so the `MAX_READ_ROUNDS` bound is per
-    /// call, not per reply. Each round goes through `complete_json`,
+    /// request. `rounds` counts the rounds spent per answering
+    /// model in this `code_action` call (ADR-046): each candidate
+    /// gets its own `MAX_READ_ROUNDS` budget, mirroring the
+    /// per-candidate abort re-prompt (ADR-044), because the
+    /// fallback model starts blind — it never saw the read content
+    /// the refusing model asked for — and inheriting that model's
+    /// spent budget starved it before it had the context (expense-
+    /// cli run 7). A round is charged to the model that produced
+    /// the read request, resolved at the moment the request is
+    /// processed: fallbacks are sticky, so `resolve_model` names
+    /// the answering model whether the switch was the ADR-044
+    /// refusal advance or a completion fallback inside a read
+    /// round's own re-prompt. The bound per call is therefore
+    /// candidates × `MAX_READ_ROUNDS` rounds (chain ≤5 fallbacks,
+    /// so ≤12), each round one completion through `complete_json`,
     /// so a malformed re-prompt reply still gets its one JSON
     /// repair, and cost caps, cancel, the fallback chain, the
     /// deadline reserve (checked inside `complete`, ADR-036) and
@@ -2107,29 +2121,41 @@ impl LiveRouterPlanner {
     /// is emitted per round that resolves — including a missing /
     /// not-a-regular-file re-prompt, which spends the round —
     /// recording the workspace-relative file (and block when
-    /// present). A refused read (confinement escape, secret-looking
-    /// file, over-cap whole file, unknown hash on a large file)
-    /// emits no event: the refusal is the error itself. A third
-    /// read request aborts naming the limit.
+    /// present); its `round` restarts per candidate, matching the
+    /// budget that would refuse the next ask. A refused read
+    /// (confinement escape, secret-looking file, over-cap whole
+    /// file, unknown hash on a large file) emits no event: the
+    /// refusal is the error itself. A model's third read request
+    /// in the step aborts naming the limit.
     fn handle_read_rounds(
         &mut self,
         role: &str,
         session: &Session,
         mut outcome: CodeOutcome,
-        rounds: &mut u32,
+        rounds: &mut Vec<(String, u32)>,
     ) -> Result<CodeOutcome, EngineError> {
         while let CodeOutcome::Read { file, block_hash } = outcome {
-            *rounds += 1;
-            if *rounds > MAX_READ_ROUNDS {
+            let model = self.resolve_model(role);
+            let round = match rounds.iter_mut().find(|(m, _)| *m == model) {
+                Some((_, spent)) => {
+                    *spent += 1;
+                    *spent
+                }
+                None => {
+                    rounds.push((model, 1));
+                    1
+                }
+            };
+            if round > MAX_READ_ROUNDS {
                 return Err(EngineError::Aborted(format!(
-                    "code asked for a third read in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per step; patch with what has been shown, reply done:true, or abort with a reason"
+                    "code asked for a third read in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per model in one step; patch with what has been shown, reply done:true, or abort with a reason"
                 )));
             }
             let inline = self.read_inline(&file, block_hash.as_deref())?;
             self.emit(
                 AgentEventKind::CodeRead {
                     role: role.to_string(),
-                    round: *rounds,
+                    round,
                     file: inline.file.clone(),
                     block_hash: block_hash.clone(),
                 },
@@ -5165,19 +5191,152 @@ mod tests {
     }
 
     #[test]
-    fn refusal_fallback_shares_the_read_round_budget() {
-        // Shared read budget (ADR-044): the primary spends both
-        // read rounds, then refuses twice; the fallback inherits
-        // the spent budget, so its read request is the step's third
-        // and aborts naming the limit — the bound is on the step's
-        // prompt cost, not per candidate.
-        let (root, _short, _valid) = patch_lib_root("refusal-shared-reads");
+    fn refusal_fallback_gets_a_fresh_read_round_budget() {
+        // Per-candidate read budget (ADR-046, flipping ADR-044's
+        // shared budget): the primary spends both its read rounds,
+        // then refuses twice; the fallback starts blind — it never
+        // saw the content the primary read — so its read request
+        // is its own round 1, not the step's third, and the patch
+        // lands. Expense-cli run 7 died in exactly the inherited-
+        // budget shape this replaces.
+        let (root, _short, valid) = patch_lib_root("refusal-fresh-reads");
         let read = read_reply("src/lib.rs", None);
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(&read)),
             (200, chat_body(&read)),
             (200, chat_body(MISSING_CONTEXT_ABORT_6)),
             (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(&read)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the fallback's fresh read budget lets the patch land");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 6, "bodies: {bodies:?}");
+        assert_eq!(
+            models_of(&bodies),
+            vec![
+                "code-model",
+                "code-model",
+                "code-model",
+                "code-model",
+                "fallback-model",
+                "fallback-model"
+            ]
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 3, "events: {:?}", events.borrow());
+        assert_eq!(
+            reads.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec![1, 2, 1],
+            "round numbering restarts per candidate: {reads:?}"
+        );
+        assert_eq!(
+            fallback_events(&events).len(),
+            1,
+            "events: {:?}",
+            events.borrow()
+        );
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run7_shape_fallback_reads_twice_and_patches() {
+        // The expense-cli run 7 sequence end-to-end (ADR-046):
+        // the primary reads Cargo.toml, aborts missing-context,
+        // answers the abort re-prompt empty, answers the empty-
+        // action re-prompt with the abort again — the ADR-044
+        // fallback fires — and the fallback, engaging properly,
+        // reads two context files on its own budget before
+        // patching. Under the shared budget its second read was
+        // the step's third and the run died; now the patch lands.
+        let (root, _short, valid) = patch_lib_root("run7-fresh-reads");
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"expense\"\n").unwrap();
+        std::fs::write(root.join("src/model.rs"), "pub struct Expense;\n").unwrap();
+        std::fs::write(root.join("src/store.rs"), "pub struct Store;\n").unwrap();
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read_reply("Cargo.toml", None))),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(&read_reply("src/model.rs", None))),
+            (200, chat_body(&read_reply("src/store.rs", None))),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the run-7 shape now reaches the patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 7, "bodies: {bodies:?}");
+        assert_eq!(
+            models_of(&bodies),
+            vec![
+                "code-model",
+                "code-model",
+                "code-model",
+                "code-model",
+                "fallback-model",
+                "fallback-model",
+                "fallback-model"
+            ]
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 3, "events: {:?}", events.borrow());
+        assert_eq!(
+            reads.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec![1, 1, 2],
+            "the fallback's rounds restart at 1: {reads:?}"
+        );
+        assert_eq!(reads[0].2, "Cargo.toml");
+        assert_eq!(reads[1].2, "src/model.rs");
+        assert_eq!(reads[2].2, "src/store.rs");
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
+        assert!(!reprompts[0].2, "the abort re-prompt was answered empty");
+        let empties = empty_action_events(&events);
+        assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
+        assert!(empties[0].2, "the empty re-prompt got a decisive abort");
+        assert_eq!(
+            fallback_events(&events).len(),
+            1,
+            "events: {:?}",
+            events.borrow()
+        );
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_third_read_still_aborts_naming_the_limit() {
+        // The per-candidate bound still binds (ADR-046): the
+        // primary reads once and refuses twice, the fallback reads
+        // twice on its own budget, and its third read in the same
+        // step aborts naming the limit — a fresh budget is two
+        // rounds, not an open one.
+        let (root, _short, _valid) = patch_lib_root("fallback-third-read");
+        let read = read_reply("src/lib.rs", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(&read)),
+            (200, chat_body(&read)),
             (200, chat_body(&read)),
         ]);
         let (mut planner, events) = patch_lib_planner(&root, port);
@@ -5189,27 +5348,30 @@ mod tests {
         match planner.code_action(&session) {
             Err(EngineError::Aborted(msg)) => {
                 assert!(msg.contains("third read"), "message: {msg}");
+                assert!(msg.contains("at most 2 read rounds"), "message: {msg}");
             }
             other => panic!("expected the read-limit Aborted, got {other:?}"),
         }
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 5, "bodies: {bodies:?}");
+        assert_eq!(bodies.len(), 6, "bodies: {bodies:?}");
         assert_eq!(
             models_of(&bodies),
             vec![
                 "code-model",
                 "code-model",
                 "code-model",
-                "code-model",
+                "fallback-model",
+                "fallback-model",
                 "fallback-model"
             ]
         );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 3, "events: {:?}", events.borrow());
         assert_eq!(
-            code_read_events(&events).len(),
-            2,
-            "events: {:?}",
-            events.borrow()
+            reads.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec![1, 1, 2],
+            "rounds restart per candidate, then bind: {reads:?}"
         );
         assert_eq!(
             fallback_events(&events).len(),
