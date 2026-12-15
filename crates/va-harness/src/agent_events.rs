@@ -126,6 +126,24 @@ pub enum AgentEventKind {
         succeeded: bool,
         detail: String,
     },
+    /// A code/debug reply explicitly aborted claiming the
+    /// task/ticket context was missing from the prompt, while the
+    /// harness had provably inlined the full task text in the TASK
+    /// section — so the run re-prompted the same role once, stating
+    /// the TASK section is inlined above (ADR-041). `attempt` is
+    /// always 1 today: exactly one re-prompt per step, then a second
+    /// abort is respected as before. `succeeded` says whether the
+    /// re-prompt reply let the run proceed (patches or done:true);
+    /// `detail` carries the abort claim, truncated. A distinct kind
+    /// from `EmptyAction` on purpose: the reply carried a decisive
+    /// action — an abort — whose stated reason was provably false,
+    /// and the log should say so.
+    AbortReprompt {
+        role: String,
+        attempt: u32,
+        succeeded: bool,
+        detail: String,
+    },
     /// A code/debug reply asked to read a file (or one block of it)
     /// instead of patching (ADR-037): the harness inlined the
     /// requested content and re-prompted the same role. `round` is

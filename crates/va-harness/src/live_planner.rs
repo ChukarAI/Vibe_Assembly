@@ -265,7 +265,10 @@ enum CodeOutcome {
     /// terminal verification sequence.
     Done,
     /// An explicit non-empty `abort` string — a deliberate model
-    /// decision; respected immediately, never re-prompted.
+    /// decision, respected immediately, with one exception
+    /// (ADR-041): an abort claiming the task/ticket context is
+    /// missing, when the harness provably inlined the task text,
+    /// gets exactly one re-prompt before it is respected.
     Abort(String),
     /// One or more patch/rewrite actions to apply.
     Actions(Vec<Action>),
@@ -585,6 +588,22 @@ impl LiveRouterPlanner {
         std::fs::read_to_string(path).unwrap_or_else(|_| {
             "No .ai/active_task.md found. Inspect the repository and report done.".to_string()
         })
+    }
+
+    /// Whether the TASK section of the code prompt carried a real
+    /// task text, as opposed to `task_text`'s fallback placeholder
+    /// (no task_prompt and no readable `.ai/active_task.md`) or an
+    /// empty string. Mirrors `task_text`'s source precedence
+    /// exactly, so the two can never disagree about what was
+    /// inlined. This is the provably-false precondition for the
+    /// abort re-prompt (ADR-041): only when a real task was inlined
+    /// is a "no ticket in the prompt" abort claim false.
+    fn task_inlined(&self) -> bool {
+        if let Some(prompt) = &self.config.task_prompt {
+            return !prompt.trim().is_empty();
+        }
+        let path = self.config.repo_root.join(".ai").join("active_task.md");
+        std::fs::read_to_string(path).is_ok_and(|text| !text.trim().is_empty())
     }
 
     /// Fresh working set from every patch on the current branch.
@@ -1373,6 +1392,55 @@ impl LiveRouterPlanner {
                     role: role.to_string(),
                     attempt: 1,
                     succeeded: !matches!(outcome, CodeOutcome::Empty),
+                    detail,
+                },
+                session,
+            );
+        }
+        // A missing-context abort whose claim is provably false —
+        // the TASK section carried a real task text — gets exactly
+        // one re-prompt (ADR-041), mirroring the empty-action
+        // budget. This runs after the empty-action block, so the
+        // live empty-then-abort shape (todo resume2) is covered too;
+        // the two budgets compose to at most two re-prompts per
+        // `code_action` call, plus the shared read-round budget. A
+        // legitimate abort, or a missing-context claim when no real
+        // task was inlined (the claim is then effectively true), is
+        // respected immediately as before.
+        let abort_claim = match &outcome {
+            CodeOutcome::Abort(reason)
+                if is_missing_context_abort(reason) && self.task_inlined() =>
+            {
+                Some(reason.clone())
+            }
+            _ => None,
+        };
+        if let Some(claim) = abort_claim {
+            let reprompt = format!(
+                "Your previous reply aborted claiming the task/ticket context is missing, but the TASK section IS inlined in the prompt above, together with the exact blocks to edit and their hashes — there is no ticket file to read and no further context to provide. Reply with ONLY JSON using exactly this schema:\n\
+                 {}\n\
+                 Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file in this step's plan, or {{\"done\":true}} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — a second abort will be respected. No prose, no markdown fences, no commentary.",
+                self.patch_schema(),
+            );
+            let value =
+                self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
+            outcome = self.interpret_code_value(&value)?;
+            // A read request may also arrive on the re-prompt reply;
+            // it spends the same per-call read budget, not a fresh
+            // one (ADR-037). An empty reply falls to the Empty arm
+            // below — no second empty-action re-prompt is chained.
+            outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
+            let detail: String = claim.chars().take(200).collect();
+            let detail = if claim.chars().count() > 200 {
+                format!("{detail}…")
+            } else {
+                detail
+            };
+            self.emit(
+                AgentEventKind::AbortReprompt {
+                    role: role.to_string(),
+                    attempt: 1,
+                    succeeded: matches!(outcome, CodeOutcome::Done | CodeOutcome::Actions(_)),
                     detail,
                 },
                 session,
@@ -2276,6 +2344,43 @@ fn empty_action_detail(value: &Value) -> String {
         Some(_) => "the patches carried no usable patch".to_string(),
         None => "the reply had no patches, no rewrite, and done was not true".to_string(),
     }
+}
+
+/// Whether an explicit abort string is a missing-context claim: the
+/// model refusing because it believes no task/ticket context was
+/// inlined in the prompt (ADR-041). The markers are the vocabulary
+/// of the four live-observed phrasings (morning-notes resumes and
+/// the ADR-033 era) — "no active ticket", ".ai/active_task.md",
+/// "files_allowed", and their near variants — matched as
+/// case-insensitive substrings. Deliberately not generic: a plain
+/// "insufficient information" or a substantive refusal ("the file
+/// is read-only", "this conflicts with X") matches nothing and is
+/// respected immediately. The asymmetry justifies the breadth that
+/// remains: a false positive costs one extra model call and the
+/// model can simply abort again (the second abort is always
+/// respected), while a false negative is the status quo — a
+/// hallucinated refusal killing the run segment.
+fn is_missing_context_abort(reason: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "no active ticket",
+        "no active task",
+        "no task/ticket",
+        "no ticket",
+        "missing ticket",
+        "ticket is missing",
+        "ticket context",
+        "active_task.md",
+        "files_allowed",
+        "provide the active ticket",
+        "provide the ticket",
+        "without the ticket",
+        "without a ticket",
+        "no task context",
+        "no task specification",
+        "no task section",
+    ];
+    let reason = reason.to_lowercase();
+    MARKERS.iter().any(|marker| reason.contains(marker))
 }
 
 /// Extract the first JSON object from model prose or fenced code.
@@ -3596,6 +3701,269 @@ mod tests {
             other => panic!("expected a Patch action, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The live missing-context abort phrasings (ADR-041): the model
+    /// refusing because it believes no task/ticket context was
+    /// inlined, while the TASK section carried the full task text.
+    const MISSING_CONTEXT_ABORT_1: &str = r#"{"patches":[],"done":false,"abort":"No TASK/ticket context was inlined in the prompt; I cannot identify target files, block hashes, or files_allowed. Please provide the active ticket."}"#;
+    const MISSING_CONTEXT_ABORT_2: &str = r#"{"patches":[],"done":false,"abort":"No active ticket or task specification was included in the prompt. The supplied src/lib.rs block alone does not define the required change, so any patch would be a guess."}"#;
+    const MISSING_CONTEXT_ABORT_3: &str = r#"{"patches":[],"done":false,"abort":"No active ticket/TASK section is present in this prompt; only the constitution guardrails were supplied. Without the ticket I cannot identify authorized targets."}"#;
+    const MISSING_CONTEXT_ABORT_4A: &str = r#"{"patches":[],"done":false,"abort":"Cannot proceed: .ai/active_task.md context is not available in this conversation, so no active ticket, files_allowed, or target block hashes are known to patch"}"#;
+    const MISSING_CONTEXT_ABORT_4B: &str = r#"{"patches":[],"done":false,"abort":"No active task context available; cannot determine files_allowed or target block hashes. Must read .ai/active_task.md before producing patches."}"#;
+
+    fn abort_reprompt_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(String, u32, bool, String)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::AbortReprompt {
+                    role,
+                    attempt,
+                    succeeded,
+                    detail,
+                } => Some((role.clone(), *attempt, *succeeded, detail.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn missing_context_abort_then_real_patch_on_reprompt() {
+        let (root, _short, valid) = patch_lib_root("abort-then-patch");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MISSING_CONTEXT_ABORT_1)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the re-prompt patch yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        // The second request is the abort re-prompt: it states the
+        // TASK section is inlined and that a second abort will be
+        // respected.
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("TASK section IS inlined"),
+            "re-prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains("second abort will be respected"),
+            "re-prompt: {prompt}"
+        );
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(reprompts[0].0, "code");
+        assert_eq!(reprompts[0].1, 1);
+        assert!(reprompts[0].2, "the patch means the re-prompt worked");
+        assert!(
+            reprompts[0].3.contains("No TASK/ticket context"),
+            "detail names the claim: {}",
+            reprompts[0].3
+        );
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+                let after = crate::patcher::apply_patch(&lib, &op).expect("the patch applies");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_context_abort_twice_is_respected() {
+        let (root, _short, _valid) = patch_lib_root("abort-twice");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MISSING_CONTEXT_ABORT_2)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_2)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("a second abort still returns an action");
+        server.join().expect("fake Router thread");
+        // Exactly two completions: the abort and the one re-prompt.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
+        assert!(!reprompts[0].2, "the second abort must not succeed");
+        match action {
+            Action::Abort { reason } => assert_eq!(
+                reason,
+                "No active ticket or task specification was included in the prompt. The supplied src/lib.rs block alone does not define the required change, so any patch would be a guess.",
+                "the second abort is respected with the same error shape"
+            ),
+            other => panic!("expected the respected Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legitimate_abort_is_not_reprompted() {
+        let (root, _short, _valid) = patch_lib_root("legitimate-abort");
+        let abort_reply = r#"{"patches":[],"done":false,"abort":"the task is impossible because the file is read-only"}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(abort_reply))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("a legitimate abort returns an action");
+        server.join().expect("fake Router thread");
+        // Exactly one completion: a substantive refusal is never
+        // re-prompted, and no abort-reprompt event fires.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert!(
+            abort_reprompt_events(&events).is_empty(),
+            "no abort-reprompt event for a legitimate abort: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Abort { reason } => {
+                assert!(reason.contains("read-only"), "abort reason: {reason}")
+            }
+            other => panic!("expected the legitimate Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_context_abort_respected_when_no_task_inlined() {
+        let (root, _short, _valid) = patch_lib_root("abort-no-task");
+        // No task_prompt (the fixture planner sets none) and no
+        // ticket file: the TASK section carries only the fallback
+        // placeholder, so the missing-context claim is effectively
+        // true and the abort is respected immediately.
+        std::fs::remove_file(root.join(".ai/active_task.md")).unwrap();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(MISSING_CONTEXT_ABORT_3))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the abort returns an action");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert!(
+            abort_reprompt_events(&events).is_empty(),
+            "no re-prompt when no real task was inlined: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Abort { reason } => assert!(
+                reason.contains("No active ticket/TASK section"),
+                "abort reason: {reason}"
+            ),
+            other => panic!("expected the respected Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_then_missing_context_abort_still_gets_the_abort_reprompt() {
+        // The live todo-resume2 shape: an empty action, then the
+        // empty-action re-prompt's decisive answer is a
+        // missing-context abort. The two one-shot budgets compose:
+        // the abort re-prompt still fires, and the patch lands.
+        let (root, _short, valid) = patch_lib_root("empty-abort-patch");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_4A)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the abort re-prompt patch yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        assert_eq!(empty_action_events(&events).len(), 1);
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
+        assert!(reprompts[0].2);
+        match action {
+            Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn abort_reprompt_empty_reply_aborts_with_the_same_error() {
+        // An empty reply to the abort re-prompt does not chain a
+        // second empty-action re-prompt: it falls to the existing
+        // Empty arm, and the event records the re-prompt as not
+        // having let the run proceed.
+        let (root, _short, _valid) = patch_lib_root("abort-then-empty");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MISSING_CONTEXT_ABORT_4B)),
+            (200, chat_body(EMPTY_ACTION)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the empty reply still returns an action");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
+        assert!(!reprompts[0].2, "an empty reply is not a success");
+        match action {
+            Action::Abort { reason } => assert_eq!(
+                reason, "code returned neither patches nor done:true",
+                "the empty error is unchanged"
+            ),
+            other => panic!("expected the same Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_context_matcher_classifies_the_observed_phrasings() {
+        // The four live-observed phrasings (five strings: the
+        // ADR-033 era produced two) all classify as missing-context.
+        for claim in [
+            "No TASK/ticket context was inlined in the prompt; I cannot identify target files, block hashes, or files_allowed. Please provide the active ticket.",
+            "No active ticket or task specification was included in the prompt. The supplied src/lib.rs block alone does not define the required change, so any patch would be a guess.",
+            "No active ticket/TASK section is present in this prompt; only the constitution guardrails were supplied. Without the ticket I cannot identify authorized targets.",
+            "Cannot proceed: .ai/active_task.md context is not available in this conversation, so no active ticket, files_allowed, or target block hashes are known to patch",
+            "No active task context available; cannot determine files_allowed or target block hashes. Must read .ai/active_task.md before producing patches.",
+        ] {
+            assert!(
+                is_missing_context_abort(claim),
+                "observed phrasing must match: {claim}"
+            );
+        }
+        // Clearly legitimate aborts match nothing and are respected
+        // immediately.
+        for claim in [
+            "the task is impossible because the file is read-only",
+            "cannot implement the cache because it conflicts with the single-writer invariant",
+            "the ticket needs a file that does not exist",
+            "insufficient information to determine the correct behavior",
+            "the requested change conflicts with the ticket's acceptance criteria",
+        ] {
+            assert!(
+                !is_missing_context_abort(claim),
+                "legitimate abort must not match: {claim}"
+            );
+        }
     }
     fn code_read_events(
         events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
