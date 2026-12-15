@@ -49,62 +49,52 @@ impl HarnessLayers {
     /// Pristine baseline, loaded from the immutable `va-core::prompts` contract.
     /// Every new task starts here; no overlay survives a reset.
     pub fn base() -> Self {
-        let mut surfaces = BTreeMap::new();
-        surfaces.insert(
-            "c1_system_prompt".into(),
-            va_core::prompts::MASTER_CONSTITUTION.to_string(),
-        );
-        surfaces.insert(
-            "c2_guardrails".into(),
-            format!(
+        let surfaces = SURFACE_IDS
+            .into_iter()
+            .map(|id| (id.to_string(), Self::base_surface_content(id)))
+            .collect();
+        Self { surfaces }
+    }
+
+    /// The pristine content of one surface. Keeping this in one place
+    /// lets render-time role scoping recognize an untouched base
+    /// surface without guessing from substrings: a custom overlay is
+    /// rendered verbatim, while the exact base can be excerpted to
+    /// the role actually being called (ADR-047).
+    fn base_surface_content(id: &str) -> String {
+        match id {
+            "c1_system_prompt" => va_core::prompts::MASTER_CONSTITUTION.to_string(),
+            "c2_guardrails" => format!(
                 "{}\nNever write outside files_allowed. Never self-approve a failing \
                  verification. Stop after two identical failures and escalate.",
                 va_core::prompts::CODE_INSTRUCTIONS
             ),
-        );
-        surfaces.insert(
-            "c3_memory".into(),
-            "Use the immutable trajectory DAG for history. Use .ai/EXPERIENCE.md for durable \
+            "c3_memory" => "Use the immutable trajectory DAG for history. Use .ai/EXPERIENCE.md for durable \
              lessons. Never re-read a file whose block hash you already hold."
                 .into(),
-        );
-        surfaces.insert(
-            "c4_tool_guidance".into(),
-            format!(
+            "c4_tool_guidance" => format!(
                 "{}\nAddress edits by block hash, never by line number. Verify with the \
                  language lens command before claiming success.",
                 va_core::prompts::CODE_ROLE_DEFINITION
             ),
-        );
-        surfaces.insert(
-            "c5_subagents".into(),
-            format!(
+            "c5_subagents" => format!(
                 "{}\nA single writer owns the workspace. Observers (chat/audit) are read-only \
                  and may not patch.",
                 va_core::prompts::CHAT_ROLE_DEFINITION
             ),
-        );
-        surfaces.insert(
-            "c6_skills".into(),
-            "Keep instructions short and composable; load only the skill needed for the current \
+            "c6_skills" => "Keep instructions short and composable; load only the skill needed for the current \
              ticket."
                 .into(),
-        );
-        surfaces.insert(
-            "c7_scripts".into(),
-            format!(
+            "c7_scripts" => format!(
                 "{}\nPrefer deterministic, re-runnable scripts over ad-hoc shell sequences. \
                  Capture exit codes as evidence.",
                 va_core::prompts::DEBUG_INSTRUCTIONS
             ),
-        );
-        surfaces.insert(
-            "c8_plugins".into(),
-            "Plugins must be optional. A missing plugin degrades gracefully and never blocks the \
+            "c8_plugins" => "Plugins must be optional. A missing plugin degrades gracefully and never blocks the \
              core loop."
                 .into(),
-        );
-        Self { surfaces }
+            _ => String::new(),
+        }
     }
 
     /// Strict reset-to-base. Called at the start of every task.
@@ -151,6 +141,50 @@ impl HarnessLayers {
         out
     }
 
+    /// Render only the surfaces relevant to one model role
+    /// (ADR-047). The stored layers are untouched: overlays still
+    /// set/get/reset exactly as before, and an unknown role keeps
+    /// the historical full render. Known roles no longer receive
+    /// every other mode's ceremony — live expense-cli runs showed
+    /// Code/Debug refusing because the all-mode ticket apparatus
+    /// made a complete TASK look like a missing ticket. Exact-base
+    /// c1/c2/c7 content is excerpted to the role; any custom
+    /// overlay on those surfaces is rendered verbatim instead, so
+    /// an operator override is never silently rewritten.
+    pub fn render_for_role(&self, role: &str) -> String {
+        let ids: &[&str] = match role {
+            "boss" => &["c1_system_prompt", "c3_memory"],
+            "chat" => &["c1_system_prompt", "c3_memory", "c5_subagents", "c6_skills"],
+            "code" | "judge" => &[
+                "c1_system_prompt",
+                "c2_guardrails",
+                "c3_memory",
+                "c4_tool_guidance",
+            ],
+            "debug" => &[
+                "c1_system_prompt",
+                "c2_guardrails",
+                "c3_memory",
+                "c4_tool_guidance",
+                "c7_scripts",
+            ],
+            "agent" => &["c1_system_prompt", "c3_memory", "c6_skills", "c8_plugins"],
+            _ => &SURFACE_IDS,
+        };
+        let mut out = String::new();
+        for id in ids {
+            if let Some(content) = self.surfaces.get(*id) {
+                let rendered = if content == &Self::base_surface_content(id) {
+                    scoped_base_surface(id, role).unwrap_or_else(|| content.clone())
+                } else {
+                    content.clone()
+                };
+                out.push_str(&format!("[{id}]\n{rendered}\n\n"));
+            }
+        }
+        out
+    }
+
     /// Directory holding one task's ephemeral overlays.
     pub fn overlay_dir(root: &Path, task_id: &str) -> PathBuf {
         root.join(".ai").join("harness_overlays").join(task_id)
@@ -181,6 +215,139 @@ impl HarnessLayers {
             }
         }
         Ok(layers)
+    }
+}
+
+/// Role-scoped excerpt of an exact-base surface, or `None` when the
+/// base text is already role-appropriate. Only c1 (the all-mode
+/// constitution), c2 (Code instructions with ticket-queue ceremony)
+/// and c7 (Debug instructions that told the model to write state
+/// files it cannot write) need excerpting; the ADR-033 guarantees
+/// are kept verbatim in spirit: the TASK section is the ticket, the
+/// model has no filesystem access, and it must never abort for lack
+/// of a file.
+fn scoped_base_surface(id: &str, role: &str) -> Option<String> {
+    match id {
+        "c1_system_prompt" => scoped_constitution(role),
+        "c2_guardrails" => scoped_guardrails(role),
+        "c7_scripts" if role == "debug" => Some(
+            "1. Diagnose from the failure evidence in the prompt; isolate the root cause and \
+             apply the smallest localized patch. Do not perform global refactors while fixing bugs.\n\
+             2. Preserve the exact failure in your reply. The harness records evidence and run \
+             state; you cannot write bug or state files yourself.\n\
+             3. Prefer deterministic, re-runnable verification over ad-hoc sequences, and treat \
+             exit codes and output as evidence.\n\
+             4. Two failed fix approaches on the same failure means the diagnosis is wrong: stop, \
+             report the attempts and errors, and escalate. Never brute-force a third time."
+                .into(),
+        ),
+        _ => None,
+    }
+}
+
+fn scoped_constitution(role: &str) -> Option<String> {
+    let (role_line, boundary, loop_law) = match role {
+        "boss" => (
+            "You are Boss: own task scoping, architecture, and the next step. Identify the exact \
+             files and blocks needed; never write production code.",
+            "Plan only from the TASK, repository map, and session context inlined in the prompt.",
+            true,
+        ),
+        "chat" => (
+            "You are Chat: a read-only product and architecture partner. Brainstorm, validate, \
+             and explain; never emit patches or mutating commands.",
+            "Answer from the TASK or QUESTION, repository map, and session context inlined in the prompt.",
+            false,
+        ),
+        "code" => (
+            "You are Code: the Senior Software Engineer implementing the current step exactly \
+             as specified.",
+            "Edit only the files and blocks this step targets. Other files named by the TASK may \
+             belong to later steps; their absence from this step is not missing context.",
+            true,
+        ),
+        "debug" => (
+            "You are Debug: the Forensic Software Investigator repairing the evidenced failure \
+             with the smallest corrective patch.",
+            "Edit only the files and blocks this step targets. Other files named by the TASK may \
+             belong to later steps; their absence from this step is not missing context.",
+            true,
+        ),
+        "judge" => (
+            "You are Judge: independently review the proposed change against the TASK, its \
+             authorized targets, and the verification evidence.",
+            "Reject scope creep, placeholders, swallowed errors, unsafe primitives, and any \
+             self-approved failing verification.",
+            false,
+        ),
+        "agent" => (
+            "You are Agent: the Docs & Release Herald. Document only what the evidence in the \
+             prompt proves; never invent features.",
+            "Documentation only; never change production code or mode configuration.",
+            false,
+        ),
+        _ => return None,
+    };
+    let language = if role == "chat" {
+        "Chat may mirror the user's language for ephemeral conversation; durable artifacts, \
+         handoffs, and code comments are professional technical English."
+    } else {
+        "Durable artifacts, explanations, plans, logs, and code comments are professional \
+         technical English."
+    };
+    let loop_law = if loop_law {
+        "\n- Loop prevention: after the same approach or verification fails twice, stop that \
+         approach, report what was tried and the exact errors, and escalate. Never run a third \
+         blind retry."
+    } else {
+        ""
+    };
+    Some(format!(
+        "# Master Workspace Constitution (role-scoped)\n\n\
+         {role_line}\n\n\
+         - The TASK section of the user prompt is the complete ticket/specification for this \
+         call. These instructions supplement it; they do not replace it, and no separate ticket \
+         file, queue row, or blueprint is required.\n\
+         - You have no filesystem access. Work only from what the harness inlines in the prompt \
+         (plus any context read the harness explicitly offers); never abort for lack of a file.\n\
+         - {boundary}\n\
+         - Stay inside the workspace and the paths the prompt authorizes. The prompt's targets \
+         are authoritative; do not infer an additional directory or ticket requirement.\n\
+         - {language}{loop_law}"
+    ))
+}
+
+fn scoped_guardrails(role: &str) -> Option<String> {
+    match role {
+        "code" | "debug" => Some(
+            "1. Start from the ticket in the TASK section of this prompt — that IS the active \
+             ticket (the harness inlined it there). You have no filesystem access and cannot read \
+             ticket files yourself; never abort for lack of a file — work from what the prompt \
+             inlines.\n\
+             2. Allowlist: edit ONLY the files and blocks the prompt targets. A files_allowed list \
+             in the TASK, when present, wins; when the TASK names none, the prompt's targets are \
+             the allowlist. Files named by the TASK but not targeted in this step are later-step \
+             work, not missing context. Everything else is forbidden, including \"helpful\" \
+             refactors.\n\
+             3. Author complete replacement text, preserving behavior outside the targeted \
+             change. Never emit placeholders.\n\
+             4. Verification is run by the harness. Never self-approve a failing verification; \
+             confirm the expected result before claiming success.\n\
+             5. Report status in your JSON reply (patches, done:true, or an abort with the \
+             concrete reason). The harness records the run; you cannot write state files yourself.\n\
+             6. If the same verification fails twice, stop that approach, report the attempts and \
+             errors, and escalate — never run a third blind retry.\n\
+             Never write outside files_allowed."
+                .into(),
+        ),
+        "judge" => Some(
+            "Review the change against the TASK section, the authorized targets, and the \
+             verification evidence. The TASK section is the complete specification for this \
+             call; no separate ticket file is required. Reject placeholders, swallowed errors, \
+             unsafe primitives, scope creep, and any self-approved failing verification."
+                .into(),
+        ),
+        _ => None,
     }
 }
 

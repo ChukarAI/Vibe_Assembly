@@ -216,6 +216,12 @@ pub struct LiveRouterPlanner {
     action_role: Option<String>,
     /// Boss targets waiting for a Code call.
     plan_targets: Vec<Target>,
+    /// Distinct files the Boss planned but ADR-035 slicing deferred
+    /// to later steps. Named in the code prompt's STEP SCOPE line
+    /// (ADR-047) so the model can see the missing files are planned
+    /// work, not missing context. Empty when the plan was not sliced
+    /// (or the slice deferred only blocks in this step's files).
+    plan_remainder_files: Vec<PathBuf>,
     boss_done: bool,
     verification_emitted: bool,
     /// Whether the canonical verification (see
@@ -351,6 +357,7 @@ impl LiveRouterPlanner {
             deadline: None,
             action_role: None,
             plan_targets: Vec::new(),
+            plan_remainder_files: Vec::new(),
             boss_done: false,
             verification_emitted: false,
             canonical_verification_emitted: false,
@@ -588,6 +595,7 @@ impl LiveRouterPlanner {
         self.layers.reset_to_base();
         self.step_index = 0;
         self.plan_targets.clear();
+        self.plan_remainder_files.clear();
         self.boss_done = false;
         self.verification_emitted = false;
         self.canonical_verification_emitted = false;
@@ -692,11 +700,32 @@ impl LiveRouterPlanner {
         entries
     }
 
-    fn system_prompt(&self) -> String {
+    fn system_prompt(&self, role: &str) -> String {
         let language = self.language();
         let mut out = String::new();
         out.push_str("# Vibe Assembly execution contract\n\n");
-        out.push_str(self.config.mode.contract());
+        // The contract is scoped to the role being called, not only
+        // to the configured mode (ADR-047): a Boss planning call
+        // inside Code mode must not be told to implement the ticket,
+        // and a Chat call must not inherit a writer contract.
+        // Code/Debug keep the mode contract (Code/Web/Debug carry
+        // the writing specialization); unknown roles keep the
+        // historical mode contract.
+        let contract = match role {
+            "boss" => {
+                "Plan the next step of the TASK: identify the exact files and blocks needed                  and the verification command that proves it. Never write production code."
+            }
+            "chat" => ExecutionMode::Chat.contract(),
+            "judge" => {
+                "Independently review the proposed change against the TASK, its authorized                  targets, and the verification evidence. Never approve a failing verification."
+            }
+            "agent" => {
+                "Document what the evidence proves, clearly and durably. Never invent features                  and never change production code."
+            }
+            "code" if self.config.mode == ExecutionMode::Chat => ExecutionMode::Code.contract(),
+            _ => self.config.mode.contract(),
+        };
+        out.push_str(contract);
         out.push_str("\n\n");
         out.push_str(&format!(
             "Language lens: {} ({})\nVerification: {}\n\n",
@@ -704,23 +733,28 @@ impl LiveRouterPlanner {
             language.as_str(),
             language.verification_command(&self.config.repo_root)
         ));
-        out.push_str("Language guardrails (a patch that violates one will be rejected):\n");
-        for (token, message) in language.guardrails() {
-            out.push_str(&format!("- `{token}` - {message}\n"));
+        // Patch guardrails and the judge note are writer/reviewer
+        // apparatus; Boss, Chat, and Agent do not receive them.
+        if matches!(role, "code" | "debug" | "judge") || !matches!(role, "boss" | "chat" | "agent")
+        {
+            out.push_str("Language guardrails (a patch that violates one will be rejected):\n");
+            for (token, message) in language.guardrails() {
+                out.push_str(&format!("- `{token}` - {message}\n"));
+            }
+            for (token, message) in self.config.mode.mode_guardrails() {
+                out.push_str(&format!("- `{token}` - {message}\n"));
+            }
+            out.push_str("\nJudge note: ");
+            out.push_str(language.judge_note());
+            out.push('\n');
         }
-        for (token, message) in self.config.mode.mode_guardrails() {
-            out.push_str(&format!("- `{token}` - {message}\n"));
-        }
-        out.push_str("\nJudge note: ");
-        out.push_str(language.judge_note());
-        out.push('\n');
-        if !self.config.mode.allows_writes() {
+        if role == "chat" || !self.config.mode.allows_writes() {
             out.push_str(
                 "\nREAD-ONLY MODE: never emit patches. Answer questions and propose plans only.\n",
             );
         }
         out.push_str("\n<harness_surfaces>\n");
-        out.push_str(&self.layers.render());
+        out.push_str(&self.layers.render_for_role(role));
         out.push_str("</harness_surfaces>\n");
         let experience = self
             .experience
@@ -957,7 +991,7 @@ impl LiveRouterPlanner {
         // call is gated as well.
         self.check_deadline_reserve()?;
         let messages = [
-            ChatMessage::system(self.system_prompt()),
+            ChatMessage::system(self.system_prompt(role)),
             ChatMessage::user(user_prompt),
         ];
         // Candidates in order: the current model, then the rest of
@@ -1232,6 +1266,7 @@ impl LiveRouterPlanner {
         if value.get("done").and_then(Value::as_bool) == Some(true) {
             self.boss_done = true;
             self.plan_targets.clear();
+            self.plan_remainder_files.clear();
             return Ok(());
         }
 
@@ -1281,14 +1316,21 @@ impl LiveRouterPlanner {
         let mut sliced = false;
         let mut seen_files: Vec<PathBuf> = Vec::new();
         let mut kept: Vec<Target> = Vec::new();
+        let mut remainder_files: Vec<PathBuf> = Vec::new();
         for target in targets {
             if kept.len() >= MAX_PLAN_TARGETS {
                 sliced = true;
-                break;
+                if !seen_files.contains(&target.file) && !remainder_files.contains(&target.file) {
+                    remainder_files.push(target.file.clone());
+                }
+                continue;
             }
             if !seen_files.contains(&target.file) {
                 if seen_files.len() >= MAX_PLAN_FILES {
                     sliced = true;
+                    if !remainder_files.contains(&target.file) {
+                        remainder_files.push(target.file.clone());
+                    }
                     continue;
                 }
                 seen_files.push(target.file.clone());
@@ -1302,6 +1344,7 @@ impl LiveRouterPlanner {
             }
         }
         self.plan_targets = targets;
+        self.plan_remainder_files = remainder_files;
         // A sliced plan is not the whole step, so the run must re-plan
         // once this slice's patches drain: `boss_done` stays false.
         // This is load-bearing, not bookkeeping — on the success path
@@ -1363,6 +1406,42 @@ impl LiveRouterPlanner {
         } else {
             CODE_PATCH_SCHEMA_WITH_REWRITE
         }
+    }
+
+    /// The STEP SCOPE line rendered between TASK and the blocks
+    /// (ADR-047). ADR-035 slicing means the TASK can name more
+    /// files than this step shows; without this line the prompt
+    /// reads as if context is missing, and live models refused in
+    /// exactly those words. Rendered on every code/debug call,
+    /// sliced or not — a small Boss plan creates the same mismatch.
+    fn step_scope_line(&self) -> String {
+        let mut files: Vec<String> = Vec::new();
+        for target in &self.plan_targets {
+            let file = target.file.display().to_string();
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+        let current = if files.is_empty() {
+            "no files".to_string()
+        } else {
+            files.join(", ")
+        };
+        let deferred = if self.plan_remainder_files.is_empty() {
+            "The TASK may name more files than this step shows — the remaining files are handled in later steps.".to_string()
+        } else {
+            format!(
+                "Files from the Boss plan deferred to later steps: {}.",
+                self.plan_remainder_files
+                    .iter()
+                    .map(|f| f.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        format!(
+            "STEP SCOPE: This step edits only the blocks below (files: {current}). {deferred} Do not abort because other files are not shown here; patch this step's blocks, read a workspace file if you need context, or reply {{\"done\":true}}."
+        )
     }
 
     fn code_prompt(&self, session: &Session) -> Result<String, EngineError> {
@@ -1473,7 +1552,7 @@ impl LiveRouterPlanner {
         };
 
         Ok(format!(
-            "TASK\n{}\n\nEXACT BLOCKS TO EDIT\n{}{}{}\n\nSESSION CONTEXT\n{}\n{}\
+            "TASK\n{}\n\n{}\n\nEXACT BLOCKS TO EDIT\n{}{}{}\n\nSESSION CONTEXT\n{}\n{}\
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
              Rules:\n\
@@ -1484,6 +1563,7 @@ impl LiveRouterPlanner {
              - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. At most 2 read rounds per step; any file inside the workspace may be read, but secret-looking files are refused.\n\
              - If no change is needed, reply {{\"done\":true}}.\n{}",
             self.task_text(),
+            self.step_scope_line(),
             block_sections,
             rewrite_sections,
             reference_sections,
@@ -1712,11 +1792,13 @@ impl LiveRouterPlanner {
         match outcome {
             CodeOutcome::Done => {
                 self.plan_targets.clear();
+                self.plan_remainder_files.clear();
                 self.next_terminal_action()
             }
             CodeOutcome::Abort(reason) => Ok(Action::Abort { reason }),
             CodeOutcome::Actions(patches) => {
                 self.plan_targets.clear();
+                self.plan_remainder_files.clear();
                 self.verification_emitted = false;
                 self.canonical_verification_emitted = false;
                 self.canonical_test_emitted = false;
@@ -2635,8 +2717,10 @@ impl Planner for LiveRouterPlanner {
                 file,
                 block_hash: retargeted,
             }];
+            self.plan_remainder_files.clear();
             self.boss_done = true;
         } else {
+            self.plan_remainder_files.clear();
             self.boss_done = false;
         }
         let evidence = failure.detail.lines().take(5).collect::<Vec<_>>().join(" ");
@@ -6683,6 +6767,286 @@ mod tests {
     }
 
     #[test]
+    fn code_prompt_step_scope_names_current_and_deferred_files() {
+        // ADR-047: the expense-cli shape — the TASK names five
+        // files, ADR-035 slicing shows two. The prompt must say so
+        // plainly, between TASK and the blocks, naming both this
+        // step's files and the deferred remainder.
+        let root = temp_root("step-scope");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for file in ["lib.rs", "main.rs", "model.rs", "store.rs", "report.rs"] {
+            std::fs::write(
+                root.join("src").join(file),
+                "pub fn placeholder() -> u64 { 0 }\n",
+            )
+            .unwrap();
+        }
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.task_prompt = Some(
+            "Build the expense tracker in src/model.rs, src/store.rs, src/report.rs, \
+             src/main.rs, and src/lib.rs."
+                .to_string(),
+        );
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner.plan_targets = vec![
+            Target {
+                file: PathBuf::from("src/lib.rs"),
+                block_hash: None,
+            },
+            Target {
+                file: PathBuf::from("src/main.rs"),
+                block_hash: None,
+            },
+        ];
+        planner.plan_remainder_files = vec![
+            PathBuf::from("src/model.rs"),
+            PathBuf::from("src/store.rs"),
+            PathBuf::from("src/report.rs"),
+        ];
+        let prompt = planner
+            .code_prompt(&Session::new())
+            .expect("code prompt renders");
+        let task_at = prompt.find("TASK\n").expect("TASK section");
+        let scope_at = prompt.find("STEP SCOPE:").expect("step scope line");
+        let blocks_at = prompt.find("EXACT BLOCKS TO EDIT").expect("blocks section");
+        assert!(
+            task_at < scope_at && scope_at < blocks_at,
+            "step scope must sit between TASK and the blocks: {prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "STEP SCOPE: This step edits only the blocks below (files: src/lib.rs, src/main.rs)."
+            ),
+            "step scope must name this step's files: {prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "Files from the Boss plan deferred to later steps: src/model.rs, src/store.rs, src/report.rs."
+            ),
+            "step scope must name the deferred files: {prompt}"
+        );
+        assert!(
+            prompt.contains("Do not abort because other files are not shown here"),
+            "step scope must forbid the missing-context abort: {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_prompt_is_scoped_to_the_role_being_called() {
+        // ADR-047: no role receives every other mode's ceremony.
+        // Code/Debug in particular must not carry the chat role
+        // definition, skills, or plugins surfaces whose ticket
+        // apparatus primed the live missing-context refusals.
+        let root = temp_root("system-prompt-roles");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.language = LanguageLens::Rust;
+        let planner = LiveRouterPlanner::with_config(config);
+
+        let boss = planner.system_prompt("boss");
+        assert!(boss.contains("You are Boss"), "boss prompt: {boss}");
+        assert!(boss.contains("[c3_memory]"), "boss prompt: {boss}");
+        for absent in [
+            "[c2_guardrails]",
+            "[c4_tool_guidance]",
+            "[c5_subagents]",
+            "[c6_skills]",
+            "[c7_scripts]",
+            "[c8_plugins]",
+            "Product Chatbot",
+            "Senior Software Engineer",
+            "Implement the active ticket",
+            "Language guardrails",
+            "Judge note:",
+        ] {
+            assert!(
+                !boss.contains(absent),
+                "boss must not carry {absent}: {boss}"
+            );
+        }
+
+        let chat = planner.system_prompt("chat");
+        assert!(chat.contains("Product Chatbot"), "chat prompt: {chat}");
+        assert!(chat.contains("[c6_skills]"), "chat prompt: {chat}");
+        for absent in [
+            "[c2_guardrails]",
+            "[c4_tool_guidance]",
+            "[c7_scripts]",
+            "[c8_plugins]",
+            "Senior Software Engineer",
+            "Plugins must be optional",
+            "Implement the active ticket",
+            "Language guardrails",
+            "Judge note:",
+        ] {
+            assert!(
+                !chat.contains(absent),
+                "chat must not carry {absent}: {chat}"
+            );
+        }
+        assert!(chat.contains("READ-ONLY MODE"), "chat prompt: {chat}");
+
+        let code = planner.system_prompt("code");
+        assert!(
+            code.contains("Senior Software Engineer"),
+            "code prompt: {code}"
+        );
+        assert!(code.contains("[c2_guardrails]"), "code prompt: {code}");
+        assert!(code.contains("[c4_tool_guidance]"), "code prompt: {code}");
+        assert!(
+            code.contains("no filesystem access") && code.contains("TASK section"),
+            "code prompt keeps the ADR-033 guarantees: {code}"
+        );
+        for absent in [
+            "[c5_subagents]",
+            "[c6_skills]",
+            "[c7_scripts]",
+            "[c8_plugins]",
+            "Product Chatbot",
+            "load only the skill",
+            "Plugins must be optional",
+            "known_bugs.md",
+            "inside the `app/` directory",
+        ] {
+            assert!(
+                !code.contains(absent),
+                "code must not carry {absent}: {code}"
+            );
+        }
+
+        let debug = planner.system_prompt("debug");
+        assert!(
+            debug.contains("Forensic Software Investigator"),
+            "debug prompt: {debug}"
+        );
+        assert!(debug.contains("[c7_scripts]"), "debug prompt: {debug}");
+        for absent in [
+            "[c5_subagents]",
+            "[c6_skills]",
+            "[c8_plugins]",
+            "Product Chatbot",
+            "load only the skill",
+            "Plugins must be optional",
+            "known_bugs.md",
+        ] {
+            assert!(
+                !debug.contains(absent),
+                "debug must not carry {absent}: {debug}"
+            );
+        }
+
+        let judge = planner.system_prompt("judge");
+        assert!(judge.contains("You are Judge"), "judge prompt: {judge}");
+        assert!(judge.contains("[c2_guardrails]"), "judge prompt: {judge}");
+        assert!(
+            judge.contains("[c4_tool_guidance]"),
+            "judge prompt: {judge}"
+        );
+        for absent in [
+            "[c5_subagents]",
+            "[c6_skills]",
+            "[c7_scripts]",
+            "[c8_plugins]",
+            "Product Chatbot",
+            "Plugins must be optional",
+        ] {
+            assert!(
+                !judge.contains(absent),
+                "judge must not carry {absent}: {judge}"
+            );
+        }
+
+        let agent = planner.system_prompt("agent");
+        assert!(
+            agent.contains("Docs & Release Herald"),
+            "agent prompt: {agent}"
+        );
+        assert!(agent.contains("[c6_skills]"), "agent prompt: {agent}");
+        assert!(agent.contains("[c8_plugins]"), "agent prompt: {agent}");
+        for absent in [
+            "[c2_guardrails]",
+            "[c4_tool_guidance]",
+            "[c5_subagents]",
+            "[c7_scripts]",
+        ] {
+            assert!(
+                !agent.contains(absent),
+                "agent must not carry {absent}: {agent}"
+            );
+        }
+
+        // Unknown roles keep the historical full render, and every
+        // known role's scoped prompt is smaller than it.
+        let unknown = planner.system_prompt("unknown-role");
+        for id in crate::components::SURFACE_IDS {
+            assert!(
+                unknown.contains(&format!("[{id}]")),
+                "unknown role keeps {id}: {unknown}"
+            );
+        }
+        for (role, prompt) in [
+            ("boss", &boss),
+            ("chat", &chat),
+            ("code", &code),
+            ("debug", &debug),
+            ("judge", &judge),
+            ("agent", &agent),
+        ] {
+            assert!(
+                prompt.len() < unknown.len(),
+                "{role} scoped prompt ({} bytes) must be smaller than the full render ({} bytes)",
+                prompt.len(),
+                unknown.len()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_prompt_role_scoping_preserves_custom_overlays() {
+        // ADR-047 is render-time filtering only: a custom overlay
+        // is rendered verbatim for roles that include its surface,
+        // omitted for roles that do not, and the stored layers —
+        // set/get/reset/is_pristine — are untouched.
+        let root = temp_root("system-prompt-overlays");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.language = LanguageLens::Rust;
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner
+            .layers
+            .set("c1_system_prompt", "CUSTOM CONSTITUTION OVERLAY")
+            .unwrap();
+        planner
+            .layers
+            .set("c6_skills", "CUSTOM SKILL OVERLAY")
+            .unwrap();
+        assert!(!planner.layers.is_pristine());
+
+        let code = planner.system_prompt("code");
+        assert!(
+            code.contains("CUSTOM CONSTITUTION OVERLAY"),
+            "custom c1 overlay renders verbatim for code: {code}"
+        );
+        assert!(
+            !code.contains("CUSTOM SKILL OVERLAY"),
+            "c6 overlay is not rendered for code: {code}"
+        );
+        let chat = planner.system_prompt("chat");
+        assert!(
+            chat.contains("CUSTOM CONSTITUTION OVERLAY") && chat.contains("CUSTOM SKILL OVERLAY"),
+            "chat renders both overlays: {chat}"
+        );
+        assert_eq!(
+            planner.layers.get("c6_skills"),
+            Some("CUSTOM SKILL OVERLAY"),
+            "rendering must not mutate the stored layers"
+        );
+        planner.layers.reset_to_base();
+        assert!(planner.layers.is_pristine());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn rewrite_rejected_when_not_offered() {
         // No failed verification yet: the first-pass Code role must
         // not be able to rewrite, even if it tries.
@@ -7240,6 +7604,14 @@ mod tests {
             !planner.boss_done,
             "a sliced plan must leave boss_done false so the next round re-plans"
         );
+        // ADR-047: the deferred distinct files are retained for the
+        // STEP SCOPE line. src/b.rs is partly in this slice, so only
+        // src/c.rs is a deferred file.
+        assert_eq!(
+            planner.plan_remainder_files,
+            vec![PathBuf::from("src/c.rs")],
+            "slicing must retain the deferred files"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7308,6 +7680,10 @@ mod tests {
             ]
         );
         assert!(planner.boss_done, "a whole plan marks the Boss done");
+        assert!(
+            planner.plan_remainder_files.is_empty(),
+            "a whole plan defers no files"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
