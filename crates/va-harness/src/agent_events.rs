@@ -88,10 +88,13 @@ pub enum AgentEventKind {
         role_total_cost_micros: u64,
     },
     /// A role's primary model failed with a rate-limit / unreachable /
-    /// 5xx-class error and the run switched to the next model in the
-    /// role's fallback chain. The run continues with the new model for
-    /// the rest of the run (sticky per role); the chain is exhausted only
-    /// when no candidate is left, which fails the run.
+    /// 5xx-class error — or repeated a provably-false missing-context
+    /// abort after its re-prompt, a refusal loop (ADR-044) — and the
+    /// run switched to the next model in the role's fallback chain.
+    /// The run continues with the new model for the rest of the run
+    /// (sticky per role); the chain is exhausted only when no
+    /// candidate is left, which fails the run. `reason` names which
+    /// failure walked the chain.
     FallbackUsed {
         role: String,
         failed_model: String,
@@ -131,8 +134,10 @@ pub enum AgentEventKind {
     /// harness had provably inlined the full task text in the TASK
     /// section — so the run re-prompted the same role once, stating
     /// the TASK section is inlined above (ADR-041). `attempt` is
-    /// always 1 today: exactly one re-prompt per step, then a second
-    /// abort is respected as before. `succeeded` says whether the
+    /// always 1 today: exactly one re-prompt per candidate model
+    /// (ADR-044) — a repeat of the claim after it walks the role's
+    /// fallback chain, and only when no candidate remains is the
+    /// abort respected as before. `succeeded` says whether the
     /// re-prompt reply let the run proceed (patches or done:true);
     /// `detail` carries the abort claim, truncated. A distinct kind
     /// from `EmptyAction` on purpose: the reply carried a decisive

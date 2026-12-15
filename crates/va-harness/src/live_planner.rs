@@ -66,9 +66,11 @@ pub struct LivePlannerConfig {
     /// Per-role fallback chains from `.ai/agent_roles.json` (role slug ->
     /// ordered model ids). When a completion for the role fails with a
     /// rate-limit / unreachable / 5xx-class error, `complete` tries the
-    /// next model in the chain instead of failing the run. Empty means
-    /// "no fallback". Ignored when a pinned `--model` is set (the pin
-    /// wins entirely) and for external roles (which never call a model).
+    /// next model in the chain instead of failing the run; a
+    /// missing-context abort that survives its re-prompt walks the
+    /// same chain (ADR-044). Empty means "no fallback". Ignored when a
+    /// pinned `--model` is set (the pin wins entirely) and for
+    /// external roles (which never call a model).
     pub role_fallbacks: BTreeMap<String, Vec<String>>,
     /// Per-role reasoning effort, same precedence as `role_models`.
     pub role_effort: BTreeMap<String, ReasoningEffort>,
@@ -268,7 +270,10 @@ enum CodeOutcome {
     /// decision, respected immediately, with one exception
     /// (ADR-041): an abort claiming the task/ticket context is
     /// missing, when the harness provably inlined the task text,
-    /// gets exactly one re-prompt before it is respected.
+    /// gets exactly one re-prompt per candidate model; a repeat of
+    /// the same provably-false claim after that re-prompt is a
+    /// refusal loop and walks the role's fallback chain instead of
+    /// being respected (ADR-044).
     Abort(String),
     /// One or more patch/rewrite actions to apply.
     Actions(Vec<Action>),
@@ -820,6 +825,109 @@ impl LiveRouterPlanner {
         "gpt-4o-mini".to_string()
     }
 
+    /// The role's candidate models in chain order: the primary, then
+    /// the fallback chain, de-duplicated keeping first occurrence.
+    /// `current` is the model `resolve_model` just returned for the
+    /// role. Before any fallback the current model IS the primary.
+    /// After a fallback the primary is recovered from the role map
+    /// when it came from there; when it came from the assignment /
+    /// per-mode file / combo, the sticky fallback has overwritten
+    /// the resolution cache and the primary is no longer
+    /// recoverable — but it is also already passed, so the chain
+    /// order alone is the canonical order from there. A pinned
+    /// `--model` and an external role have exactly one candidate:
+    /// the pin wins entirely, and an external role never calls a
+    /// model. This is the single candidate list both fallback
+    /// paths walk — completion failures in `complete` (ADR-032)
+    /// and refusal loops in `code_action` (ADR-044) — so the two
+    /// can never disagree about who is next, and neither can walk
+    /// backwards to a candidate an earlier fallback already passed
+    /// (the list is sliced from the current position, never rebuilt
+    /// as sticky-model-plus-whole-chain).
+    fn canonical_role_candidates(&self, role: &str, current: &str) -> Vec<String> {
+        if self.config.model.is_some()
+            || self.config.role_models.get(role).map(String::as_str)
+                == Some(va_core::agent_roles::EXTERNAL_MODEL)
+        {
+            return vec![current.to_string()];
+        }
+        let mut candidates: Vec<String> = Vec::new();
+        if self.fallback_models.contains_key(role) {
+            if let Some(primary) = self.config.role_models.get(role) {
+                candidates.push(primary.clone());
+            }
+        } else {
+            candidates.push(current.to_string());
+        }
+        if let Some(chain) = self.config.role_fallbacks.get(role) {
+            for model in chain {
+                if !candidates.contains(model) {
+                    candidates.push(model.clone());
+                }
+            }
+        }
+        if !candidates.iter().any(|m| m == current) {
+            candidates.insert(0, current.to_string());
+        }
+        candidates
+    }
+
+    /// The candidates a new completion for `role` may still try:
+    /// the canonical list sliced from the current model's position
+    /// onward. Candidates before the current position already
+    /// failed or refused earlier in the run and are never retried.
+    fn remaining_role_candidates(&mut self, role: &str) -> Vec<String> {
+        let current = self.resolve_model(role);
+        let canonical = self.canonical_role_candidates(role, &current);
+        match canonical.iter().position(|m| m == &current) {
+            Some(pos) => canonical[pos..].to_vec(),
+            // Unreachable: `canonical_role_candidates` guarantees
+            // the current model is present. Fail closed on it alone
+            // rather than inventing a chain.
+            None => vec![current],
+        }
+    }
+
+    /// Advance `role` to the next candidate after the current model
+    /// that is not in `refused`, for a failure that is not a
+    /// completion error — today the ADR-044 refusal loop, where the
+    /// parsed abort outcome never reaches `complete`'s fallback
+    /// machinery. Emits the existing `FallbackUsed` event with
+    /// `reason` and makes the switch sticky exactly as a completion
+    /// fallback does, so later steps resolve to the new model.
+    /// Returns the new model, or `None` when no candidate remains
+    /// (no chain, a pinned model, or every later candidate already
+    /// refused in this step).
+    fn advance_role_fallback(
+        &mut self,
+        role: &str,
+        session: &Session,
+        reason: &str,
+        refused: &[String],
+    ) -> Option<String> {
+        let current = self.resolve_model(role);
+        let canonical = self.canonical_role_candidates(role, &current);
+        let pos = canonical.iter().position(|m| m == &current)?;
+        let next = canonical[pos + 1..]
+            .iter()
+            .find(|m| !refused.contains(m))?
+            .clone();
+        self.emit(
+            AgentEventKind::FallbackUsed {
+                role: role.to_string(),
+                failed_model: current,
+                reason: reason.to_string(),
+                next_model: next.clone(),
+            },
+            session,
+        );
+        // Sticky: later steps resolve to the fallback, not back to
+        // the model that just refused.
+        self.fallback_models.insert(role.to_string(), next.clone());
+        self.models.insert(role.to_string(), next.clone());
+        Some(next)
+    }
+
     fn complete(
         &mut self,
         role: &str,
@@ -852,20 +960,13 @@ impl LiveRouterPlanner {
             ChatMessage::system(self.system_prompt()),
             ChatMessage::user(user_prompt),
         ];
-        // Candidates in order: the resolved primary, then the role's
-        // fallback chain. A pinned `--model` wins entirely, so it has no
-        // chain (the pin is the operator's whole answer for the role).
-        let primary = self.resolve_model(role);
-        let mut candidates = vec![primary];
-        if self.config.model.is_none() {
-            if let Some(chain) = self.config.role_fallbacks.get(role) {
-                candidates.extend(chain.iter().cloned());
-            }
-        }
-        // The map parser already rejects duplicates, but a per-call
-        // override can reintroduce one; trying the same model twice in
-        // a row would only repeat the same failure.
-        candidates.dedup();
+        // Candidates in order: the current model, then the rest of
+        // the role's fallback chain after it (see
+        // `canonical_role_candidates`). A pinned `--model` wins
+        // entirely, so it has no chain (the pin is the operator's
+        // whole answer for the role), and candidates an earlier
+        // fallback already passed are never retried.
+        let candidates = self.remaining_role_candidates(role);
         let mut tried: Vec<String> = Vec::new();
         let mut candidate = 0;
         loop {
@@ -1415,21 +1516,31 @@ impl LiveRouterPlanner {
         outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
         // The two one-shot re-prompts — empty-action (ADR-030) and
         // missing-context abort (ADR-041) — compose in either order
-        // (ADR-043), each at most once per `code_action` call. The
-        // loop spends whichever budget the current outcome calls for
-        // and re-checks: an empty reply to the abort re-prompt still
-        // gets the empty-action re-prompt when that budget is unspent
-        // (the expense-cli live shape — read, missing-context abort,
-        // empty reply — which killed two runs in a row at step 1),
-        // and a missing-context abort answering the empty-action
-        // re-prompt still gets the abort re-prompt (the todo resume2
-        // shape). The bound is unchanged: at most two re-prompts per
-        // call, plus the shared read-round budget and one JSON repair
-        // per completion. `value` tracks the reply the current
-        // outcome was interpreted from, so the empty-action detail
-        // names what that reply contained.
+        // (ADR-043). The loop spends whichever budget the current
+        // outcome calls for and re-checks: an empty reply to the
+        // abort re-prompt still gets the empty-action re-prompt when
+        // that budget is unspent (the expense-cli live shape — read,
+        // missing-context abort, empty reply — which killed two runs
+        // in a row at step 1), and a missing-context abort answering
+        // the empty-action re-prompt still gets the abort re-prompt
+        // (the todo resume2 shape). The empty-action budget is one
+        // per `code_action` call, shared across candidates; the
+        // abort budget is one per candidate model (ADR-044): each
+        // model gets its own re-prompt before it is declared stuck,
+        // and a model that repeats the provably-false claim after
+        // its re-prompt walks the role's fallback chain instead of
+        // killing the step. The read-round budget stays shared per
+        // call across candidates too (ADR-044): it bounds the
+        // prompt cost of the step, and the re-issued call carries
+        // the original prompt with its exact blocks either way.
+        // The bound is therefore candidates × (one abort re-prompt)
+        // plus one empty re-prompt, the shared ≤2 read rounds, and
+        // one JSON repair per completion. `value` tracks the reply
+        // the current outcome was interpreted from, so the
+        // empty-action detail names what that reply contained.
         let mut empty_reprompt_used = false;
-        let mut abort_reprompt_used = false;
+        let mut abort_reprompt_spent_for: Vec<String> = Vec::new();
+        let mut refused_models: Vec<String> = Vec::new();
         loop {
             if matches!(outcome, CodeOutcome::Empty) && !empty_reprompt_used {
                 // The reply parsed but carried no action — no patches,
@@ -1469,16 +1580,14 @@ impl LiveRouterPlanner {
             }
             // A missing-context abort whose claim is provably false —
             // the TASK section carried a real task text — gets exactly
-            // one re-prompt (ADR-041), mirroring the empty-action
-            // budget. A legitimate abort, a missing-context claim when
-            // no real task was inlined (the claim is then effectively
-            // true), or a second abort after the budget is spent is
-            // respected immediately as before.
+            // one re-prompt per candidate model (ADR-041, per-candidate
+            // under ADR-044). A legitimate abort, or a missing-context
+            // claim when no real task was inlined (the claim is then
+            // effectively true), is respected immediately as before
+            // and never triggers a fallback.
             let abort_claim = match &outcome {
                 CodeOutcome::Abort(reason)
-                    if !abort_reprompt_used
-                        && is_missing_context_abort(reason)
-                        && self.task_inlined() =>
+                    if is_missing_context_abort(reason) && self.task_inlined() =>
                 {
                     Some(reason.clone())
                 }
@@ -1487,7 +1596,80 @@ impl LiveRouterPlanner {
             let Some(claim) = abort_claim else {
                 break;
             };
-            abort_reprompt_used = true;
+            // Which model produced this abort? The role's current
+            // model — a completion fallback inside any call above
+            // (initial, read, empty or abort re-prompt) may already
+            // have advanced it, and the budget that matters is the
+            // answering model's own.
+            let current_model = self.resolve_model(role);
+            if abort_reprompt_spent_for.contains(&current_model) {
+                // Refusal loop (ADR-044): this model already got its
+                // re-prompt — with the task opening quoted back at
+                // it — and repeated the provably-false claim.
+                // Re-prompting it again does not break the loop
+                // (expense-cli run-a21b570cb4ce02da); switching
+                // models might. Treat the repeat like ADR-032's
+                // null content: fallback-eligible. Advance the role
+                // to the next candidate (sticky, `FallbackUsed`
+                // emitted by the seam) and re-issue this step's
+                // original code call on the new model, through
+                // `complete_json` so caps, cancel, the deadline
+                // reserve, max_tokens and one JSON repair all apply
+                // to the re-issued call as to any other.
+                if !refused_models.contains(&current_model) {
+                    refused_models.push(current_model);
+                }
+                let reason = format!(
+                    "missing-context abort after re-prompt: {}",
+                    truncate_chars(&claim, 200)
+                );
+                match self.advance_role_fallback(role, session, &reason, &refused_models) {
+                    Some(_next_model) => {
+                        value = self.complete_json(
+                            role,
+                            &prompt,
+                            self.patch_schema(),
+                            session,
+                            "code",
+                        )?;
+                        outcome = self.interpret_code_value(&value)?;
+                        // A read request from the new model spends
+                        // the same shared per-call read budget
+                        // (ADR-044), not a fresh one.
+                        outcome =
+                            self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
+                        continue;
+                    }
+                    None => {
+                        if refused_models.len() > 1 {
+                            // Every candidate refused in this step:
+                            // abort naming all of them, in the shape
+                            // of the completion-fallback exhaustion
+                            // error (`complete`'s "(tried …)"). The
+                            // claim itself is deliberately not
+                            // embedded: it already lives on the
+                            // `AbortReprompt`/`FallbackUsed` events,
+                            // and embedding model text here could let
+                            // the auto-resume classifier (ADR-038,
+                            // the same eligibility function) mistake
+                            // a refusal for a transport failure and
+                            // resume into the same loop.
+                            return Err(EngineError::Aborted(format!(
+                                "code completion refused on every candidate (tried {}): missing-context abort after re-prompt",
+                                refused_models.join(", ")
+                            )));
+                        }
+                        // No candidate remains and none was walked
+                        // to in this step (no chain configured, a
+                        // pinned model, or the role already sat on
+                        // the last candidate): exactly today's
+                        // behaviour — the abort is respected
+                        // verbatim by the match below.
+                        break;
+                    }
+                }
+            }
+            abort_reprompt_spent_for.push(current_model);
             // Quote the task opening back at the model (ADR-043): the
             // bare assertion that the TASK section is inlined was
             // twice answered with an empty reply live; the quote is
@@ -1496,7 +1678,7 @@ impl LiveRouterPlanner {
             let reprompt = format!(
                 "Your previous reply aborted claiming the task/ticket context is missing, but the TASK section IS inlined in the prompt above — it begins: \"{quote}\" — together with the exact blocks to edit and their hashes. There is no ticket file to read and no further context to provide. Reply with ONLY JSON using exactly this schema:\n\
                  {}\n\
-                 Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file inside the workspace, or {{\"done\":true}} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — a second abort will be respected. No prose, no markdown fences, no commentary.",
+                 Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file inside the workspace, or {{\"done\":true}} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — do not repeat the missing-context claim. No prose, no markdown fences, no commentary.",
                 self.patch_schema(),
             );
             value = self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
@@ -1507,12 +1689,7 @@ impl LiveRouterPlanner {
             // empty-action budget above when that is still unspent
             // (ADR-043).
             outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
-            let detail: String = claim.chars().take(200).collect();
-            let detail = if claim.chars().count() > 200 {
-                format!("{detail}…")
-            } else {
-                detail
-            };
+            let detail = truncate_chars(&claim, 200);
             self.emit(
                 AgentEventKind::AbortReprompt {
                     role: role.to_string(),
@@ -2701,19 +2878,33 @@ fn empty_action_detail(value: &Value) -> String {
     }
 }
 
+/// Truncate to at most `max` chars, with an ellipsis when cut —
+/// char-counted, so a multi-byte character is never split. Used
+/// for the abort claim recorded on the `AbortReprompt` event and
+/// named in the ADR-044 `FallbackUsed` reason.
+fn truncate_chars(text: &str, max: usize) -> String {
+    let truncated: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
 /// Whether an explicit abort string is a missing-context claim: the
 /// model refusing because it believes no task/ticket context was
 /// inlined in the prompt (ADR-041). The markers are the vocabulary
-/// of the four live-observed phrasings (morning-notes resumes and
-/// the ADR-033 era) — "no active ticket", ".ai/active_task.md",
-/// "files_allowed", and their near variants — matched as
-/// case-insensitive substrings. Deliberately not generic: a plain
-/// "insufficient information" or a substantive refusal ("the file
-/// is read-only", "this conflicts with X") matches nothing and is
-/// respected immediately. The asymmetry justifies the breadth that
-/// remains: a false positive costs one extra model call and the
-/// model can simply abort again (the second abort is always
-/// respected), while a false negative is the status quo — a
+/// of the live-observed phrasings (morning-notes resumes, the
+/// ADR-033 era, and the expense-cli runs) — "no active ticket",
+/// ".ai/active_task.md", "files_allowed", and their near variants —
+/// matched as case-insensitive substrings. Deliberately not
+/// generic: a plain "insufficient information" or a substantive
+/// refusal ("the file is read-only", "this conflicts with X")
+/// matches nothing and is respected immediately. The asymmetry
+/// justifies the breadth that remains: a false positive costs one
+/// re-prompt, and a repeat walks the fallback chain (ADR-044) —
+/// the model can still abort legitimately on the re-prompt and be
+/// respected — while a false negative is the status quo: a
 /// hallucinated refusal killing the run segment.
 fn is_missing_context_abort(reason: &str) -> bool {
     const MARKERS: &[&str] = &[
@@ -4071,6 +4262,51 @@ mod tests {
     /// context read, then answered the abort re-prompt with an empty
     /// reply and died — the composition gap ADR-043 closes.
     const MISSING_CONTEXT_ABORT_5: &str = r#"{"patches":[],"done":false,"abort":"No active ticket/TASK was inlined in the prompt, so there is no specification or authorized target block to implement."}"#;
+    /// The expense-cli run-5 phrasing (ADR-044,
+    /// run-a21b570cb4ce02da): the read worked, the abort re-prompt
+    /// fired with the task opening quoted, and the reply was this
+    /// same missing-context abort again — the refusal loop a
+    /// re-prompt cannot break, answered by switching models.
+    const MISSING_CONTEXT_ABORT_6: &str = r#"{"patches":[],"done":false,"abort":"No TASK section/ticket is present in the prompt I received; only harness surface system prompts (c1-c8) were provided, so there is no specification to implement."}"#;
+
+    /// `FallbackUsed` events as `(role, failed_model, reason,
+    /// next_model)`.
+    fn fallback_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(String, String, String, String)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::FallbackUsed {
+                    role,
+                    failed_model,
+                    reason,
+                    next_model,
+                } => Some((
+                    role.clone(),
+                    failed_model.clone(),
+                    reason.clone(),
+                    next_model.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The model each captured request was addressed to, in order.
+    fn models_of(bodies: &[String]) -> Vec<String> {
+        bodies
+            .iter()
+            .map(|body| {
+                let value: Value = serde_json::from_str(body).expect("captured body is JSON");
+                value["model"]
+                    .as_str()
+                    .expect("request names its model")
+                    .to_string()
+            })
+            .collect()
+    }
 
     fn abort_reprompt_events(
         events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
@@ -4106,16 +4342,23 @@ mod tests {
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
         // The second request is the abort re-prompt: it states the
-        // TASK section is inlined and that a second abort will be
-        // respected.
+        // TASK section is inlined and tells the model not to repeat
+        // the missing-context claim (ADR-044: the old "a second
+        // abort will be respected" promise is no longer true when a
+        // fallback candidate remains, so the prompt no longer makes
+        // it).
         let prompt = user_prompt_of(&bodies[1]);
         assert!(
             prompt.contains("TASK section IS inlined"),
             "re-prompt: {prompt}"
         );
         assert!(
-            prompt.contains("second abort will be respected"),
+            prompt.contains("do not repeat the missing-context claim"),
             "re-prompt: {prompt}"
+        );
+        assert!(
+            !prompt.contains("second abort will be respected"),
+            "re-prompt must not promise what ADR-044 changed: {prompt}"
         );
         let reprompts = abort_reprompt_events(&events);
         assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
@@ -4141,6 +4384,11 @@ mod tests {
 
     #[test]
     fn missing_context_abort_twice_is_respected() {
+        // No fallback chain is configured for this planner, so
+        // ADR-044 changes nothing here: the second abort is
+        // respected verbatim, exactly as before. This pins the
+        // no-candidate behaviour the refusal fallback must not
+        // disturb.
         let (root, _short, _valid) = patch_lib_root("abort-twice");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(MISSING_CONTEXT_ABORT_2)),
@@ -4160,6 +4408,11 @@ mod tests {
         assert!(
             empty_action_events(&events).is_empty(),
             "no empty-action re-prompt for a second abort: {:?}",
+            events.borrow()
+        );
+        assert!(
+            fallback_events(&events).is_empty(),
+            "no fallback without a configured chain: {:?}",
             events.borrow()
         );
         let reprompts = abort_reprompt_events(&events);
@@ -4182,6 +4435,12 @@ mod tests {
         let abort_reply = r#"{"patches":[],"done":false,"abort":"the task is impossible because the file is read-only"}"#;
         let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(abort_reply))]);
         let (mut planner, events) = patch_lib_planner(&root, port);
+        // A fallback chain is configured (ADR-044): a legitimate
+        // abort must still never walk it.
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
         let session = Session::new();
         let action = planner
             .code_action(&session)
@@ -4196,6 +4455,12 @@ mod tests {
             "no abort-reprompt event for a legitimate abort: {:?}",
             events.borrow()
         );
+        assert!(
+            fallback_events(&events).is_empty(),
+            "no fallback for a legitimate abort: {:?}",
+            events.borrow()
+        );
+        assert_eq!(planner.active_model("code"), "code-model");
         match action {
             Action::Abort { reason } => {
                 assert!(reason.contains("read-only"), "abort reason: {reason}")
@@ -4216,6 +4481,13 @@ mod tests {
         let (port, server, bodies) =
             run_fake_router_capturing(vec![(200, chat_body(MISSING_CONTEXT_ABORT_3))]);
         let (mut planner, events) = patch_lib_planner(&root, port);
+        // A fallback chain is configured (ADR-044): with no task
+        // inlined the claim is effectively true, so neither the
+        // re-prompt nor the fallback may fire.
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
         let session = Session::new();
         let action = planner
             .code_action(&session)
@@ -4228,6 +4500,12 @@ mod tests {
             "no re-prompt when no real task was inlined: {:?}",
             events.borrow()
         );
+        assert!(
+            fallback_events(&events).is_empty(),
+            "no fallback when no real task was inlined: {:?}",
+            events.borrow()
+        );
+        assert_eq!(planner.active_model("code"), "code-model");
         match action {
             Action::Abort { reason } => assert!(
                 reason.contains("No active ticket/TASK section"),
@@ -4457,15 +4735,496 @@ mod tests {
     }
 
     #[test]
+    fn refusal_loop_falls_back_and_stays_on_the_fallback() {
+        // The expense-cli run-5 shape (ADR-044,
+        // run-a21b570cb4ce02da): the read works, the model aborts
+        // claiming no TASK was inlined, the abort re-prompt fires
+        // with the task opening quoted — and the reply is the same
+        // missing-context abort again. Re-prompting this model a
+        // third time would not break the loop; the role advances
+        // to the next candidate and the step's original code call
+        // is re-issued on it.
+        let (root, _short, valid) = patch_lib_root("refusal-fallback");
+        let read = read_reply("src/lib.rs", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(&valid)),
+            // The next step's code call: stickiness means it goes
+            // to the fallback first, not back to the refusing model.
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the fallback model's patch yields a patch");
+        // A later step (targets re-planned on the same file; the
+        // file on disk is unchanged, so the same patch is valid).
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        let next_action = planner
+            .code_action(&session)
+            .expect("the next step also patches");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 5, "bodies: {bodies:?}");
+        assert_eq!(
+            models_of(&bodies),
+            vec![
+                "code-model",
+                "code-model",
+                "code-model",
+                "fallback-model",
+                "fallback-model"
+            ],
+            "read, abort, abort re-prompt on the primary; the re-issued \
+             call and the next step on the fallback"
+        );
+        // The re-issued call is the step's original code prompt —
+        // TASK section and exact blocks — not another re-prompt
+        // addressed to a model that never refused.
+        let reissued = user_prompt_of(&bodies[3]);
+        assert!(
+            reissued.contains("EXACT BLOCKS TO EDIT"),
+            "re-issued prompt: {reissued}"
+        );
+        assert!(
+            !reissued.contains("Your previous reply aborted"),
+            "re-issued prompt is not an abort re-prompt: {reissued}"
+        );
+        let fallbacks = fallback_events(&events);
+        assert_eq!(fallbacks.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(fallbacks[0].0, "code");
+        assert_eq!(fallbacks[0].1, "code-model");
+        assert_eq!(fallbacks[0].3, "fallback-model");
+        assert!(
+            fallbacks[0]
+                .2
+                .starts_with("missing-context abort after re-prompt: No TASK section/ticket"),
+            "fallback reason names the refusal loop: {}",
+            fallbacks[0].2
+        );
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
+        assert!(
+            !reprompts[0].2,
+            "the re-prompt was answered with the same abort"
+        );
+        assert_eq!(planner.active_model("code"), "fallback-model");
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+                let after = crate::patcher::apply_patch(&lib, &op).expect("the patch applies");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        assert!(
+            matches!(next_action, Action::Patch { .. }),
+            "next step patches on the fallback: {next_action:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_candidate_gets_its_own_abort_reprompt() {
+        // Per-candidate budget (ADR-044): the fallback model is not
+        // declared stuck on its first missing-context abort — it
+        // gets its own one re-prompt, exactly as the primary did,
+        // before any further fallback is considered.
+        let (root, _short, valid) = patch_lib_root("refusal-own-reprompt");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_5)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner.config.role_fallbacks.insert(
+            "code".to_string(),
+            vec!["fallback-model".to_string(), "third-model".to_string()],
+        );
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the fallback patches on its own re-prompt");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
+        assert_eq!(
+            models_of(&bodies),
+            vec![
+                "code-model",
+                "code-model",
+                "fallback-model",
+                "fallback-model"
+            ]
+        );
+        assert_eq!(
+            fallback_events(&events).len(),
+            1,
+            "events: {:?}",
+            events.borrow()
+        );
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(
+            reprompts.len(),
+            2,
+            "one re-prompt per candidate: {:?}",
+            events.borrow()
+        );
+        assert!(!reprompts[0].2);
+        assert!(
+            reprompts[1].2,
+            "the fallback's re-prompt produced the patch"
+        );
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_candidate_refusing_aborts_naming_all_tried_models() {
+        // Three candidates, each aborting twice (its own re-prompt
+        // spent): the chain is exhausted and the run aborts naming
+        // every model tried, in the "(tried …)" shape of the
+        // completion-fallback exhaustion error. Completions are
+        // bounded at two per candidate.
+        let (root, _short, _valid) = patch_lib_root("refusal-exhausted");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner.config.role_fallbacks.insert(
+            "code".to_string(),
+            vec!["fallback-model".to_string(), "third-model".to_string()],
+        );
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(
+                    msg.contains("(tried code-model, fallback-model, third-model)"),
+                    "message names every tried model: {msg}"
+                );
+                assert!(
+                    msg.contains("missing-context abort after re-prompt"),
+                    "message names the condition: {msg}"
+                );
+                assert!(
+                    !msg.contains("c1-c8"),
+                    "the claim is not embedded in the error (auto-resume \
+                     must not mistake a refusal for a transport failure): {msg}"
+                );
+                assert!(
+                    !completion_failure_is_fallback_eligible(&msg),
+                    "the exhausted-refusal error is not auto-resume eligible: {msg}"
+                );
+            }
+            other => panic!("expected Aborted, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 6, "two completions per candidate: {bodies:?}");
+        assert_eq!(
+            models_of(&bodies),
+            vec![
+                "code-model",
+                "code-model",
+                "fallback-model",
+                "fallback-model",
+                "third-model",
+                "third-model"
+            ]
+        );
+        let fallbacks = fallback_events(&events);
+        assert_eq!(fallbacks.len(), 2, "events: {:?}", events.borrow());
+        assert_eq!(fallbacks[0].1, "code-model");
+        assert_eq!(fallbacks[0].3, "fallback-model");
+        assert_eq!(fallbacks[1].1, "fallback-model");
+        assert_eq!(fallbacks[1].3, "third-model");
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(
+            reprompts.len(),
+            3,
+            "one re-prompt per candidate: {:?}",
+            events.borrow()
+        );
+        assert!(reprompts.iter().all(|r| !r.2));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legitimate_abort_after_reprompt_is_respected_without_fallback() {
+        // The re-prompt's way out stays open (ADR-044): a model
+        // that answers the abort re-prompt with a substantive abort
+        // is respected verbatim, even with a fallback chain
+        // configured — only a repeat of the missing-context claim
+        // walks the chain.
+        let (root, _short, _valid) = patch_lib_root("refusal-legitimate-second");
+        let legitimate = r#"{"patches":[],"done":false,"abort":"the task is impossible because the file is read-only"}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(legitimate)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the legitimate abort returns an action");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert!(
+            fallback_events(&events).is_empty(),
+            "no fallback for a legitimate second abort: {:?}",
+            events.borrow()
+        );
+        assert_eq!(planner.active_model("code"), "code-model");
+        match action {
+            Action::Abort { reason } => assert_eq!(
+                reason, "the task is impossible because the file is read-only",
+                "the legitimate abort is respected verbatim"
+            ),
+            other => panic!("expected the legitimate Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pinned_model_refusal_never_falls_back() {
+        // A pinned `--model` wins entirely (as in `complete`): even
+        // with a chain configured, a refusal loop on the pin is
+        // respected verbatim after its one re-prompt.
+        let (root, _short, _valid) = patch_lib_root("refusal-pinned");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner.config.model = Some("pinned-model".to_string());
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the pinned abort returns an action");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert_eq!(models_of(&bodies), vec!["pinned-model", "pinned-model"]);
+        assert!(
+            fallback_events(&events).is_empty(),
+            "no fallback away from a pin: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Abort { reason } => assert!(
+                reason.starts_with("No TASK section/ticket is present"),
+                "the pinned abort is respected verbatim: {reason}"
+            ),
+            other => panic!("expected the respected Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refusal_fallback_shares_the_read_round_budget() {
+        // Shared read budget (ADR-044): the primary spends both
+        // read rounds, then refuses twice; the fallback inherits
+        // the spent budget, so its read request is the step's third
+        // and aborts naming the limit — the bound is on the step's
+        // prompt cost, not per candidate.
+        let (root, _short, _valid) = patch_lib_root("refusal-shared-reads");
+        let read = read_reply("src/lib.rs", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read)),
+            (200, chat_body(&read)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(&read)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(msg.contains("third read"), "message: {msg}");
+            }
+            other => panic!("expected the read-limit Aborted, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 5, "bodies: {bodies:?}");
+        assert_eq!(
+            models_of(&bodies),
+            vec![
+                "code-model",
+                "code-model",
+                "code-model",
+                "code-model",
+                "fallback-model"
+            ]
+        );
+        assert_eq!(
+            code_read_events(&events).len(),
+            2,
+            "events: {:?}",
+            events.borrow()
+        );
+        assert_eq!(
+            fallback_events(&events).len(),
+            1,
+            "events: {:?}",
+            events.borrow()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refusal_fallback_shares_the_empty_action_budget() {
+        // Shared empty-action budget (ADR-044): the primary spends
+        // it (empty, then the refusal loop), so the fallback's
+        // empty reply dies with the unchanged Empty-arm error —
+        // ADR-030's one-shot is per step, not per candidate. Only
+        // the abort re-prompt resets per candidate.
+        let (root, _short, _valid) = patch_lib_root("refusal-shared-empty");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(EMPTY_ACTION)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the empty reply returns an action");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
+        assert_eq!(
+            models_of(&bodies),
+            vec!["code-model", "code-model", "code-model", "fallback-model"]
+        );
+        assert_eq!(
+            empty_action_events(&events).len(),
+            1,
+            "events: {:?}",
+            events.borrow()
+        );
+        assert_eq!(
+            fallback_events(&events).len(),
+            1,
+            "events: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Abort { reason } => assert_eq!(
+                reason, "code returned neither patches nor done:true",
+                "the empty error is unchanged"
+            ),
+            other => panic!("expected the same Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_candidates_never_walk_backwards() {
+        // The canonical candidate list is sliced from the current
+        // position (ADR-044 seam): once the role sits on a later
+        // candidate, earlier ones — already failed or refused —
+        // are never offered again, by either fallback path.
+        let root = temp_root("candidates-monotonic");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config.role_fallbacks.insert(
+            "code".to_string(),
+            vec!["fallback-model".to_string(), "third-model".to_string()],
+        );
+        let mut planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(
+            planner.remaining_role_candidates("code"),
+            vec!["primary-model", "fallback-model", "third-model"]
+        );
+        planner
+            .fallback_models
+            .insert("code".to_string(), "fallback-model".to_string());
+        assert_eq!(
+            planner.remaining_role_candidates("code"),
+            vec!["fallback-model", "third-model"]
+        );
+        planner
+            .fallback_models
+            .insert("code".to_string(), "third-model".to_string());
+        assert_eq!(
+            planner.remaining_role_candidates("code"),
+            vec!["third-model"]
+        );
+
+        // Primary from the router assignment (no role map): the
+        // sticky fallback overwrote the resolution cache, so the
+        // primary is unrecoverable — the chain order alone must
+        // still slice correctly, never offering the earlier
+        // fallback again from the last candidate.
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.role_fallbacks.insert(
+            "code".to_string(),
+            vec!["fallback-model".to_string(), "third-model".to_string()],
+        );
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner
+            .fallback_models
+            .insert("code".to_string(), "third-model".to_string());
+        planner
+            .models
+            .insert("code".to_string(), "third-model".to_string());
+        assert_eq!(
+            planner.remaining_role_candidates("code"),
+            vec!["third-model"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn missing_context_matcher_classifies_the_observed_phrasings() {
-        // The four live-observed phrasings (five strings: the
-        // ADR-033 era produced two) all classify as missing-context.
+        // The live-observed phrasings (six strings: the ADR-033 era
+        // produced two, expense-cli run-a21b570cb4ce02da the last)
+        // all classify as missing-context.
         for claim in [
             "No TASK/ticket context was inlined in the prompt; I cannot identify target files, block hashes, or files_allowed. Please provide the active ticket.",
             "No active ticket or task specification was included in the prompt. The supplied src/lib.rs block alone does not define the required change, so any patch would be a guess.",
             "No active ticket/TASK section is present in this prompt; only the constitution guardrails were supplied. Without the ticket I cannot identify authorized targets.",
             "Cannot proceed: .ai/active_task.md context is not available in this conversation, so no active ticket, files_allowed, or target block hashes are known to patch",
             "No active task context available; cannot determine files_allowed or target block hashes. Must read .ai/active_task.md before producing patches.",
+            "No TASK section/ticket is present in the prompt I received; only harness surface system prompts (c1-c8) were provided, so there is no specification to implement.",
         ] {
             assert!(
                 is_missing_context_abort(claim),
