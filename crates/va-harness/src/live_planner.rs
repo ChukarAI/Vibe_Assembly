@@ -636,6 +636,27 @@ impl LiveRouterPlanner {
         std::fs::read_to_string(path).is_ok_and(|text| !text.trim().is_empty())
     }
 
+    /// The opening of the inlined task text, quoted in the abort
+    /// re-prompt as concrete proof the TASK section is present
+    /// (ADR-043): the first non-empty line, trimmed, capped at 120
+    /// chars with an ellipsis when truncated. Only called when
+    /// `task_inlined()` holds, so a non-empty line always exists;
+    /// the quote discloses nothing the model does not already hold
+    /// in the TASK section.
+    fn task_opening_quote(&self) -> String {
+        let text = self.task_text();
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let mut quote: String = line.chars().take(120).collect();
+        if line.chars().count() > 120 {
+            quote.push('…');
+        }
+        quote
+    }
+
     /// Fresh working set from every patch on the current branch.
     fn working_set(&self, session: &Session) -> Vec<WorkingSetEntry> {
         let path = match session.current_path() {
@@ -1382,83 +1403,109 @@ impl LiveRouterPlanner {
         // The patches (and the terminal action) this call produces act as
         // this role — the engine scopes them accordingly.
         self.action_role = Some(role.to_string());
-        let value = self.complete_json(role, &prompt, self.patch_schema(), session, "code")?;
+        let mut value = self.complete_json(role, &prompt, self.patch_schema(), session, "code")?;
         self.last_diagnostics.clear();
         self.last_failure_detail = None;
         // Read rounds are bounded per `code_action` call (ADR-037):
         // the counter is created here and shared by the initial reply
-        // and the empty-action re-prompt below, so a later step gets
-        // its own two rounds.
+        // and every re-prompt below, so a later step gets its own two
+        // rounds.
         let mut read_rounds = 0u32;
         let mut outcome = self.interpret_code_value(&value)?;
         outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
-        if matches!(outcome, CodeOutcome::Empty) {
-            // The reply parsed but carried no action — no patches, no
-            // rewrite, done was not true, no abort string. Re-prompt
-            // the same role exactly once (ADR-030): a model that
-            // answers with an empty action gets one second chance to
-            // do the work, say it is done, or abort with a reason.
-            // The re-prompt goes through `complete_json`, so a
-            // malformed reply still gets its one JSON repair, and cost
-            // caps, cancel, the fallback chain and max_tokens all
-            // apply by construction. Exactly one re-prompt per
-            // `code_action` call — the same budget as JSON repair.
-            let detail = empty_action_detail(&value);
-            let reprompt = format!(
-                "Your previous reply contained no patches, no rewrite, and done was not true ({detail}), so the run cannot proceed. Reply with ONLY JSON using exactly this schema:\n\
-                 {}\n\
-                 Return either one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. Do not reply with empty patches and done:false. No prose, no markdown fences, no commentary.",
-                self.patch_schema(),
-            );
-            let value =
-                self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
-            outcome = self.interpret_code_value(&value)?;
-            // A read request may also arrive on the re-prompt reply;
-            // it spends the same per-call read budget, not a fresh
-            // one (ADR-037).
-            outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
-            self.emit(
-                AgentEventKind::EmptyAction {
-                    role: role.to_string(),
-                    attempt: 1,
-                    succeeded: !matches!(outcome, CodeOutcome::Empty),
-                    detail,
-                },
-                session,
-            );
-        }
-        // A missing-context abort whose claim is provably false —
-        // the TASK section carried a real task text — gets exactly
-        // one re-prompt (ADR-041), mirroring the empty-action
-        // budget. This runs after the empty-action block, so the
-        // live empty-then-abort shape (todo resume2) is covered too;
-        // the two budgets compose to at most two re-prompts per
-        // `code_action` call, plus the shared read-round budget. A
-        // legitimate abort, or a missing-context claim when no real
-        // task was inlined (the claim is then effectively true), is
-        // respected immediately as before.
-        let abort_claim = match &outcome {
-            CodeOutcome::Abort(reason)
-                if is_missing_context_abort(reason) && self.task_inlined() =>
-            {
-                Some(reason.clone())
+        // The two one-shot re-prompts — empty-action (ADR-030) and
+        // missing-context abort (ADR-041) — compose in either order
+        // (ADR-043), each at most once per `code_action` call. The
+        // loop spends whichever budget the current outcome calls for
+        // and re-checks: an empty reply to the abort re-prompt still
+        // gets the empty-action re-prompt when that budget is unspent
+        // (the expense-cli live shape — read, missing-context abort,
+        // empty reply — which killed two runs in a row at step 1),
+        // and a missing-context abort answering the empty-action
+        // re-prompt still gets the abort re-prompt (the todo resume2
+        // shape). The bound is unchanged: at most two re-prompts per
+        // call, plus the shared read-round budget and one JSON repair
+        // per completion. `value` tracks the reply the current
+        // outcome was interpreted from, so the empty-action detail
+        // names what that reply contained.
+        let mut empty_reprompt_used = false;
+        let mut abort_reprompt_used = false;
+        loop {
+            if matches!(outcome, CodeOutcome::Empty) && !empty_reprompt_used {
+                // The reply parsed but carried no action — no patches,
+                // no rewrite, done was not true, no abort string.
+                // Re-prompt the same role exactly once (ADR-030): a
+                // model that answers with an empty action gets one
+                // second chance to do the work, say it is done, or
+                // abort with a reason. The re-prompt goes through
+                // `complete_json`, so a malformed reply still gets its
+                // one JSON repair, and cost caps, cancel, the fallback
+                // chain and max_tokens all apply by construction.
+                empty_reprompt_used = true;
+                let detail = empty_action_detail(&value);
+                let reprompt = format!(
+                    "Your previous reply contained no patches, no rewrite, and done was not true ({detail}), so the run cannot proceed. Reply with ONLY JSON using exactly this schema:\n\
+                     {}\n\
+                     Return either one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. Do not reply with empty patches and done:false. No prose, no markdown fences, no commentary.",
+                    self.patch_schema(),
+                );
+                value =
+                    self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
+                outcome = self.interpret_code_value(&value)?;
+                // A read request may also arrive on the re-prompt
+                // reply; it spends the same per-call read budget, not
+                // a fresh one (ADR-037).
+                outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
+                self.emit(
+                    AgentEventKind::EmptyAction {
+                        role: role.to_string(),
+                        attempt: 1,
+                        succeeded: !matches!(outcome, CodeOutcome::Empty),
+                        detail,
+                    },
+                    session,
+                );
+                continue;
             }
-            _ => None,
-        };
-        if let Some(claim) = abort_claim {
+            // A missing-context abort whose claim is provably false —
+            // the TASK section carried a real task text — gets exactly
+            // one re-prompt (ADR-041), mirroring the empty-action
+            // budget. A legitimate abort, a missing-context claim when
+            // no real task was inlined (the claim is then effectively
+            // true), or a second abort after the budget is spent is
+            // respected immediately as before.
+            let abort_claim = match &outcome {
+                CodeOutcome::Abort(reason)
+                    if !abort_reprompt_used
+                        && is_missing_context_abort(reason)
+                        && self.task_inlined() =>
+                {
+                    Some(reason.clone())
+                }
+                _ => None,
+            };
+            let Some(claim) = abort_claim else {
+                break;
+            };
+            abort_reprompt_used = true;
+            // Quote the task opening back at the model (ADR-043): the
+            // bare assertion that the TASK section is inlined was
+            // twice answered with an empty reply live; the quote is
+            // concrete proof from the prompt the model already holds.
+            let quote = self.task_opening_quote();
             let reprompt = format!(
-                "Your previous reply aborted claiming the task/ticket context is missing, but the TASK section IS inlined in the prompt above, together with the exact blocks to edit and their hashes — there is no ticket file to read and no further context to provide. Reply with ONLY JSON using exactly this schema:\n\
+                "Your previous reply aborted claiming the task/ticket context is missing, but the TASK section IS inlined in the prompt above — it begins: \"{quote}\" — together with the exact blocks to edit and their hashes. There is no ticket file to read and no further context to provide. Reply with ONLY JSON using exactly this schema:\n\
                  {}\n\
                  Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file inside the workspace, or {{\"done\":true}} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — a second abort will be respected. No prose, no markdown fences, no commentary.",
                 self.patch_schema(),
             );
-            let value =
-                self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
+            value = self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
             outcome = self.interpret_code_value(&value)?;
             // A read request may also arrive on the re-prompt reply;
             // it spends the same per-call read budget, not a fresh
-            // one (ADR-037). An empty reply falls to the Empty arm
-            // below — no second empty-action re-prompt is chained.
+            // one (ADR-037). An empty reply loops back to the
+            // empty-action budget above when that is still unspent
+            // (ADR-043).
             outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
             let detail: String = claim.chars().take(200).collect();
             let detail = if claim.chars().count() > 200 {
@@ -1470,6 +1517,12 @@ impl LiveRouterPlanner {
                 AgentEventKind::AbortReprompt {
                     role: role.to_string(),
                     attempt: 1,
+                    // `succeeded` records what this re-prompt's own
+                    // reply did (ADR-041): patches or done. An empty
+                    // reply that later recovers through the
+                    // empty-action re-prompt does not retroactively
+                    // make this re-prompt a success — the two events
+                    // together tell the story (ADR-043).
                     succeeded: matches!(outcome, CodeOutcome::Done | CodeOutcome::Actions(_)),
                     detail,
                 },
@@ -4013,6 +4066,11 @@ mod tests {
     const MISSING_CONTEXT_ABORT_3: &str = r#"{"patches":[],"done":false,"abort":"No active ticket/TASK section is present in this prompt; only the constitution guardrails were supplied. Without the ticket I cannot identify authorized targets."}"#;
     const MISSING_CONTEXT_ABORT_4A: &str = r#"{"patches":[],"done":false,"abort":"Cannot proceed: .ai/active_task.md context is not available in this conversation, so no active ticket, files_allowed, or target block hashes are known to patch"}"#;
     const MISSING_CONTEXT_ABORT_4B: &str = r#"{"patches":[],"done":false,"abort":"No active task context available; cannot determine files_allowed or target block hashes. Must read .ai/active_task.md before producing patches."}"#;
+    /// The expense-cli phrasing (ADR-043): run-1a96dff557015664 and
+    /// run-e25a398454c99573 both aborted this way after a successful
+    /// context read, then answered the abort re-prompt with an empty
+    /// reply and died — the composition gap ADR-043 closes.
+    const MISSING_CONTEXT_ABORT_5: &str = r#"{"patches":[],"done":false,"abort":"No active ticket/TASK was inlined in the prompt, so there is no specification or authorized target block to implement."}"#;
 
     fn abort_reprompt_events(
         events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
@@ -4095,8 +4153,15 @@ mod tests {
             .expect("a second abort still returns an action");
         server.join().expect("fake Router thread");
         // Exactly two completions: the abort and the one re-prompt.
+        // The empty-action budget is not spent on a second abort
+        // (ADR-043 composition does not resurrect it).
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert!(
+            empty_action_events(&events).is_empty(),
+            "no empty-action re-prompt for a second abort: {:?}",
+            events.borrow()
+        );
         let reprompts = abort_reprompt_events(&events);
         assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
         assert!(!reprompts[0].2, "the second abort must not succeed");
@@ -4205,14 +4270,117 @@ mod tests {
     }
 
     #[test]
-    fn abort_reprompt_empty_reply_aborts_with_the_same_error() {
-        // An empty reply to the abort re-prompt does not chain a
-        // second empty-action re-prompt: it falls to the existing
-        // Empty arm, and the event records the re-prompt as not
-        // having let the run proceed.
-        let (root, _short, _valid) = patch_lib_root("abort-then-empty");
+    fn missing_context_abort_then_empty_twice_dies_with_the_same_error() {
+        // Deliberately updated for ADR-043 (was
+        // `abort_reprompt_empty_reply_aborts_with_the_same_error`):
+        // an empty reply to the abort re-prompt now spends the
+        // still-unspent empty-action budget instead of dying at
+        // once. Empty twice still dies with the unchanged Empty-arm
+        // error, after exactly the bounded completions, and both
+        // events record their own re-prompt as not having let the
+        // run proceed.
+        let (root, _short, _valid) = patch_lib_root("abort-empty-empty");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(MISSING_CONTEXT_ABORT_4B)),
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(EMPTY_ACTION)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the empty replies still return an action");
+        server.join().expect("fake Router thread");
+        // Abort, abort re-prompt (empty), empty-action re-prompt
+        // (empty again): three completions, no more.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
+        assert!(!reprompts[0].2, "an empty reply is not a success");
+        let empties = empty_action_events(&events);
+        assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
+        assert!(!empties[0].2, "the second empty is not a success");
+        match action {
+            Action::Abort { reason } => assert_eq!(
+                reason, "code returned neither patches nor done:true",
+                "the empty error is unchanged"
+            ),
+            other => panic!("expected the same Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_then_missing_context_abort_then_empty_then_patch_composes() {
+        // The expense-cli live shape (ADR-043), twice in a row:
+        // run-1a96dff557015664 and run-e25a398454c99573 read a
+        // context file successfully, aborted claiming no ticket was
+        // inlined, answered the abort re-prompt with an empty reply,
+        // and died — even though the empty-action budget was unspent.
+        // Now the empty reply spends that budget and the patch lands.
+        let (root, _short, valid) = patch_lib_root("read-abort-empty-patch");
+        let read = read_reply("src/lib.rs", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_5)),
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the composed re-prompts yield a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
+        // The abort re-prompt quotes the task opening as proof the
+        // TASK section is present.
+        let abort_prompt = user_prompt_of(&bodies[2]);
+        assert!(
+            abort_prompt.contains("it begins: \"Add a greet function.\""),
+            "abort re-prompt quotes the task: {abort_prompt}"
+        );
+        // The empty-action re-prompt follows it, naming the missing
+        // patches.
+        let empty_prompt = user_prompt_of(&bodies[3]);
+        assert!(
+            empty_prompt.contains("contained no patches"),
+            "empty re-prompt: {empty_prompt}"
+        );
+        assert_eq!(code_read_events(&events).len(), 1);
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
+        assert!(
+            !reprompts[0].2,
+            "the abort re-prompt's own reply was empty — not a success"
+        );
+        let empties = empty_action_events(&events);
+        assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
+        assert!(empties[0].2, "the empty re-prompt produced the patch");
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+                let after = crate::patcher::apply_patch(&lib, &op).expect("the patch applies");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_then_missing_context_abort_then_empty_dies_with_the_same_error() {
+        // The symmetric bound (ADR-043): the empty budget is spent
+        // first, the abort re-prompt's reply is empty, and there is
+        // no second empty-action re-prompt — the run dies with the
+        // unchanged Empty-arm error after exactly three completions.
+        let (root, _short, _valid) = patch_lib_root("empty-abort-empty");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(MISSING_CONTEXT_ABORT_5)),
             (200, chat_body(EMPTY_ACTION)),
         ]);
         let (mut planner, events) = patch_lib_planner(&root, port);
@@ -4222,7 +4390,13 @@ mod tests {
             .expect("the empty reply still returns an action");
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        let empties = empty_action_events(&events);
+        assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
+        assert!(
+            empties[0].2,
+            "the empty re-prompt got a decisive abort answer"
+        );
         let reprompts = abort_reprompt_events(&events);
         assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
         assert!(!reprompts[0].2, "an empty reply is not a success");
@@ -4232,6 +4406,52 @@ mod tests {
                 "the empty error is unchanged"
             ),
             other => panic!("expected the same Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn abort_reprompt_quotes_the_task_opening_truncated() {
+        // The quoted proof is the task's first non-empty line,
+        // capped at 120 chars with an ellipsis (ADR-043) — never
+        // the whole task, never a later line.
+        let (root, _short, valid) = patch_lib_root("abort-quote-truncated");
+        let first_line = "Build the expense tracker CLI: add, list, total and remove commands over a plain-text store, pure std only, unit tests included, verify with cargo test.";
+        assert!(
+            first_line.chars().count() > 120,
+            "fixture line must truncate"
+        );
+        let task = format!("{first_line}\nSecond line marker ZQXW must not be quoted.");
+        std::fs::write(root.join(".ai/active_task.md"), &task).unwrap();
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MISSING_CONTEXT_ABORT_5)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the re-prompt patch yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        let expected: String = first_line.chars().take(120).collect();
+        assert!(
+            prompt.contains(&format!("it begins: \"{expected}…\"")),
+            "re-prompt quotes the truncated opening: {prompt}"
+        );
+        assert!(
+            !prompt.contains(first_line),
+            "the whole first line is not quoted: {prompt}"
+        );
+        assert!(
+            !prompt.contains("ZQXW"),
+            "later task lines are not quoted: {prompt}"
+        );
+        match action {
+            Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
+            other => panic!("expected a Patch action, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
     }
