@@ -276,15 +276,45 @@ enum CodeOutcome {
     /// rewrite, done is not true, no abort string.
     Empty,
     /// A request to read a file (or one block of it) before patching
-    /// (ADR-037): the harness inlines the content and re-prompts the
-    /// same role. `block_hash` is the raw hash text the model sent
-    /// (`None` for a whole-file read); it is resolved — and
-    /// validated against the plan targets — by the read round, not
-    /// here, so a read combined with patches can be decided by
-    /// precedence first (patches win, see `interpret_code_value`).
+    /// (ADR-037, scope widened by ADR-042): the harness inlines the
+    /// content and re-prompts the same role. `block_hash` is the raw
+    /// hash text the model sent (`None` for a whole-file read); the
+    /// path is resolved — and validated for workspace confinement
+    /// and the secret-file denylist — by the read round, not here,
+    /// so a read combined with patches can be decided by precedence
+    /// first (patches win, see `interpret_code_value`).
     Read {
         file: PathBuf,
         block_hash: Option<String>,
+    },
+}
+
+/// What one read round resolved to: the workspace-relative label the
+/// event log and re-prompt carry, the section inlined into the
+/// re-prompt, and whether real file content was inlined (`false` for
+/// the missing / not-a-regular-file re-prompt, ADR-042).
+struct ReadInline {
+    file: String,
+    section: String,
+    found: bool,
+}
+
+/// A read request after workspace confinement and the secret-file
+/// denylist have been applied (ADR-042). `relative` is always the
+/// workspace-relative path shown to the model and the event log —
+/// never an absolute host path. `canonical` is the resolved file to
+/// read, so a symlink is followed only after its target has been
+/// proven to stay inside the workspace.
+enum ReadTarget {
+    File {
+        relative: PathBuf,
+        canonical: PathBuf,
+    },
+    Missing {
+        relative: PathBuf,
+    },
+    NotFile {
+        relative: PathBuf,
     },
 }
 
@@ -1329,7 +1359,7 @@ impl LiveRouterPlanner {
              - `replacement` must be the complete new block text, preserving indentation.\n\
              - A FULL FILE section marked \"for reference\" shows the whole target file so the patch can reuse its structs, methods, and dispatch code; it is not a rewrite offer — patch the EXACT BLOCKS above.\n\
              - Author real code. Never emit placeholders such as `todo!()`.\n\
-             - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. At most 2 read rounds per step, and only files in this step's plan may be read.\n\
+             - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. At most 2 read rounds per step; any file inside the workspace may be read, but secret-looking files are refused.\n\
              - If no change is needed, reply {{\"done\":true}}.\n{}",
             self.task_text(),
             block_sections,
@@ -1419,7 +1449,7 @@ impl LiveRouterPlanner {
             let reprompt = format!(
                 "Your previous reply aborted claiming the task/ticket context is missing, but the TASK section IS inlined in the prompt above, together with the exact blocks to edit and their hashes — there is no ticket file to read and no further context to provide. Reply with ONLY JSON using exactly this schema:\n\
                  {}\n\
-                 Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file in this step's plan, or {{\"done\":true}} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — a second abort will be respected. No prose, no markdown fences, no commentary.",
+                 Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file inside the workspace, or {{\"done\":true}} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — a second abort will be respected. No prose, no markdown fences, no commentary.",
                 self.patch_schema(),
             );
             let value =
@@ -1550,9 +1580,10 @@ impl LiveRouterPlanner {
     /// silently treating it as an empty action would spend the one
     /// empty-action re-prompt on a request that names no file. The
     /// block hash is optional and carried as the raw text the model
-    /// sent — resolution and the in-target check happen in the read
-    /// round (`read_inline`), so a read combined with patches can be
-    /// decided by precedence first (see `interpret_code_value`).
+    /// sent — resolution, workspace confinement, and the secret-file
+    /// denylist happen in the read round (`read_inline`), so a read
+    /// combined with patches can be decided by precedence first
+    /// (see `interpret_code_value`).
     fn parse_read_request(&self, item: &Value) -> Result<CodeOutcome, EngineError> {
         let file = item
             .get("file")
@@ -1577,78 +1608,260 @@ impl LiveRouterPlanner {
         Ok(CodeOutcome::Read { file, block_hash })
     }
 
+    /// Resolve one read request against the workspace (ADR-042).
+    ///
+    /// Any file inside the workspace may be read — not only this
+    /// step's plan targets: ADR-035 slices a big Boss plan to at
+    /// most 2 files, so the context the model legitimately needs is
+    /// exactly what was sliced out, and the old in-target rule
+    /// killed two live runs at step 1 for asking. What replaces it
+    /// is confinement plus a secret-file denylist, both fail-closed:
+    ///
+    /// - The requested path (relative to the workspace root, or
+    ///   absolute) is normalized lexically, then canonicalized when
+    ///   it exists (for a missing path, its nearest existing
+    ///   ancestor is canonicalized and the missing suffix
+    ///   re-attached), so `..` traversal and symlinks are resolved
+    ///   before anything is read. The resolved target must stay
+    ///   inside the canonical workspace root; an escape — relative,
+    ///   absolute, or through a symlink — aborts naming the rule
+    ///   and inlines nothing.
+    /// - A secret-looking path (`is_secret_read_path`) is refused
+    ///   the same way. The check runs on the workspace-relative
+    ///   requested path and on the canonical target's relative
+    ///   path, so a symlink with an innocent name pointing at
+    ///   `.env` is still refused.
+    /// - A path inside the workspace that does not exist, or is not
+    ///   a regular file, is not an abort: it resolves to
+    ///   `Missing` / `NotFile` and the read round re-prompts within
+    ///   the existing round bound (see `read_inline`).
+    fn resolve_read_target(&self, file: &Path) -> Result<ReadTarget, EngineError> {
+        let canonical_root = std::fs::canonicalize(&self.config.repo_root).map_err(|e| {
+            EngineError::Aborted(format!(
+                "cannot resolve workspace root {}: {e}",
+                self.config.repo_root.display()
+            ))
+        })?;
+        let candidate = if file.is_absolute() {
+            file.to_path_buf()
+        } else {
+            canonical_root.join(file)
+        };
+        let normalized = normalize_path_lexically(&candidate);
+        let confinement = || {
+            EngineError::Aborted(format!(
+                "code asked to read {} but it is outside the workspace — reads are limited to files inside the workspace",
+                file.display()
+            ))
+        };
+        let secret = || {
+            EngineError::Aborted(format!(
+                "code asked to read {} but secret-looking files are never inlined — reads refuse .env*, credentials*, private-key and similar secret files",
+                file.display()
+            ))
+        };
+        match std::fs::canonicalize(&normalized) {
+            Ok(canonical) => {
+                if !canonical.starts_with(&canonical_root) {
+                    return Err(confinement());
+                }
+                let relative = canonical
+                    .strip_prefix(&canonical_root)
+                    .unwrap_or(&canonical)
+                    .to_path_buf();
+                // The requested spelling is checked too when it is
+                // lexically inside the workspace: `src/../.env`
+                // normalizes to `.env`, and a secret name asked for
+                // through a symlink alias is still a secret name.
+                let requested_relative = normalized.strip_prefix(&canonical_root).ok();
+                if is_secret_read_path(&relative)
+                    || requested_relative.is_some_and(is_secret_read_path)
+                {
+                    return Err(secret());
+                }
+                let relative = if relative.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    relative
+                };
+                let metadata = std::fs::metadata(&canonical).map_err(|e| {
+                    EngineError::Aborted(format!("cannot read {}: {e}", file.display()))
+                })?;
+                if metadata.is_file() {
+                    Ok(ReadTarget::File {
+                        relative,
+                        canonical,
+                    })
+                } else {
+                    Ok(ReadTarget::NotFile { relative })
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // The file itself cannot be canonicalized, so resolve
+                // the nearest existing ancestor and re-attach the
+                // missing suffix: a missing path through a symlinked
+                // directory that leaves the workspace is still a
+                // confinement escape, not a missing file.
+                let resolved = normalized.ancestors().find_map(|ancestor| {
+                    let suffix = normalized.strip_prefix(ancestor).ok()?;
+                    std::fs::canonicalize(ancestor)
+                        .ok()
+                        .map(|canonical| canonical.join(suffix))
+                });
+                let Some(resolved) = resolved else {
+                    return Err(confinement());
+                };
+                if !resolved.starts_with(&canonical_root) {
+                    return Err(confinement());
+                }
+                let relative = resolved
+                    .strip_prefix(&canonical_root)
+                    .unwrap_or(&resolved)
+                    .to_path_buf();
+                if is_secret_read_path(&relative)
+                    || (!file.is_absolute() && is_secret_read_path(file))
+                {
+                    return Err(secret());
+                }
+                let relative = if relative.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    relative
+                };
+                Ok(ReadTarget::Missing { relative })
+            }
+            Err(e) => {
+                // A non-NotFound canonicalize failure (a symlink
+                // loop, a permission error) is judged lexically:
+                // outside the root is a confinement escape, inside
+                // is an honest read error.
+                if !normalized.starts_with(&canonical_root) {
+                    Err(confinement())
+                } else {
+                    Err(EngineError::Aborted(format!(
+                        "cannot read {}: {e}",
+                        file.display()
+                    )))
+                }
+            }
+        }
+    }
+
     /// Render the content one read round inlines, reusing the ADR-031
     /// mechanism: the whole file when it fits `REFERENCE_MAX_BYTES`,
     /// else the requested block (resolved with the same
     /// `lookup_block` the patch path uses, so a read and a patch
-    /// agree on what a hash names). Fail-closed, in order:
-    /// a file outside this step's plan targets is refused, naming
-    /// the rule; an unknown block hash falls back to the whole file
-    /// when it fits, and aborts naming the hash when it does not;
-    /// a whole-file read of a file over the cap aborts naming the
-    /// cap and telling the model to ask for one block instead.
+    /// agree on what a hash names). Scope is the workspace, not the
+    /// plan (ADR-042): confinement escapes and secret-looking files
+    /// abort naming the rule and inline nothing (see
+    /// `resolve_read_target`). A missing path or a path that is not
+    /// a regular file re-prompts instead of aborting — asking for a
+    /// file that is not there is the same class of mistake as
+    /// asking for sliced-out context, and the round bound already
+    /// caps the cost. An unknown block hash falls back to the whole
+    /// file when it fits, and aborts naming the hash when it does
+    /// not; a whole-file read of a file over the cap aborts naming
+    /// the cap and telling the model to ask for one block instead.
     /// A file that cannot be read aborts naming the read error —
-    /// the read round never inlines nothing.
-    fn read_inline(&self, file: &Path, block_hash: Option<&str>) -> Result<String, EngineError> {
-        if !self.plan_targets.iter().any(|t| t.file == file) {
-            return Err(EngineError::Aborted(format!(
-                "code asked to read {} but it is not in this step's plan targets — reads are limited to the files the Boss planned for this step",
-                file.display()
-            )));
+    /// the read round never inlines nothing silently.
+    fn read_inline(
+        &self,
+        file: &Path,
+        block_hash: Option<&str>,
+    ) -> Result<ReadInline, EngineError> {
+        let (relative, canonical) = match self.resolve_read_target(file)? {
+            ReadTarget::File {
+                relative,
+                canonical,
+            } => (relative, canonical),
+            ReadTarget::Missing { relative } => {
+                let label = relative.display().to_string();
+                return Ok(ReadInline {
+                    section: format!(
+                        "READ FILE {label} does not exist in the workspace. No content was inlined.\n"
+                    ),
+                    file: label,
+                    found: false,
+                });
+            }
+            ReadTarget::NotFile { relative } => {
+                let label = relative.display().to_string();
+                return Ok(ReadInline {
+                    section: format!(
+                        "READ PATH {label} is not a regular file in the workspace. No content was inlined.\n"
+                    ),
+                    file: label,
+                    found: false,
+                });
+            }
+        };
+        let label = relative.display().to_string();
+        // A whole-file read over the cap is refused from metadata,
+        // before the file is loaded: asking for a huge log must not
+        // pull it into memory just to say no.
+        if block_hash.is_none() {
+            if let Ok(metadata) = std::fs::metadata(&canonical) {
+                if metadata.len() > REFERENCE_MAX_BYTES as u64 {
+                    return Err(EngineError::Aborted(format!(
+                        "code asked to read {label} whole but the file ({} bytes) is over the {}-byte whole-file read cap — ask for one block by hash instead",
+                        metadata.len(),
+                        REFERENCE_MAX_BYTES
+                    )));
+                }
+            }
         }
-        let full = self.config.repo_root.join(file);
-        let content = std::fs::read_to_string(&full)
-            .map_err(|e| EngineError::Aborted(format!("cannot read {}: {e}", file.display())))?;
-        match block_hash {
+        let content = std::fs::read_to_string(&canonical)
+            .map_err(|e| EngineError::Aborted(format!("cannot read {label}: {e}")))?;
+        let section = match block_hash {
             Some(hash_text) => match lookup_block(&content, hash_text) {
                 Some((_hash, block)) => {
                     let lines: Vec<&str> = content.lines().collect();
                     let body = lines[block.start_line - 1..block.end_line].join("\n");
-                    Ok(format!(
-                        "READ BLOCK {} hash={:04X} lines={}-{}\n---\n{}\n---\n",
-                        file.display(),
+                    format!(
+                        "READ BLOCK {label} hash={:04X} lines={}-{}\n---\n{}\n---\n",
                         (block.hash >> 48) as u16,
                         block.start_line,
                         block.end_line,
                         body
-                    ))
+                    )
                 }
                 None => {
                     if content.len() <= REFERENCE_MAX_BYTES {
-                        Ok(format!(
-                            "READ FILE {} ({} bytes — the requested block hash {hash_text} was not found, so the whole file is shown instead)\n---\n{}\n---\n",
-                            file.display(),
+                        format!(
+                            "READ FILE {label} ({} bytes — the requested block hash {hash_text} was not found, so the whole file is shown instead)\n---\n{}\n---\n",
                             content.len(),
                             content
-                        ))
+                        )
                     } else {
-                        Err(EngineError::Aborted(format!(
-                            "code asked to read block hash `{hash_text}` in {} but no block has that hash, and the file ({} bytes) is over the {}-byte whole-file read cap",
-                            file.display(),
+                        return Err(EngineError::Aborted(format!(
+                            "code asked to read block hash `{hash_text}` in {label} but no block has that hash, and the file ({} bytes) is over the {}-byte whole-file read cap",
                             content.len(),
                             REFERENCE_MAX_BYTES
-                        )))
+                        )));
                     }
                 }
             },
             None => {
                 if content.len() <= REFERENCE_MAX_BYTES {
-                    Ok(format!(
-                        "READ FILE {} ({} bytes)\n---\n{}\n---\n",
-                        file.display(),
+                    format!(
+                        "READ FILE {label} ({} bytes)\n---\n{}\n---\n",
                         content.len(),
                         content
-                    ))
+                    )
                 } else {
-                    Err(EngineError::Aborted(format!(
-                        "code asked to read {} whole but the file ({} bytes) is over the {}-byte whole-file read cap — ask for one block by hash instead",
-                        file.display(),
+                    return Err(EngineError::Aborted(format!(
+                        "code asked to read {label} whole but the file ({} bytes) is over the {}-byte whole-file read cap — ask for one block by hash instead",
                         content.len(),
                         REFERENCE_MAX_BYTES
-                    )))
+                    )));
                 }
             }
-        }
+        };
+        Ok(ReadInline {
+            file: label,
+            section,
+            found: true,
+        })
     }
 
     /// Drive read rounds until the outcome is no longer a read
@@ -1661,8 +1874,13 @@ impl LiveRouterPlanner {
     /// deadline reserve (checked inside `complete`, ADR-036) and
     /// max_tokens all apply by construction — no separate
     /// deadline-reserve interaction is needed. One `CodeRead` event
-    /// is emitted per round, recording the requested file (and block
-    /// when present). A third read request aborts naming the limit.
+    /// is emitted per round that resolves — including a missing /
+    /// not-a-regular-file re-prompt, which spends the round —
+    /// recording the workspace-relative file (and block when
+    /// present). A refused read (confinement escape, secret-looking
+    /// file, over-cap whole file, unknown hash on a large file)
+    /// emits no event: the refusal is the error itself. A third
+    /// read request aborts naming the limit.
     fn handle_read_rounds(
         &mut self,
         role: &str,
@@ -1682,16 +1900,22 @@ impl LiveRouterPlanner {
                 AgentEventKind::CodeRead {
                     role: role.to_string(),
                     round: *rounds,
-                    file: file.display().to_string(),
+                    file: inline.file.clone(),
                     block_hash: block_hash.clone(),
                 },
                 session,
             );
+            let intro = if inline.found {
+                "Here is the content you asked to read:"
+            } else {
+                "The read you asked for could not be inlined:"
+            };
             let reprompt = format!(
-                "Here is the content you asked to read:\n{inline}\n\
+                "{intro}\n{}\n\
                  Reply with ONLY JSON using exactly this schema:\n\
                  {}\n\
                  Return one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. You may ask to read again (at most {MAX_READ_ROUNDS} read rounds per step), but prefer patching with the content above. No prose, no markdown fences, no commentary.",
+                inline.section,
                 self.patch_schema(),
             );
             let value =
@@ -2289,6 +2513,84 @@ const REWRITE_AFTER_FAILED_VERIFICATIONS: u32 = 1;
 /// today's behavior (blocks only). The cap is per file; a plan
 /// targeting several large files inlines each one under the cap.
 const REFERENCE_MAX_BYTES: usize = 16 * 1024;
+
+/// Lexically normalize an absolute path: drop `.` components and
+/// resolve `..` against the components before it, without touching
+/// the filesystem. Read resolution (ADR-042) normalizes first so a
+/// `src/../../outside` request is judged by where it lands, not by
+/// how it is spelled; existing paths are then canonicalized, which
+/// additionally resolves symlinks. The candidate is always absolute
+/// (joined onto the canonical workspace root, or absolute as
+/// requested), so a `..` at the root stays at the root, matching
+/// the filesystem.
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized
+}
+
+/// Whether a workspace-relative read path names an obvious secret
+/// file (ADR-042). Inlining sends the content to the model
+/// provider, so secret-looking files are refused outright, before
+/// any content is read. The check is name-based and
+/// case-insensitive (Windows filesystems fold case), and it runs
+/// over every path component, so `.ssh/config` and
+/// `credentials/prod.json` are refused as surely as `.env` itself.
+/// The exact list: any component named `.ssh`, `.aws`, `.gnupg`,
+/// `.git`, `.hg`, or `.svn`; any component starting with `.env`,
+/// `credentials`, `id_rsa`, `id_ed25519`, `id_ecdsa`, or `id_dsa`;
+/// a component named exactly `.netrc`, `.npmrc`, `.pypirc`,
+/// `.git-credentials`, or `secrets`, or starting with `secrets.`;
+/// and any component ending with `.key`, `.pem`, `.p12`, `.pfx`,
+/// `.ppk`, `.keystore`, `.jks`, `.kdbx`, or `.secret`. It is a
+/// denylist of obvious shapes, not a proof: a
+/// secret under an unlisted name can still be inlined if asked.
+fn is_secret_read_path(relative: &Path) -> bool {
+    relative.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy().to_lowercase();
+        matches!(
+            name.as_str(),
+            ".ssh" | ".aws" | ".gnupg" | ".git" | ".hg" | ".svn"
+        ) || name.starts_with(".env")
+            || name.starts_with("credentials")
+            || name.starts_with("id_rsa")
+            || name.starts_with("id_ed25519")
+            || name.starts_with("id_ecdsa")
+            || name.starts_with("id_dsa")
+            || matches!(
+                name.as_str(),
+                ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "secrets"
+            )
+            || name.starts_with("secrets.")
+            || [
+                ".key",
+                ".pem",
+                ".p12",
+                ".pfx",
+                ".ppk",
+                ".keystore",
+                ".jks",
+                ".kdbx",
+                ".secret",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    })
+}
 
 /// Verification stderr shown to the Debug role, capped in chars
 /// (not bytes, so a multi-byte character is never split). The raw
@@ -4098,24 +4400,174 @@ mod tests {
     }
 
     #[test]
-    fn read_of_an_out_of_target_file_aborts_naming_the_rule() {
-        let (root, _short, _valid) = patch_lib_root("read-out-of-target");
-        let read = read_reply("src/other.rs", None);
+    fn read_of_sliced_out_workspace_file_inlines_it_and_patch_applies() {
+        // ADR-042, the expense-cli shape: the Boss planned five
+        // files, ADR-035 sliced the step to lib.rs + main.rs, and
+        // the code role asked to read the sliced-out src/model.rs
+        // for context. Under ADR-037 that aborted the run; now any
+        // workspace file may be read.
+        let (root, _short, valid) = patch_lib_root("read-sliced-out");
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            root.join("src/model.rs"),
+            "pub struct Expense {\n    pub amount_cents: i64,\n}\n",
+        )
+        .unwrap();
+        let read = read_reply("src/model.rs", None);
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner.plan_targets = vec![
+            Target {
+                file: PathBuf::from("src/lib.rs"),
+                block_hash: None,
+            },
+            Target {
+                file: PathBuf::from("src/main.rs"),
+                block_hash: None,
+            },
+        ];
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after the sliced-out read yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("READ FILE src/model.rs"),
+            "re-prompt must inline the sliced-out file: {prompt}"
+        );
+        assert!(
+            prompt.contains("pub struct Expense"),
+            "re-prompt must carry the sliced-out file's content: {prompt}"
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(reads[0].1, 1);
+        assert_eq!(reads[0].2, "src/model.rs");
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+                let after = crate::patcher::apply_patch(&lib, &op).expect("the patch applies");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_of_cargo_toml_outside_plan_targets_works() {
+        // ADR-042, the other expense-cli death: the code role asked
+        // for Cargo.toml (crate name / edition), which is never a
+        // plan target. It is inside the workspace, so it reads.
+        let (root, _short, valid) = patch_lib_root("read-cargo-toml");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"expense\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let read = read_reply("Cargo.toml", None);
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after the Cargo.toml read yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("READ FILE Cargo.toml"),
+            "re-prompt must inline Cargo.toml: {prompt}"
+        );
+        assert!(
+            prompt.contains("name = \"expense\""),
+            "re-prompt must carry Cargo.toml's content: {prompt}"
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(reads[0].2, "Cargo.toml");
+        match action {
+            Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_outside_the_workspace_is_refused_without_inlining() {
+        // ADR-042 confinement: a `..` escape aborts naming the rule,
+        // inlines nothing, and emits no CodeRead event.
+        let (root, _short, _valid) = patch_lib_root("read-escape");
+        let outside_name = format!(
+            "{}-outside.txt",
+            root.file_name().unwrap().to_string_lossy()
+        );
+        let outside = root.parent().unwrap().join(&outside_name);
+        std::fs::write(&outside, "OUTSIDE_WORKSPACE_MARKER\n").unwrap();
+        let read = read_reply(&format!("../{outside_name}"), None);
         let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&read))]);
         let (mut planner, events) = patch_lib_planner(&root, port);
         let session = Session::new();
         match planner.code_action(&session) {
             Err(EngineError::Aborted(msg)) => {
-                assert!(msg.contains("plan targets"), "message: {msg}");
-                assert!(msg.contains("src/other.rs"), "message: {msg}");
+                assert!(msg.contains("outside the workspace"), "message: {msg}");
+                assert!(msg.contains(&outside_name), "message: {msg}");
             }
-            other => panic!("expected Aborted(plan targets), got {other:?}"),
+            other => panic!("expected Aborted(outside the workspace), got {other:?}"),
         }
         server.join().expect("fake Router thread");
         // Bounded: exactly one completion — the refusal happens
-        // before any re-prompt, so no second request is placed.
+        // before any re-prompt, so no second request is placed and
+        // the outside content never reaches the provider.
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert!(
+            !bodies[0].contains("OUTSIDE_WORKSPACE_MARKER"),
+            "outside content must never be inlined: {}",
+            bodies[0]
+        );
+        assert!(
+            code_read_events(&events).is_empty(),
+            "a refused read emits no CodeRead event: {:?}",
+            events.borrow()
+        );
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_of_a_secret_file_is_refused_without_inlining() {
+        // ADR-042 denylist: inlining sends content to the provider,
+        // so a secret-looking file aborts naming the rule and its
+        // content never leaves the workspace.
+        let (root, _short, _valid) = patch_lib_root("read-secret");
+        std::fs::write(root.join(".env"), "API_KEY=SECRET_MARKER\n").unwrap();
+        let read = read_reply(".env", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&read))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(msg.contains("secret-looking"), "message: {msg}");
+                assert!(msg.contains(".env"), "message: {msg}");
+            }
+            other => panic!("expected Aborted(secret-looking), got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert!(
+            !bodies[0].contains("SECRET_MARKER"),
+            "secret content must never be inlined: {}",
+            bodies[0]
+        );
         assert!(
             code_read_events(&events).is_empty(),
             "a refused read emits no CodeRead event: {:?}",
@@ -4125,15 +4577,242 @@ mod tests {
     }
 
     #[test]
+    fn read_resolution_allows_absolute_inside_and_refuses_escapes() {
+        // ADR-042 resolution, directly: an absolute path inside the
+        // workspace reads (labelled workspace-relative); an absolute
+        // path outside and a `..` escape are refused; on Unix, a
+        // symlink escaping the workspace is refused by confinement
+        // and a symlink with an innocent name pointing at `.env` is
+        // refused by the denylist on the resolved target.
+        let (root, _short, _valid) = patch_lib_root("read-resolution");
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"expense\"\n").unwrap();
+        let planner = LiveRouterPlanner::new(&root);
+
+        let inline = planner
+            .read_inline(&root.join("Cargo.toml"), None)
+            .expect("an absolute path inside the workspace reads");
+        assert!(inline.found);
+        assert_eq!(inline.file, "Cargo.toml");
+        assert!(
+            inline.section.contains("READ FILE Cargo.toml"),
+            "section: {}",
+            inline.section
+        );
+
+        // An absolute path inside the workspace that does not exist
+        // is the missing-file re-prompt, labelled relative.
+        let inline = planner
+            .read_inline(&root.join("src/missing.rs"), None)
+            .expect("a missing absolute-inside path re-prompts");
+        assert!(!inline.found);
+        assert_eq!(inline.file, "src/missing.rs");
+
+        let outside_name = format!(
+            "{}-outside.txt",
+            root.file_name().unwrap().to_string_lossy()
+        );
+        let outside = root.parent().unwrap().join(&outside_name);
+        std::fs::write(&outside, "OUTSIDE_WORKSPACE_MARKER\n").unwrap();
+        for escape in [
+            outside.clone(),
+            PathBuf::from(format!("../{outside_name}")),
+            PathBuf::from("src/../../").join(&outside_name),
+        ] {
+            match planner.read_inline(&escape, None) {
+                Err(EngineError::Aborted(msg)) => {
+                    assert!(msg.contains("outside the workspace"), "message: {msg}")
+                }
+                Err(other) => panic!("expected Aborted(outside), got {other:?}"),
+                Ok(inline) => panic!(
+                    "escape {} must not inline: {}",
+                    escape.display(),
+                    inline.section
+                ),
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("src/escape.txt")).unwrap();
+            match planner.read_inline(Path::new("src/escape.txt"), None) {
+                Err(EngineError::Aborted(msg)) => {
+                    assert!(msg.contains("outside the workspace"), "message: {msg}")
+                }
+                Err(other) => panic!("expected Aborted(outside), got {other:?}"),
+                Ok(inline) => panic!("symlink escape must not inline: {}", inline.section),
+            }
+            // A missing file through a symlinked directory that
+            // leaves the workspace is a confinement escape, not a
+            // missing-file re-prompt.
+            let outside_dir = root.parent().unwrap().join(format!(
+                "{}-outside-dir",
+                root.file_name().unwrap().to_string_lossy()
+            ));
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, root.join("src/outdir")).unwrap();
+            match planner.read_inline(Path::new("src/outdir/missing.txt"), None) {
+                Err(EngineError::Aborted(msg)) => {
+                    assert!(msg.contains("outside the workspace"), "message: {msg}")
+                }
+                Err(other) => panic!("expected Aborted(outside), got {other:?}"),
+                Ok(inline) => panic!(
+                    "missing path through an escaping symlink must not re-prompt: {}",
+                    inline.section
+                ),
+            }
+            let _ = std::fs::remove_dir_all(&outside_dir);
+            std::fs::write(root.join(".env"), "API_KEY=SECRET_MARKER\n").unwrap();
+            std::os::unix::fs::symlink("../.env", root.join("src/innocent.txt")).unwrap();
+            match planner.read_inline(Path::new("src/innocent.txt"), None) {
+                Err(EngineError::Aborted(msg)) => {
+                    assert!(msg.contains("secret-looking"), "message: {msg}")
+                }
+                Err(other) => panic!("expected Aborted(secret-looking), got {other:?}"),
+                Ok(inline) => panic!("symlink to .env must not inline: {}", inline.section),
+            }
+        }
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn secret_read_path_matcher_classifies_the_denylist() {
+        for path in [
+            ".env",
+            ".env.local",
+            ".envrc",
+            "config/credentials.json",
+            "credentials",
+            "id_rsa",
+            "id_rsa.pub",
+            "id_ed25519",
+            "keys/prod.pem",
+            "certs/app.key",
+            "cert.p12",
+            "cert.pfx",
+            "app.keystore",
+            "app.jks",
+            "vault.kdbx",
+            ".ssh/config",
+            ".aws/credentials",
+            ".gnupg/pubring.kbx",
+            ".git/config",
+            "keys/prod.ppk",
+            ".netrc",
+            ".npmrc",
+            ".git-credentials",
+            "secrets.yaml",
+            "secrets",
+            "app.secret",
+            ".ENV",
+            "ID_RSA",
+            "Prod.PEM",
+        ] {
+            assert!(
+                is_secret_read_path(Path::new(path)),
+                "secret shape must match: {path}"
+            );
+        }
+        for path in [
+            "Cargo.toml",
+            "src/model.rs",
+            "src/environment.rs",
+            "src/keyboard.rs",
+            "monkey.txt",
+            "src/secrets_manager.rs",
+            "docs/env.md",
+            "src/tokenizer.rs",
+        ] {
+            assert!(
+                !is_secret_read_path(Path::new(path)),
+                "ordinary file must not match: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_of_a_nonexistent_workspace_file_reprompts_within_the_budget() {
+        // ADR-042: a missing in-workspace file is not an abort. The
+        // round is spent, the re-prompt says the file does not
+        // exist, and the model patches with what it has.
+        let (root, _short, valid) = patch_lib_root("read-missing");
+        let read = read_reply("src/missing.rs", None);
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after the missing-file re-prompt yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("could not be inlined"),
+            "re-prompt must say the read could not be inlined: {prompt}"
+        );
+        assert!(
+            prompt.contains("src/missing.rs does not exist in the workspace"),
+            "re-prompt must name the missing file: {prompt}"
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(reads[0].1, 1);
+        assert_eq!(reads[0].2, "src/missing.rs");
+        match action {
+            Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_of_a_directory_reprompts_within_the_budget() {
+        // ADR-042: a directory is not a regular file; like a missing
+        // path it re-prompts within the round bound instead of
+        // aborting (and never blocks opening a FIFO or device).
+        let (root, _short, valid) = patch_lib_root("read-directory");
+        let read = read_reply("src", None);
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after the directory re-prompt yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("READ PATH src is not a regular file"),
+            "re-prompt must say the path is not a regular file: {prompt}"
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(reads[0].2, "src");
+        match action {
+            Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn third_read_round_aborts_naming_the_limit() {
-        // Two reads succeed (each re-prompted with the inlined
-        // file); the third read request aborts instead of inlining.
+        // Two workspace reads succeed (each re-prompted with the
+        // inlined file — ADR-042 scope, neither is a plan target
+        // beyond lib.rs); the third read request aborts instead of
+        // inlining. The bound did not move with the scope.
         let (root, _short, _valid) = patch_lib_root("read-third-round");
-        let read = read_reply("src/lib.rs", None);
+        std::fs::write(root.join("src/model.rs"), "pub struct Expense;\n").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"expense\"\n").unwrap();
         let (port, server, bodies) = run_fake_router_capturing(vec![
-            (200, chat_body(&read)),
-            (200, chat_body(&read)),
-            (200, chat_body(&read)),
+            (200, chat_body(&read_reply("src/model.rs", None))),
+            (200, chat_body(&read_reply("Cargo.toml", None))),
+            (200, chat_body(&read_reply("src/lib.rs", None))),
         ]);
         let (mut planner, events) = patch_lib_planner(&root, port);
         let session = Session::new();
@@ -4150,8 +4829,9 @@ mod tests {
         let reads = code_read_events(&events);
         assert_eq!(reads.len(), 2, "events: {:?}", events.borrow());
         assert_eq!(reads[0].1, 1);
+        assert_eq!(reads[0].2, "src/model.rs");
         assert_eq!(reads[1].1, 2);
-        assert!(reads.iter().all(|r| r.2 == "src/lib.rs"));
+        assert_eq!(reads[1].2, "Cargo.toml");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4159,13 +4839,13 @@ mod tests {
     fn patches_win_over_a_read_in_the_same_reply() {
         // ADR-037 precedence: a reply carrying both patches and a
         // read is progress — the patches apply and the read is
-        // ignored, not honoured. The read names a file outside the
-        // plan, which would abort on its own; that it does not abort
-        // here pins the precedence.
+        // ignored, not honoured. The read names a path outside the
+        // workspace, which would abort on its own; that it does not
+        // abort here pins the precedence.
         let (root, _short, valid) = patch_lib_root("read-with-patches");
         let mut combined: serde_json::Value =
             serde_json::from_str(&valid).expect("the patch reply parses");
-        combined["read"] = serde_json::json!({"file": "src/other.rs"});
+        combined["read"] = serde_json::json!({"file": "../outside.txt"});
         let reply = combined.to_string();
         let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&reply))]);
         let (mut planner, events) = patch_lib_planner(&root, port);
@@ -4306,6 +4986,18 @@ mod tests {
         assert!(
             prompt.contains("At most 2 read rounds per step"),
             "prompt must state the read bound: {prompt}"
+        );
+        assert!(
+            prompt.contains("any file inside the workspace may be read"),
+            "prompt must state the workspace read scope: {prompt}"
+        );
+        assert!(
+            prompt.contains("secret-looking files are refused"),
+            "prompt must state the secret-file refusal: {prompt}"
+        );
+        assert!(
+            !prompt.contains("only files in this step's plan may be read"),
+            "prompt must not state the old plan-target scope: {prompt}"
         );
         assert!(
             prompt.contains("\"read\":{\"file\""),
