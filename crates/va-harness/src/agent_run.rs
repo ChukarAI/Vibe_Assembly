@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use va_core::agent_errors::{
-    invalid_router_endpoint, unknown_role as unknown_role_error, AgentError,
+    invalid_models_timeout, invalid_router_endpoint, unknown_role as unknown_role_error, AgentError,
 };
 use va_core::agent_roles::{
     check_depth, is_free_model, load_agent_roles, validate_against_router, AgentRoles, RoleModel,
@@ -37,8 +37,9 @@ use va_core::agent_roles::{
 use va_core::knowledge::context_window_tokens;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::router_client::{
-    fetch_v1_models_detailed_with_auth, resolve_router_endpoint, validate_call_timeout_ms,
-    validate_max_tokens, GatewayModel, RouterAuth, RouterEndpoint, DEFAULT_CHAT_TIMEOUT_MS,
+    fetch_v1_models_detailed_with_auth, resolve_models_timeout_ms, resolve_router_endpoint,
+    validate_call_timeout_ms, validate_max_tokens, GatewayModel, RouterAuth, RouterEndpoint,
+    DEFAULT_CHAT_TIMEOUT_MS, DEFAULT_MODELS_TIMEOUT_MS,
 };
 use va_core::runtime::AtomicStateSync;
 
@@ -1335,6 +1336,12 @@ pub fn preview_agent_run(
     let mut validated: Vec<PreviewValidation> = Vec::new();
     let mut refusal: Option<PreviewRefusal> = None;
     let mut advertised: Vec<GatewayModel> = Vec::new();
+    // Models-fetch timeout (ADR-073), resolved once: environment,
+    // else the 900 ms default (preview has no flag). Resolving is a
+    // pure environment read — the offline/external branches below
+    // never consult it, so a malformed value cannot refuse a
+    // preview that makes no Router call.
+    let models_timeout_ms = resolve_models_timeout_ms(None);
     if req.offline_mock {
         for row in &preview_roles {
             validated.push(PreviewValidation {
@@ -1364,8 +1371,22 @@ pub fn preview_agent_run(
             message: err.message.clone(),
             fix: err.fix.clone(),
         });
+    } else if let Err(e) = &models_timeout_ms {
+        // Malformed models-fetch timeout (ADR-073): same refusal
+        // shape, before any call — never a silent 900 ms fallback
+        // that would preview as router_unreachable against a slow
+        // Router.
+        let err = invalid_models_timeout(e);
+        refusal = Some(PreviewRefusal {
+            code: err.code.to_string(),
+            message: err.message.clone(),
+            fix: err.fix.clone(),
+        });
     } else {
-        match fetch_v1_models_detailed_with_auth(&auth, 900) {
+        // The branch above refused on Err, so this is the resolved
+        // value; unwrap_or keeps the branch total.
+        let models_timeout_ms = models_timeout_ms.unwrap_or(DEFAULT_MODELS_TIMEOUT_MS);
+        match fetch_v1_models_detailed_with_auth(&auth, models_timeout_ms) {
             Ok(list) => {
                 advertised = list;
                 for outcome in validate_against_router(&roles, &advertised) {
@@ -1564,11 +1585,45 @@ fn execute_run(
     // (offline mock, or every used role external): those runs never
     // call the Router, so a broken override must not refuse them.
     let mut router_endpoint: Option<RouterEndpoint> = None;
+    // Models-fetch timeout for the pre-flight below (ADR-073):
+    // environment, else the 900 ms default. Resolved in the same
+    // gate as the endpoint, so a malformed value refuses before
+    // any call and never refuses an offline/external run.
+    let mut models_timeout_ms = DEFAULT_MODELS_TIMEOUT_MS;
     if !req.offline_mock && !roles_all_external(&req, &roles) {
         match resolve_router_endpoint() {
             Ok(endpoint) => router_endpoint = Some(endpoint),
             Err(e) => {
                 let err = invalid_router_endpoint(&e);
+                let result = AgentRunResult {
+                    status: "refused".to_string(),
+                    mode: mode.as_str().to_string(),
+                    run_id: run_id.clone(),
+                    models_used: BTreeMap::new(),
+                    steps: base.steps,
+                    patches: base.patches,
+                    verifications: base.verifications,
+                    judge_rejections: base.judge_rejections,
+                    cost_micros: base.cost_micros,
+                    duration_ms: base.duration_ms + started.elapsed().as_millis() as u64,
+                    files_touched: base.files_touched.clone(),
+                    answer: None,
+                    error: Some(err.to_string()),
+                    error_kind: Some(err.code.to_string()),
+                    stop_reason: StopReason::Other,
+                    budget_kind: None,
+                    estimated_cost_micros: None,
+                    cost_estimate_basis: None,
+                    escalate_tournament: false,
+                    auto_resume_attempts: 0,
+                };
+                return finalize_run(&state, &session, started, result);
+            }
+        }
+        match resolve_models_timeout_ms(None) {
+            Ok(timeout_ms) => models_timeout_ms = timeout_ms,
+            Err(e) => {
+                let err = invalid_models_timeout(&e);
                 let result = AgentRunResult {
                     status: "refused".to_string(),
                     mode: mode.as_str().to_string(),
@@ -1602,7 +1657,7 @@ fn execute_run(
     // refuse a run that needs nothing from it.
     let mut advertised: Vec<GatewayModel> = Vec::new();
     if !req.offline_mock && !roles_all_external(&req, &roles) {
-        match fetch_v1_models_detailed_with_auth(&auth, 900) {
+        match fetch_v1_models_detailed_with_auth(&auth, models_timeout_ms) {
             Ok(list) => {
                 advertised = list;
                 let bad: Vec<String> = validate_against_router(&roles, &advertised)
@@ -1663,7 +1718,7 @@ fn execute_run(
                     files_touched: base.files_touched.clone(),
                     answer: None,
                     error: Some(format!(
-                        "Vibe Router did not answer GET /v1/models: {e} (is the Router running? set VIBE_ROUTER_URL or VIBE_ROUTER_HOST/VIBE_ROUTER_PORT, or run with offline_mock)"
+                        "Vibe Router did not answer GET /v1/models: {e} (is the Router running? set VIBE_ROUTER_URL or VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; for a slow or non-local Router raise VIBE_ROUTER_MODELS_TIMEOUT_MS, 100..=30000, default 900; or run with offline_mock)"
                     )),
                     error_kind: Some("router_unreachable".to_string()),
                     stop_reason: StopReason::UpstreamUnavailable,

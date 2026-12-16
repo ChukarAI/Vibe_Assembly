@@ -44,7 +44,8 @@ use va_core::knowledge::{auto_combo, Role};
 use va_core::model_recommend::{metadata_for, recommend};
 use va_core::modes::{ExecutionMode, ReasoningEffort};
 use va_core::router_client::{
-    available_model_pool, fetch_v1_models_detailed_default, resolve_router_endpoint, RouterAuth,
+    available_model_pool, fetch_v1_models_detailed_default, resolve_models_timeout_ms,
+    resolve_router_endpoint, RouterAuth,
 };
 use va_core::runtime::AtomicStateSync;
 use va_harness::agent_events::AgentEvent;
@@ -243,7 +244,8 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "free_only": { "type": "boolean", "description": "Only list free models (default false)" }
+                            "free_only": { "type": "boolean", "description": "Only list free models (default false)" },
+                            "models_timeout_ms": { "type": "integer", "description": "Timeout in milliseconds for the GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router." }
                         }
                     }
                 },
@@ -332,7 +334,8 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                         "type": "object",
                         "properties": {
                             "probe": { "type": "boolean", "description": "Also probe each mapped role's primary and first fallback model with one tiny completion (default false)" },
-                            "probe_timeout_ms": { "type": "integer", "description": "Per-call probe timeout in milliseconds (100..=300000, default 30000); only valid together with probe" }
+                            "probe_timeout_ms": { "type": "integer", "description": "Per-call probe timeout in milliseconds (100..=300000, default 30000); only valid together with probe" },
+                            "models_timeout_ms": { "type": "integer", "description": "Timeout in milliseconds for the plain checks' GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router. Does not bound probe completions." }
                         }
                     }
                 },
@@ -525,6 +528,35 @@ fn agent_error_json(err: &va_core::agent_errors::AgentError) -> Value {
         "message": err.to_string(),
         "data": doc["error"],
     })
+}
+
+/// The optional MCP `models_timeout_ms` argument (ADR-073),
+/// fail-closed like the CLI flag: a non-integer or out-of-range
+/// value is an error, never a silent default. `None` means no
+/// override — the environment, then the 900 ms default, decides at
+/// resolution time.
+fn models_timeout_arg(args: &Value) -> Result<Option<u64>, Value> {
+    match args.get("models_timeout_ms") {
+        None => Ok(None),
+        Some(v) => {
+            let value = v.as_u64().ok_or_else(|| {
+                json!({"code": -32602, "message": "`models_timeout_ms` must be an integer number of milliseconds"})
+            })?;
+            va_core::router_client::validate_models_timeout_ms(value)
+                .map(Some)
+                .map_err(|e| agent_error_json(&va_core::agent_errors::invalid_models_timeout(&e)))
+        }
+    }
+}
+
+/// Resolve the effective models-fetch timeout for one MCP call
+/// (ADR-073): the tool's `models_timeout_ms` argument where the
+/// tool has one, else the environment, else 900 ms. A malformed
+/// environment value is the structured `invalid_models_timeout`
+/// refusal, before any Router call.
+fn resolved_models_timeout_ms(override_ms: Option<u64>) -> Result<u64, Value> {
+    resolve_models_timeout_ms(override_ms)
+        .map_err(|e| agent_error_json(&va_core::agent_errors::invalid_models_timeout(&e)))
 }
 
 /// One run event as an MCP `notifications/message` line: the event
@@ -968,7 +1000,8 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                             &va_core::agent_errors::invalid_router_endpoint(&e),
                         ));
                     }
-                    match fetch_v1_models_detailed_default(900) {
+                    let models_timeout_ms = resolved_models_timeout_ms(None)?;
+                    match fetch_v1_models_detailed_default(models_timeout_ms) {
                         Ok(advertised) => {
                             let results: Vec<Value> =
                                 validate_against_router(&roles, &advertised)
@@ -1189,7 +1222,8 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             let endpoint = resolve_router_endpoint().map_err(|e| {
                 agent_error_json(&va_core::agent_errors::invalid_router_endpoint(&e))
             })?;
-            let advertised = fetch_v1_models_detailed_default(900).map_err(|e| {
+            let models_timeout_ms = resolved_models_timeout_ms(models_timeout_arg(args)?)?;
+            let advertised = fetch_v1_models_detailed_default(models_timeout_ms).map_err(|e| {
                 json!({"code": -32000, "message": format!("Vibe Router did not answer GET {}: {e}", endpoint.models_path)})
             })?;
             let (host, port) = (endpoint.host.clone(), endpoint.port);
@@ -1614,7 +1648,8 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                         .map_err(|e| json!({"code": -32602, "message": e}))?
                 }
             };
-            let checks = run_doctor_checks(r);
+            let models_timeout_ms = models_timeout_arg(args)?;
+            let checks = run_doctor_checks(r, models_timeout_ms);
             let probe_report = if probe {
                 Some(run_doctor_probe(r, probe_timeout_ms))
             } else {
@@ -1665,7 +1700,8 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             resolve_router_endpoint().map_err(|e| {
                 agent_error_json(&va_core::agent_errors::invalid_router_endpoint(&e))
             })?;
-            let advertised = fetch_v1_models_detailed_default(900).map_err(|e| {
+            let models_timeout_ms = resolved_models_timeout_ms(None)?;
+            let advertised = fetch_v1_models_detailed_default(models_timeout_ms).map_err(|e| {
                 json!({"code": -32000, "message": format!("Vibe Router did not answer GET /v1/models: {e}")})
             })?;
             let top_n = args.get("top_n").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
@@ -2890,6 +2926,49 @@ mod tests {
                 .unwrap()
                 .contains("no roles mapped"),
             "{doc}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_models_timeout_ms_validates_fail_closed() {
+        // ADR-073: out-of-range / non-integer models_timeout_ms on
+        // the doctor and router-models tools is refused with the
+        // structured code, never defaulted or clamped.
+        let root = mcp_temp_root("models-timeout");
+        for (tool, args) in [
+            (
+                "vibe_assembly_agent_doctor",
+                json!({"models_timeout_ms": 99}),
+            ),
+            (
+                "vibe_assembly_agent_doctor",
+                json!({"models_timeout_ms": 30001}),
+            ),
+            (
+                "vibe_assembly_router_models",
+                json!({"models_timeout_ms": 99}),
+            ),
+            (
+                "vibe_assembly_router_models",
+                json!({"models_timeout_ms": "5000"}),
+            ),
+            (
+                "vibe_assembly_router_models",
+                json!({"models_timeout_ms": -5}),
+            ),
+        ] {
+            let resp = call_tool(&root, tool, args);
+            assert_eq!(resp["error"]["code"], -32602, "{tool}: {resp}");
+        }
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_router_models",
+            json!({"models_timeout_ms": 99}),
+        );
+        assert_eq!(
+            resp["error"]["data"]["code"], "invalid_models_timeout",
+            "{resp}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -3865,7 +3865,13 @@ impl GlassPreview {
             let fetched = cx
                 .background_executor()
                 .spawn(async {
-                    let router = va_core::router_client::fetch_v1_models_detailed_default(900);
+                    // Models-fetch timeout (ADR-073): environment,
+                    // else the 900 ms default. A malformed value
+                    // makes no call and degrades like an unreachable
+                    // Router (builtin catalogue), never a silent
+                    // fallback to probing with the default.
+                    let router = va_core::router_client::resolve_models_timeout_ms(None)
+                        .and_then(va_core::router_client::fetch_v1_models_detailed_default);
                     let (host, port) = va_core::local_node::local_endpoint();
                     let local = va_core::local_node::probe_vibe_local(&host, port, 400);
                     let workers = va_core::local_node::discover_lan_workers(

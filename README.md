@@ -472,6 +472,7 @@ Common environment variables:
 | `VIBE_ROUTER_HOST` / `VIBE_ROUTER_PORT` | Router address (default `127.0.0.1:20128`); each overrides the matching part of `VIBE_ROUTER_URL` |
 | `VIBE_ROUTER_PATH` | Assignment endpoint path (default `/v1/assignment`, public; falls back to the admin-guarded `/api/assignment` and `/v1/models`) |
 | `VIBE_ROUTER_CHAT_PATH` | Chat completions path (default `/v1/chat/completions`) |
+| `VIBE_ROUTER_MODELS_TIMEOUT_MS` | Timeout for the `GET /v1/models` catalogue fetch, whole milliseconds `100..=30000` (default `900`); raise it for a slow or non-local Router. `--models-timeout-ms` on `agent doctor` / `agent models` (and MCP `models_timeout_ms`) wins over it |
 | `VIBE_ROUTER_TOKEN` / `VIBE_ROUTER_BEARER` / `NINEROUTER_API_KEY` | Router bearer credentials (environment-first) |
 | `VIBE_ROUTER_API_KEY` / `VIBE_ROUTER_KEY` | Router API-key credentials (environment-first) |
 | `VIBE_MODE` / `VIBE_LANG` / `VIBE_MODEL` | Initial desktop selectors (CLI and TUI use flags) |

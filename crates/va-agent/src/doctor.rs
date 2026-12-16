@@ -19,8 +19,8 @@ use va_core::agent_roles::{load_agent_roles, validate_against_router, AgentRoles
 use va_core::local_node::{local_endpoint, probe_vibe_local};
 use va_core::modes::ReasoningEffort;
 use va_core::router_client::{
-    chat_completion, fetch_v1_models_detailed_default, resolve_router_endpoint, ChatMessage,
-    GatewayModel, RequestContext, RouterAuth, RouterEndpoint,
+    chat_completion, fetch_v1_models_detailed_default, resolve_models_timeout_ms,
+    resolve_router_endpoint, ChatMessage, GatewayModel, RequestContext, RouterAuth, RouterEndpoint,
 };
 use va_harness::live_planner::completion_failure_is_fallback_eligible;
 
@@ -68,10 +68,21 @@ impl DoctorCheck {
 /// Run every check. The Router is fetched at most once and the result
 /// shared between the checks that need it. This path makes no
 /// completion calls, ever (ADR-063): the only Router traffic is the
-/// one `GET /v1/models` below.
-pub fn run_doctor_checks(root: &Path) -> Vec<DoctorCheck> {
+/// one `GET /v1/models` below, bounded by the resolved models-fetch
+/// timeout (ADR-073): `models_timeout_ms` (CLI `--models-timeout-ms`
+/// / MCP `models_timeout_ms`) wins over
+/// `VIBE_ROUTER_MODELS_TIMEOUT_MS`, which wins over the 900 ms
+/// default. A malformed override makes no call and fails the
+/// `router_reachable` check naming the bad value — doctor reports
+/// configuration problems as checks, it does not abort the report.
+pub fn run_doctor_checks(root: &Path, models_timeout_ms: Option<u64>) -> Vec<DoctorCheck> {
     let advertised: Result<Vec<GatewayModel>, String> =
-        fetch_v1_models_detailed_default(900).map_err(|e| e.to_string());
+        match resolve_models_timeout_ms(models_timeout_ms) {
+            Ok(timeout_ms) => fetch_v1_models_detailed_default(timeout_ms),
+            Err(e) => Err(format!(
+                "invalid models timeout: {e} (no Router call was made)"
+            )),
+        };
     run_doctor_checks_with(root, &advertised)
 }
 
@@ -223,7 +234,7 @@ fn run_doctor_checks_with(
             checks.push(DoctorCheck::fail(
                 "router_reachable",
                 format!("GET /v1/models failed: {e}"),
-                "start the Router (`vibe-assembly-agent up`) or set VIBE_ROUTER_URL or VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; use --offline-mock for runs that must not touch the Router",
+                "start the Router (`vibe-assembly-agent up`) or set VIBE_ROUTER_URL or VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; for a slow or non-local Router raise the models-fetch timeout (--models-timeout-ms or VIBE_ROUTER_MODELS_TIMEOUT_MS, 100..=30000, default 900); use --offline-mock for runs that must not touch the Router",
             ));
             checks.push(DoctorCheck::warn(
                 "models_resolvable",

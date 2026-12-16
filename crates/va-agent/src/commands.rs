@@ -10,8 +10,8 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 use va_core::agent_errors::{
-    invalid_router_endpoint, router_unreachable as router_unreachable_error,
-    unknown_role as unknown_role_error, AgentError,
+    invalid_models_timeout, invalid_router_endpoint,
+    router_unreachable as router_unreachable_error, unknown_role as unknown_role_error, AgentError,
 };
 use va_core::agent_roles::{
     load_agent_roles, parse_agent_roles, save_agent_roles, serialize_agent_roles,
@@ -26,7 +26,8 @@ use va_core::local_node::{
 use va_core::model_recommend::{metadata_for, recommend};
 use va_core::modes::{ExecutionMode, ReasoningEffort};
 use va_core::router_client::{
-    fetch_v1_models_detailed_default, resolve_router_endpoint, RouterAuth, RouterEndpoint,
+    fetch_v1_models_detailed_default, resolve_models_timeout_ms, resolve_router_endpoint,
+    RouterAuth, RouterEndpoint,
 };
 use va_harness::agent_events::{AgentEvent, EventSink};
 use va_harness::agent_plan::{
@@ -178,6 +179,17 @@ pub fn agent_error_structured(err: &AgentError, json: bool) -> ExitCode {
 fn resolved_router_endpoint(json: bool) -> Result<RouterEndpoint, ExitCode> {
     resolve_router_endpoint()
         .map_err(|e| agent_error_structured(&invalid_router_endpoint(&e), json))
+}
+
+/// The resolved models-fetch timeout (ADR-073), or the structured
+/// refusal for a malformed override. Precedence: the command's
+/// `--models-timeout-ms` flag (where the command has one) →
+/// `VIBE_ROUTER_MODELS_TIMEOUT_MS` → the 900 ms default. Commands
+/// resolve before fetching, so a typo refuses before any call
+/// instead of reading as an unreachable Router.
+fn resolved_models_timeout_ms(flag_ms: Option<u64>, json: bool) -> Result<u64, ExitCode> {
+    resolve_models_timeout_ms(flag_ms)
+        .map_err(|e| agent_error_structured(&invalid_models_timeout(&e), json))
 }
 
 /// Per-call Router credentials from CLI flags: `None` when neither flag
@@ -903,6 +915,12 @@ pub enum AgentCommand {
         /// Only list free models
         #[arg(long)]
         free_only: bool,
+        /// Timeout in milliseconds for the GET /v1/models fetch
+        /// (100..=30000, default 900; wins over
+        /// VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or
+        /// non-local Router.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(100..=30_000))]
+        models_timeout_ms: Option<u64>,
     },
     /// Run one task through the loop with the role map applied
     Run {
@@ -1237,6 +1255,13 @@ pub enum AgentCommand {
         /// default 30000); only valid together with --probe
         #[arg(long, requires = "probe", value_parser = clap::value_parser!(u64).range(100..=300_000))]
         probe_timeout_ms: Option<u64>,
+        /// Timeout in milliseconds for the plain checks'
+        /// GET /v1/models fetch (100..=30000, default 900; wins over
+        /// VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or
+        /// non-local Router. Does not bound --probe completions
+        /// (that is --probe-timeout-ms).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(100..=30_000))]
+        models_timeout_ms: Option<u64>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1570,7 +1595,11 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             if let Err(code) = resolved_router_endpoint(*json) {
                 return code;
             }
-            match fetch_v1_models_detailed_default(900) {
+            let models_timeout_ms = match resolved_models_timeout_ms(None, *json) {
+                Ok(timeout_ms) => timeout_ms,
+                Err(code) => return code,
+            };
+            match fetch_v1_models_detailed_default(models_timeout_ms) {
                 Ok(advertised) => {
                     let results = validate_against_router(&roles, &advertised);
                     let unknown = results
@@ -1666,12 +1695,20 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 }
             }
         }
-        AgentCommand::Models { json, free_only } => {
+        AgentCommand::Models {
+            json,
+            free_only,
+            models_timeout_ms,
+        } => {
             let endpoint = match resolved_router_endpoint(*json) {
                 Ok(endpoint) => endpoint,
                 Err(code) => return code,
             };
-            let advertised = match fetch_v1_models_detailed_default(900) {
+            let models_timeout_ms = match resolved_models_timeout_ms(*models_timeout_ms, *json) {
+                Ok(timeout_ms) => timeout_ms,
+                Err(code) => return code,
+            };
+            let advertised = match fetch_v1_models_detailed_default(models_timeout_ms) {
                 Ok(m) => m,
                 Err(e) => {
                     return agent_error(
@@ -2282,9 +2319,10 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
         AgentCommand::Doctor {
             probe,
             probe_timeout_ms,
+            models_timeout_ms,
             json,
         } => {
-            let checks = run_doctor_checks(root);
+            let checks = run_doctor_checks(root, *models_timeout_ms);
             // ADR-063: --probe adds the per-role completion proof on
             // top of the plain checks; without it, doctor's output
             // and exit code are exactly as before.
@@ -2410,7 +2448,11 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             if let Err(code) = resolved_router_endpoint(*json) {
                 return code;
             }
-            let advertised = match fetch_v1_models_detailed_default(900) {
+            let models_timeout_ms = match resolved_models_timeout_ms(None, *json) {
+                Ok(timeout_ms) => timeout_ms,
+                Err(code) => return code,
+            };
+            let advertised = match fetch_v1_models_detailed_default(models_timeout_ms) {
                 Ok(m) => m,
                 Err(e) => {
                     return agent_error_structured(&router_unreachable_error(&e.to_string()), *json)
@@ -3021,10 +3063,12 @@ mod tests {
             AgentCommand::Doctor {
                 probe,
                 probe_timeout_ms,
+                models_timeout_ms,
                 json,
             } => {
                 assert!(!probe);
                 assert_eq!(probe_timeout_ms, None);
+                assert_eq!(models_timeout_ms, None);
                 assert!(!json);
             }
             _ => panic!("expected a doctor subcommand"),
@@ -3043,10 +3087,12 @@ mod tests {
             AgentCommand::Doctor {
                 probe,
                 probe_timeout_ms,
+                models_timeout_ms,
                 json,
             } => {
                 assert!(probe);
                 assert_eq!(probe_timeout_ms, Some(5_000));
+                assert_eq!(models_timeout_ms, None);
                 assert!(json);
             }
             _ => panic!("expected a doctor subcommand"),
@@ -3066,6 +3112,45 @@ mod tests {
             "300001"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn models_timeout_flag_parses_fail_closed_on_doctor_and_models() {
+        // ADR-073: --models-timeout-ms on doctor and models; absent
+        // means no override (environment, then the 900 ms default).
+        let cli = TestCli::try_parse_from(["va", "doctor", "--models-timeout-ms", "5000"]).unwrap();
+        match cli.cmd {
+            AgentCommand::Doctor {
+                models_timeout_ms, ..
+            } => assert_eq!(models_timeout_ms, Some(5_000)),
+            _ => panic!("expected a doctor subcommand"),
+        }
+        let cli = TestCli::try_parse_from(["va", "models", "--models-timeout-ms", "5000"]).unwrap();
+        match cli.cmd {
+            AgentCommand::Models {
+                models_timeout_ms, ..
+            } => assert_eq!(models_timeout_ms, Some(5_000)),
+            _ => panic!("expected a models subcommand"),
+        }
+        let cli = TestCli::try_parse_from(["va", "models"]).unwrap();
+        match cli.cmd {
+            AgentCommand::Models {
+                models_timeout_ms, ..
+            } => assert_eq!(models_timeout_ms, None),
+            _ => panic!("expected a models subcommand"),
+        }
+        // Out-of-range and malformed values are refused at parse
+        // time — never silently clamped or defaulted.
+        for argv in [
+            vec!["va", "doctor", "--models-timeout-ms", "99"],
+            vec!["va", "doctor", "--models-timeout-ms", "30001"],
+            vec!["va", "models", "--models-timeout-ms", "99"],
+            vec!["va", "models", "--models-timeout-ms", "30001"],
+            vec!["va", "models", "--models-timeout-ms", "5s"],
+            vec!["va", "models", "--models-timeout-ms", "-5"],
+        ] {
+            assert!(TestCli::try_parse_from(argv.clone()).is_err(), "{argv:?}");
+        }
     }
 
     #[test]

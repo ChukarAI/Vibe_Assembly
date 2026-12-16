@@ -57,6 +57,105 @@ pub fn validate_call_timeout_ms(value: u64) -> Result<u64, String> {
     }
     Ok(value)
 }
+/// Default timeout for the Router model-catalogue fetch
+/// (`GET /v1/models`, ADR-073): 900 ms, the historical fixed value
+/// every call site used before it became configurable. Short enough
+/// that a cold launch or pre-flight stays responsive when no Router
+/// is running; a non-local Router (LAN, tunnel, cold gateway) can
+/// legitimately need longer, which is what the override is for.
+pub const DEFAULT_MODELS_TIMEOUT_MS: u64 = 900;
+/// Bounds for an explicit models-fetch timeout (ADR-073):
+/// 100..=30_000 ms. Below 100 ms no real gateway answers, so the
+/// value is certainly a mistake (e.g. seconds typed into a
+/// milliseconds field); above 30 s a dead Router would hold a
+/// pre-flight hostage longer than the check is worth. Out-of-range
+/// input is an error, never a silent clamp.
+pub const MIN_MODELS_TIMEOUT_MS: u64 = 100;
+pub const MAX_MODELS_TIMEOUT_MS: u64 = 30_000;
+/// Environment variable that raises (or lowers) the models-fetch
+/// timeout for every surface at once (ADR-073). The endpoint itself
+/// is resolved separately (ADR-057); this variable shapes only how
+/// long the catalogue fetch waits.
+pub const MODELS_TIMEOUT_ENV: &str = "VIBE_ROUTER_MODELS_TIMEOUT_MS";
+
+/// Fail-closed validation for an explicit models-fetch timeout:
+/// MIN_MODELS_TIMEOUT_MS..=MAX_MODELS_TIMEOUT_MS. Zero is not "no
+/// timeout" (an unset value means the 900 ms default).
+pub fn validate_models_timeout_ms(value: u64) -> Result<u64, String> {
+    if !(MIN_MODELS_TIMEOUT_MS..=MAX_MODELS_TIMEOUT_MS).contains(&value) {
+        return Err(format!(
+            "models timeout must be {MIN_MODELS_TIMEOUT_MS}..={MAX_MODELS_TIMEOUT_MS} ms"
+        ));
+    }
+    Ok(value)
+}
+
+/// Resolve the effective models-fetch timeout (ADR-073).
+///
+/// Precedence, highest first: the explicit caller override (CLI
+/// `--models-timeout-ms` / MCP `models_timeout_ms`) → the
+/// `VIBE_ROUTER_MODELS_TIMEOUT_MS` environment variable → the
+/// unchanged 900 ms default. Only the winning source is validated:
+/// an explicit override is how an operator works around a broken
+/// environment value, so a malformed variable does not refuse a
+/// call that never consults it. A set-but-malformed variable with
+/// no override is an error naming the variable and the offending
+/// value, never a silent fallback to the default — the same
+/// fail-closed rule as endpoint resolution (ADR-057). An empty or
+/// whitespace-only value counts as unset.
+pub fn resolve_models_timeout_ms(override_ms: Option<u64>) -> Result<u64, String> {
+    if let Some(value) = override_ms {
+        return validate_models_timeout_ms(value);
+    }
+    match std::env::var_os(MODELS_TIMEOUT_ENV) {
+        None => Ok(DEFAULT_MODELS_TIMEOUT_MS),
+        Some(value) => match value.into_string() {
+            Ok(text) => resolve_models_timeout_ms_from(None, &|_| Some(text.clone())),
+            Err(_) => Err(format!(
+                "invalid {MODELS_TIMEOUT_ENV}: value is not valid UTF-8; unset it or set a plain-text value"
+            )),
+        },
+    }
+}
+
+/// The pure core of [`resolve_models_timeout_ms`]: `get` reads the
+/// environment variable by name (`None` = unset). Split out so the
+/// precedence and validation rules are testable without mutating
+/// the process environment shared by parallel tests.
+pub fn resolve_models_timeout_ms_from(
+    override_ms: Option<u64>,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<u64, String> {
+    if let Some(value) = override_ms {
+        return validate_models_timeout_ms(value);
+    }
+    let Some(raw) = get(MODELS_TIMEOUT_ENV) else {
+        return Ok(DEFAULT_MODELS_TIMEOUT_MS);
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(DEFAULT_MODELS_TIMEOUT_MS);
+    }
+    // Decimal digits only, like the port parser: `5s`, `1.5`, `-5`,
+    // and `+5000` are typos to name, not shapes to guess at.
+    let parsed = if value.bytes().all(|b| b.is_ascii_digit()) {
+        value.parse::<u64>().ok()
+    } else {
+        None
+    };
+    match parsed {
+        Some(n) => validate_models_timeout_ms(n).map_err(|_| {
+            format!(
+                "invalid {MODELS_TIMEOUT_ENV} `{value}`: expected a timeout in milliseconds \
+                 {MIN_MODELS_TIMEOUT_MS}..={MAX_MODELS_TIMEOUT_MS} (default {DEFAULT_MODELS_TIMEOUT_MS})"
+            )
+        }),
+        None => Err(format!(
+            "invalid {MODELS_TIMEOUT_ENV} `{value}`: expected a timeout in milliseconds \
+             {MIN_MODELS_TIMEOUT_MS}..={MAX_MODELS_TIMEOUT_MS} (default {DEFAULT_MODELS_TIMEOUT_MS})"
+        )),
+    }
+}
 /// Default per-call output cap (`max_tokens`) sent when the caller sets
 /// none: 16_384 tokens (ADR-027). The old default of 4096 was proven too
 /// small live: in the 2026-12-09 NVIDIA trial Nemotron 3 Lightning, a
@@ -1899,6 +1998,62 @@ mod tests {
         ] {
             let err = validate_call_timeout_ms(bad).unwrap_err();
             assert!(err.contains("10000..=600000"), "value {bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn models_timeout_resolution_precedence_and_bounds_are_fail_closed() {
+        // ADR-073: default unchanged at the historical 900 ms.
+        assert_eq!(DEFAULT_MODELS_TIMEOUT_MS, 900);
+        let unset = |_: &str| None;
+        assert_eq!(resolve_models_timeout_ms_from(None, &unset), Ok(900));
+        // Empty / whitespace-only environment counts as unset, the
+        // same deliberate exception as endpoint resolution.
+        for blank in ["", "   "] {
+            assert_eq!(
+                resolve_models_timeout_ms_from(None, &|_| Some(blank.to_string())),
+                Ok(900),
+                "blank value {blank:?}"
+            );
+        }
+        // Environment wins over the default; surrounding whitespace
+        // is trimmed (the `VAR= 5000` script shape).
+        assert_eq!(
+            resolve_models_timeout_ms_from(None, &|_| Some(" 5000 ".to_string())),
+            Ok(5_000)
+        );
+        // Explicit override wins over the environment — including a
+        // malformed one, which is never consulted.
+        assert_eq!(
+            resolve_models_timeout_ms_from(Some(2_500), &|_| Some("5000".to_string())),
+            Ok(2_500)
+        );
+        assert_eq!(
+            resolve_models_timeout_ms_from(Some(2_500), &|_| Some("junk".to_string())),
+            Ok(2_500)
+        );
+        // Boundaries parse; just outside them refuses.
+        assert_eq!(
+            resolve_models_timeout_ms_from(Some(MIN_MODELS_TIMEOUT_MS), &unset),
+            Ok(MIN_MODELS_TIMEOUT_MS)
+        );
+        assert_eq!(
+            resolve_models_timeout_ms_from(Some(MAX_MODELS_TIMEOUT_MS), &unset),
+            Ok(MAX_MODELS_TIMEOUT_MS)
+        );
+        for bad in [0, 5, MIN_MODELS_TIMEOUT_MS - 1, MAX_MODELS_TIMEOUT_MS + 1] {
+            let err = resolve_models_timeout_ms_from(Some(bad), &unset).unwrap_err();
+            assert!(err.contains("100..=30000"), "override {bad}: {err}");
+        }
+        // Malformed / out-of-range environment values name the
+        // variable and the value; nothing clamps, nothing defaults.
+        for bad in ["junk", "5s", "1.5", "-5", "+5000", "99", "30001", "0"] {
+            let err = resolve_models_timeout_ms_from(None, &|_| Some(bad.to_string())).unwrap_err();
+            assert!(
+                err.contains("VIBE_ROUTER_MODELS_TIMEOUT_MS") && err.contains(bad),
+                "env {bad:?}: {err}"
+            );
+            assert!(err.contains("100..=30000"), "env {bad:?}: {err}");
         }
     }
 

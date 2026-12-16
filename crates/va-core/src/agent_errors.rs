@@ -163,6 +163,22 @@ pub fn invalid_router_endpoint(detail: &str) -> AgentError {
     )
 }
 
+/// The models-fetch timeout override (`--models-timeout-ms` /
+/// `models_timeout_ms` / `VIBE_ROUTER_MODELS_TIMEOUT_MS`, ADR-073)
+/// is malformed or out of range. The call refuses before any Router
+/// traffic: silently clamping or falling back to the 900 ms default
+/// would hide the typo and re-create the spurious pre-flight
+/// failure the override exists to fix.
+pub fn invalid_models_timeout(detail: &str) -> AgentError {
+    AgentError::new(
+        "invalid_models_timeout",
+        detail.to_string(),
+        "set the models timeout to a whole number of milliseconds 100..=30000 \
+         (--models-timeout-ms, MCP models_timeout_ms, or VIBE_ROUTER_MODELS_TIMEOUT_MS), \
+         or unset it for the 900 ms default; no Router call was made",
+    )
+}
+
 /// A run id with no record under `.ai/agent_runs/`.
 pub fn unknown_run(run_id: &str, known_ids: &[String]) -> AgentError {
     let candidates: Vec<&str> = known_ids.iter().map(String::as_str).collect();
