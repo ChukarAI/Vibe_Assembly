@@ -150,6 +150,7 @@ impl StepVerifier for SandboxJudgeVerifier {
                 stderr: "sandbox execution failed".into(),
                 timed_out: false,
                 duration: std::time::Duration::ZERO,
+                confinement: "test double".into(),
             })
     }
 
@@ -384,6 +385,7 @@ mod tests {
                 },
                 timed_out: false,
                 duration: std::time::Duration::from_millis(1),
+                confinement: "test double".into(),
             }
         }
         fn judge(&mut self, _diff: &[DiffLine]) -> Verdict {

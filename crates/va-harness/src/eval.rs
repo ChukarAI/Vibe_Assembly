@@ -498,6 +498,7 @@ fn run_attempt_in(
         scopes.insert(role.as_str().to_string(), roles.role_scope(role.as_str()));
     }
     let mut engine = Engine::new(workspace)
+        .with_sandbox_mode(roles.limits.sandbox_mode)
         .with_max_steps(max_steps)
         .with_profile(ExecutionMode::Code, LanguageLens::Auto)
         .with_context_window(ContextWindowConfig::default())

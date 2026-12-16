@@ -74,6 +74,7 @@ use crate::model_profile::StrengthTier;
 use crate::modes::ReasoningEffort;
 use crate::router_client::{validate_call_timeout_ms, validate_max_tokens, GatewayModel};
 use crate::runtime::AtomicStateSync;
+use crate::sandbox::SandboxMode;
 
 /// File name (inside `.ai/`) holding the agent role map.
 pub const AGENT_ROLES_FILE: &str = "agent_roles.json";
@@ -260,6 +261,11 @@ pub struct AgentLimits {
     /// (ADR-091). Additive optional limit: absent means the
     /// default; written only when non-default.
     pub transport_retry_budget_ms: u64,
+    /// Gate-execution confinement (ADR-095): `limits.sandbox_mode`
+    /// (`read-only|workspace-write|danger-full-access`), default
+    /// workspace-write. Additive optional, written only when
+    /// non-default, fail-closed on an unknown slug.
+    pub sandbox_mode: SandboxMode,
 }
 
 impl Default for AgentLimits {
@@ -270,6 +276,7 @@ impl Default for AgentLimits {
             run_timeout_ms: DEFAULT_RUN_TIMEOUT_MS,
             max_depth: DEFAULT_MAX_DEPTH,
             transport_retry_budget_ms: DEFAULT_TRANSPORT_RETRY_BUDGET_MS,
+            sandbox_mode: SandboxMode::default(),
         }
     }
 }
@@ -641,6 +648,20 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
             .as_object()
             .ok_or_else(|| format!("invalid {AGENT_ROLES_FILE}: `limits` must be an object"))?;
         for (key, v) in limits_obj {
+            if key == "sandbox_mode" {
+                if version != u64::from(AGENT_ROLES_VERSION) {
+                    return Err(format!(
+                        "invalid {AGENT_ROLES_FILE}: `sandbox_mode` needs schema version {AGENT_ROLES_VERSION}"
+                    ));
+                }
+                let s = v.as_str().ok_or_else(|| {
+                    format!("invalid {AGENT_ROLES_FILE}: `sandbox_mode` must be a string")
+                })?;
+                out.limits.sandbox_mode = s
+                    .parse::<SandboxMode>()
+                    .map_err(|e| format!("invalid {AGENT_ROLES_FILE}: {e}"))?;
+                continue;
+            }
             let n = v.as_u64().ok_or_else(|| {
                 format!("invalid {AGENT_ROLES_FILE}: limit `{key}` must be a non-negative integer")
             })?;
@@ -759,6 +780,12 @@ pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
         Value::from(roles.limits.run_timeout_ms),
     );
     limits.insert("max_depth".to_string(), Value::from(roles.limits.max_depth));
+    if roles.limits.sandbox_mode != SandboxMode::default() {
+        limits.insert(
+            "sandbox_mode".to_string(),
+            Value::String(roles.limits.sandbox_mode.as_str().to_string()),
+        );
+    }
     if roles.limits.transport_retry_budget_ms != DEFAULT_TRANSPORT_RETRY_BUDGET_MS {
         limits.insert(
             "transport_retry_budget_ms".to_string(),
@@ -1239,6 +1266,31 @@ mod tests {
     }
 
     #[test]
+    fn limits_sandbox_mode_parses_round_trips_and_fails_closed() {
+        let doc = r#"{"version": 3, "roles": {"code": {"model": "x"}},
+            "limits": {"sandbox_mode": "read-only"}}"#;
+        let roles = parse_agent_roles(doc).unwrap();
+        assert_eq!(roles.limits.sandbox_mode, SandboxMode::ReadOnly);
+        let serialized = serialize_agent_roles(&roles);
+        assert!(
+            serialized.contains("\"sandbox_mode\": \"read-only\""),
+            "{serialized}"
+        );
+        assert_eq!(parse_agent_roles(&serialized).unwrap(), roles);
+        // Default stays absent from the serialized map.
+        let plain = parse_agent_roles(r#"{"version": 3, "roles": {}}"#).unwrap();
+        assert_eq!(plain.limits.sandbox_mode, SandboxMode::WorkspaceWrite);
+        assert!(!serialize_agent_roles(&plain).contains("sandbox_mode"));
+        for bad in [
+            r#"{"version": 3, "roles": {}, "limits": {"sandbox_mode": "full"}}"#,
+            r#"{"version": 3, "roles": {}, "limits": {"sandbox_mode": 1}}"#,
+            r#"{"version": 2, "roles": {}, "limits": {"sandbox_mode": "read-only"}}"#,
+        ] {
+            assert!(parse_agent_roles(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn version_three_rejects_bad_tier() {
         for (doc, needle) in [
             (
@@ -1346,12 +1398,14 @@ mod tests {
                 effort_levels: None,
                 members: None,
                 price_micros: None,
+                ..Default::default()
             },
             GatewayModel {
                 id: "qwen3-coder:free".to_string(),
                 effort_levels: None,
                 members: None,
                 price_micros: None,
+                ..Default::default()
             },
         ];
         let results = validate_against_router(&roles, &advertised);
@@ -1476,12 +1530,14 @@ mod tests {
                 effort_levels: None,
                 members: None,
                 price_micros: None,
+                ..Default::default()
             },
             GatewayModel {
                 id: "claude-sonnet-4.6".to_string(),
                 effort_levels: None,
                 members: None,
                 price_micros: None,
+                ..Default::default()
             },
         ];
         let results = validate_against_router(&roles, &advertised);
@@ -1499,12 +1555,14 @@ mod tests {
                 effort_levels: None,
                 members: Some(vec!["some-model".to_string()]),
                 price_micros: None,
+                ..Default::default()
             },
             GatewayModel {
                 id: "other:free".to_string(),
                 effort_levels: None,
                 members: None,
                 price_micros: None,
+                ..Default::default()
             },
         ];
         assert!(is_free_model("other:free", &advertised));

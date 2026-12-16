@@ -37,6 +37,7 @@ impl StepVerifier for MockVerifier {
             },
             timed_out: false,
             duration: std::time::Duration::from_millis(1),
+            confinement: "test double".into(),
         }
     }
     fn judge(&mut self, _diff: &[DiffLine]) -> Verdict {

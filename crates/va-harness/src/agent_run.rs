@@ -1801,17 +1801,23 @@ fn execute_run(
         if let Some(price) = model.price_micros {
             config.model_pricing_micros.insert(model.id.clone(), price);
         }
-        // ADR-081: the advertised effort ladder is a tier signal.
-        if model.effort_levels.is_some() {
-            config
-                .model_signals
-                .entry(model.id.clone())
-                .or_default()
-                .merge(ModelSignals {
-                    effort_levels: model.effort_levels.clone(),
-                    ..ModelSignals::default()
-                });
-        }
+        // ADR-081/094: advertised effort ladder + model
+        // intelligence are tier signals (stated tier / coding
+        // strength beat heuristics in derivation).
+        config
+            .model_signals
+            .entry(model.id.clone())
+            .or_default()
+            .merge(ModelSignals {
+                context_window: model.context_window,
+                effort_levels: model.effort_levels.clone(),
+                stated_tier: model.stated_tier,
+                coding_strength_permille: model.coding_strength_permille,
+                family: model.family.clone(),
+                free: model.free,
+                supports_tools: model.supports_tools,
+                ..ModelSignals::default()
+            });
     }
     // ADR-081: one assignment fetch for tier signals (class,
     // context window, ticket size, role->model hints), so the
@@ -1851,7 +1857,12 @@ fn execute_run(
                         class: role.class.clone(),
                         context_window: role.context_window,
                         ticket_size: role.recommended_ticket_size.clone(),
-                        effort_levels: None,
+                        stated_tier: role.stated_tier,
+                        coding_strength_permille: role.coding_strength_permille,
+                        family: role.family.clone(),
+                        free: role.free,
+                        supports_tools: role.supports_tools,
+                        ..ModelSignals::default()
                     });
             }
         }
@@ -1959,6 +1970,7 @@ fn execute_run(
         scopes.insert(role.as_str().to_string(), roles.role_scope(role.as_str()));
     }
     let mut engine = Engine::new(root)
+        .with_sandbox_mode(roles.limits.sandbox_mode)
         .with_max_steps(remaining_steps)
         .with_profile(mode, LanguageLens::Auto)
         .with_context_window(context)
@@ -2488,6 +2500,7 @@ mod tests {
             effort_levels: None,
             members: None,
             price_micros: None,
+            ..Default::default()
         };
         let req = AgentRunRequest {
             task: "x".to_string(),
@@ -2507,6 +2520,7 @@ mod tests {
             effort_levels: None,
             members: None,
             price_micros: None,
+            ..Default::default()
         };
         let (estimate, basis) = estimate_cost(&req, &paid_roles, std::slice::from_ref(&paid));
         assert_eq!(estimate, None);
@@ -3241,6 +3255,7 @@ mod tests {
             effort_levels: None,
             members: None,
             price_micros: None,
+            ..Default::default()
         }];
         let (estimate, _) = estimate_cost(&req, &mixed, &advertised);
         assert_eq!(estimate, None);

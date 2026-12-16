@@ -877,6 +877,14 @@ impl Engine {
         self
     }
 
+    /// Set gate-execution confinement mode (ADR-095), keeping the
+    /// rest of the sandbox config (root, timeout, env allowlist).
+    pub fn with_sandbox_mode(mut self, mode: va_core::sandbox::SandboxMode) -> Self {
+        let config = SandboxConfig::default_for(&self.repo).with_mode(mode);
+        self.sandbox = SandboxExecutor::new(config);
+        self
+    }
+
     pub fn with_verification_command(mut self, cmd: impl Into<String>) -> Self {
         self.verification_commands.push(cmd.into());
         self

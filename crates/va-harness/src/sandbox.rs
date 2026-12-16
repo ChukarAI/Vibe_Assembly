@@ -8,7 +8,10 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+use va_core::sandbox::SandboxMode;
 
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
@@ -20,6 +23,10 @@ pub struct SandboxConfig {
     pub max_output_bytes: usize,
     /// Whitelisted environment variables passed through to the child process.
     pub env_whitelist: Vec<String>,
+    /// Confinement mode (ADR-095). Default workspace-write:
+    /// confined where the platform probe passes, unconfined with
+    /// a structured note in the result where it does not.
+    pub mode: SandboxMode,
 }
 
 impl SandboxConfig {
@@ -59,7 +66,13 @@ impl SandboxConfig {
                 // Guard state, not config or a credential (ADR-087).
                 "VIBE_ASSEMBLY_DEPTH".into(),
             ],
+            mode: SandboxMode::default(),
         }
+    }
+
+    pub fn with_mode(mut self, mode: SandboxMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -81,6 +94,10 @@ pub struct SandboxResult {
     pub stderr: String,
     pub timed_out: bool,
     pub duration: Duration,
+    /// What confinement actually applied (ADR-095): e.g.
+    /// `workspace-write via bwrap`, or the honest reason none
+    /// did. Never claims confinement that was not enforced.
+    pub confinement: String,
 }
 
 #[derive(Debug)]
@@ -150,19 +167,17 @@ impl SandboxExecutor {
             None => self.config.root.clone(),
         };
 
-        let (prog, arg) = if cfg!(windows) {
-            ("cmd", "/C")
-        } else {
-            ("sh", "-c")
-        };
-
         let start = std::time::Instant::now();
 
-        let mut cmd = std::process::Command::new(prog);
+        // ADR-095: probe-then-wrap. `confinement` states what
+        // actually applied; on any platform/probe failure the
+        // command runs as before and the note says so.
+        let (argv, confinement) = self.wrap(command, &work_dir);
+        let mut cmd = std::process::Command::new(&argv[0]);
         // Verification commands are captured through pipes and bounded by
         // the sandbox timeout — never interactive, so never a console.
         va_core::quiet_command(&mut cmd);
-        cmd.arg(arg).arg(command);
+        cmd.args(&argv[1..]);
         cmd.current_dir(&work_dir);
 
         // Sanitize environment (ADR-087): clear all, pass only
@@ -191,6 +206,12 @@ impl SandboxExecutor {
             }
         }
 
+        if confinement.contains("via bwrap") || confinement.contains("via sandbox-exec") {
+            // The ambient TMPDIR may point outside the writable
+            // set; give the confined child the private tmp. After
+            // the scrub above, or env_clear would wipe it.
+            cmd.env("TMPDIR", "/tmp");
+        }
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
 
@@ -231,6 +252,7 @@ impl SandboxExecutor {
                         stderr,
                         timed_out: false,
                         duration: start.elapsed(),
+                        confinement: confinement.clone(),
                     });
                 }
                 Ok(None) => {
@@ -251,6 +273,7 @@ impl SandboxExecutor {
                             ),
                             timed_out: true,
                             duration: start.elapsed(),
+                            confinement: confinement.clone(),
                         });
                     }
                     std::thread::sleep(Duration::from_millis(30));
@@ -259,6 +282,192 @@ impl SandboxExecutor {
             }
         }
     }
+}
+
+impl SandboxExecutor {
+    /// Build the argv for `command` under the configured mode,
+    /// plus the confinement note for the result. External
+    /// binaries only (bwrap on Linux, sandbox-exec on macOS),
+    /// functionally probed once per process with `true` under a
+    /// read-only profile — a binary that exists but cannot
+    /// enforce (container without user namespaces, rustup-style
+    /// shim) fails the probe and confinement is not claimed.
+    /// Windows: no-op with an honest note.
+    fn wrap(&self, command: &str, work_dir: &Path) -> (Vec<String>, String) {
+        let plain = || {
+            if cfg!(windows) {
+                vec!["cmd".into(), "/C".into(), command.to_string()]
+            } else {
+                vec!["sh".into(), "-c".into(), command.to_string()]
+            }
+        };
+        match self.config.mode {
+            SandboxMode::DangerFullAccess => (
+                plain(),
+                "danger-full-access: no confinement (operator opt-out)".into(),
+            ),
+            mode => {
+                if cfg!(windows) {
+                    return (
+                        plain(),
+                        format!("{mode} requested; no confinement backend on Windows — unconfined"),
+                    );
+                }
+                if cfg!(target_os = "macos") {
+                    return self.wrap_macos(mode, command, plain);
+                }
+                self.wrap_linux(mode, command, work_dir, plain)
+            }
+        }
+    }
+
+    fn wrap_linux(
+        &self,
+        mode: SandboxMode,
+        command: &str,
+        work_dir: &Path,
+        plain: impl Fn() -> Vec<String>,
+    ) -> (Vec<String>, String) {
+        static PROBE: OnceLock<bool> = OnceLock::new();
+        let probed = *PROBE.get_or_init(|| {
+            std::process::Command::new("bwrap")
+                .args([
+                    "--die-with-parent",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--tmpfs",
+                    "/tmp",
+                    "true",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
+        if !probed {
+            return (
+                plain(),
+                format!("{mode} requested; bwrap probe failed — unconfined"),
+            );
+        }
+        let root = self
+            .config
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.config.root.clone());
+        let mut argv: Vec<String> = vec![
+            "bwrap".into(),
+            "--die-with-parent".into(),
+            "--ro-bind".into(),
+            "/".into(),
+            "/".into(),
+            "--dev".into(),
+            "/dev".into(),
+            "--proc".into(),
+            "/proc".into(),
+            "--tmpfs".into(),
+            "/tmp".into(),
+        ];
+        if mode == SandboxMode::WorkspaceWrite {
+            argv.push("--bind".into());
+            argv.push(root.display().to_string());
+            argv.push(root.display().to_string());
+            // Cargo's package-cache lock lives in CARGO_HOME;
+            // without it every cargo gate fails inside the
+            // sandbox. Toolchain cache only, stated in the note.
+            if let Some(cargo_home) = cargo_home() {
+                if cargo_home.is_dir() {
+                    argv.push("--bind".into());
+                    argv.push(cargo_home.display().to_string());
+                    argv.push(cargo_home.display().to_string());
+                }
+            }
+        }
+        argv.push("--chdir".into());
+        argv.push(work_dir.display().to_string());
+        argv.push("sh".into());
+        argv.push("-c".into());
+        argv.push(command.to_string());
+        (argv, format!("{mode} via bwrap"))
+    }
+
+    fn wrap_macos(
+        &self,
+        mode: SandboxMode,
+        command: &str,
+        plain: impl Fn() -> Vec<String>,
+    ) -> (Vec<String>, String) {
+        static PROBE: OnceLock<bool> = OnceLock::new();
+        let probed = *PROBE.get_or_init(|| {
+            std::process::Command::new("sandbox-exec")
+                .args(["-p", "(version 1)(allow default)(deny file-write*)", "true"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
+        if !probed {
+            return (
+                plain(),
+                format!("{mode} requested; sandbox-exec probe failed — unconfined"),
+            );
+        }
+        let root = self
+            .config
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.config.root.clone());
+        let escape = |path: &Path| {
+            path.display()
+                .to_string()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        };
+        let mut profile =
+            "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath \"/tmp\"))"
+                .to_string();
+        if mode == SandboxMode::WorkspaceWrite {
+            profile.push_str(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                escape(&root)
+            ));
+            if let Some(cargo_home) = cargo_home() {
+                profile.push_str(&format!(
+                    "(allow file-write* (subpath \"{}\"))",
+                    escape(&cargo_home)
+                ));
+            }
+        }
+        (
+            vec![
+                "sandbox-exec".into(),
+                "-p".into(),
+                profile,
+                "sh".into(),
+                "-c".into(),
+                command.to_string(),
+            ],
+            format!("{mode} via sandbox-exec"),
+        )
+    }
+}
+
+fn cargo_home() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("CARGO_HOME") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(|home| PathBuf::from(home).join(".cargo"))
 }
 
 /// Read a pipe to EOF, retaining at most `max_bytes + 1` (the extra byte
@@ -381,6 +590,71 @@ mod tests {
             "PATH must survive scrubbing: {}",
             res.stdout
         );
+    }
+
+    #[test]
+    fn confinement_note_states_what_applied() {
+        // ADR-095: danger mode says so; the default mode either
+        // confines via a probed backend or says it could not —
+        // never a silent claim either way.
+        let temp = std::env::temp_dir();
+        let danger = SandboxExecutor::new(
+            SandboxConfig::default_for(&temp)
+                .with_mode(SandboxMode::DangerFullAccess)
+                .with_timeout(Duration::from_secs(15)),
+        );
+        let res = danger.execute("echo hi", None).unwrap();
+        assert!(res.success);
+        assert!(
+            res.confinement.contains("danger-full-access"),
+            "{}",
+            res.confinement
+        );
+
+        let confined = SandboxExecutor::new(
+            SandboxConfig::default_for(&temp).with_timeout(Duration::from_secs(15)),
+        );
+        let res = confined.execute("echo hi", None).unwrap();
+        assert!(res.success, "{}", res.stderr);
+        assert!(
+            res.confinement.contains("workspace-write via")
+                || res.confinement.contains("unconfined"),
+            "{}",
+            res.confinement
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_only_mode_blocks_writes_outside_tmp_when_bwrap_works() {
+        // Live probe proof where bwrap enforces; where it cannot,
+        // the note must admit unconfined instead of passing here.
+        let root = std::env::temp_dir().join("va_sandbox_ro_root");
+        let _ = std::fs::create_dir_all(&root);
+        let outside = std::env::temp_dir().join("va_sandbox_ro_outside_marker");
+        let _ = std::fs::remove_file(&outside);
+        let sandbox = SandboxExecutor::new(
+            SandboxConfig::default_for(&root)
+                .with_mode(SandboxMode::ReadOnly)
+                .with_timeout(Duration::from_secs(15)),
+        );
+        let res = sandbox
+            .execute(&format!("touch {}", outside.display()), None)
+            .unwrap();
+        if res.confinement.contains("via bwrap") {
+            assert!(
+                !outside.exists(),
+                "read-only write escaped: {}",
+                res.confinement
+            );
+        } else {
+            assert!(
+                res.confinement.contains("unconfined"),
+                "{}",
+                res.confinement
+            );
+            let _ = std::fs::remove_file(&outside);
+        }
     }
 
     #[test]

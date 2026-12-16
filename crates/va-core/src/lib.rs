@@ -17,6 +17,7 @@ pub mod prompts;
 pub mod router;
 pub mod router_client;
 pub mod runtime;
+pub mod sandbox;
 pub mod state;
 pub mod winhttp;
 
