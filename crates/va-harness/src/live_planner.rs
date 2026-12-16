@@ -1386,8 +1386,7 @@ impl LiveRouterPlanner {
              SESSION CONTEXT\n{}\n\n\
              Your job: identify the files and exact blocks needed for the next step of the task.\n\
              Reply with JSON only, no prose, using this schema:\n\
-             {{\"files\":[\"relative/path\"],\"targets\":[{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}],\
-             \"verify\":\"command\",\"done\":false}}\n\
+             {}\n\
              Rules:\n\
              - `block_hash` is the 4-hex short hash from the repository map.\n\
              - Never invent a hash; copy it from the map.\n\
@@ -1401,15 +1400,25 @@ impl LiveRouterPlanner {
             self.repomap_rendered.as_deref().unwrap_or(""),
             // ADR-053: write prompts omit recorded abort thoughts.
             surface.render_for_write_prompt(&working_set),
+            BOSS_PLAN_SCHEMA,
         );
 
-        let response = self.complete("boss", &prompt, session)?;
-        let value = extract_json(&response).ok_or_else(|| {
-            EngineError::Aborted(format!(
-                "boss returned no parseable JSON: {}",
-                first_line(&response)
-            ))
-        })?;
+        // ADR-058: the plan reply goes through the same
+        // `complete_json` repair path as code/debug (and the
+        // completion review): one repair re-prompt when the reply
+        // does not parse, with caps, cancel, the deadline reserve
+        // and the fallback chain applying to both calls, and a
+        // `JsonRepair` event under role `boss`. The repair prompt
+        // repeats this prompt verbatim (ADR-054), so the model
+        // fixing its JSON still sees the TASK, the inventory and
+        // the plan rules. The label is `boss`, so a reply that
+        // stays unparseable after repair aborts with exactly the
+        // pre-ADR-058 shape (`boss returned no parseable JSON: …`,
+        // carrying the repair reply's first line). Everything
+        // below — done handling, target parsing, ADR-035 slicing
+        // — is unchanged and judges the repaired value exactly as
+        // it judged a first-try one.
+        let value = self.complete_json("boss", &prompt, BOSS_PLAN_SCHEMA, session, "boss")?;
         // The missing-items section reached the Boss and its reply
         // parsed: consume it (see the section's construction above).
         self.pending_completion_missing.clear();
@@ -3522,6 +3531,13 @@ const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative
 /// context instead of patching. The counter resets on every new
 /// `code_action` call, so a later step gets its own four rounds.
 const MAX_READ_ROUNDS: u32 = 4;
+
+/// The Boss plan reply schema, shared by the plan prompt and its
+/// JSON-repair re-prompt (ADR-058) like the patch schema, so a
+/// repair asks for the same shape the first call asked for. The
+/// text is the schema the plan prompt always carried inline,
+/// extracted unchanged.
+const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false}";
 
 /// The Boss completion-review reply schema (ADR-050), shared by the
 /// review prompt and its JSON-repair re-prompt like the patch schema.
@@ -9772,6 +9788,176 @@ mod tests {
         // here, not ship as a bigger step.
         assert_eq!(MAX_PLAN_TARGETS, 6);
         assert_eq!(MAX_PLAN_FILES, 2);
+    }
+
+    #[test]
+    fn boss_plan_repairs_malformed_plan_json_and_plan_executes() {
+        // ADR-058: a malformed Boss plan reply gets the same one
+        // JSON-repair re-prompt code/debug already had, instead of
+        // killing the run. The repaired plan then executes through
+        // the unchanged validation/slicing below the seam.
+        let (root, hashes) = slice_fixture("boss-repair-ok");
+        let valid = boss_plan_json(&[
+            ("src/a.rs", hashes[0][0].as_str()),
+            ("src/b.rs", hashes[1][0].as_str()),
+        ]);
+        // The targets array never closes — the same missing-bracket
+        // shape the code repair tests use.
+        let malformed = valid.replace("],\"verify\"", "},\"verify\"");
+        assert_ne!(malformed, valid);
+        assert!(extract_json(&malformed).is_none());
+        assert!(extract_json(&valid).is_some());
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&malformed)), (200, chat_body(&valid))]);
+        let (mut planner, events) = review_planner(&root, port);
+        // ADR-050: a pending still-missing section rides this
+        // planning round; a repaired reply that parses consumes it
+        // exactly as a first-try reply does.
+        planner.pending_completion_missing = vec!["src/main.rs CLI".to_string()];
+        let session = Session::new();
+        planner
+            .boss_plan(&session)
+            .expect("the repaired plan parses");
+        server.join().expect("fake Router thread");
+        // The repaired plan executed: targets, done flag and the
+        // planned verification all landed.
+        assert_eq!(
+            target_pairs(&planner.plan_targets),
+            vec![
+                ("src/a.rs".to_string(), hashes[0][0].clone()),
+                ("src/b.rs".to_string(), hashes[1][0].clone()),
+            ]
+        );
+        assert!(
+            planner.boss_done,
+            "a whole repaired plan marks the Boss done"
+        );
+        assert_eq!(
+            planner.config.verification_command.as_deref(),
+            Some("cargo check --all-targets")
+        );
+        assert!(
+            planner.pending_completion_missing.is_empty(),
+            "a parsed repaired reply consumes the still-missing section"
+        );
+        // Exactly two completions: the plan call and the one repair.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        // ADR-054: the repair prompt repeats the full plan prompt
+        // above its FOLLOW-UP section — TASK, still-missing items,
+        // inventory and plan rules included — then carries the raw
+        // reply and asks for the corrected JSON in the plan schema.
+        let repair_prompt = user_prompt_of(&bodies[1]);
+        for needle in [
+            "TASK\n",
+            "Add a greet function.",
+            "COMPLETION REVIEW — still missing:",
+            "src/main.rs CLI",
+            "WORKSPACE FILES",
+            "identify the files and exact blocks",
+            "FOLLOW-UP",
+            "corrected",
+            BOSS_PLAN_SCHEMA,
+            malformed.as_str(),
+        ] {
+            assert!(
+                repair_prompt.contains(needle),
+                "repair prompt must contain {needle:?}: {repair_prompt}"
+            );
+        }
+        assert!(
+            repair_prompt.find("TASK\n").unwrap() < repair_prompt.find("FOLLOW-UP").unwrap(),
+            "the original plan prompt sits above the follow-up: {repair_prompt}"
+        );
+        let repairs = json_repair_events(&events);
+        assert_eq!(repairs.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(repairs[0].0, "boss");
+        assert_eq!(repairs[0].1, 1);
+        assert!(repairs[0].2, "the repair succeeded: {repairs:?}");
+        assert!(
+            repairs[0].3.contains("unbalanced"),
+            "detail: {}",
+            repairs[0].3
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_plan_aborts_when_the_repair_also_fails() {
+        // ADR-058: the repair is exactly one re-prompt. A repair
+        // reply that still does not parse aborts with the same
+        // honest shape an unparseable plan always died with —
+        // `boss returned no parseable JSON: …` — now carrying the
+        // repair reply's first line.
+        let (root, hashes) = slice_fixture("boss-repair-fail");
+        let valid = boss_plan_json(&[("src/a.rs", hashes[0][0].as_str())]);
+        let malformed = valid.replace("],\"verify\"", "},\"verify\"");
+        assert!(extract_json(&malformed).is_none());
+        let still_malformed = "still not json";
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&malformed)),
+            (200, chat_body(still_malformed)),
+        ]);
+        let (mut planner, events) = review_planner(&root, port);
+        // ADR-050: the still-missing section is consumed only once
+        // a reply parses, so a failed repair leaves it pending.
+        planner.pending_completion_missing = vec!["src/main.rs CLI".to_string()];
+        let session = Session::new();
+        match planner.boss_plan(&session) {
+            Err(EngineError::Aborted(msg)) => {
+                assert_eq!(
+                    msg,
+                    format!("boss returned no parseable JSON: {still_malformed}")
+                );
+            }
+            other => panic!("expected Aborted(no parseable JSON), got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        // Bounded: exactly two completions — the plan call and the
+        // one repair, never a third attempt.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert!(
+            planner.plan_targets.is_empty(),
+            "no plan may execute from an unparseable reply"
+        );
+        assert_eq!(
+            planner.pending_completion_missing,
+            vec!["src/main.rs CLI".to_string()],
+            "a failed repair must not consume the still-missing section"
+        );
+        let repairs = json_repair_events(&events);
+        assert_eq!(repairs.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(repairs[0].0, "boss");
+        assert_eq!(repairs[0].1, 1);
+        assert!(!repairs[0].2, "the repair failed: {repairs:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_plan_valid_first_try_needs_no_repair() {
+        // ADR-058: wiring `boss_plan` through `complete_json` must
+        // not tax the healthy path — a valid first reply is one
+        // completion and no `JsonRepair` event.
+        let (root, hashes) = slice_fixture("boss-repair-none");
+        let valid = boss_plan_json(&[("src/a.rs", hashes[0][0].as_str())]);
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&valid))]);
+        let (mut planner, events) = review_planner(&root, port);
+        let session = Session::new();
+        planner.boss_plan(&session).expect("boss plan parses");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert_eq!(
+            target_pairs(&planner.plan_targets),
+            vec![("src/a.rs".to_string(), hashes[0][0].clone())]
+        );
+        assert!(
+            json_repair_events(&events).is_empty(),
+            "no repair event for a valid plan: {:?}",
+            events.borrow()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
