@@ -37,7 +37,7 @@ use crate::display_rel_path;
 use crate::engine::{Action, EngineError, Planner, StopReason};
 use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate, StepFailure};
 use crate::is_secret_path as is_secret_read_path;
-use crate::patcher::{hash_file, segment_blocks, PatchOp};
+use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
 use crate::repomap::RepoMap;
 use crate::session::{hash_str, ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
 
@@ -2137,71 +2137,166 @@ impl LiveRouterPlanner {
     }
 
     fn code_prompt(&self, session: &Session) -> Result<String, EngineError> {
-        // Rewrite candidates are computed up front: a target file that
-        // is already offered as a rewrite shows its full content in
-        // the rewrite section below, so it needs no separate reference
-        // inline (ADR-031).
+        // ADR-076: one content form per file, never both. When the
+        // whole file is shown (reference inline or rewrite offer)
+        // the target blocks ride as hash+range references into that
+        // text instead of a second verbatim copy; when it is not,
+        // the blocks are verbatim as before. Targets are grouped
+        // by file first, so several targets in one file share one
+        // FILE header and at most one full-file section (the old
+        // per-target loop repeated both). An aggregate budget
+        // bounds all block/full-file content in the slice: a
+        // reference inline that would break it falls back to
+        // verbatim blocks for that file, and verbatim blocks past
+        // the budget are elided with a note (read rounds can fetch
+        // them) instead of silently blowing the prompt.
         let rewrite_files = self.rewrite_candidates();
         let targets = self.plan_targets.clone();
-        let mut block_sections = String::new();
-        let mut reference_sections = String::new();
+        // Group target hashes by file, preserving first-seen order.
+        // `None` in a file's list means "all blocks" (no hash named).
+        let mut files: Vec<(PathBuf, Vec<Option<u64>>)> = Vec::new();
         for target in &targets {
-            let full = self.config.repo_root.join(&target.file);
-            let content = std::fs::read_to_string(&full).map_err(|e| {
-                EngineError::Aborted(format!(
-                    "cannot read {}: {e}",
-                    display_rel_path(&target.file)
-                ))
-            })?;
-            let file_hash = hash_file(&content);
-            block_sections.push_str(&format!(
-                "\nFILE {}\nfile_hash={file_hash:016X}\n",
-                display_rel_path(&target.file)
-            ));
-            let blocks = segment_blocks(&content);
-            let mut emitted = 0usize;
-            for block in blocks {
-                if let Some(want) = target.block_hash {
-                    if block.hash != want {
-                        continue;
+            match files.iter_mut().find(|(f, _)| *f == target.file) {
+                Some((_, hashes)) => {
+                    if !hashes.contains(&target.block_hash) {
+                        hashes.push(target.block_hash);
                     }
                 }
-                let lines: Vec<&str> = content.lines().collect();
-                let body = lines[block.start_line - 1..block.end_line].join("\n");
-                block_sections.push_str(&format!(
+                None => files.push((target.file.clone(), vec![target.block_hash])),
+            }
+        }
+        let mut block_sections = String::new();
+        let mut full_sections = String::new();
+        let mut content_bytes = 0usize;
+        for (file, hashes) in &files {
+            let full = self.config.repo_root.join(file);
+            let content = std::fs::read_to_string(&full).map_err(|e| {
+                EngineError::Aborted(format!("cannot read {}: {e}", display_rel_path(file)))
+            })?;
+            let file_hash = hash_file(&content);
+            let blocks = segment_blocks(&content);
+            let wanted: Vec<&Block> = blocks
+                .iter()
+                .filter(|b| hashes.iter().any(|h| h.is_none() || *h == Some(b.hash)))
+                .take(24)
+                .collect();
+            let lines: Vec<&str> = content.lines().collect();
+            let block_body = |block: &Block| lines[block.start_line - 1..block.end_line].join("\n");
+            // Verbatim form, built once so its size can be weighed
+            // against the full-file form under the budget.
+            let mut verbatim = format!(
+                "\nFILE {}\nfile_hash={file_hash:016X}\n",
+                display_rel_path(file)
+            );
+            if wanted.is_empty() {
+                verbatim.push_str("[no matching block - re-read the file map]\n");
+            }
+            for block in &wanted {
+                verbatim.push_str(&format!(
                     "BLOCK hash={:04X} full={:016X} lines={}-{}\n---\n{}\n---\n",
                     (block.hash >> 48) as u16,
                     block.hash,
                     block.start_line,
                     block.end_line,
-                    body
+                    block_body(block)
                 ));
-                emitted += 1;
-                if emitted >= 24 {
-                    block_sections.push_str("[... more blocks elided ...]\n");
-                    break;
-                }
             }
-            if emitted == 0 {
-                block_sections.push_str("[no matching block - re-read the file map]\n");
-            }
-            // Full-file reference inline (ADR-031): the block sections
-            // above show only the block being edited, so a model that
-            // must reuse the file's API — struct fields, method
-            // signatures, dispatch code — is otherwise blind to it.
-            // Small target files are inlined whole, after the blocks,
-            // so the block hashes the patch schema needs stay
-            // prominent. The content is already read above, so there
-            // is no separate read to fail; files over the cap, and
-            // files already shown whole as a rewrite offer, are
-            // skipped and keep today's blocks-only behavior.
-            if content.len() <= REFERENCE_MAX_BYTES && !rewrite_files.contains(&target.file) {
-                reference_sections.push_str(&format!(
-                    "\nFULL FILE {} ({} bytes — full content for reference: struct fields, method signatures, and dispatch code the patch must reuse)\n---\n{}\n---\n",
-                    display_rel_path(&target.file),
+            let is_rewrite = rewrite_files.contains(file);
+            let full_section = if content.len() <= REFERENCE_MAX_BYTES {
+                let note = if is_rewrite {
+                    "rewrite mode: block patches already failed on this file, so you may return the complete corrected file in \"rewrite\" instead"
+                } else {
+                    "full content for reference: struct fields, method signatures, and dispatch code the patch must reuse"
+                };
+                Some(format!(
+                    "\nFULL FILE {} ({} bytes — {note})\n---\n{}\n---\n",
+                    display_rel_path(file),
                     content.len(),
                     content
+                ))
+            } else {
+                None
+            };
+            // Full-file form: hash+range references (small) plus the
+            // one whole copy. Chosen when it fits the aggregate
+            // budget; a rewrite offer is never dropped for budget
+            // (it is the recovery path, and its file is ≤16 KiB),
+            // a reference inline is.
+            let mut refs = format!(
+                "\nFILE {}\nfile_hash={file_hash:016X}\n",
+                display_rel_path(file)
+            );
+            if wanted.is_empty() {
+                refs.push_str("[no matching block - re-read the file map]\n");
+            }
+            for block in &wanted {
+                refs.push_str(&format!(
+                    "BLOCK hash={:04X} full={:016X} lines={}-{} (text in FULL FILE below)\n",
+                    (block.hash >> 48) as u16,
+                    block.hash,
+                    block.start_line,
+                    block.end_line
                 ));
+            }
+            let use_full = match &full_section {
+                Some(section) => {
+                    is_rewrite
+                        || content_bytes + refs.len() + section.len() <= SLICE_CONTENT_BUDGET_BYTES
+                }
+                None => false,
+            };
+            if use_full {
+                content_bytes += refs.len();
+                block_sections.push_str(&refs);
+                let section = full_section.expect("use_full implies a full section");
+                content_bytes += section.len();
+                full_sections.push_str(&section);
+            } else if content_bytes + verbatim.len() <= SLICE_CONTENT_BUDGET_BYTES
+                || content_bytes == 0
+            {
+                // First file always lands whole: a slice with no
+                // block text at all cannot be patched, and one
+                // file's blocks are bounded by the 24-block cap.
+                content_bytes += verbatim.len();
+                block_sections.push_str(&verbatim);
+            } else {
+                // Over budget: emit blocks until the budget is
+                // spent, then name what was elided. The hashes
+                // stay visible so the model can read the rest.
+                let mut emitted = format!(
+                    "\nFILE {}\nfile_hash={file_hash:016X}\n",
+                    display_rel_path(file)
+                );
+                let mut elided = 0usize;
+                for block in &wanted {
+                    let piece = format!(
+                        "BLOCK hash={:04X} full={:016X} lines={}-{}\n---\n{}\n---\n",
+                        (block.hash >> 48) as u16,
+                        block.hash,
+                        block.start_line,
+                        block.end_line,
+                        block_body(block)
+                    );
+                    if content_bytes + emitted.len() + piece.len() <= SLICE_CONTENT_BUDGET_BYTES {
+                        emitted.push_str(&piece);
+                    } else {
+                        elided += 1;
+                        emitted.push_str(&format!(
+                            "BLOCK hash={:04X} full={:016X} lines={}-{} (elided by the slice budget; read it by hash if needed)\n",
+                            (block.hash >> 48) as u16,
+                            block.hash,
+                            block.start_line,
+                            block.end_line
+                        ));
+                    }
+                }
+                if elided > 0 {
+                    emitted.push_str(&format!(
+                        "[{elided} block(s) elided by the {SLICE_CONTENT_BUDGET_BYTES}-byte slice budget]\n"
+                    ));
+                }
+                content_bytes += emitted.len();
+                block_sections.push_str(&emitted);
             }
         }
         let (surface, _) = session
@@ -2223,23 +2318,6 @@ impl LiveRouterPlanner {
             }
         }
 
-        // Whole-file rewrite mode: for each eligible file, show the
-        // complete current content so Debug can return the whole
-        // corrected file. Block sections above stay for reference —
-        // the file is small, so showing it twice costs little and
-        // the full text is what a rewrite needs.
-        let mut rewrite_sections = String::new();
-        for file in &rewrite_files {
-            let full = self.config.repo_root.join(file);
-            if let Ok(content) = std::fs::read_to_string(&full) {
-                rewrite_sections.push_str(&format!(
-                    "\nFULL FILE {} ({} bytes — rewrite mode: block patches already failed on this file, so you may return the complete corrected file in \"rewrite\" instead)\n---\n{}\n---\n",
-                    display_rel_path(file),
-                    content.len(),
-                    content
-                ));
-            }
-        }
         let rewrite_rules = if rewrite_files.is_empty() {
             String::new()
         } else {
@@ -2247,11 +2325,11 @@ impl LiveRouterPlanner {
         };
 
         Ok(format!(
-            "TASK\n{}\n\n{}\n\nEXACT BLOCKS TO EDIT\n{}{}{}\n\nSESSION CONTEXT\n{}\n{}\
+            "TASK\n{}\n\n{}\n\nEXACT BLOCKS TO EDIT\n{}{}\n\nSESSION CONTEXT\n{}\n{}\
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
              Rules:\n\
-             - Address the block by the short hash shown above; never by line number.\n\
+             - Address the block by the short hash shown above; never by line number. A block marked \"(text in FULL FILE below)\" is patched by its hash exactly like a verbatim block; its current text is the named line range of the FULL FILE section.\n\
              - `replacement` must be the complete new block text, preserving indentation.\n\
              - A FULL FILE section marked \"for reference\" shows the whole target file so the patch can reuse its structs, methods, and dispatch code; it is not a rewrite offer — patch the EXACT BLOCKS above.\n\
              - Author real code. Never emit placeholders such as `todo!()`.\n\
@@ -2260,8 +2338,7 @@ impl LiveRouterPlanner {
             self.task_text(),
             self.step_scope_line(),
             block_sections,
-            rewrite_sections,
-            reference_sections,
+            full_sections,
             // ADR-053: write prompts omit recorded abort thoughts.
             surface.render_for_write_prompt(&working_set),
             diagnostics,
@@ -4230,6 +4307,14 @@ const REWRITE_AFTER_FAILED_VERIFICATIONS: u32 = 1;
 /// today's behavior (blocks only). The cap is per file; a plan
 /// targeting several large files inlines each one under the cap.
 const REFERENCE_MAX_BYTES: usize = 16 * 1024;
+
+/// Aggregate byte budget for all block/full-file content in one
+/// code/debug slice (ADR-076). Per-file caps alone allowed two
+/// 16 KiB reference inlines plus their duplicated blocks — over
+/// 64 KB of content in one prompt. 28 KiB keeps one whole file
+/// plus a second file's blocks (the common 2-file step) while
+/// forcing the second whole file to fall back to its blocks.
+const SLICE_CONTENT_BUDGET_BYTES: usize = 28 * 1024;
 
 /// Lexically normalize an absolute path: drop `.` components and
 /// resolve `..` against the components before it, without touching
@@ -10577,6 +10662,101 @@ mod tests {
             !prompt.contains("rewrite mode:"),
             "large files must not get a rewrite offer either: {prompt}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_prompt_shows_block_text_once_when_full_file_inlined() {
+        // ADR-076: with the whole file inlined, the target block
+        // rides as a hash+range reference — its body must appear
+        // exactly once in the prompt, not once per section.
+        let root = broken_lib_root("dedup-once");
+        let first = segment_blocks(BROKEN_LIB).first().expect("blocks").clone();
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: Some(first.hash),
+        }];
+        let prompt = planner.code_prompt(&Session::new()).expect("prompt");
+        assert!(prompt.contains("(text in FULL FILE below)"), "{prompt}");
+        let marker = "pub fn greet(name: &str) -> String {";
+        assert_eq!(prompt.matches(marker).count(), 1, "{prompt}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_prompt_slice_budget_caps_aggregate_content() {
+        // ADR-076: two near-cap files cannot both inline whole;
+        // the second falls back to verbatim blocks and the
+        // block/full-file content stays within the budget.
+        let root = temp_root("slice-budget");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let make = |name: &str| {
+            let mut body = format!("pub fn {name}() -> u32 {{\n    1\n}}\n\n");
+            let mut i = 0;
+            while body.len() < 15 * 1024 {
+                body.push_str(&format!("pub fn pad_{name}_{i}() {{}}\n\n"));
+                i += 1;
+            }
+            body
+        };
+        let a_body = make("alpha");
+        let b_body = make("beta");
+        std::fs::write(root.join("src/a.rs"), &a_body).unwrap();
+        std::fs::write(root.join("src/b.rs"), &b_body).unwrap();
+        let a_hash = segment_blocks(&a_body).first().expect("a block").hash;
+        let b_hash = segment_blocks(&b_body).first().expect("b block").hash;
+        std::fs::write(root.join(".ai/active_task.md"), "Edit both.").unwrap();
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        planner.plan_targets = vec![
+            Target {
+                file: PathBuf::from("src/a.rs"),
+                block_hash: Some(a_hash),
+            },
+            Target {
+                file: PathBuf::from("src/b.rs"),
+                block_hash: Some(b_hash),
+            },
+        ];
+        let prompt = planner.code_prompt(&Session::new()).expect("prompt");
+        assert_eq!(prompt.matches("FULL FILE src/").count(), 1, "{prompt}");
+        assert!(
+            prompt.contains("pub fn beta"),
+            "second file blocks verbatim: {prompt}"
+        );
+        let content_start = prompt.find("EXACT BLOCKS TO EDIT").unwrap();
+        let content_end = prompt.find("\n\nSESSION CONTEXT").unwrap();
+        assert!(
+            content_end - content_start <= SLICE_CONTENT_BUDGET_BYTES + 64,
+            "slice content {} exceeds budget",
+            content_end - content_start
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_prompt_groups_targets_by_file() {
+        // ADR-076: two targets in one file share one FILE header
+        // and one full-file section.
+        let root = broken_lib_root("dedup-group");
+        let blocks = segment_blocks(BROKEN_LIB);
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        planner.plan_targets = blocks
+            .iter()
+            .take(2)
+            .map(|b| Target {
+                file: PathBuf::from("src/lib.rs"),
+                block_hash: Some(b.hash),
+            })
+            .collect();
+        let prompt = planner.code_prompt(&Session::new()).expect("prompt");
+        assert_eq!(prompt.matches("FILE src/lib.rs\n").count(), 1, "{prompt}");
+        assert_eq!(
+            prompt.matches("FULL FILE src/lib.rs").count(),
+            1,
+            "{prompt}"
+        );
+        assert_eq!(prompt.matches("BLOCK hash=").count(), 2, "{prompt}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
