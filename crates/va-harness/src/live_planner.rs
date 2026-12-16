@@ -1363,7 +1363,8 @@ impl LiveRouterPlanner {
             completion_missing_section,
             self.workspace_inventory(session),
             self.repomap_rendered.as_deref().unwrap_or(""),
-            surface.render_with_working_set(&working_set),
+            // ADR-053: write prompts omit recorded abort thoughts.
+            surface.render_for_write_prompt(&working_set),
         );
 
         let response = self.complete("boss", &prompt, session)?;
@@ -1681,7 +1682,8 @@ impl LiveRouterPlanner {
             block_sections,
             rewrite_sections,
             reference_sections,
-            surface.render_with_working_set(&working_set),
+            // ADR-053: write prompts omit recorded abort thoughts.
+            surface.render_for_write_prompt(&working_set),
             diagnostics,
             self.patch_schema(),
             rewrite_rules,
@@ -7973,6 +7975,76 @@ mod tests {
     }
 
     #[test]
+    fn code_prompt_session_context_carries_no_recorded_refusal() {
+        // ADR-053, the expense-cli2 shape: step 1 built model.rs
+        // and a later step refused; the engine recorded the abort
+        // as a thought. The next step's code prompt (report/main
+        // stubs targeted) must carry the progress but no trace of
+        // the refusal phrasing that primed the repeat refusal.
+        let root = temp_root("session-context-hygiene");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/report.rs"), "// Reporting goes here.\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.task_prompt = Some(
+            "Build the expense tracker: src/report.rs computes totals, \
+             src/main.rs is the CLI."
+                .to_string(),
+        );
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner.plan_targets = vec![
+            Target {
+                file: PathBuf::from("src/report.rs"),
+                block_hash: None,
+            },
+            Target {
+                file: PathBuf::from("src/main.rs"),
+                block_hash: None,
+            },
+        ];
+        let mut session = Session::new();
+        session.push(NodeKind::Patch {
+            path: "src/model.rs".into(),
+            summary: "28 bytes → 2098".into(),
+        });
+        session.commit().unwrap();
+        session.push(NodeKind::Verification {
+            passed: true,
+            detail: "cargo test → exit Some(0)".into(),
+        });
+        session.commit().unwrap();
+        session.push(NodeKind::Thought {
+            text: "abort: No TASK specification was included in the prompt; \
+                   only the contents of src/model.rs were supplied, so the \
+                   required change cannot be determined without guessing."
+                .into(),
+        });
+        session.commit().unwrap();
+
+        let prompt = planner.code_prompt(&session).expect("code prompt renders");
+        assert!(prompt.contains("SESSION CONTEXT"), "code prompt: {prompt}");
+        assert!(
+            prompt.contains("[patch:src/model.rs]: 28 bytes → 2098"),
+            "progress reaches the next step: {prompt}"
+        );
+        assert!(
+            prompt.contains("[verification:pass]: cargo test"),
+            "verification reaches the next step: {prompt}"
+        );
+        for banned in [
+            "[thought]: abort:",
+            "No TASK specification was included",
+            "cannot be determined without guessing",
+        ] {
+            assert!(
+                !prompt.contains(banned),
+                "code prompt must not re-show the recorded refusal ({banned}): {prompt}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn system_prompt_is_scoped_to_the_role_being_called() {
         // ADR-047: no role receives every other mode's ceremony.
         // Code/Debug in particular must not carry the chat role
@@ -9551,7 +9623,13 @@ mod tests {
         let (port, server, bodies) =
             run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
         let mut planner = gate_planner(&root, port);
-        let session = Session::new();
+        // ADR-053: a recorded abort thought must not reach the
+        // planner either — the plan prompt is a write prompt.
+        let mut session = Session::new();
+        session.push(NodeKind::Thought {
+            text: "abort: No TASK specification was provided".into(),
+        });
+        session.commit().unwrap();
         planner.boss_plan(&session).expect("boss plan parses");
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
@@ -9579,6 +9657,10 @@ mod tests {
         assert!(
             prompt.contains("Plan steps only for work the WORKSPACE FILES inventory shows is missing or stub-sized"),
             "plan prompt must carry the inventory rule: {prompt}"
+        );
+        assert!(
+            !prompt.contains("[thought]: abort:"),
+            "plan prompt must not re-show a recorded abort (ADR-053): {prompt}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -998,12 +998,39 @@ impl ContextSurface {
         self.render_with_working_set(&[])
     }
 
+    /// Whether a thought is the engine's abort record
+    /// (`abort: {reason}`, written when a planner action aborts).
+    /// Marker-based by design (ADR-053): no refusal-text classifier.
+    fn is_abort_thought(text: &str) -> bool {
+        text.trim_start().starts_with("abort:")
+    }
+
     /// Render the surface plus a pinned working-set tail.
     ///
     /// The tail is always last and contains fresh hashes + line ranges, so a
     /// model that compacts history still knows exactly which blocks are live.
     pub fn render_with_working_set(&self, working_set: &[WorkingSetEntry]) -> String {
-        let mut out = self.render_items();
+        self.render_tail(working_set, false)
+    }
+
+    /// Render for a write-mode prompt (Boss plan, Code, Debug),
+    /// excluding abort thoughts (ADR-053).
+    ///
+    /// The engine records every abort as a thought
+    /// (`abort: {reason}`), and rendering those back into the next
+    /// write prompt primes the model with its own previous
+    /// refusals — live, the SESSION CONTEXT carried two
+    /// `[thought]: abort: No TASK specification was included...`
+    /// lines and the model refused again in the same words. The
+    /// recorded DAG is untouched: abort thoughts stay in history
+    /// for logs, digest, and resume; only this render omits them.
+    /// Chat renders keep them — a conversation is not a write step.
+    pub fn render_for_write_prompt(&self, working_set: &[WorkingSetEntry]) -> String {
+        self.render_tail(working_set, true)
+    }
+
+    fn render_tail(&self, working_set: &[WorkingSetEntry], exclude_abort_thoughts: bool) -> String {
+        let mut out = self.render_items(exclude_abort_thoughts);
         if !working_set.is_empty() {
             out.push_str("<working_set>\n");
             out.push_str("Fresh snapshot of modified files. Address patches by block hash only.\n");
@@ -1023,7 +1050,7 @@ impl ContextSurface {
         out
     }
 
-    fn render_items(&self) -> String {
+    fn render_items(&self, exclude_abort_thoughts: bool) -> String {
         let mut out = String::new();
         for item in &self.items {
             match item {
@@ -1041,10 +1068,15 @@ impl ContextSurface {
                         ));
                     }
                     NodeKind::Thought { text } => {
-                        out.push_str(&format!(
-                            "[thought]: {}\n\n",
-                            Self::render_node_text(text, false)
-                        ));
+                        // ADR-053: write prompts never re-show the
+                        // model its own recorded aborts (see
+                        // `render_for_write_prompt`).
+                        if !(exclude_abort_thoughts && Self::is_abort_thought(text)) {
+                            out.push_str(&format!(
+                                "[thought]: {}\n\n",
+                                Self::render_node_text(text, false)
+                            ));
+                        }
                     }
                     NodeKind::ToolCall { name, arguments } => {
                         out.push_str(&format!("[tool_call:{name}]: {arguments}\n\n"));
@@ -1205,6 +1237,65 @@ mod auto_context_tests {
         assert!(rendered.contains("log line 199"));
         assert!(rendered.contains("[... elided 140 lines ...]"));
         assert!(!rendered.contains("log line 100"));
+    }
+
+    #[test]
+    fn write_render_excludes_abort_thoughts_but_keeps_progress() {
+        // ADR-053: the engine records aborts as thoughts; rendering
+        // them into the next write prompt primes the model with its
+        // own refusals. The write render omits them, progress and
+        // ordinary thoughts still render, and the plain (chat)
+        // render keeps the full history.
+        let mut session = Session::new();
+        session.push(NodeKind::Patch {
+            path: "src/model.rs".into(),
+            summary: "28 bytes → 2098".into(),
+        });
+        session.commit().unwrap();
+        session.push(NodeKind::Verification {
+            passed: true,
+            detail: "cargo test → exit Some(0)".into(),
+        });
+        session.commit().unwrap();
+        session.push(NodeKind::Thought {
+            text: "abort: No TASK specification was included in the prompt; \
+                   only the contents of src/model.rs were supplied"
+                .into(),
+        });
+        session.commit().unwrap();
+        session.push(NodeKind::Thought {
+            text: "store.rs round-trips through a plain-text file".into(),
+        });
+        session.commit().unwrap();
+        let surface = session.context_surface().unwrap();
+
+        let write = surface.render_for_write_prompt(&[]);
+        assert!(
+            !write.contains("[thought]: abort:"),
+            "write render must omit the abort thought: {write}"
+        );
+        assert!(
+            !write.contains("No TASK specification was included"),
+            "write render must carry no refusal phrasing: {write}"
+        );
+        assert!(
+            write.contains("[patch:src/model.rs]: 28 bytes → 2098"),
+            "patch progress still renders: {write}"
+        );
+        assert!(
+            write.contains("[verification:pass]: cargo test"),
+            "verification progress still renders: {write}"
+        );
+        assert!(
+            write.contains("[thought]: store.rs round-trips"),
+            "non-abort thoughts still render: {write}"
+        );
+
+        let plain = surface.to_prompt_context();
+        assert!(
+            plain.contains("[thought]: abort: No TASK specification"),
+            "plain/chat render keeps the recorded history: {plain}"
+        );
     }
 
     #[test]
