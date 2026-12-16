@@ -7846,7 +7846,7 @@ mod tests {
         let (root, _short, _valid) = patch_lib_root("format-budget-cap");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(EMPTY_ACTION)),
-            (200, chat_body(r#"{"read":{}}"#)),
+            (200, chat_body(r#"{"read":{"block_hash":"1A2B"}}"#)),
             (200, chat_body(EMPTY_ACTION)),
         ]);
         let (mut planner, events) = patch_lib_planner(&root, port);
@@ -7886,7 +7886,7 @@ mod tests {
         let (root, _short, _valid) = patch_lib_root("format-budget-reset");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(EMPTY_ACTION)),
-            (200, chat_body(r#"{"read":{}}"#)),
+            (200, chat_body(r#"{"read":{"block_hash":"1A2B"}}"#)),
             (200, chat_body(r#"{"read":{"file":"src/lib.rs"}}"#)),
             (200, chat_body(EMPTY_ACTION)),
         ]);
@@ -11111,7 +11111,7 @@ mod tests {
         // succeeding, the content is inlined as read round 1 (the
         // malformed ask spent no round), and the patch applies.
         let (root, _short, valid) = patch_lib_root("malformed-read-then-read");
-        let malformed = r#"{"patches":[],"read":{},"done":false,"abort":null}"#;
+        let malformed = r#"{"patches":[],"read":{"block_hash":"1A2B"},"done":false,"abort":null}"#;
         let read = read_reply("src/lib.rs", None);
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(malformed)),

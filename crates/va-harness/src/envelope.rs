@@ -4,15 +4,17 @@
 //! patch/action, completion review — decoded deterministically
 //! before the planner interprets them. Two stages live here:
 //!
-//! * **Input repair (ADR-084):** safe, semantics-preserving
-//!   coercions weak models commonly need — a stringified JSON
-//!   object/array where the schema expects the object/array, a
-//!   numeric string where it expects a number, a boolean string
-//!   (`"true"`/`"false"`) where it expects a bool. Every repair
+//! * **Input repair (ADR-084, empty shapes ADR-089):** safe,
+//!   semantics-preserving coercions weak models commonly need —
+//!   a stringified JSON object/array where the schema expects
+//!   the object/array, a numeric string where it expects a
+//!   number, a boolean string (`"true"`/`"false"`) where it
+//!   expects a bool, and an empty object/array/string where an
+//!   optional field expects null-or-omitted. Every repair
 //!   is returned as an [`InputRepair`] note so the caller can log
 //!   exactly what field was coerced and how. Nothing else is
 //!   repaired: missing fields are never invented, wrong types
-//!   beyond these three coercions are left for interpretation to
+//!   beyond these coercions are left for interpretation to
 //!   reject, and content semantics are never touched (a
 //!   replacement string is never rewritten, a hash never
 //!   "fixed").
@@ -61,7 +63,10 @@ impl EnvelopeKind {
 /// `field` is a path (`done`, `patches`, `patches[0]`, `read`,
 /// `$` for a stringified root); `coercion` names the rule that
 /// fired (`stringified_json`, `numeric_string`,
-/// `boolean_string`).
+/// `boolean_string`, `empty_object_omitted`,
+/// `empty_array_omitted`, `empty_string_omitted`,
+/// `empty_object_as_empty_array`,
+/// `empty_string_as_empty_array`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputRepair {
     pub field: String,
@@ -90,6 +95,13 @@ struct FieldSpec {
     /// Fields of an object value, or of each object item of an
     /// array value. Empty for scalars and scalar arrays.
     children: &'static [FieldSpec],
+    /// The field is optional and an empty object/array/string
+    /// carries no information beyond null-or-omitted (ADR-089),
+    /// so repair removes it instead of letting interpretation
+    /// mistake the placeholder for an attempted action. Only
+    /// fields whose absence is already a sanctioned meaning are
+    /// marked; required/action-bearing fields never are.
+    empty_omitted: bool,
 }
 
 const fn field(name: &'static str, kind: FieldKind) -> FieldSpec {
@@ -97,6 +109,16 @@ const fn field(name: &'static str, kind: FieldKind) -> FieldSpec {
         name,
         kind,
         children: &[],
+        empty_omitted: false,
+    }
+}
+
+const fn optional_field(name: &'static str, kind: FieldKind) -> FieldSpec {
+    FieldSpec {
+        name,
+        kind,
+        children: &[],
+        empty_omitted: true,
     }
 }
 
@@ -105,6 +127,20 @@ const fn nested(name: &'static str, kind: FieldKind, children: &'static [FieldSp
         name,
         kind,
         children,
+        empty_omitted: false,
+    }
+}
+
+const fn optional_nested(
+    name: &'static str,
+    kind: FieldKind,
+    children: &'static [FieldSpec],
+) -> FieldSpec {
+    FieldSpec {
+        name,
+        kind,
+        children,
+        empty_omitted: true,
     }
 }
 
@@ -113,19 +149,19 @@ const fn nested(name: &'static str, kind: FieldKind, children: &'static [FieldSp
 const TARGET_FIELDS: &[FieldSpec] = &[
     field("file", FieldKind::Text),
     field("path", FieldKind::Text),
-    field("block_hash", FieldKind::Text),
-    field("hash", FieldKind::Text),
+    optional_field("block_hash", FieldKind::Text),
+    optional_field("hash", FieldKind::Text),
 ];
 
 const BOSS_PLAN_FIELDS: &[FieldSpec] = &[
     field("files", FieldKind::Array),
     nested("targets", FieldKind::Array, TARGET_FIELDS),
-    field("verify", FieldKind::Text),
+    optional_field("verify", FieldKind::Text),
     field("done", FieldKind::Bool),
     // The Boss names at most one recipe per step (ADR-086);
     // null or absent means none chosen. The name itself is
     // validated against the catalog in the planner.
-    field("recipe", FieldKind::Any),
+    optional_field("recipe", FieldKind::Any),
 ];
 
 /// Code patch fields, including the legacy aliases (`path`,
@@ -140,7 +176,7 @@ const PATCH_FIELDS: &[FieldSpec] = &[
     field("hash", FieldKind::Text),
     // Optional exact old-text anchor for the fallback edit
     // tiers (ADR-088).
-    field("anchor", FieldKind::Text),
+    optional_field("anchor", FieldKind::Text),
     field("replacement", FieldKind::Text),
     field("content", FieldKind::Text),
     field("text", FieldKind::Text),
@@ -159,8 +195,8 @@ const READ_FIELDS: &[FieldSpec] = &[
     field("file", FieldKind::Text),
     field("path", FieldKind::Text),
     field("filename", FieldKind::Text),
-    field("block_hash", FieldKind::Text),
-    field("hash", FieldKind::Text),
+    optional_field("block_hash", FieldKind::Text),
+    optional_field("hash", FieldKind::Text),
 ];
 
 /// Code envelope fields. The top-level single-patch form
@@ -169,17 +205,17 @@ const READ_FIELDS: &[FieldSpec] = &[
 /// fields are sanctioned at the top level too.
 const CODE_PATCH_FIELDS: &[FieldSpec] = &[
     nested("patches", FieldKind::Array, PATCH_FIELDS),
-    nested("rewrite", FieldKind::Object, REWRITE_FIELDS),
-    nested("read", FieldKind::Object, READ_FIELDS),
+    optional_nested("rewrite", FieldKind::Object, REWRITE_FIELDS),
+    optional_nested("read", FieldKind::Object, READ_FIELDS),
     field("done", FieldKind::Bool),
-    field("abort", FieldKind::Any),
+    optional_field("abort", FieldKind::Any),
     field("file", FieldKind::Text),
     field("path", FieldKind::Text),
     field("filename", FieldKind::Text),
     field("target_hash", FieldKind::Text),
     field("block_hash", FieldKind::Text),
     field("hash", FieldKind::Text),
-    field("anchor", FieldKind::Text),
+    optional_field("anchor", FieldKind::Text),
     field("replacement", FieldKind::Text),
     field("content", FieldKind::Text),
     field("text", FieldKind::Text),
@@ -193,7 +229,7 @@ const COMPLETION_REVIEW_FIELDS: &[FieldSpec] = &[
 /// Apply the deterministic input repairs for `kind` to a parsed
 /// reply, in place, returning one note per coercion in field
 /// order. A reply that needs no repair is returned byte-for-byte
-/// the value it was; a reply whose shapes fall outside the three
+/// the value it was; a reply whose shapes fall outside the
 /// coercions is left exactly as sent for interpretation (or
 /// rejection) downstream.
 pub fn repair_envelope(kind: EnvelopeKind, value: &mut Value) -> Vec<InputRepair> {
@@ -225,14 +261,30 @@ fn repair_fields(
     repairs: &mut Vec<InputRepair>,
 ) {
     for spec in specs {
-        let Some(slot) = map.get_mut(spec.name) else {
-            // Never invent a missing field.
-            continue;
-        };
         let path = if prefix.is_empty() {
             spec.name.to_string()
         } else {
             format!("{prefix}.{}", spec.name)
+        };
+        // ADR-089: an optional field carrying only an empty
+        // placeholder (`"read":{}`, `"abort":""`,
+        // `"recipe":[]`) means null-or-omitted. Remove it before
+        // interpretation so the placeholder cannot be mistaken
+        // for an attempted read/abort/recipe; the repair note
+        // names the field and the exact empty shape.
+        if spec.empty_omitted {
+            if let Some(coercion) = map.get(spec.name).and_then(empty_shape_coercion) {
+                map.remove(spec.name);
+                repairs.push(InputRepair {
+                    field: path,
+                    coercion,
+                });
+                continue;
+            }
+        }
+        let Some(slot) = map.get_mut(spec.name) else {
+            // Never invent a missing field.
+            continue;
         };
         repair_value(slot, spec, &path, repairs);
     }
@@ -284,6 +336,24 @@ fn repair_value(slot: &mut Value, spec: &FieldSpec, path: &str, repairs: &mut Ve
             }
         }
         FieldKind::Array => {
+            // ADR-089: an empty object/string where the schema
+            // expects an array is the same no-items statement as
+            // `[]` (`"patches":{}`, `"missing":""`). Non-empty
+            // wrong shapes stay untouched for rejection.
+            let empty_coercion = match slot {
+                Value::Object(map) if map.is_empty() => Some("empty_object_as_empty_array"),
+                Value::String(text) if text.trim().is_empty() => {
+                    Some("empty_string_as_empty_array")
+                }
+                _ => None,
+            };
+            if let Some(coercion) = empty_coercion {
+                *slot = Value::Array(Vec::new());
+                repairs.push(InputRepair {
+                    field: path.to_string(),
+                    coercion,
+                });
+            }
             if let Value::String(text) = slot {
                 if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
                     if parsed.is_array() {
@@ -398,6 +468,19 @@ fn check_fields(
     Ok(())
 }
 
+/// The repair rule for an empty placeholder shape (ADR-089),
+/// or `None` when the value carries information. Whitespace-only
+/// text is empty; `null` is already the sanctioned omitted
+/// spelling and needs no repair.
+fn empty_shape_coercion(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Object(map) if map.is_empty() => Some("empty_object_omitted"),
+        Value::Array(items) if items.is_empty() => Some("empty_array_omitted"),
+        Value::String(text) if text.trim().is_empty() => Some("empty_string_omitted"),
+        _ => None,
+    }
+}
+
 /// A numeric string as a JSON number: integer first (exact),
 /// then a finite float. Anything else (`"12x"`, `""`, `"NaN"`,
 /// `"inf"`) is not a number and stays a string.
@@ -484,6 +567,116 @@ mod tests {
         let mut slot = json!("-2.5");
         repair_value(&mut slot, &spec, "count", &mut Vec::new());
         assert_eq!(slot, json!(-2.5));
+    }
+
+    #[test]
+    fn empty_optional_shapes_are_omitted_with_field_notes() {
+        // Live-eval regression (create-wordfreq-cli, wave 10):
+        // the code reply carried real patches plus `"read":{}`
+        // where null/omitted was expected, and the placeholder
+        // survived repair into a step-1 death. The empty object
+        // is now omitted deterministically and logged by field.
+        let mut value = json!({
+            "patches": [{
+                "file": "src/main.rs",
+                "target_hash": "1A2B",
+                "anchor": "",
+                "replacement": "fn main() {}"
+            }],
+            "read": {},
+            "rewrite": [],
+            "done": false,
+            "abort": ""
+        });
+        let repairs = repair_envelope(EnvelopeKind::CodePatch, &mut value);
+        assert!(value.get("read").is_none(), "value: {value}");
+        assert!(value.get("rewrite").is_none(), "value: {value}");
+        assert!(value.get("abort").is_none(), "value: {value}");
+        assert!(
+            value["patches"][0].get("anchor").is_none(),
+            "value: {value}"
+        );
+        assert_eq!(
+            repairs,
+            vec![
+                InputRepair {
+                    field: "patches[0].anchor".to_string(),
+                    coercion: "empty_string_omitted",
+                },
+                InputRepair {
+                    field: "rewrite".to_string(),
+                    coercion: "empty_array_omitted",
+                },
+                InputRepair {
+                    field: "read".to_string(),
+                    coercion: "empty_object_omitted",
+                },
+                InputRepair {
+                    field: "abort".to_string(),
+                    coercion: "empty_string_omitted",
+                },
+            ]
+        );
+        assert!(check_envelope(EnvelopeKind::CodePatch, &value).is_ok());
+
+        // The same placeholder spellings on the Boss envelope:
+        // empty verify/recipe mean omitted, and an empty object
+        // where an array is expected means no items.
+        let mut value = json!({
+            "files": {},
+            "targets": [{"file": "src/lib.rs", "block_hash": ""}],
+            "verify": "  ",
+            "done": false,
+            "recipe": []
+        });
+        let repairs = repair_envelope(EnvelopeKind::BossPlan, &mut value);
+        assert_eq!(value["files"], json!([]));
+        assert!(value["targets"][0].get("block_hash").is_none());
+        assert!(value.get("verify").is_none());
+        assert!(value.get("recipe").is_none());
+        let fields: Vec<(&str, &str)> = repairs
+            .iter()
+            .map(|r| (r.field.as_str(), r.coercion))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("files", "empty_object_as_empty_array"),
+                ("targets[0].block_hash", "empty_string_omitted"),
+                ("verify", "empty_string_omitted"),
+                ("recipe", "empty_array_omitted"),
+            ]
+        );
+
+        // Review `missing` accepts the empty-string spelling of
+        // no missing items; a non-empty wrong shape is untouched.
+        let mut value = json!({"complete": true, "missing": ""});
+        let repairs = repair_envelope(EnvelopeKind::CompletionReview, &mut value);
+        assert_eq!(value["missing"], json!([]));
+        assert_eq!(repairs[0].coercion, "empty_string_as_empty_array");
+    }
+
+    #[test]
+    fn empty_shape_repair_never_swallows_unknown_or_attempted_fields() {
+        // Strict decoding still rejects a genuinely unknown
+        // field even when its value is an empty placeholder, and
+        // an attempted read naming no file (`block_hash` only)
+        // is not an empty shape — it keeps its malformed-read
+        // interpretation downstream.
+        let mut value = json!({"patches": [], "thought": {}, "done": false});
+        let repairs = repair_envelope(EnvelopeKind::CodePatch, &mut value);
+        assert!(repairs.is_empty(), "repairs: {repairs:?}");
+        assert_eq!(
+            check_envelope(EnvelopeKind::CodePatch, &value)
+                .unwrap_err()
+                .field,
+            "thought"
+        );
+
+        let mut value = json!({"read": {"block_hash": "1A2B"}, "done": false});
+        let repairs = repair_envelope(EnvelopeKind::CodePatch, &mut value);
+        assert!(repairs.is_empty(), "repairs: {repairs:?}");
+        assert_eq!(value["read"]["block_hash"], json!("1A2B"));
     }
 
     #[test]
