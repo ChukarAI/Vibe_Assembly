@@ -312,6 +312,10 @@ pub struct LiveRouterPlanner {
     config: LivePlannerConfig,
     step_index: usize,
     repomap_rendered: Option<String>,
+    /// ADR-079: a patch/rewrite was emitted (or a failure observed
+    /// after one) since the map was rendered, so the cached map may
+    /// name stale hashes/symbols. `ensure_repomap` rescans.
+    repomap_dirty: bool,
     last_diagnostics: Vec<PinnedDiagnostic>,
     pub last_cost_micros: u64,
     pub last_latency_ms: u64,
@@ -542,6 +546,7 @@ impl LiveRouterPlanner {
             config,
             step_index: 0,
             repomap_rendered: None,
+            repomap_dirty: false,
             last_diagnostics: Vec::new(),
             last_cost_micros: 0,
             last_latency_ms: 0,
@@ -898,6 +903,9 @@ impl LiveRouterPlanner {
         // A new task re-reads the run records (ADR-067): runs that
         // finished since the last task are history for this one.
         self.run_experience = None;
+        // A new task never plans on the previous task's map.
+        self.repomap_rendered = None;
+        self.repomap_dirty = false;
     }
 
     /// The EXPERIENCE section for the Boss plan prompt (ADR-067):
@@ -920,10 +928,14 @@ impl LiveRouterPlanner {
     }
 
     fn ensure_repomap(&mut self) {
-        if self.repomap_rendered.is_none() {
+        // ADR-079: rescan after patches land. The map was rendered
+        // once per planner and never refreshed, so Boss planned
+        // later steps against pre-patch hashes and symbols.
+        if self.repomap_rendered.is_none() || self.repomap_dirty {
             let map = RepoMap::scan(&self.config.repo_root);
             self.repomap_rendered =
                 Some(map.render_within_budget(self.config.repomap_token_budget, &[]));
+            self.repomap_dirty = false;
         }
     }
 
@@ -3298,6 +3310,7 @@ impl LiveRouterPlanner {
             op = op.with_expected_file_hash(hash_file(&content));
         }
         self.last_patch = Some((file.clone(), Some(block.signature.clone())));
+        self.repomap_dirty = true;
         Ok(Some(Action::Patch { path: file, op }))
     }
 
@@ -3355,6 +3368,7 @@ impl LiveRouterPlanner {
         // re-target afterwards: the next Debug round targets the
         // whole file (see `on_failure`).
         self.last_patch = Some((file.clone(), None));
+        self.repomap_dirty = true;
         Ok(Some(Action::Rewrite {
             path: file,
             content,
@@ -4049,6 +4063,8 @@ impl Planner for LiveRouterPlanner {
         if !self.is_live() {
             return false;
         }
+        // A patch may have landed before verification failed.
+        self.repomap_dirty = true;
         self.last_diagnostics =
             DiagnosticPinpointer::pin_from_output(&self.config.repo_root, &failure.detail);
         // Keep the raw failure output for Debug in all cases, capped so a
@@ -10982,6 +10998,42 @@ mod tests {
                 "code prompt must not re-show the recorded refusal ({banned}): {prompt}"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repomap_refreshes_after_patches_land() {
+        // ADR-079: the cached map rescans once dirty, so Boss
+        // never plans on pre-patch symbols/hashes.
+        let root = temp_root("repomap-refresh");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        planner.ensure_repomap();
+        let before = planner.repomap().unwrap_or("").to_string();
+        assert!(before.contains("alpha"), "{before}");
+        // A patch lands (simulated by the dirty flag the patch
+        // path sets) adding a new symbol.
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn alpha() {}\n\npub fn beta_new_symbol() {}\n",
+        )
+        .unwrap();
+        planner.ensure_repomap();
+        assert!(
+            !planner.repomap().unwrap_or("").contains("beta_new_symbol"),
+            "clean cache is reused"
+        );
+        planner.repomap_dirty = true;
+        planner.ensure_repomap();
+        assert!(
+            planner.repomap().unwrap_or("").contains("beta_new_symbol"),
+            "dirty map rescans: {:?}",
+            planner.repomap()
+        );
+        // A new task drops the cache entirely.
+        planner.begin_task();
+        assert!(planner.repomap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

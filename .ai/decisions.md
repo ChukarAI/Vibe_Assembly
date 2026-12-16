@@ -930,3 +930,13 @@
 - **Boundary:** Pure Rust 2021, zero new dependencies. Files: `crates/va-harness/src/components.rs`, `crates/va-harness/src/live_planner.rs` (header/lens/judge-note + budget test), `crates/va-core/src/prompts.rs` (two dead role definitions), `.ai/decisions.md`, `.ai/changelog.md`.
 - **Consequence:** Every call and follow-up carries ~1.7 KB less system text for code/debug. Honest limit: shorter is measured, better is not — the eval fixtures and live trials judge behaviour; rules were kept, ceremony cut, and any rule a live failure traces to the diet comes back with its byte cost stated.
 - **Tests:** New budget/phrase test; existing role-scoping and overlay tests pass unchanged.
+
+## [ADR-079] Experience Cap + Repomap Refresh: No Uncapped Lessons, No Stale Map
+- **Date:** 2026-12-16
+- **Status:** Implemented (unreleased)
+- **Context:** Two unbounded/stale prompt inputs. (1) `render_precondition` appended up to 8 EXPERIENCE.md lessons to every system prompt with no byte cap — eight long lessons taxed every call by kilobytes. (2) The repomap (2,048-token budget) was rendered once per planner and never refreshed: after patches landed, Boss planned later steps against pre-patch symbols and block hashes, and `begin_task` did not clear it either.
+- **Decision:** (1) `EXPERIENCE_PRECONDITION_MAX_BYTES` = 1,024 caps the whole rendered precondition, header included; newest lessons win, older drop, a single overflowing lesson truncates at a char boundary with an ellipsis. Header no longer names the file the model cannot read. (2) `repomap_dirty` is set when a patch/rewrite action is emitted and when a failure is observed (a patch may have landed before verification failed); `ensure_repomap` rescans and re-renders when dirty, reusing the clean cache otherwise; `begin_task` drops the cached map.
+- **Bounds:** Precondition ≤1,024 B in every system prompt (was unbounded). Repomap rescan cost is one workspace scan per planning round that follows a patch — the same scan the first round already paid.
+- **Boundary:** Pure Rust 2021, zero new dependencies. Files: `crates/va-harness/src/experience.rs`, `crates/va-harness/src/live_planner.rs`, `.ai/decisions.md`, `.ai/changelog.md`.
+- **Consequence:** Boss plans on the current workspace; lessons cannot grow the prompt without bound. Honest limit: external edits mid-run (not via this planner's patches) do not dirty the map until the next patch/failure or task.
+- **Tests:** 2 new (precondition cap newest-first with oldest dropped; repomap clean-cache reuse, dirty rescan sees new symbol, begin_task clears).

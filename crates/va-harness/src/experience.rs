@@ -275,19 +275,42 @@ impl ExperienceStore {
             .collect()
     }
 
-    /// Precondition block appended to the Boss/Code prompt.
+    /// Precondition block appended to the system prompt, capped at
+    /// [`EXPERIENCE_PRECONDITION_MAX_BYTES`] total (ADR-079): it
+    /// rides every call, so eight uncapped lessons could tax each
+    /// prompt by kilobytes. Newest lessons win; a single lesson
+    /// that alone overflows is truncated at a char boundary.
     pub fn render_precondition(&self, language: &str, domain: &str) -> String {
         let lessons = self.lessons_for(language, domain);
         if lessons.is_empty() {
             return String::new();
         }
-        let mut out = String::from("Durable lessons from earlier tasks (EXPERIENCE.md):\n");
+        let header = "Durable lessons from earlier tasks:\n";
+        let mut out = String::from(header);
         for (i, lesson) in lessons.iter().take(8).enumerate() {
-            out.push_str(&format!("{}. {lesson}\n", i + 1));
+            let line = format!("{}. {lesson}\n", i + 1);
+            if out.len() + line.len() <= EXPERIENCE_PRECONDITION_MAX_BYTES {
+                out.push_str(&line);
+                continue;
+            }
+            if i == 0 {
+                let budget =
+                    EXPERIENCE_PRECONDITION_MAX_BYTES.saturating_sub(header.len() + '…'.len_utf8());
+                let mut first = line;
+                while first.len() > budget {
+                    first.pop();
+                }
+                first.push('…');
+                out.push_str(&first);
+            }
+            break;
         }
         out
     }
 }
+
+/// Hard cap on the lessons precondition in every system prompt (ADR-079).
+pub const EXPERIENCE_PRECONDITION_MAX_BYTES: usize = 1024;
 
 /// Finished prior runs shown in the EXPERIENCE section (ADR-067).
 pub const RUN_EXPERIENCE_MAX_RUNS: usize = 3;
@@ -606,6 +629,37 @@ mod tests {
 
         let raw = std::fs::read_to_string(ExperienceStore::path_for(&root)).unwrap();
         assert!(raw.starts_with("# EXPERIENCE"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn precondition_is_byte_capped_newest_first() {
+        // ADR-079: eight long lessons cannot tax every system
+        // prompt uncapped; newest win, total stays in budget.
+        let root = temp_root("precondition-cap");
+        let mut store = ExperienceStore::load(&root);
+        for i in 0..8 {
+            store
+                .record(ExperienceEntry {
+                    date: "2026-12-16".into(),
+                    language: "rust".into(),
+                    domain: "workspace".into(),
+                    signature: format!("sig-{i}"),
+                    kind: "invariant".into(),
+                    lesson: format!("lesson-{i} {}", "x".repeat(400)),
+                    evidence: vec![],
+                    rationale: "test".into(),
+                })
+                .unwrap();
+        }
+        let out = store.render_precondition("rust", "workspace");
+        assert!(
+            out.len() <= EXPERIENCE_PRECONDITION_MAX_BYTES,
+            "{}",
+            out.len()
+        );
+        assert!(out.contains("lesson-7"), "newest first: {out}");
+        assert!(!out.contains("lesson-0"), "oldest dropped: {out}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
