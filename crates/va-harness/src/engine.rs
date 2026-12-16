@@ -259,6 +259,20 @@ pub struct EngineStats {
     pub stagnation_events: u32,
 }
 
+/// One run of identical failures. A successful file write does not
+/// erase the streak: if the next verification produces exactly the
+/// same failure, the engine can distinguish "the model changed code
+/// and the error survived" from "nothing changed and the loop is
+/// spinning". The former earns one extra Debug round (ADR-060);
+/// the latter trips stagnation at the second failure as before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FailureStreak {
+    signature: String,
+    attempts: u32,
+    changed_since_failure: bool,
+    second_chance_used: bool,
+}
+
 /// What to do when the same failure repeats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StagnationPolicy {
@@ -286,8 +300,11 @@ pub struct Engine {
     language: LanguageLens,
     context: ContextWindowConfig,
     stagnation_policy: StagnationPolicy,
-    /// Last failure key + consecutive count.
-    last_failure: Option<(String, u32)>,
+    /// Current identical-failure streak, including whether code
+    /// changed after the latest failure and whether its one
+    /// changed-code second chance has already been spent
+    /// (ADR-060).
+    last_failure: Option<FailureStreak>,
     /// Fresh block hashes for files modified during this run.
     working_set: Vec<WorkingSetEntry>,
     /// Live event stream (agent runs only). `None` keeps the historical
@@ -996,7 +1013,11 @@ impl Engine {
         va_core::runtime::AtomicStateSync::write_atomic(full.as_path(), after.as_bytes())?;
         self.stats.patches_applied += 1;
         self.refresh_working_set(path);
-        self.last_failure = None;
+        if before != after {
+            if let Some(streak) = &mut self.last_failure {
+                streak.changed_since_failure = true;
+            }
+        }
         self.emit(
             AgentEventKind::PatchApplied {
                 path: display_rel_path(path),
@@ -1084,11 +1105,37 @@ impl Engine {
         session: &mut Session,
     ) -> Result<bool, EngineError> {
         let key = failure.signature();
-        let attempts = match &self.last_failure {
-            Some((last, count)) if *last == key => count + 1,
-            _ => 1,
+        let (attempts, changed_since_failure, second_chance_used) = match &self.last_failure {
+            Some(streak) if streak.signature == key => (
+                streak.attempts + 1,
+                streak.changed_since_failure,
+                streak.second_chance_used,
+            ),
+            _ => (1, false, false),
         };
-        self.last_failure = Some((key.clone(), attempts));
+
+        // ADR-060: exactly one additional recovery round is earned
+        // when the second identical *verification* failure arrives
+        // after an actual file change. That bounds one identical-
+        // failure streak to two planner recovery rounds: after the
+        // first failure, and after the changed-code second failure.
+        // A third identical failure always stagnates, even if code
+        // changed again; an unchanged second failure stagnates
+        // immediately, preserving the original spin guard. Write
+        // failures (`patch` / `rewrite`) never earn the extra round:
+        // repeating the same failed write is not evidence that a
+        // Debug change was tested.
+        let earns_second_chance = attempts == 2
+            && changed_since_failure
+            && !second_chance_used
+            && failure.command != "patch"
+            && failure.command != "rewrite";
+        self.last_failure = Some(FailureStreak {
+            signature: key.clone(),
+            attempts,
+            changed_since_failure: false,
+            second_chance_used: second_chance_used || earns_second_chance,
+        });
 
         session.push(NodeKind::Observation {
             text: format!(
@@ -1098,7 +1145,7 @@ impl Engine {
         });
         session.commit()?;
 
-        if attempts >= 2 {
+        if attempts >= 2 && !earns_second_chance {
             self.stats.stagnation_events += 1;
             return Err(EngineError::StagnationDetected {
                 signature: key,
@@ -1176,6 +1223,27 @@ mod tests {
         }
 
         fn on_failure(&mut self, _failure: &StepFailure) -> bool {
+            true
+        }
+    }
+
+    /// A scripted planner that accepts recovery, for exercising the
+    /// changed-code stagnation second chance (ADR-060).
+    struct ScriptedRetryPlanner {
+        script: Vec<Action>,
+        index: usize,
+        recoveries: u32,
+    }
+
+    impl Planner for ScriptedRetryPlanner {
+        fn next_action(&mut self, _session: &Session) -> Result<Action, EngineError> {
+            let action = self.script.get(self.index).cloned().unwrap_or(Action::Done);
+            self.index += 1;
+            Ok(action)
+        }
+
+        fn on_failure(&mut self, _failure: &StepFailure) -> bool {
+            self.recoveries += 1;
             true
         }
     }
@@ -1347,6 +1415,54 @@ mod tests {
             failures, 2,
             "both failed attempts must stay in the DAG even when the branch is rolled back"
         );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn changed_code_earns_one_extra_round_then_third_identical_failure_stagnates() {
+        let repo = temp_repo("changed-second-chance");
+        let v1 = "fn value() -> u32 {\n    1\n}\n";
+        let v2 = "fn value() -> u32 {\n    2\n}\n";
+        let v3 = "fn value() -> u32 {\n    3\n}\n";
+        std::fs::write(repo.join("lib.rs"), v1).unwrap();
+        let first_block = segment_blocks(v1).first().cloned().unwrap();
+        let second_block = segment_blocks(v2).first().cloned().unwrap();
+        let verify = || Action::Verify {
+            command: "exit 1".to_string(),
+        };
+        let mut planner = ScriptedRetryPlanner {
+            script: vec![
+                verify(),
+                Action::Patch {
+                    path: PathBuf::from("lib.rs"),
+                    op: PatchOp::new(first_block.hash, v2),
+                },
+                verify(),
+                Action::Patch {
+                    path: PathBuf::from("lib.rs"),
+                    op: PatchOp::new(second_block.hash, v3),
+                },
+                verify(),
+            ],
+            index: 0,
+            recoveries: 0,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(10);
+        let mut session = Session::new();
+
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected { attempts, .. }) => {
+                assert_eq!(attempts, 3, "the third identical failure must stop the run");
+            }
+            other => panic!("expected third-failure stagnation, got {other:?}"),
+        }
+        assert_eq!(
+            planner.recoveries, 2,
+            "one streak gets recovery after failure 1 and the changed-code failure 2 only"
+        );
+        assert_eq!(engine.stats().patches_applied, 2);
+        assert_eq!(engine.stats().stagnation_events, 1);
+        assert_eq!(session.to_jsonl().matches("[failure:").count(), 3);
         let _ = std::fs::remove_dir_all(&repo);
     }
 

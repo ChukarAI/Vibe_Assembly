@@ -1530,8 +1530,8 @@ impl LiveRouterPlanner {
         !self.last_diagnostics.is_empty() || self.last_failure_detail.is_some()
     }
 
-    /// Files Debug may rewrite whole in the next call: small files
-    /// (see `REWRITE_MAX_BYTES`) whose verification has already
+    /// Files Debug may rewrite whole in the next call: files within
+    /// the rewrite cap (see `REWRITE_MAX_BYTES`) whose verification has already
     /// failed at least `REWRITE_AFTER_FAILED_VERIFICATIONS` times in
     /// this run. Only the files the run is currently targeting (or
     /// just patched) are considered, and only in a Debug round — the
@@ -3545,7 +3545,7 @@ pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
 ///
 /// Schema v1 (block patches only) is the default. Schema v2 adds an
 /// optional top-level `rewrite` object and is used only when Debug is
-/// offered whole-file rewrite mode for a small file (see
+/// offered whole-file rewrite mode for a file within the cap (see
 /// `REWRITE_MAX_BYTES`); a v1-shaped reply — no `rewrite` key — still
 /// parses under v2, and v1 readers ignore unknown fields, so old
 /// prompts and old responses stay valid.
@@ -3639,14 +3639,18 @@ const INVENTORY_LINE_COUNT_MAX_BYTES: u64 = 256 * 1024;
 const MAX_PLAN_TARGETS: usize = 6;
 const MAX_PLAN_FILES: usize = 2;
 
-/// Byte cap for whole-file rewrite mode (2026-12-09, live-trial fix).
-/// The trial files were ~200-500 bytes; 4 KiB is ~100 lines, so the
-/// full file fits cheaply in the prompt (~1k tokens), a complete
-/// rewrite stays inside the 4096-token output budget with room for
-/// reasoning, and a bad rewrite is reviewable on one screen. Above
-/// the cap the model keeps block patches only — rewriting a large
-/// file whole risks silently dropping code the model did not re-emit.
-const REWRITE_MAX_BYTES: usize = 4096;
+/// Byte cap for whole-file rewrite mode (2026-12-09, live-trial fix;
+/// raised 4 KiB → 16 KiB by ADR-060). The cap now aligns with
+/// `REFERENCE_MAX_BYTES`: at this size the full file is already
+/// inlined for reference, so offering the rewrite does not add a
+/// second whole-file prompt cost, and a complete replacement
+/// (~4k tokens) fits the default 16384-token output budget with
+/// room for reasoning. The deterministic judge and the canonical
+/// check+test gate still review the result. Above the cap the
+/// model keeps block patches only — rewriting a larger file whole
+/// risks silently dropping code the model did not re-emit and has
+/// no structural-repair path.
+const REWRITE_MAX_BYTES: usize = REFERENCE_MAX_BYTES;
 
 /// Failed verifications on one file before Debug is offered the
 /// whole-file rewrite for it. One is enough: the first block-patch
@@ -3664,12 +3668,10 @@ const REWRITE_AFTER_FAILED_VERIFICATIONS: u32 = 1;
 /// and a live run aborted on exactly that complaint. 16 KiB is ~400
 /// lines, ~4k tokens at ~4 bytes per token: the real files in the
 /// live test (todo lib.rs 7,491 bytes, main.rs 2,046 bytes) fit with
-/// headroom, while a huge file cannot blow up the prompt. This is a
-/// read-only reference, not a rewrite offer, so the cap is separate
-/// from — and deliberately larger than — REWRITE_MAX_BYTES: a
-/// 16 KiB rewrite would risk silently dropping code and would eat
-/// most of the output budget, but 16 KiB of input context is cheap
-/// against the 16384-token output cap. Files over the cap keep
+/// headroom, while a huge file cannot blow up the prompt. Since
+/// ADR-060 the rewrite cap aligns with this reference cap: the
+/// file is already inlined whole at this size, and the default
+/// 16384-token output budget leaves room to re-emit it. Files over the cap keep
 /// today's behavior (blocks only). The cap is per file; a plan
 /// targeting several large files inlines each one under the cap.
 const REFERENCE_MAX_BYTES: usize = 16 * 1024;
@@ -8706,6 +8708,57 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_offered_and_applies_to_10kib_file() {
+        let root = temp_root("rewrite-10kib");
+        let mut broken = BROKEN_LIB.to_string();
+        while broken.len() < 10 * 1024 {
+            broken.push_str("// padding to reach the ADR-060 rewrite range\n");
+        }
+        assert!(broken.len() > 4096, "fixture must exceed the old cap");
+        assert!(
+            broken.len() <= REWRITE_MAX_BYTES,
+            "fixture must fit the 16 KiB cap"
+        );
+        let fixed = broken.replacen(
+            "    fn greet_returns_hello() {\n        assert_eq!(greet(\"World\"), \"Hello, World!\");\n    }\n",
+            "    fn greet_returns_hello() {\n        assert_eq!(greet(\"World\"), \"Hello, World!\");\n    }\n}\n",
+            1,
+        );
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), &broken).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Add a greet function.").unwrap();
+
+        let reply = rewrite_reply(&fixed);
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&reply))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        fail_verification(&mut planner, RUSTC_UNCLOSED);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("a 10 KiB rewrite is offered and parses");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        let prompt = user_prompt_of(&bodies[0]);
+        assert!(
+            prompt.contains("rewrite mode:") && prompt.contains("\"rewrite\""),
+            "10 KiB file must get the rewrite offer and v2 schema: {prompt}"
+        );
+        match action {
+            Action::Rewrite {
+                path,
+                content,
+                expected_file_hash,
+            } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                assert_eq!(content, fixed);
+                assert_eq!(expected_file_hash, hash_file(&broken));
+            }
+            other => panic!("expected a Rewrite action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn rewrite_not_offered_for_large_files() {
         let root = temp_root("rewrite-large");
         // Same broken shape, padded past the cap with a comment.
@@ -8728,10 +8781,10 @@ mod tests {
         assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
         let prompt = user_prompt_of(&bodies[0]);
         // No rewrite offer: the rewrite-mode marker must be absent.
-        // (The file is under REFERENCE_MAX_BYTES, so it still gets
-        // a "for reference" full-file inline — that is not a rewrite
-        // offer, and the v2 schema assertion below is the check that
-        // no rewrite is available.)
+        // Since ADR-060 the rewrite and reference caps align, so an
+        // over-cap file also gets no whole-file reference inline;
+        // the v2 schema assertion below is the direct check that no
+        // rewrite is available.
         assert!(
             !prompt.contains("rewrite mode:"),
             "large files must not get a rewrite offer: {prompt}"
