@@ -1334,8 +1334,19 @@ impl LiveRouterPlanner {
                  reply done:true while any of them is still missing.\n\n"
             )
         };
+        // The Boss plans with the workspace inventory in view
+        // (ADR-052): the same bounded paths-with-sizes listing the
+        // completion review judges on (ADR-050). Without it the
+        // Boss plans blind to file state — live, after a review
+        // rejection named the main.rs/report.rs stubs, it kept
+        // planning steps against the already-complete model.rs
+        // (listed first in the TASK) and the segment died on
+        // refusal exhaustion with the stubs untouched. Sizes are
+        // the evidence: a 1-line file the TASK demands behaviour
+        // from is the work; a full-size file is not.
         let prompt = format!(
-            "TASK\n{}\n\n{}REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n\
+            "TASK\n{}\n\n{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
+             REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n\
              SESSION CONTEXT\n{}\n\n\
              Your job: identify the files and exact blocks needed for the next step of the task.\n\
              Reply with JSON only, no prose, using this schema:\n\
@@ -1344,10 +1355,13 @@ impl LiveRouterPlanner {
              Rules:\n\
              - `block_hash` is the 4-hex short hash from the repository map.\n\
              - Never invent a hash; copy it from the map.\n\
+             - Plan steps only for work the WORKSPACE FILES inventory shows is missing or stub-sized. Do not plan steps for a file that already looks complete unless the TASK demands changing it.\n\
+             - If a still-missing section is present above, the plan must target exactly those items.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
             completion_missing_section,
+            self.workspace_inventory(session),
             self.repomap_rendered.as_deref().unwrap_or(""),
             surface.render_with_working_set(&working_set),
         );
@@ -2853,7 +2867,8 @@ impl LiveRouterPlanner {
     }
 
     /// A deterministic, bounded inventory of the workspace's source
-    /// files for the completion review (ADR-050): relative paths
+    /// files for the completion review (ADR-050) and the Boss plan
+    /// prompt (ADR-052): relative paths
     /// with byte counts, plus line counts for files small enough to
     /// count cheaply. Contents are never included. Files the run
     /// touched and files the TASK names come first (they are what
@@ -9046,6 +9061,22 @@ mod tests {
             review_prompt.contains("canonical test `cargo test`: passed"),
             "review prompt must carry verification results: {review_prompt}"
         );
+        // The initial plan already carried the workspace inventory
+        // (ADR-052): the Boss sees the stub sizes before it plans,
+        // not only after a review rejection.
+        let initial_plan_prompt = user_prompt_of(&bodies[0]);
+        assert!(
+            initial_plan_prompt.contains("WORKSPACE FILES"),
+            "initial plan prompt: {initial_plan_prompt}"
+        );
+        assert!(
+            initial_plan_prompt.contains("src/main.rs — 13 bytes, 1 lines"),
+            "initial plan inventory must expose the main stub: {initial_plan_prompt}"
+        );
+        assert!(
+            initial_plan_prompt.contains("src/report.rs — 19 bytes, 1 lines"),
+            "initial plan inventory must expose the report stub: {initial_plan_prompt}"
+        );
         // The missing items reached the next planning round...
         let replan_prompt = user_prompt_of(&bodies[3]);
         assert!(
@@ -9060,12 +9091,36 @@ mod tests {
             replan_prompt.contains("no per-category totals"),
             "replan prompt must name the missing totals: {replan_prompt}"
         );
+        // ...together with the inventory (ADR-052), so the re-plan
+        // can see model.rs is already real code while main.rs and
+        // report.rs are the stubs — live, without it, the Boss kept
+        // planning the complete file and the segment died.
+        assert!(
+            replan_prompt.contains("WORKSPACE FILES"),
+            "replan prompt: {replan_prompt}"
+        );
+        assert!(
+            replan_prompt.contains("src/model.rs — 69 bytes, 4 lines"),
+            "replan inventory must show model.rs complete: {replan_prompt}"
+        );
+        assert!(
+            replan_prompt.contains("src/main.rs — 13 bytes, 1 lines"),
+            "replan inventory must expose the main stub: {replan_prompt}"
+        );
+        assert!(
+            replan_prompt.contains("src/report.rs — 19 bytes, 1 lines"),
+            "replan inventory must expose the report stub: {replan_prompt}"
+        );
         // ...but not the code prompt: the TASK section the code role
         // renders is unmutated by review output.
         let code_prompt = user_prompt_of(&bodies[4]);
         assert!(
             !code_prompt.contains("still missing"),
             "code prompt must not carry the review section: {code_prompt}"
+        );
+        assert!(
+            !code_prompt.contains("WORKSPACE FILES"),
+            "code prompt must not carry the plan inventory: {code_prompt}"
         );
         // The step sequence pins the post-review gate re-run: check
         // and test pass, the review rejects, patches land, and
@@ -9461,6 +9516,69 @@ mod tests {
         assert_eq!(
             task_named_files("Build the CLI in src/main.rs and .env", &root),
             vec![PathBuf::from("src/main.rs")]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_plan_prompt_carries_workspace_inventory() {
+        // ADR-052: every boss_plan call — the initial plan here —
+        // carries the WORKSPACE FILES inventory, so the Boss plans
+        // against file state instead of the TASK's file order: a
+        // stub shows its 1-line size, a complete file its real
+        // size, secret-looking paths never appear, and an
+        // over-cap workspace states the truncation.
+        let root = temp_root("boss-plan-inventory");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let model = "pub struct Expense {\n    pub category: String,\n    pub cents: i64,\n}\n";
+        std::fs::write(root.join("src/model.rs"), model).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=hunter2\n").unwrap();
+        std::fs::write(root.join("credentials.json"), "{}\n").unwrap();
+        for i in 0..205 {
+            std::fs::write(
+                root.join("src").join(format!("filler{i:03}.rs")),
+                "pub fn filler() {}\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.join(".ai/active_task.md"),
+            "Build the expense CLI: src/model.rs holds the Expense struct, \
+             src/main.rs is the CLI.",
+        )
+        .unwrap();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let mut planner = gate_planner(&root, port);
+        let session = Session::new();
+        planner.boss_plan(&session).expect("boss plan parses");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[0]);
+        assert!(prompt.contains("WORKSPACE FILES"), "plan prompt: {prompt}");
+        assert!(
+            prompt.contains("src/main.rs — 13 bytes, 1 lines"),
+            "inventory must expose the stub size: {prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("src/model.rs — {} bytes, 4 lines", model.len())),
+            "inventory must show the complete file's real size: {prompt}"
+        );
+        for banned in [".env", "credentials", "hunter2"] {
+            assert!(
+                !prompt.contains(banned),
+                "plan prompt must not contain {banned}: {prompt}"
+            );
+        }
+        assert!(
+            prompt.contains("[inventory truncated: showing 200 of"),
+            "over-cap inventory must state truncation: {prompt}"
+        );
+        assert!(
+            prompt.contains("Plan steps only for work the WORKSPACE FILES inventory shows is missing or stub-sized"),
+            "plan prompt must carry the inventory rule: {prompt}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
