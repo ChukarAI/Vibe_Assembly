@@ -42,7 +42,7 @@ use va_harness::agent_runs::{
     summarize_run, CancelOutcome, RunRecord, RunSummary,
 };
 
-use crate::doctor::run_doctor_checks;
+use crate::doctor::{run_doctor_checks, run_doctor_probe, PROBE_DEFAULT_TIMEOUT_MS};
 
 /// Terminal styling for the agent commands. The agent binary runs plain
 /// (agents parse output); the human CLI builds one from its `Palette`
@@ -1184,6 +1184,17 @@ pub enum AgentCommand {
     },
     /// Pre-flight check for the agent surface (role map, models, caps, Router)
     Doctor {
+        /// Also prove each mapped role's primary and first fallback
+        /// model actually answer: one tiny completion ("Reply with
+        /// OK") per model, sequential, external roles skipped
+        /// (ADR-063). Plain doctor makes no completion calls. Exit is
+        /// nonzero when any role's primary and fallback both fail.
+        #[arg(long)]
+        probe: bool,
+        /// Per-call probe timeout in milliseconds (100..=300000,
+        /// default 30000); only valid together with --probe
+        #[arg(long, requires = "probe", value_parser = clap::value_parser!(u64).range(100..=300_000))]
+        probe_timeout_ms: Option<u64>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -2192,17 +2203,34 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             }
             Err(e) => agent_error_structured(&e, *json),
         },
-        AgentCommand::Doctor { json } => {
+        AgentCommand::Doctor {
+            probe,
+            probe_timeout_ms,
+            json,
+        } => {
             let checks = run_doctor_checks(root);
-            let failed = checks.iter().any(|c| c.status == "fail");
+            // ADR-063: --probe adds the per-role completion proof on
+            // top of the plain checks; without it, doctor's output
+            // and exit code are exactly as before.
+            let probe_report = if *probe {
+                Some(run_doctor_probe(
+                    root,
+                    probe_timeout_ms.unwrap_or(PROBE_DEFAULT_TIMEOUT_MS),
+                ))
+            } else {
+                None
+            };
+            let failed = checks.iter().any(|c| c.status == "fail")
+                || probe_report.as_ref().is_some_and(|p| p.failed);
             if *json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "checks": checks,
-                        "failed": failed,
-                    })
-                );
+                let mut doc = serde_json::json!({
+                    "checks": checks,
+                    "failed": failed,
+                });
+                if let Some(report) = &probe_report {
+                    doc["probe"] = serde_json::to_value(report).unwrap_or_default();
+                }
+                println!("{doc}");
             } else {
                 println!();
                 for check in &checks {
@@ -2214,6 +2242,54 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     println!(" {} {} — {}", mark, check.name, check.detail);
                     if let Some(fix) = &check.fix {
                         println!("     fix: {fix}");
+                    }
+                }
+                if let Some(report) = &probe_report {
+                    println!();
+                    println!(
+                        " probe — one tiny completion per model (timeout {} ms)",
+                        report.timeout_ms
+                    );
+                    if let Some(note) = &report.note {
+                        println!(" {} {}", if report.failed { "✗" } else { "⚠" }, note);
+                    }
+                    for role in &report.roles {
+                        let mark = match role.status {
+                            "pass" => "✓",
+                            "warn" => "⚠",
+                            "skipped" => "○",
+                            _ => "✗",
+                        };
+                        if role.status == "skipped" {
+                            println!(
+                                " {} {} — external, skipped (caller-supplied)",
+                                mark, role.role
+                            );
+                            continue;
+                        }
+                        for (label, result) in
+                            [("primary", &role.primary), ("fallback", &role.fallback)]
+                        {
+                            if let Some(result) = result {
+                                if result.ok {
+                                    println!(
+                                        " {} {} {} `{}` ok ({} ms)",
+                                        mark, role.role, label, result.model, result.latency_ms
+                                    );
+                                } else {
+                                    println!(
+                                        " {} {} {} `{}` fail ({} ms, {}): {}",
+                                        mark,
+                                        role.role,
+                                        label,
+                                        result.model,
+                                        result.latency_ms,
+                                        result.error_class.unwrap_or("other"),
+                                        result.error.as_deref().unwrap_or("unknown error")
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 println!();
@@ -2784,6 +2860,61 @@ mod tests {
             0,
             "no flag means plain resume"
         );
+    }
+
+    #[test]
+    fn doctor_probe_flags_parse_fail_closed() {
+        // Plain doctor: no probe, no timeout — unchanged surface.
+        let cli = TestCli::try_parse_from(["va", "doctor"]).unwrap();
+        match cli.cmd {
+            AgentCommand::Doctor {
+                probe,
+                probe_timeout_ms,
+                json,
+            } => {
+                assert!(!probe);
+                assert_eq!(probe_timeout_ms, None);
+                assert!(!json);
+            }
+            _ => panic!("expected a doctor subcommand"),
+        }
+        // --probe with an explicit timeout parses.
+        let cli = TestCli::try_parse_from([
+            "va",
+            "doctor",
+            "--probe",
+            "--probe-timeout-ms",
+            "5000",
+            "--json",
+        ])
+        .unwrap();
+        match cli.cmd {
+            AgentCommand::Doctor {
+                probe,
+                probe_timeout_ms,
+                json,
+            } => {
+                assert!(probe);
+                assert_eq!(probe_timeout_ms, Some(5_000));
+                assert!(json);
+            }
+            _ => panic!("expected a doctor subcommand"),
+        }
+        // A timeout without --probe, and out-of-range timeouts, are
+        // refused at parse time — never silently ignored or clamped.
+        assert!(TestCli::try_parse_from(["va", "doctor", "--probe-timeout-ms", "5000"]).is_err());
+        assert!(
+            TestCli::try_parse_from(["va", "doctor", "--probe", "--probe-timeout-ms", "99"])
+                .is_err()
+        );
+        assert!(TestCli::try_parse_from([
+            "va",
+            "doctor",
+            "--probe",
+            "--probe-timeout-ms",
+            "300001"
+        ])
+        .is_err());
     }
 
     #[test]

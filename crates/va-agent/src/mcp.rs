@@ -70,7 +70,9 @@ use va_harness::repomap::RepoMap;
 use va_harness::review::parse_unified_diff;
 use va_harness::session::{NodeKind, Session};
 
-use crate::doctor::run_doctor_checks;
+use crate::doctor::{
+    run_doctor_checks, run_doctor_probe, validate_probe_timeout_ms, PROBE_DEFAULT_TIMEOUT_MS,
+};
 use va_harness::tournament::{CandidatePatch, SpeculativeTournament};
 
 #[derive(Debug, Deserialize)]
@@ -322,10 +324,13 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_doctor",
-                    "description": "Pre-flight check for the agent surface: workspace initialised, role map parses, caps set, depth sane, Router reachable, mapped models resolvable against the live pool, Vibe Local reachable. Each check reports pass/warn/fail with a fix.",
+                    "description": "Pre-flight check for the agent surface: workspace initialised, role map parses, caps set, depth sane, Router reachable, mapped models resolvable against the live pool, Vibe Local reachable. Each check reports pass/warn/fail with a fix. With probe: true, also prove each mapped role's primary and first fallback model actually answer (one tiny completion per model, sequential, external roles skipped; per-role pass/warn/fail/skipped with latency and error class; failed when any role's primary and fallback both fail). Plain doctor makes no completion calls.",
                     "inputSchema": {
                         "type": "object",
-                        "properties": {}
+                        "properties": {
+                            "probe": { "type": "boolean", "description": "Also probe each mapped role's primary and first fallback model with one tiny completion (default false)" },
+                            "probe_timeout_ms": { "type": "integer", "description": "Per-call probe timeout in milliseconds (100..=300000, default 30000); only valid together with probe" }
+                        }
                     }
                 },
                 {
@@ -1548,12 +1553,46 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             let r = root.ok_or_else(|| {
                 json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
             })?;
+            // ADR-063 probe arguments, fail-closed like the CLI flags:
+            // a timeout without probe, a non-boolean probe, or an
+            // out-of-range timeout is an error, never a silent default.
+            let probe = match args.get("probe") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(
+                    || json!({"code": -32602, "message": "`probe` must be a boolean"}),
+                )?,
+            };
+            let probe_timeout_ms = match args.get("probe_timeout_ms") {
+                None => PROBE_DEFAULT_TIMEOUT_MS,
+                Some(v) => {
+                    if !probe {
+                        return Err(
+                            json!({"code": -32602, "message": "`probe_timeout_ms` is only valid together with `probe`: true"}),
+                        );
+                    }
+                    let value = v.as_u64().ok_or_else(|| {
+                        json!({"code": -32602, "message": "`probe_timeout_ms` must be an integer number of milliseconds"})
+                    })?;
+                    validate_probe_timeout_ms(value)
+                        .map_err(|e| json!({"code": -32602, "message": e}))?
+                }
+            };
             let checks = run_doctor_checks(r);
-            let failed = checks.iter().any(|c| c.status == "fail");
-            Ok(tool_text(&json!({
+            let probe_report = if probe {
+                Some(run_doctor_probe(r, probe_timeout_ms))
+            } else {
+                None
+            };
+            let failed = checks.iter().any(|c| c.status == "fail")
+                || probe_report.as_ref().is_some_and(|p| p.failed);
+            let mut doc = json!({
                 "checks": checks,
                 "failed": failed,
-            })))
+            });
+            if let Some(report) = &probe_report {
+                doc["probe"] = serde_json::to_value(report).unwrap_or_default();
+            }
+            Ok(tool_text(&doc))
         }
         "vibe_assembly_recommend_models" => {
             let role_name = args
@@ -2712,6 +2751,44 @@ mod tests {
         }
         // No Router in this environment: the router checks fail, honestly.
         assert_eq!(doc["failed"], true);
+        // Plain doctor carries no probe report (ADR-063 is opt-in).
+        assert!(doc.get("probe").is_none(), "{doc}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_agent_doctor_probe_validates_fail_closed() {
+        let root = mcp_temp_root("doctor-probe");
+        // A timeout without probe, an out-of-range timeout, and a
+        // non-boolean probe are all refused, never defaulted.
+        for args in [
+            json!({"probe_timeout_ms": 5000}),
+            json!({"probe": true, "probe_timeout_ms": 99}),
+            json!({"probe": true, "probe_timeout_ms": 300001}),
+            json!({"probe": "yes"}),
+        ] {
+            let resp = call_tool(&root, "vibe_assembly_agent_doctor", args);
+            assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        }
+        // Probe with no roles mapped: nothing to probe, said plainly,
+        // and the probe itself does not fail the report.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_agent_doctor",
+            json!({"probe": true, "probe_timeout_ms": 5000}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["probe"]["timeout_ms"], 5000);
+        assert_eq!(doc["probe"]["failed"], false);
+        assert_eq!(doc["probe"]["roles"].as_array().unwrap().len(), 0);
+        assert!(
+            doc["probe"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("no roles mapped"),
+            "{doc}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

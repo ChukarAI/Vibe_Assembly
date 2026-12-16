@@ -5,13 +5,24 @@
 //! the model checks report unvalidated instead of inventing an answer.
 //! Exit 0 when nothing fails, 1 when any check fails; warnings never
 //! fail the run.
+//!
+//! Plain doctor never sends a completion: it proves a mapped model is
+//! *advertised*, not that it *answers*. `doctor --probe` (ADR-063)
+//! closes that gap with one tiny completion per mapped model; it is
+//! opt-in precisely because it spends (a little) and waits (bounded).
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use va_core::agent_roles::{load_agent_roles, validate_against_router, AgentRoles};
 use va_core::local_node::{local_endpoint, probe_vibe_local};
-use va_core::router_client::{fetch_v1_models_detailed_default, GatewayModel};
+use va_core::modes::ReasoningEffort;
+use va_core::router_client::{
+    chat_completion, fetch_v1_models_detailed_default, resolve_router_endpoint, ChatMessage,
+    GatewayModel, RequestContext, RouterAuth, RouterEndpoint,
+};
+use va_harness::live_planner::completion_failure_is_fallback_eligible;
 
 /// One pre-flight check.
 #[derive(Debug, Clone, Serialize)]
@@ -55,8 +66,22 @@ impl DoctorCheck {
 }
 
 /// Run every check. The Router is fetched at most once and the result
-/// shared between the checks that need it.
+/// shared between the checks that need it. This path makes no
+/// completion calls, ever (ADR-063): the only Router traffic is the
+/// one `GET /v1/models` below.
 pub fn run_doctor_checks(root: &Path) -> Vec<DoctorCheck> {
+    let advertised: Result<Vec<GatewayModel>, String> =
+        fetch_v1_models_detailed_default(900).map_err(|e| e.to_string());
+    run_doctor_checks_with(root, &advertised)
+}
+
+/// [`run_doctor_checks`] with the model-list fetch already done, so
+/// tests can drive the plain checks without a Router — and assert the
+/// plain path's whole Router surface is that one list.
+fn run_doctor_checks_with(
+    root: &Path,
+    advertised: &Result<Vec<GatewayModel>, String>,
+) -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
 
     // 1. Workspace initialised.
@@ -152,9 +177,7 @@ pub fn run_doctor_checks(root: &Path) -> Vec<DoctorCheck> {
 
     // 5 + 6. Router reachable, and every mapped model resolvable
     // against its live pool. One fetch, shared.
-    let advertised: Result<Vec<GatewayModel>, String> =
-        fetch_v1_models_detailed_default(900).map_err(|e| e.to_string());
-    match &advertised {
+    match advertised {
         Ok(list) => {
             checks.push(DoctorCheck::pass(
                 "router_reachable",
@@ -226,4 +249,590 @@ pub fn run_doctor_checks(root: &Path) -> Vec<DoctorCheck> {
     }
 
     checks
+}
+
+/// Default per-call probe timeout: 30 s. Generous for a cold free-tier
+/// model answering two words, short enough that a dead model cannot
+/// hold a pre-flight hostage the way the 180 s planner timeout would.
+pub const PROBE_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// Fail-closed bounds for an explicit probe timeout. Below 100 ms no
+/// real model can answer, so the value is certainly a mistake; above
+/// five minutes the probe has stopped being a pre-flight.
+pub const PROBE_MIN_TIMEOUT_MS: u64 = 100;
+pub const PROBE_MAX_TIMEOUT_MS: u64 = 300_000;
+/// Output cap for the probe completion. A ceiling, not a target: the
+/// model stops after "OK" and spends nothing extra, but a reasoning
+/// model needs room to think before it answers — too small a cap
+/// comes back as null content and would fail a healthy model.
+const PROBE_MAX_TOKENS: u32 = 256;
+
+/// Validate an explicit probe timeout (fail-closed, never clamped).
+pub fn validate_probe_timeout_ms(value: u64) -> Result<u64, String> {
+    if !(PROBE_MIN_TIMEOUT_MS..=PROBE_MAX_TIMEOUT_MS).contains(&value) {
+        return Err(format!(
+            "probe timeout must be {PROBE_MIN_TIMEOUT_MS}..={PROBE_MAX_TIMEOUT_MS} ms"
+        ));
+    }
+    Ok(value)
+}
+
+/// One probed model's outcome.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeModelResult {
+    pub model: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    /// ADR-061 vocabulary: `upstream_unavailable` for the
+    /// fallback-eligible classes (429 / 5xx / transport / timeout /
+    /// null content), `other` for everything else (auth, other 4xx,
+    /// malformed replies). Present only on failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<&'static str>,
+    /// The failure in words, bounded and credential-scrubbed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One mapped role's probe outcome.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoleProbe {
+    pub role: String,
+    /// `pass` (primary answered, fallback answered too when present),
+    /// `warn` (exactly one of primary/first-fallback answered — the
+    /// role can run, but its cover or its first choice is dead),
+    /// `fail` (nothing that could serve the role answered), or
+    /// `skipped` (external role: the caller supplies it).
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary: Option<ProbeModelResult>,
+    /// The first fallback only: the chain's head is the cover a run
+    /// would actually reach first, and probing the whole chain would
+    /// multiply the spend for models a run rarely touches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<ProbeModelResult>,
+}
+
+/// The whole `--probe` report (ADR-063).
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorProbe {
+    pub timeout_ms: u64,
+    pub roles: Vec<RoleProbe>,
+    /// True when any role's primary and first fallback both failed
+    /// (or the probe could not run at all — see `note`).
+    pub failed: bool,
+    /// Why nothing (or nothing more) was probed, when that needs
+    /// saying: no roles mapped, an unparseable role map, or a
+    /// malformed Router endpoint override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Classify a probe failure in ADR-061's vocabulary, reusing the one
+/// fallback-eligibility classifier a run's chain walk uses — a probe
+/// failure a fallback could survive is exactly `upstream_unavailable`.
+fn probe_error_class(error: &str) -> &'static str {
+    if completion_failure_is_fallback_eligible(error) {
+        "upstream_unavailable"
+    } else {
+        "other"
+    }
+}
+
+/// Bound an error string for the report: an upstream body can be
+/// arbitrarily large, and doctor output is read by agents.
+fn bound_error(error: &str) -> String {
+    const MAX: usize = 300;
+    if error.chars().count() <= MAX {
+        return error.to_string();
+    }
+    let truncated: String = error.chars().take(MAX).collect();
+    format!("{truncated}…")
+}
+
+/// Probe every mapped role through `complete` (role, model, effort).
+///
+/// The first fallback is probed **always**, not only when the primary
+/// fails: the fallback is insurance, and insurance discovered dead at
+/// the moment the primary dies mid-run is no insurance at all. The
+/// cost of always is one tiny completion per fallback (at most six
+/// roles, so at most twelve calls), paid only when an operator
+/// explicitly asks for `--probe`; the cost of only-on-failure is a
+/// silently dead chain. Calls are sequential: parallel probes would
+/// race a free tier's rate limit and manufacture 429 failures a real
+/// run — which calls one model at a time — would never see.
+fn probe_roles(
+    roles: &AgentRoles,
+    timeout_ms: u64,
+    complete: &mut dyn FnMut(&str, &str, ReasoningEffort) -> Result<(), String>,
+) -> DoctorProbe {
+    let mut report = DoctorProbe {
+        timeout_ms,
+        roles: Vec::new(),
+        failed: false,
+        note: None,
+    };
+    if roles.roles.is_empty() {
+        report.note = Some(
+            "no roles mapped in .ai/agent_roles.json — nothing to probe (the allocator and Router decide unmapped roles)"
+                .to_string(),
+        );
+        return report;
+    }
+    let mut probe_one = |role: &str, model: &str, effort: ReasoningEffort| {
+        let started = Instant::now();
+        let outcome = complete(role, model, effort);
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match outcome {
+            Ok(()) => ProbeModelResult {
+                model: model.to_string(),
+                ok: true,
+                latency_ms,
+                error_class: None,
+                error: None,
+            },
+            Err(e) => ProbeModelResult {
+                model: model.to_string(),
+                ok: false,
+                latency_ms,
+                error_class: Some(probe_error_class(&e)),
+                error: Some(bound_error(&e)),
+            },
+        }
+    };
+    for (role, entry) in &roles.roles {
+        if entry.is_external() {
+            report.roles.push(RoleProbe {
+                role: role.clone(),
+                status: "skipped",
+                primary: None,
+                fallback: None,
+            });
+            continue;
+        }
+        let primary = probe_one(role, &entry.model, entry.effort);
+        let fallback = entry
+            .fallbacks
+            .first()
+            .map(|model| probe_one(role, model, entry.effort));
+        let status = match (&primary, &fallback) {
+            (p, None) if p.ok => "pass",
+            (p, Some(f)) if p.ok && f.ok => "pass",
+            (p, Some(f)) if p.ok != f.ok => "warn",
+            _ => "fail",
+        };
+        if status == "fail" {
+            report.failed = true;
+        }
+        report.roles.push(RoleProbe {
+            role: role.clone(),
+            status,
+            primary: Some(primary),
+            fallback,
+        });
+    }
+    report
+}
+
+/// Run `call` with a hard wall-clock bound. The socket timeouts inside
+/// `chat_completion` bound each phase (connect, write, read-idle), but
+/// a slow-drip upstream can reset the read-idle timer indefinitely;
+/// the probe's promise is that one call never holds doctor longer
+/// than the timeout, so the call runs on a thread and the wait is
+/// bounded here. On timeout the thread is detached — its socket
+/// timeouts still end it once the upstream goes quiet, and process
+/// exit ends it regardless.
+fn call_bounded<T, F>(timeout_ms: u64, call: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(call());
+    });
+    match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(format!("probe timed out after {timeout_ms} ms"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("probe call ended without a result".to_string())
+        }
+    }
+}
+
+/// Probe the mapped roles against one resolved endpoint. Split from
+/// [`run_doctor_probe`] so tests can point it at a mock Router without
+/// mutating the process environment.
+fn probe_roles_at(
+    roles: &AgentRoles,
+    timeout_ms: u64,
+    endpoint: &RouterEndpoint,
+    auth: &RouterAuth,
+) -> DoctorProbe {
+    // Credentials are scrubbed from any error text before it can reach
+    // the report: an upstream that echoes request headers in its error
+    // body must not turn doctor output into a credential leak.
+    let secrets: Vec<String> = [auth.bearer.clone(), auth.api_key.clone()]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
+    let endpoint = endpoint.clone();
+    let auth = auth.clone();
+    let mut complete = move |role: &str, model: &str, effort: ReasoningEffort| {
+        let endpoint = endpoint.clone();
+        let auth = auth.clone();
+        let secrets = secrets.clone();
+        let role = role.to_string();
+        let model = model.to_string();
+        call_bounded(timeout_ms, move || {
+            let ctx = RequestContext {
+                role: Some(role),
+                node_id: None,
+                profile: Some("doctor-probe".to_string()),
+                is_retry: false,
+                reasoning_effort: effort,
+            };
+            let messages = [ChatMessage::user("Reply with OK")];
+            // The same completion path a run uses (ADR-057): the one
+            // resolved endpoint, discovered auth, the role's effort —
+            // only the prompt, the output cap, and the timeout differ.
+            let completion = chat_completion(
+                &endpoint.host,
+                endpoint.port,
+                &endpoint.chat_path,
+                &auth,
+                &ctx,
+                &model,
+                &messages,
+                0.0,
+                Some(PROBE_MAX_TOKENS),
+                timeout_ms,
+            )
+            .map_err(|e| scrub_secrets(&e, &secrets))?;
+            if completion.content.trim().is_empty() {
+                return Err(
+                    "chat completion contained no assistant content (empty reply)".to_string(),
+                );
+            }
+            Ok(())
+        })
+    };
+    probe_roles(roles, timeout_ms, &mut complete)
+}
+
+/// Replace every credential occurrence in `text` with `[redacted]`.
+fn scrub_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        out = out.replace(secret.as_str(), "[redacted]");
+    }
+    out
+}
+
+/// `doctor --probe` (ADR-063): prove each mapped non-external role's
+/// primary and first fallback actually answer, one tiny completion
+/// each, against the ADR-057 resolved endpoint. A probe that cannot
+/// run at all (unparseable role map, malformed endpoint override)
+/// reports `failed` with the reason in `note` and sends nothing —
+/// fail-closed, in-band, like every other doctor check.
+pub fn run_doctor_probe(root: &Path, timeout_ms: u64) -> DoctorProbe {
+    let cannot_probe = |note: String| DoctorProbe {
+        timeout_ms,
+        roles: Vec::new(),
+        failed: true,
+        note: Some(note),
+    };
+    if let Err(e) = validate_probe_timeout_ms(timeout_ms) {
+        return cannot_probe(e);
+    }
+    let roles = match load_agent_roles(root) {
+        Ok(Some(r)) => r,
+        Ok(None) => AgentRoles::default(),
+        Err(e) => {
+            return cannot_probe(format!(
+                "cannot probe: .ai/agent_roles.json does not parse: {e}"
+            ))
+        }
+    };
+    let endpoint = match resolve_router_endpoint() {
+        Ok(endpoint) => endpoint,
+        Err(e) => {
+            return cannot_probe(format!(
+                "cannot probe: invalid router endpoint: {e} — fix or unset the named VIBE_ROUTER_* variable; no completion was sent"
+            ))
+        }
+    };
+    let auth = RouterAuth::discover(Some(root));
+    probe_roles_at(&roles, timeout_ms, &endpoint, &auth)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    fn roles_from(doc: &str) -> AgentRoles {
+        va_core::agent_roles::parse_agent_roles(doc).unwrap()
+    }
+
+    /// A mock Router: answers each connection with the next scripted
+    /// `(status, body)`, recording every request head + body. One
+    /// accept per call, matching the client's `Connection: close`.
+    fn run_mock_router(
+        responses: Vec<(u16, String)>,
+    ) -> (u16, std::thread::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_in_thread = seen.clone();
+        let handle = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head_text = String::from_utf8_lossy(&head).to_string();
+                let content_len = head_text
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body_buf = vec![0u8; content_len];
+                let _ = stream.read_exact(&mut body_buf);
+                seen_in_thread
+                    .lock()
+                    .unwrap()
+                    .push(format!("{head_text}{}", String::from_utf8_lossy(&body_buf)));
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (port, handle, seen)
+    }
+
+    fn endpoint_at(port: u16) -> RouterEndpoint {
+        RouterEndpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+            assignment_path: "/v1/assignment".to_string(),
+            chat_path: "/v1/chat/completions".to_string(),
+            models_path: "/v1/models".to_string(),
+        }
+    }
+
+    fn ok_body() -> String {
+        r#"{"choices":[{"message":{"content":"OK"}}],"model":"m"}"#.to_string()
+    }
+
+    #[test]
+    fn probe_healthy_model_reports_ok_and_latency() {
+        let roles = roles_from(r#"{"version":3,"roles":{"code":{"model":"healthy-model"}}}"#);
+        let (port, server, seen) = run_mock_router(vec![(200, ok_body())]);
+        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        server.join().unwrap();
+        assert!(!report.failed, "{report:?}");
+        assert_eq!(report.roles.len(), 1);
+        assert_eq!(report.roles[0].status, "pass");
+        let primary = report.roles[0].primary.as_ref().unwrap();
+        assert!(primary.ok);
+        assert_eq!(primary.model, "healthy-model");
+        assert!(primary.error_class.is_none());
+        // Latency is measured and reported (a local mock answers in
+        // well under the timeout; the value itself is not asserted
+        // beyond being present in the serialized report).
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json["roles"][0]["primary"]["latency_ms"].is_u64());
+        // The wire request is the tiny probe: right path, model,
+        // prompt, and small output cap.
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("POST /v1/chat/completions"),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[0].contains("healthy-model"), "{}", requests[0]);
+        assert!(requests[0].contains("Reply with OK"), "{}", requests[0]);
+        assert!(
+            requests[0].contains("\"max_tokens\":256"),
+            "{}",
+            requests[0]
+        );
+    }
+
+    #[test]
+    fn probe_dead_model_reports_error_class() {
+        // 503 is fallback-eligible: upstream_unavailable (ADR-061).
+        let roles = roles_from(r#"{"version":3,"roles":{"code":{"model":"dead-model"}}}"#);
+        let (port, server, _seen) = run_mock_router(vec![(
+            503,
+            r#"{"error":{"message":"overloaded"}}"#.to_string(),
+        )]);
+        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        server.join().unwrap();
+        assert!(report.failed, "no fallback: a dead primary fails the probe");
+        assert_eq!(report.roles[0].status, "fail");
+        let primary = report.roles[0].primary.as_ref().unwrap();
+        assert!(!primary.ok);
+        assert_eq!(primary.error_class, Some("upstream_unavailable"));
+        assert!(primary.error.as_ref().unwrap().contains("HTTP 503"));
+
+        // 401 is not fallback-eligible: the upstream answered, the
+        // credentials are wrong — `other`, with the detail in words.
+        let (port, server, _seen) = run_mock_router(vec![(
+            401,
+            r#"{"error":{"message":"bad key"}}"#.to_string(),
+        )]);
+        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        server.join().unwrap();
+        assert!(report.failed);
+        let primary = report.roles[0].primary.as_ref().unwrap();
+        assert_eq!(primary.error_class, Some("other"));
+        assert!(primary.error.as_ref().unwrap().contains("401"));
+    }
+
+    #[test]
+    fn probe_fallback_always_probed_and_covers_a_dead_primary() {
+        let roles = roles_from(
+            r#"{"version":3,"roles":{"code":{"model":"dead-model","fallbacks":["spare-model"]},"boss":{"model":"external"}}}"#,
+        );
+        // Boss is external (skipped, no call); code's primary dies,
+        // its first fallback answers.
+        let (port, server, seen) = run_mock_router(vec![
+            (503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
+            (200, ok_body()),
+        ]);
+        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        server.join().unwrap();
+        assert!(!report.failed, "the fallback covers the role: {report:?}");
+        let boss = report.roles.iter().find(|r| r.role == "boss").unwrap();
+        assert_eq!(boss.status, "skipped");
+        assert!(boss.primary.is_none());
+        let code = report.roles.iter().find(|r| r.role == "code").unwrap();
+        assert_eq!(code.status, "warn", "covered, but the first choice is dead");
+        assert!(!code.primary.as_ref().unwrap().ok);
+        assert!(code.fallback.as_ref().unwrap().ok);
+        assert_eq!(seen.lock().unwrap().len(), 2, "external roles send nothing");
+
+        // Primary healthy, fallback dead: the fallback is still probed
+        // (always, not only on primary failure) and the dead insurance
+        // surfaces as a warning, not silence and not a failure.
+        let (port, server, seen) = run_mock_router(vec![
+            (200, ok_body()),
+            (503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
+        ]);
+        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        server.join().unwrap();
+        assert!(!report.failed);
+        let code = report.roles.iter().find(|r| r.role == "code").unwrap();
+        assert_eq!(code.status, "warn");
+        assert!(code.primary.as_ref().unwrap().ok);
+        assert!(!code.fallback.as_ref().unwrap().ok);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // Both dead: the role fails, and so does the probe.
+        let (port, server, _seen) = run_mock_router(vec![
+            (503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
+            (503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
+        ]);
+        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        server.join().unwrap();
+        assert!(report.failed);
+        let code = report.roles.iter().find(|r| r.role == "code").unwrap();
+        assert_eq!(code.status, "fail");
+    }
+
+    #[test]
+    fn probe_timeout_bounds_the_call_and_validates_fail_closed() {
+        // The hard bound: a call that would take 2 s is reported as a
+        // timeout at the configured bound, classified upstream.
+        let started = Instant::now();
+        let result: Result<(), String> = call_bounded(100, || {
+            std::thread::sleep(Duration::from_millis(2_000));
+            Ok(())
+        });
+        let error = result.unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(probe_error_class(&error), "upstream_unavailable");
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "the bound, not the call, decides when doctor returns"
+        );
+        // Fail-closed validation: out-of-range is an error, never a clamp.
+        assert_eq!(validate_probe_timeout_ms(30_000), Ok(30_000));
+        assert!(validate_probe_timeout_ms(0).is_err());
+        assert!(validate_probe_timeout_ms(99).is_err());
+        assert!(validate_probe_timeout_ms(300_001).is_err());
+    }
+
+    #[test]
+    fn probe_never_prints_credentials() {
+        // An upstream echoing the bearer token in its error body must
+        // not leak it into the report.
+        let roles = roles_from(r#"{"version":3,"roles":{"code":{"model":"m"}}}"#);
+        let (port, server, _seen) = run_mock_router(vec![(
+            503,
+            r#"{"error":{"message":"rejected Bearer secret-token-value"}}"#.to_string(),
+        )]);
+        let auth = RouterAuth {
+            bearer: Some("secret-token-value".to_string()),
+            api_key: Some("secret-api-key".to_string()),
+        };
+        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &auth);
+        server.join().unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("secret-token-value"), "{json}");
+        assert!(!json.contains("secret-api-key"), "{json}");
+        assert!(json.contains("[redacted]"), "{json}");
+    }
+
+    #[test]
+    fn plain_doctor_makes_no_completion_calls() {
+        // Plain doctor's whole Router surface is the one model list:
+        // driven with that list already fetched, the checks pass with
+        // no probe entries — there is no completer on this path at all.
+        let root = std::env::temp_dir().join("va-doctor-plain-no-completions");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        std::fs::write(
+            root.join(".ai").join("agent_roles.json"),
+            r#"{"version":3,"roles":{"code":{"model":"healthy-model"}}}"#,
+        )
+        .unwrap();
+        let advertised = Ok(vec![GatewayModel {
+            id: "healthy-model".to_string(),
+            effort_levels: None,
+            members: None,
+        }]);
+        let checks = run_doctor_checks_with(&root, &advertised);
+        assert!(checks.iter().all(|c| c.status != "fail"), "{checks:?}");
+        assert!(
+            checks.iter().all(|c| !c.name.contains("probe")),
+            "plain doctor has no probe checks: {checks:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
