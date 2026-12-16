@@ -1,0 +1,9 @@
+{
+  "kind": "fix-bug",
+  "task": "Fix `average` in src/lib.rs: it returns NaN for an empty slice. It must return 0.0 for an empty slice and the arithmetic mean otherwise. The tests in src/lib.rs must pass. Do not change the tests.",
+  "check": {
+    "command": "cargo test --quiet"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

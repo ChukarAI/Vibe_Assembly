@@ -1,0 +1,9 @@
+{
+  "kind": "fix-bug",
+  "task": "Fix `reverse_text` in src/lib.rs so it reverses by Unicode scalar values (chars), not bytes: reverse_text(\"h\u00e9llo\") == \"oll\u00e9h\" and reverse_text(\"a\ud83e\udd80b\") == \"b\ud83e\udd80a\". The tests in src/lib.rs must pass. Do not change the tests.",
+  "check": {
+    "command": "cargo test --quiet"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

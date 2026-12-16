@@ -1,0 +1,9 @@
+{
+  "kind": "create",
+  "task": "Implement `pub fn to_roman(n: u32) -> String` in src/lib.rs for 1..=3999 using standard subtractive notation (4=IV, 9=IX, 40=XL, 90=XC, 400=CD, 900=CM). Return an empty string for 0 or above 3999. The tests in src/lib.rs must pass.",
+  "check": {
+    "command": "cargo test --quiet"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

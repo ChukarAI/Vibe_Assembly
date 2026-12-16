@@ -1,0 +1,9 @@
+{
+  "kind": "add-feature",
+  "task": "Extend `TodoList` in src/lib.rs with `pub fn remove(&mut self, index: usize) -> Option<String>`: remove and return the item at `index`, or return None (changing nothing) when index is out of bounds. Keep add/list working and the existing tests passing; add a test for remove.",
+  "check": {
+    "command": "cargo test --quiet && grep -q 'pub fn remove' src/lib.rs"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

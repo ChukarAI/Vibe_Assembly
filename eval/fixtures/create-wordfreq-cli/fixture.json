@@ -1,0 +1,10 @@
+{
+  "kind": "create",
+  "task": "Implement the word-frequency CLI in src/main.rs. It reads all of stdin, splits on whitespace, lowercases each word, strips leading/trailing ASCII punctuation from each word, skips empty results, counts occurrences, and prints one line per distinct word as `<word> <count>`, sorted by count descending then word ascending. Example: input `The cat, the CAT.` prints exactly:\nthe 2\ncat 2",
+  "check": {
+    "command": "printf 'The cat, the CAT.\\n' | cargo run --quiet",
+    "stdout_exact": "the 2\ncat 2"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

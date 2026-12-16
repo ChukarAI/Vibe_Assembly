@@ -1,0 +1,941 @@
+//! Harness eval (ADR-075): fixed tasks, deterministic checks, numbers.
+//!
+//! The harness is about to change in ways that trade prompt bytes
+//! against success (prompt diet, block/full-file dedup, model-aware
+//! step sizing). Every such change needs a before/after number, not
+//! an opinion. This module is the measuring instrument:
+//!
+//! * **Fixtures are data** (`eval/fixtures/<name>/` in the repo):
+//!   a `fixture.json` (task text, kind, deterministic check command)
+//!   plus a `seed/` workspace copied fresh for every attempt. The
+//!   check is a command with an exit code and optional stdout
+//!   expectation — never a model judging another model.
+//! * **The runner drives the real engine** (`Engine` +
+//!   `LiveRouterPlanner`, the same construction `agent_run` uses)
+//!   in an isolated temp workspace per attempt, against a configured
+//!   role map. It reports pass rate, steps, patches, model calls,
+//!   prompt bytes sent (system/user split, per role — the ADR-075
+//!   counter), completion bytes, wall time, and the stop-reason
+//!   distribution, per fixture and in aggregate, as JSON and as a
+//!   human summary.
+//! * **Offline mode** serves scripted replies from a local fake
+//!   Router, so CI can verify the runner itself — fixture loading,
+//!   workspace isolation, engine wiring, check execution, report
+//!   aggregation — with no network and no model.
+//!
+//! Measurement only: nothing here changes harness behaviour, and
+//! the prompt counter it reads is write-only from the planner's
+//! side.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use va_core::agent_roles::AgentRoles;
+use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
+
+use crate::engine::{Engine, StagnationPolicy, StopReason};
+use crate::live_planner::{LivePlannerConfig, LiveRouterPlanner, RolePromptUsage};
+use crate::session::{ContextWindowConfig, Session};
+
+/// One eval fixture: a task, a seed workspace, and the deterministic
+/// check that decides pass/fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fixture {
+    /// Directory name under the fixtures root; the fixture's id.
+    pub name: String,
+    /// Task family: `create`, `fix-bug`, `add-feature`, `refactor`,
+    /// `multi-file`, … (free-form, reported back).
+    pub kind: String,
+    /// Task text handed to the Boss exactly as an operator would.
+    pub task: String,
+    /// Seed workspace copied fresh for every attempt.
+    pub seed_dir: PathBuf,
+    /// Deterministic pass check, run in the attempt workspace after
+    /// the engine stops (pass or fail). Exit 0 is necessary.
+    pub check_command: String,
+    /// When set, the check's stdout must contain this text.
+    pub check_stdout_contains: Option<String>,
+    /// When set, the check's stdout (trimmed) must equal this text.
+    pub check_stdout_exact: Option<String>,
+    /// Step cap for one attempt; `None` uses the role map's limit.
+    pub max_steps: Option<u32>,
+    /// Wall-clock deadline for one attempt; `None` uses the role
+    /// map's limit.
+    pub run_timeout_ms: Option<u64>,
+    /// Timeout for the check command itself.
+    pub check_timeout_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct FixtureFile {
+    kind: String,
+    task: String,
+    check: CheckFile,
+    #[serde(default)]
+    max_steps: Option<u32>,
+    #[serde(default)]
+    run_timeout_ms: Option<u64>,
+    #[serde(default)]
+    check_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckFile {
+    command: String,
+    #[serde(default)]
+    stdout_contains: Option<String>,
+    #[serde(default)]
+    stdout_exact: Option<String>,
+}
+
+/// Default check-command timeout: a fixture's `cargo test` on a cold
+/// temp workspace compiles from scratch.
+const DEFAULT_CHECK_TIMEOUT_MS: u64 = 300_000;
+
+/// Load every fixture under `dir` (one subdirectory per fixture,
+/// sorted by name). Fail-closed: a malformed fixture, an empty task
+/// or check, or a missing seed refuses the whole load with the
+/// fixture named — an eval that silently skips a broken fixture
+/// measures a different suite than the one reported.
+pub fn load_fixtures(dir: &Path) -> Result<Vec<Fixture>, String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read fixtures dir {}: {e}", dir.display()))?;
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("cannot read fixtures dir {}: {e}", dir.display()))?;
+        if entry
+            .file_type()
+            .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?
+            .is_dir()
+        {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    if names.is_empty() {
+        return Err(format!("no fixtures under {}", dir.display()));
+    }
+    let mut fixtures = Vec::new();
+    for name in names {
+        fixtures.push(load_fixture(&dir.join(&name), &name)?);
+    }
+    Ok(fixtures)
+}
+
+fn load_fixture(root: &Path, name: &str) -> Result<Fixture, String> {
+    let file = root.join("fixture.json");
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| format!("fixture `{name}`: cannot read {}: {e}", file.display()))?;
+    let parsed: FixtureFile = serde_json::from_str(&text)
+        .map_err(|e| format!("fixture `{name}`: invalid fixture.json: {e}"))?;
+    if parsed.task.trim().is_empty() {
+        return Err(format!("fixture `{name}`: task is empty"));
+    }
+    if parsed.check.command.trim().is_empty() {
+        return Err(format!("fixture `{name}`: check command is empty"));
+    }
+    if parsed.max_steps == Some(0) {
+        return Err(format!("fixture `{name}`: max_steps must be >= 1"));
+    }
+    let seed_dir = root.join("seed");
+    if !seed_dir.is_dir() {
+        return Err(format!(
+            "fixture `{name}`: missing seed workspace {}",
+            seed_dir.display()
+        ));
+    }
+    Ok(Fixture {
+        name: name.to_string(),
+        kind: parsed.kind,
+        task: parsed.task,
+        seed_dir,
+        check_command: parsed.check.command,
+        check_stdout_contains: parsed.check.stdout_contains,
+        check_stdout_exact: parsed.check.stdout_exact,
+        max_steps: parsed.max_steps,
+        run_timeout_ms: parsed.run_timeout_ms,
+        check_timeout_ms: parsed.check_timeout_ms.unwrap_or(DEFAULT_CHECK_TIMEOUT_MS),
+    })
+}
+
+/// How an eval run is configured.
+#[derive(Debug, Clone)]
+pub struct EvalOptions {
+    /// Attempts per fixture (>= 1).
+    pub repeats: u32,
+    /// The role map every attempt runs under.
+    pub roles: AgentRoles,
+    /// Offline scripted replies (model reply contents, in order).
+    /// When set, each attempt gets a fresh fake Router serving the
+    /// script from the top and boss/code/debug are pinned to the
+    /// script model — no network, no assignment fetch. When the
+    /// script runs out the fake Router answers 400, so an
+    /// under-scripted attempt fails honestly instead of hanging.
+    pub offline_script: Option<Vec<String>>,
+    /// Keep attempt workspaces on disk (for inspecting a failure);
+    /// the path is reported per run either way.
+    pub keep_workspaces: bool,
+    /// Parent directory for attempt workspaces; `None` uses the
+    /// system temp dir.
+    pub work_root: Option<PathBuf>,
+}
+
+impl EvalOptions {
+    pub fn new(roles: AgentRoles) -> Self {
+        Self {
+            repeats: 1,
+            roles,
+            offline_script: None,
+            keep_workspaces: false,
+            work_root: None,
+        }
+    }
+}
+
+/// One attempt's measured outcome.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalRunReport {
+    pub fixture: String,
+    /// 1-based attempt number within the fixture.
+    pub attempt: u32,
+    /// The deterministic check passed. This is the ground truth; an
+    /// engine `ok` with a failing check is a failed attempt, and a
+    /// passing check after an engine error still counts (with
+    /// `engine_ok: false` beside it, so the shape stays visible).
+    pub passed: bool,
+    /// The engine itself finished `ok` (Done + every gate).
+    pub engine_ok: bool,
+    pub stop_reason: StopReason,
+    pub steps: u32,
+    pub patches: u32,
+    pub verifications: u32,
+    pub judge_rejections: u32,
+    /// Wire attempts sent, retries and fallbacks included.
+    pub model_calls: u64,
+    /// Prompt bytes sent (system + user, every attempt).
+    pub prompt_bytes: u64,
+    pub system_bytes: u64,
+    pub user_bytes: u64,
+    pub completion_bytes: u64,
+    pub usage_by_role: BTreeMap<String, RolePromptUsage>,
+    pub cost_micros: u64,
+    /// Engine wall time (check command excluded).
+    pub wall_ms: u64,
+    /// Check command exit code; `None` when it timed out or could
+    /// not start.
+    pub check_exit: Option<i32>,
+    /// Tail of the check's combined output, for diagnosing a fail
+    /// without re-running.
+    pub check_output_tail: String,
+    /// Engine error text when the engine did not finish ok.
+    pub error: Option<String>,
+    /// Attempt workspace (removed after the run unless kept).
+    pub workspace: String,
+}
+
+/// One fixture's attempts, aggregated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalFixtureReport {
+    pub name: String,
+    pub kind: String,
+    pub runs: Vec<EvalRunReport>,
+    pub passes: u32,
+    pub pass_rate: f64,
+    pub mean_steps: f64,
+    pub mean_model_calls: f64,
+    pub mean_prompt_bytes: f64,
+    pub mean_wall_ms: f64,
+}
+
+/// The whole eval, aggregated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalReport {
+    pub fixtures: Vec<EvalFixtureReport>,
+    pub fixture_count: usize,
+    pub run_count: usize,
+    pub passes: usize,
+    pub pass_rate: f64,
+    pub total_steps: u64,
+    pub total_patches: u64,
+    pub total_model_calls: u64,
+    pub total_prompt_bytes: u64,
+    pub total_completion_bytes: u64,
+    pub total_wall_ms: u64,
+    /// Prompt bytes per passing attempt — the headline efficiency
+    /// number a prompt diet must move without dropping pass rate.
+    /// `None` when nothing passed (never divide by zero into a
+    /// fake efficiency).
+    pub prompt_bytes_per_pass: Option<f64>,
+    /// Stop-reason histogram over all attempts (`complete` included).
+    pub stop_reasons: BTreeMap<String, usize>,
+}
+
+fn mean(values: impl Iterator<Item = f64>, count: usize) -> f64 {
+    if count == 0 {
+        0.0
+    } else {
+        values.sum::<f64>() / count as f64
+    }
+}
+
+/// Run every fixture `options.repeats` times and aggregate. Attempts
+/// run sequentially: free-tier endpoints rate-limit, and parallel
+/// attempts would measure the limiter, not the harness.
+pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalReport, String> {
+    if options.repeats == 0 {
+        return Err("eval repeats must be >= 1".to_string());
+    }
+    if fixtures.is_empty() {
+        return Err("eval needs at least one fixture".to_string());
+    }
+    let mut fixture_reports = Vec::new();
+    for fixture in fixtures {
+        let mut runs = Vec::new();
+        for attempt in 1..=options.repeats {
+            runs.push(run_attempt(fixture, attempt, options)?);
+        }
+        let passes = runs.iter().filter(|r| r.passed).count() as u32;
+        let count = runs.len();
+        fixture_reports.push(EvalFixtureReport {
+            name: fixture.name.clone(),
+            kind: fixture.kind.clone(),
+            pass_rate: passes as f64 / count as f64,
+            mean_steps: mean(runs.iter().map(|r| r.steps as f64), count),
+            mean_model_calls: mean(runs.iter().map(|r| r.model_calls as f64), count),
+            mean_prompt_bytes: mean(runs.iter().map(|r| r.prompt_bytes as f64), count),
+            mean_wall_ms: mean(runs.iter().map(|r| r.wall_ms as f64), count),
+            passes,
+            runs,
+        });
+    }
+    let run_count: usize = fixture_reports.iter().map(|f| f.runs.len()).sum();
+    let passes: usize = fixture_reports.iter().map(|f| f.passes as usize).sum();
+    let mut stop_reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_prompt_bytes = 0u64;
+    for fixture in &fixture_reports {
+        for run in &fixture.runs {
+            *stop_reasons
+                .entry(run.stop_reason.as_str().to_string())
+                .or_insert(0) += 1;
+            total_prompt_bytes = total_prompt_bytes.saturating_add(run.prompt_bytes);
+        }
+    }
+    let sum = |pick: fn(&EvalRunReport) -> u64| -> u64 {
+        fixture_reports
+            .iter()
+            .flat_map(|f| f.runs.iter())
+            .map(pick)
+            .fold(0u64, |a, b| a.saturating_add(b))
+    };
+    Ok(EvalReport {
+        fixture_count: fixture_reports.len(),
+        run_count,
+        passes,
+        pass_rate: if run_count == 0 {
+            0.0
+        } else {
+            passes as f64 / run_count as f64
+        },
+        total_steps: sum(|r| r.steps as u64),
+        total_patches: sum(|r| r.patches as u64),
+        total_model_calls: sum(|r| r.model_calls),
+        total_prompt_bytes,
+        total_completion_bytes: sum(|r| r.completion_bytes),
+        total_wall_ms: sum(|r| r.wall_ms),
+        prompt_bytes_per_pass: (passes > 0).then(|| total_prompt_bytes as f64 / passes as f64),
+        stop_reasons,
+        fixtures: fixture_reports,
+    })
+}
+
+fn run_attempt(
+    fixture: &Fixture,
+    attempt: u32,
+    options: &EvalOptions,
+) -> Result<EvalRunReport, String> {
+    let workspace = attempt_workspace(fixture, attempt, options)?;
+    let result = run_attempt_in(fixture, attempt, options, &workspace);
+    if !options.keep_workspaces {
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+    result
+}
+
+fn attempt_workspace(
+    fixture: &Fixture,
+    attempt: u32,
+    options: &EvalOptions,
+) -> Result<PathBuf, String> {
+    let parent = options.work_root.clone().unwrap_or_else(std::env::temp_dir);
+    // Unique per process + fixture + attempt + instant: two eval
+    // processes (or a kept workspace from a previous run) never
+    // share an attempt directory.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let workspace = parent.join(format!(
+        "va-eval-{}-{}-{attempt}-{stamp}",
+        std::process::id(),
+        fixture.name
+    ));
+    copy_seed(&fixture.seed_dir, &workspace)
+        .map_err(|e| format!("fixture `{}`: cannot seed workspace: {e}", fixture.name))?;
+    Ok(workspace)
+}
+
+/// Copy the seed tree, skipping build output and VCS state a seed
+/// should never carry (`target/`, `.git/`).
+fn copy_seed(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
+    for entry in
+        std::fs::read_dir(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?
+    {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", from.display()))?;
+        let name = entry.file_name();
+        if name == "target" || name == ".git" {
+            continue;
+        }
+        let target = to.join(&name);
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
+        if kind.is_dir() {
+            copy_seed(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target).map_err(|e| {
+                format!(
+                    "cannot copy {} to {}: {e}",
+                    entry.path().display(),
+                    target.display()
+                )
+            })?;
+        }
+        // Symlinks and special files are not copied: a seed is plain
+        // source files, and following a link out of the seed would
+        // break attempt isolation.
+    }
+    Ok(())
+}
+
+fn run_attempt_in(
+    fixture: &Fixture,
+    attempt: u32,
+    options: &EvalOptions,
+    workspace: &Path,
+) -> Result<EvalRunReport, String> {
+    let roles = &options.roles;
+    let mut config = LivePlannerConfig::default_for(workspace);
+    config.mode = ExecutionMode::Code;
+    config.language = LanguageLens::Auto;
+    config.task_prompt = Some(fixture.task.clone());
+    config.max_cost_micros = roles.limits.max_cost_micros;
+    for (role, entry) in &roles.roles {
+        config.role_models.insert(role.clone(), entry.model.clone());
+        if !entry.fallbacks.is_empty() {
+            config
+                .role_fallbacks
+                .insert(role.clone(), entry.fallbacks.clone());
+        }
+        if entry.effort != ReasoningEffort::Auto {
+            config.role_effort.insert(role.clone(), entry.effort);
+        }
+        if let Some(cap) = roles.role_cap(role) {
+            config.role_cost_caps.insert(role.clone(), cap);
+        }
+        if let Some(n) = roles.role_max_tokens(role) {
+            config.role_max_tokens.insert(role.clone(), n);
+        }
+        if let Some(n) = roles.role_call_timeout_ms(role) {
+            config.role_call_timeout_ms.insert(role.clone(), n);
+        }
+    }
+
+    // Offline: a fresh fake Router per attempt serving the script
+    // from the top, roles pinned to the script model so resolution
+    // never reaches for an assignment endpoint.
+    let mut fake_router = None;
+    if let Some(script) = &options.offline_script {
+        let (port, handle) = serve_script(script.clone());
+        fake_router = Some(handle);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.endpoint_error = None;
+        // The fake Router answers instantly; a short call timeout
+        // keeps the ADR-036 deadline reserve (one call timeout)
+        // from refusing short scripted attempts. Prompt bytes are
+        // unaffected.
+        config.timeout_ms = 5_000;
+        config.role_fallbacks.clear();
+        for role in ["boss", "code", "debug"] {
+            config
+                .role_models
+                .insert(role.to_string(), "offline-script".to_string());
+        }
+    }
+
+    let mut planner = LiveRouterPlanner::with_config(config);
+    planner.begin_task();
+    let max_steps = fixture.max_steps.unwrap_or(roles.limits.max_steps).max(1);
+    let run_timeout_ms = fixture
+        .run_timeout_ms
+        .unwrap_or(roles.limits.run_timeout_ms)
+        .max(1);
+    let mut scopes = BTreeMap::new();
+    for role in va_core::knowledge::Role::all() {
+        scopes.insert(role.as_str().to_string(), roles.role_scope(role.as_str()));
+    }
+    let mut engine = Engine::new(workspace)
+        .with_max_steps(max_steps)
+        .with_profile(ExecutionMode::Code, LanguageLens::Auto)
+        .with_context_window(ContextWindowConfig::default())
+        .with_stagnation_policy(StagnationPolicy::EscalateTournament)
+        .with_deadline(Duration::from_millis(run_timeout_ms))
+        .with_tool_scopes(scopes);
+    let mut session = Session::new();
+    let started = Instant::now();
+    let outcome = engine.run(&mut session, &mut planner);
+    let wall_ms = started.elapsed().as_millis() as u64;
+    if let Some(handle) = fake_router {
+        // The script thread exits when the script is consumed or the
+        // listener errors; do not join a thread that may still be
+        // waiting for a call the run never made.
+        drop(handle);
+    }
+    let stats = engine.stats().clone();
+    let usage = planner.prompt_usage().clone();
+    let total = planner.prompt_usage_total();
+    let (engine_ok, stop_reason, error) = match &outcome {
+        Ok(_) => (true, StopReason::Complete, None),
+        Err(e) => (false, e.stop_reason().0, Some(e.to_string())),
+    };
+
+    let check = run_check(fixture, workspace);
+    Ok(EvalRunReport {
+        fixture: fixture.name.clone(),
+        attempt,
+        passed: check.passed,
+        engine_ok,
+        stop_reason,
+        steps: stats.steps,
+        patches: stats.patches_applied,
+        verifications: stats.verifications_run,
+        judge_rejections: stats.judge_rejections,
+        model_calls: total.calls,
+        prompt_bytes: total.prompt_bytes(),
+        system_bytes: total.system_bytes,
+        user_bytes: total.user_bytes,
+        completion_bytes: total.completion_bytes,
+        usage_by_role: usage,
+        cost_micros: planner.total_cost_micros(),
+        wall_ms,
+        check_exit: check.exit,
+        check_output_tail: check.output_tail,
+        error,
+        workspace: workspace.display().to_string(),
+    })
+}
+
+struct CheckOutcome {
+    passed: bool,
+    exit: Option<i32>,
+    output_tail: String,
+}
+
+/// Run the fixture's deterministic check in the attempt workspace.
+/// The command is fixture data from this repo, run through the
+/// platform shell exactly as written; a timeout kills it and fails
+/// the attempt (a hanging check is a failed check, never a pass).
+fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
+    let mut command = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg(&fixture.check_command);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(&fixture.check_command);
+        c
+    };
+    command
+        .current_dir(workspace)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    va_core::process::quiet_command(&mut command);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return CheckOutcome {
+                passed: false,
+                exit: None,
+                output_tail: format!("check command could not start: {e}"),
+            }
+        }
+    };
+    // Drain both pipes on threads so a chatty check cannot deadlock
+    // against a full pipe while we poll for exit.
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout_thread = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let stderr_thread = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let deadline = Instant::now() + Duration::from_millis(fixture.check_timeout_ms);
+    let exit = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break None,
+        }
+    };
+    let stdout = String::from_utf8_lossy(&stdout_thread.join().unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default()).into_owned();
+    let mut passed = exit == Some(0);
+    if let Some(needle) = &fixture.check_stdout_contains {
+        passed = passed && stdout.contains(needle.as_str());
+    }
+    if let Some(expected) = &fixture.check_stdout_exact {
+        passed = passed && stdout.trim() == expected.trim();
+    }
+    let combined = format!("{stdout}{stderr}");
+    let tail_start = combined.len().saturating_sub(2000);
+    // Byte-index into a possibly-multibyte string: walk to a char
+    // boundary so the tail slice cannot panic.
+    let mut start = tail_start;
+    while start < combined.len() && !combined.is_char_boundary(start) {
+        start += 1;
+    }
+    CheckOutcome {
+        passed,
+        exit,
+        output_tail: combined[start..].to_string(),
+    }
+}
+
+/// Serve scripted model replies on an ephemeral localhost port: one
+/// chat-completion response per accepted connection, in order. Past
+/// the end of the script the answer is HTTP 400 (not retried, not
+/// fallback-eligible), so an under-scripted attempt aborts with the
+/// script exhaustion named in its error instead of hanging.
+fn serve_script(script: Vec<String>) -> (u16, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake Router for eval script");
+    let port = listener.local_addr().expect("fake Router addr").port();
+    let handle = std::thread::spawn(move || {
+        let mut replies = script.into_iter();
+        loop {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            // Read the request head, then the declared body, so the
+            // client never blocks on a half-read request.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head_text = String::from_utf8_lossy(&head).to_string();
+            let content_len = head_text
+                .lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let mut body_buf = vec![0u8; content_len];
+            let _ = stream.read_exact(&mut body_buf);
+            let (status, body) = match replies.next() {
+                Some(content) => (
+                    200,
+                    serde_json::json!({
+                        "choices": [{"message": {"content": content}}],
+                        "model": "offline-script"
+                    })
+                    .to_string(),
+                ),
+                None => (
+                    400,
+                    serde_json::json!({
+                        "error": {"message": "eval offline script exhausted"}
+                    })
+                    .to_string(),
+                ),
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                if status == 200 { "OK" } else { "Bad Request" },
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            if status != 200 {
+                return;
+            }
+        }
+    });
+    (port, handle)
+}
+
+/// Human summary: one line per fixture, then the aggregate. The
+/// JSON report carries everything; this is the glanceable shape.
+pub fn render_human(report: &EvalReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "harness eval: {} fixture(s), {} run(s), {} passed ({:.0}%)\n",
+        report.fixture_count,
+        report.run_count,
+        report.passes,
+        report.pass_rate * 100.0
+    ));
+    for fixture in &report.fixtures {
+        out.push_str(&format!(
+            "  {:<24} {:<12} {}/{} pass  steps {:.1}  calls {:.1}  prompt {:.0} B  wall {:.0} ms\n",
+            fixture.name,
+            fixture.kind,
+            fixture.passes,
+            fixture.runs.len(),
+            fixture.mean_steps,
+            fixture.mean_model_calls,
+            fixture.mean_prompt_bytes,
+            fixture.mean_wall_ms
+        ));
+        for run in &fixture.runs {
+            if !run.passed {
+                out.push_str(&format!(
+                    "    attempt {} FAILED stop={} engine_ok={} check_exit={:?}{}\n",
+                    run.attempt,
+                    run.stop_reason.as_str(),
+                    run.engine_ok,
+                    run.check_exit,
+                    run.error
+                        .as_deref()
+                        .map(|e| format!(" error={e}"))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "  total: {} steps, {} patches, {} model calls, {} prompt bytes, {} completion bytes, {} ms\n",
+        report.total_steps,
+        report.total_patches,
+        report.total_model_calls,
+        report.total_prompt_bytes,
+        report.total_completion_bytes,
+        report.total_wall_ms
+    ));
+    match report.prompt_bytes_per_pass {
+        Some(per_pass) => out.push_str(&format!("  prompt bytes per pass: {per_pass:.0}\n")),
+        None => out.push_str("  prompt bytes per pass: n/a (no passes)\n"),
+    }
+    let reasons: Vec<String> = report
+        .stop_reasons
+        .iter()
+        .map(|(reason, count)| format!("{reason}={count}"))
+        .collect();
+    out.push_str(&format!("  stop reasons: {}\n", reasons.join(", ")));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::patcher::segment_blocks;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("va-eval-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const SEED_LIB: &str = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        assert_eq!(add(2, 2), 4);\n    }\n}\n";
+
+    /// Write one greet fixture (seed + fixture.json) under `root`.
+    fn write_greet_fixture(root: &Path) {
+        let fixture = root.join("greet-fn");
+        std::fs::create_dir_all(fixture.join("seed/src")).unwrap();
+        std::fs::write(
+            fixture.join("seed/Cargo.toml"),
+            "[package]\nname = \"greet\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(fixture.join("seed/src/lib.rs"), SEED_LIB).unwrap();
+        std::fs::write(
+            fixture.join("fixture.json"),
+            serde_json::json!({
+                "kind": "add-feature",
+                "task": "Add a greet function.",
+                "check": {"command": "cargo test --quiet && grep -q 'pub fn greet' src/lib.rs"},
+                "max_steps": 20,
+                "run_timeout_ms": 120000
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// The scripted Boss/Code/review replies that solve greet-fn.
+    fn greet_script() -> Vec<String> {
+        let blocks = segment_blocks(SEED_LIB);
+        let short = |b: &crate::patcher::Block| format!("{:04X}", (b.hash >> 48) as u16);
+        let add_plus_greet = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\npub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}";
+        let tests_tail = "    #[test]\n    fn it_works() {\n        assert_eq!(add(2, 2), 4);\n    }\n\n    #[test]\n    fn greet_returns_hello() {\n        assert_eq!(greet(\"World\"), \"Hello, World!\");\n    }\n}";
+        let code = format!(
+            "{{\"patches\":[{{\"file\":\"src/lib.rs\",\"target_hash\":\"{s0}\",\"replacement\":{r0}}},{{\"file\":\"src/lib.rs\",\"target_hash\":\"{s1}\",\"replacement\":{r1}}}],\"done\":false,\"abort\":null}}",
+            s0 = short(&blocks[0]),
+            r0 = serde_json::to_string(add_plus_greet).unwrap(),
+            s1 = short(&blocks[2]),
+            r1 = serde_json::to_string(tests_tail).unwrap(),
+        );
+        vec![
+            "{\"files\":[\"src/lib.rs\"],\"verify\":\"cargo check --all-targets\",\"done\":false}"
+                .to_string(),
+            code,
+            "{\"complete\":true,\"missing\":[]}".to_string(),
+        ]
+    }
+
+    #[test]
+    fn offline_scripted_fixture_runs_end_to_end_and_measures_prompt_bytes() {
+        // The CI shape: no network, no model — the runner, the real
+        // engine, the check command, and the prompt counter all
+        // exercised against a scripted fake Router.
+        let root = temp_dir("offline-e2e");
+        write_greet_fixture(&root);
+        let fixtures = load_fixtures(&root).expect("fixture loads");
+        assert_eq!(fixtures.len(), 1);
+        let mut options = EvalOptions::new(AgentRoles::default());
+        options.offline_script = Some(greet_script());
+        options.work_root = Some(root.clone());
+        let report = run_eval(&fixtures, &options).expect("eval runs");
+        assert_eq!(report.run_count, 1);
+        assert_eq!(report.passes, 1, "report: {}", render_human(&report));
+        let run = &report.fixtures[0].runs[0];
+        assert!(run.passed && run.engine_ok);
+        assert_eq!(run.stop_reason, StopReason::Complete);
+        // Boss plan + Code patch + completion review.
+        assert_eq!(run.model_calls, 3, "run: {run:?}");
+        assert!(run.prompt_bytes > 0);
+        assert_eq!(run.prompt_bytes, run.system_bytes + run.user_bytes);
+        assert!(run.completion_bytes > 0);
+        // Per-role accounting names the roles that actually called.
+        assert!(run.usage_by_role.contains_key("boss"));
+        assert!(run.usage_by_role.contains_key("code"));
+        assert_eq!(report.prompt_bytes_per_pass, Some(run.prompt_bytes as f64));
+        assert_eq!(report.stop_reasons.get("complete"), Some(&1));
+        // The attempt workspace was cleaned up.
+        assert!(!Path::new(&run.workspace).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn under_scripted_attempt_fails_honestly_instead_of_hanging() {
+        let root = temp_dir("under-scripted");
+        write_greet_fixture(&root);
+        let fixtures = load_fixtures(&root).unwrap();
+        let mut options = EvalOptions::new(AgentRoles::default());
+        // Only the Boss reply: the Code call hits script exhaustion.
+        options.offline_script = Some(vec![
+            "{\"files\":[\"src/lib.rs\"],\"verify\":\"cargo check --all-targets\",\"done\":false}"
+                .to_string(),
+        ]);
+        options.work_root = Some(root.clone());
+        let report = run_eval(&fixtures, &options).expect("eval runs");
+        let run = &report.fixtures[0].runs[0];
+        assert!(!run.passed, "run: {run:?}");
+        assert!(!run.engine_ok);
+        assert_eq!(report.prompt_bytes_per_pass, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_fixtures_is_fail_closed() {
+        let root = temp_dir("fail-closed");
+        // Empty dir refuses.
+        assert!(load_fixtures(&root).is_err());
+        // A fixture with no seed refuses, naming itself.
+        let broken = root.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(
+            broken.join("fixture.json"),
+            "{\"kind\":\"create\",\"task\":\"x\",\"check\":{\"command\":\"true\"}}",
+        )
+        .unwrap();
+        let err = load_fixtures(&root).unwrap_err();
+        assert!(err.contains("broken"), "err: {err}");
+        // An empty task refuses too.
+        std::fs::create_dir_all(broken.join("seed")).unwrap();
+        std::fs::write(
+            broken.join("fixture.json"),
+            "{\"kind\":\"create\",\"task\":\"  \",\"check\":{\"command\":\"true\"}}",
+        )
+        .unwrap();
+        assert!(load_fixtures(&root).unwrap_err().contains("task is empty"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repeats_aggregate_and_check_stdout_expectations_decide() {
+        // A fixture whose seed already satisfies an exact-stdout
+        // check, with a script that says done immediately: repeats
+        // aggregate, and the check (not the engine) decides pass.
+        let root = temp_dir("repeats");
+        let fixture = root.join("already-done");
+        std::fs::create_dir_all(fixture.join("seed")).unwrap();
+        std::fs::write(fixture.join("seed/hello.txt"), "hello\n").unwrap();
+        std::fs::write(
+            fixture.join("fixture.json"),
+            serde_json::json!({
+                "kind": "create",
+                "task": "Ensure hello.txt contains hello.",
+                "check": {"command": "cat hello.txt", "stdout_exact": "hello"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fixtures = load_fixtures(&root).unwrap();
+        let mut options = EvalOptions::new(AgentRoles::default());
+        options.repeats = 2;
+        // Boss says done; the gate still runs (canonical check on a
+        // non-cargo workspace fails closed) — the engine may not
+        // finish ok, but the deterministic check is ground truth.
+        options.offline_script = Some(vec!["{\"done\":true}".to_string()]);
+        options.work_root = Some(root.clone());
+        let report = run_eval(&fixtures, &options).expect("eval runs");
+        assert_eq!(report.run_count, 2);
+        assert_eq!(report.passes, 2, "report: {}", render_human(&report));
+        assert_eq!(report.fixtures[0].pass_rate, 1.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

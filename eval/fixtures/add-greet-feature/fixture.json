@@ -1,0 +1,9 @@
+{
+  "kind": "add-feature",
+  "task": "Add a `greet` function to src/lib.rs: `pub fn greet(name: &str) -> String` returning `Hello, <name>!` (greet(\"World\") == \"Hello, World!\"). Keep the existing `add` function and its test passing, and add a test for greet.",
+  "check": {
+    "command": "cargo test --quiet && grep -q 'pub fn greet' src/lib.rs"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

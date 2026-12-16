@@ -1,0 +1,9 @@
+{
+  "kind": "fix-bug",
+  "task": "Fix the bug in src/lib.rs: `sum_range(start, end)` must sum every integer from start to end inclusive (sum_range(1, 4) == 10), and return 0 when start > end. The tests in src/lib.rs must pass. Do not change the tests.",
+  "check": {
+    "command": "cargo test --quiet"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

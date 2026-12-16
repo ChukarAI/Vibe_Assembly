@@ -1,0 +1,9 @@
+{
+  "kind": "add-feature",
+  "task": "Add `pub fn escape_json(text: &str) -> String` to src/lib.rs: escape double-quote as \\\", backslash as \\\\, newline as \\n, carriage return as \\r, tab as \\t, and any other control character below U+0020 as \\u00XX (four lowercase hex digits). All other characters pass through unchanged. Add tests covering quote, backslash, newline, and a control character; keep the existing test passing.",
+  "check": {
+    "command": "cargo test --quiet && grep -q 'pub fn escape_json' src/lib.rs"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

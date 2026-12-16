@@ -42,6 +42,7 @@ use va_harness::agent_runs::{
     list_run_ids, load_record, now_ms, read_events, read_run_lock, request_cancel, run_diff,
     summarize_run, CancelOutcome, RunRecord, RunSummary,
 };
+use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 
 use crate::doctor::{run_doctor_checks, run_doctor_probe, PROBE_DEFAULT_TIMEOUT_MS};
 
@@ -1266,6 +1267,40 @@ pub enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Run the harness eval (ADR-075): fixed fixtures with
+    /// deterministic checks through the real engine, reporting pass
+    /// rate, steps, model calls, prompt bytes, and stop reasons.
+    /// Exit is nonzero when any attempt fails its check.
+    Eval {
+        /// Fixtures directory (one subdirectory per fixture)
+        #[arg(long, default_value = "eval/fixtures")]
+        fixtures: PathBuf,
+        /// Attempts per fixture
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=100))]
+        repeat: u32,
+        /// Only run these fixtures (comma list of fixture names)
+        #[arg(long)]
+        only: Option<String>,
+        /// Role map file (agent_roles.json shape); defaults to the
+        /// workspace `.ai/agent_roles.json`, else built-in defaults
+        #[arg(long)]
+        roles: Option<PathBuf>,
+        /// Offline scripted replies: a JSON array of model reply
+        /// contents served by a local fake Router, in order, fresh
+        /// per attempt. No network, no real model — verifies the
+        /// runner itself.
+        #[arg(long)]
+        offline_script: Option<PathBuf>,
+        /// Keep attempt workspaces on disk for inspection
+        #[arg(long)]
+        keep_workspaces: bool,
+        /// Also write the full JSON report to this file
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Recommend models for one role from the live Router pool
     Recommend {
         /// Planner role: boss | code | debug | judge | agent | chat
@@ -1277,6 +1312,114 @@ pub enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// `agent eval` (ADR-075): load fixtures, resolve the role map,
+/// run the eval, print the human summary or the JSON report, and
+/// exit nonzero when any attempt failed its deterministic check —
+/// so CI and baseline scripts can gate on it.
+#[allow(clippy::too_many_arguments)]
+fn run_eval_command(
+    root: &Path,
+    fixtures_dir: &Path,
+    repeat: u32,
+    only: Option<&str>,
+    roles_file: Option<&Path>,
+    offline_script_file: Option<&Path>,
+    keep_workspaces: bool,
+    out: Option<&Path>,
+    json: bool,
+) -> ExitCode {
+    let mut fixtures = match load_fixtures(fixtures_dir) {
+        Ok(fixtures) => fixtures,
+        Err(e) => return agent_error(&e, json),
+    };
+    if let Some(only) = only {
+        let wanted: Vec<&str> = only
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .collect();
+        for name in &wanted {
+            if !fixtures.iter().any(|f| f.name == *name) {
+                return agent_error(
+                    &format!(
+                        "unknown fixture `{name}` under {} (have: {})",
+                        fixtures_dir.display(),
+                        fixtures
+                            .iter()
+                            .map(|f| f.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    json,
+                );
+            }
+        }
+        fixtures.retain(|f| wanted.contains(&f.name.as_str()));
+    }
+    let roles = match roles_file {
+        Some(path) => match std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read roles file {}: {e}", path.display()))
+            .and_then(|text| parse_agent_roles(&text))
+        {
+            Ok(roles) => roles,
+            Err(e) => return agent_error(&e, json),
+        },
+        None => match load_agent_roles(root) {
+            Ok(roles) => roles.unwrap_or_default(),
+            Err(e) => return agent_error(&e, json),
+        },
+    };
+    let offline_script = match offline_script_file {
+        Some(path) => {
+            let parsed = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read offline script {}: {e}", path.display()))
+                .and_then(|text| {
+                    serde_json::from_str::<Vec<String>>(&text).map_err(|e| {
+                        format!(
+                            "invalid offline script {} (want a JSON array of reply strings): {e}",
+                            path.display()
+                        )
+                    })
+                });
+            match parsed {
+                Ok(script) => Some(script),
+                Err(e) => return agent_error(&e, json),
+            }
+        }
+        None => None,
+    };
+    let mut options = EvalOptions::new(roles);
+    options.repeats = repeat;
+    options.offline_script = offline_script;
+    options.keep_workspaces = keep_workspaces;
+    let report = match run_eval(&fixtures, &options) {
+        Ok(report) => report,
+        Err(e) => return agent_error(&e, json),
+    };
+    if let Some(path) = out {
+        let text = serde_json::to_string_pretty(&report).unwrap_or_default();
+        if let Err(e) = std::fs::write(path, text) {
+            return agent_error(
+                &format!("cannot write eval report {}: {e}", path.display()),
+                json,
+            );
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+    } else {
+        print!("{}", render_human(&report));
+    }
+    if report.passes == report.run_count {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 /// Agent-facing surface (ADR-024). Every subcommand is scriptable:
@@ -2414,6 +2557,26 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 ExitCode::SUCCESS
             }
         }
+        AgentCommand::Eval {
+            fixtures,
+            repeat,
+            only,
+            roles,
+            offline_script,
+            keep_workspaces,
+            out,
+            json,
+        } => run_eval_command(
+            root,
+            fixtures,
+            *repeat,
+            only.as_deref(),
+            roles.as_deref(),
+            offline_script.as_deref(),
+            *keep_workspaces,
+            out.as_deref(),
+            *json,
+        ),
         AgentCommand::Recommend { role, top, json } => {
             let Some(parsed) = Role::parse(role) else {
                 return agent_error(&unknown_role_message(role), *json);

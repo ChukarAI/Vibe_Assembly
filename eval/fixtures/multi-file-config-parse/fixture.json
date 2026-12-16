@@ -1,0 +1,10 @@
+{
+  "kind": "multi-file",
+  "task": "Implement config parsing across src/config.rs and src/main.rs. `parse_config(text: &str) -> Vec<(String, String)>` parses `key=value` lines: trim whitespace around key and value, skip empty lines and lines starting with `#`, skip lines without `=`, keep input order. src/main.rs reads stdin fully, parses it, and prints one `<key>=<value>` line per entry. Example input `host = example.com\\n# comment\\nport=8080\\n` prints exactly:\nhost=example.com\nport=8080",
+  "check": {
+    "command": "printf 'host = example.com\\n# comment\\nport=8080\\n' | cargo run --quiet",
+    "stdout_exact": "host=example.com\nport=8080"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

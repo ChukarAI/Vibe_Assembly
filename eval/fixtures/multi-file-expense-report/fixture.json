@@ -1,0 +1,10 @@
+{
+  "kind": "multi-file",
+  "task": "Implement the expense report across src/model.rs and src/report.rs so src/main.rs prints exactly:\nfood: 12.50\ntravel: 30.00\ntotal: 42.50\n`Expense::new(category, amount_cents)` stores the fields; `total_cents(&[Expense]) -> i64` sums amounts; `format_report(&[Expense]) -> String` prints one `<category>: <dollars>.<cents two digits>` line per expense in input order, then a `total: ...` line, each line newline-terminated. Keep the public signatures exactly.",
+  "check": {
+    "command": "cargo run --quiet",
+    "stdout_exact": "food: 12.50\ntravel: 30.00\ntotal: 42.50"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

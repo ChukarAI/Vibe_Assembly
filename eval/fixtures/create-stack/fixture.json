@@ -1,0 +1,9 @@
+{
+  "kind": "create",
+  "task": "Implement the generic `Stack<T>` in src/lib.rs: `new()`, `push(&mut self, value: T)`, `pop(&mut self) -> Option<T>`, `peek(&self) -> Option<&T>`, `len(&self) -> usize`, `is_empty(&self) -> bool`. Last in, first out. The tests in src/lib.rs must pass; keep the public signatures exactly.",
+  "check": {
+    "command": "cargo test --quiet"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

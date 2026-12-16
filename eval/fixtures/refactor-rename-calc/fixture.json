@@ -1,0 +1,9 @@
+{
+  "kind": "refactor",
+  "task": "Rename the function `calc` to `compute_total` everywhere it appears in src/lib.rs and src/main.rs (definition, call sites, and tests). Behaviour must not change, `cargo test` must pass, and no occurrence of the identifier `calc` may remain in src/.",
+  "check": {
+    "command": "cargo test --quiet && ! grep -rqw calc src/ && grep -rqw compute_total src/"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

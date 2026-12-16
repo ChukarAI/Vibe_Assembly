@@ -1,0 +1,64 @@
+# Harness eval (ADR-075)
+
+Fixed tasks with deterministic checks, run through the real engine,
+so harness changes (prompt diet, dedup, model-aware step sizing)
+are measured instead of argued about.
+
+## Fixtures
+
+`fixtures/<name>/fixture.json` + `fixtures/<name>/seed/`:
+
+- `kind`: `create` | `fix-bug` | `add-feature` | `refactor` | `multi-file`
+- `task`: the exact task text handed to the Boss
+- `check.command`: deterministic pass check run in the attempt
+  workspace after the engine stops; exit 0 required, plus optional
+  `stdout_contains` / `stdout_exact`. No model judging.
+- `max_steps`, `run_timeout_ms`: per-attempt bounds (defaults from
+  the role map when absent). Note the ADR-036 deadline reserve:
+  `run_timeout_ms` must exceed one per-call completion timeout
+  (180 s default) or the planner refuses to start.
+
+Every seed must FAIL its check before the task and pass after a
+correct solution — a seed that already passes measures nothing.
+
+## Run
+
+Live, against the configured Router and role map:
+
+```sh
+vibe-assembly-agent eval --repeat 3 --out eval-baseline.json
+vibe-assembly-agent eval --only fix-off-by-one,create-stack
+vibe-assembly-agent eval --roles path/to/agent_roles.json --json
+```
+
+Offline, scripted replies from a local fake Router (verifies the
+runner itself; no network, no model):
+
+```sh
+vibe-assembly-agent eval --only add-greet-feature \
+  --offline-script eval/offline/add-greet-feature.script.json
+```
+
+Exit code is nonzero when any attempt fails its check.
+
+## Report
+
+Per fixture and aggregate: pass rate, steps, patches, model calls
+(wire attempts, retries/fallbacks included), prompt bytes sent
+(system/user split, per role), completion bytes, wall time, and
+the stop-reason distribution. Headline efficiency number:
+**prompt bytes per pass** — a prompt diet must move it down
+without dropping pass rate.
+
+## Baseline procedure
+
+1. Before a harness change: `eval --repeat 3 --out before.json`
+   with the role map the change targets; note the models.
+2. Make the change; rerun identically into `after.json`.
+3. Compare pass rate first, then prompt bytes per pass, calls,
+   and stop reasons. A byte saving that costs passes is a
+   regression; a pass gain that costs bytes is a trade to name.
+4. Keep the JSON reports with the change's ADR. Fixtures are
+   append-mostly: changing a fixture invalidates old baselines,
+   so add new fixtures instead of editing existing ones where
+   possible, and say so when you must.

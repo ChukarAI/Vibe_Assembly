@@ -271,6 +271,43 @@ struct Target {
     block_hash: Option<u64>,
 }
 
+/// Measured prompt/completion traffic for one role (ADR-075).
+///
+/// Counted at the wire seam in `complete`: every attempt that is
+/// actually sent (first try, transport retry, fallback candidate)
+/// adds one `calls`, the system+user prompt bytes it carried, and —
+/// when the attempt succeeds — the completion content bytes that
+/// came back. A refused call (external role, malformed endpoint,
+/// deadline reserve, cost cap) sends nothing and counts nothing.
+/// This is measurement only: prompts are byte-identical with or
+/// without the counter, and nothing in the harness reads it back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RolePromptUsage {
+    /// Wire attempts sent for this role.
+    pub calls: u64,
+    /// System-prompt bytes sent, summed over attempts.
+    pub system_bytes: u64,
+    /// User-prompt bytes sent, summed over attempts.
+    pub user_bytes: u64,
+    /// Completion content bytes received on successful attempts.
+    pub completion_bytes: u64,
+}
+
+impl RolePromptUsage {
+    /// Total prompt bytes sent (system + user).
+    pub fn prompt_bytes(&self) -> u64 {
+        self.system_bytes.saturating_add(self.user_bytes)
+    }
+
+    /// Fold another role's (or run's) usage into this one.
+    pub fn add(&mut self, other: &RolePromptUsage) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.system_bytes = self.system_bytes.saturating_add(other.system_bytes);
+        self.user_bytes = self.user_bytes.saturating_add(other.user_bytes);
+        self.completion_bytes = self.completion_bytes.saturating_add(other.completion_bytes);
+    }
+}
+
 pub struct LiveRouterPlanner {
     config: LivePlannerConfig,
     step_index: usize,
@@ -391,6 +428,11 @@ pub struct LiveRouterPlanner {
     /// planning round of the task carries the identical section.
     /// `None` until first rendered; reset by `begin_task`.
     run_experience: Option<String>,
+    /// Per-role prompt/completion byte accounting (ADR-075),
+    /// cumulative for this planner's lifetime. `begin_task` does
+    /// not reset it: a resumed segment builds a fresh planner, and
+    /// an eval run reads it once after the engine stops.
+    prompt_usage: BTreeMap<String, RolePromptUsage>,
     /// Eight harness surfaces, strictly reset to base at every task start.
     layers: HarnessLayers,
     /// Offline-mock: the no-op patch has been produced.
@@ -532,6 +574,7 @@ impl LiveRouterPlanner {
             last_failure_detail: None,
             experience,
             run_experience: None,
+            prompt_usage: BTreeMap::new(),
             layers: HarnessLayers::base(),
             offline_patched: false,
         }
@@ -735,6 +778,21 @@ impl LiveRouterPlanner {
     /// over every completion that reported cost telemetry.
     pub fn total_cost_micros(&self) -> u64 {
         self.total_cost_micros
+    }
+
+    /// Per-role prompt/completion byte accounting (ADR-075). Only
+    /// roles that actually sent a completion appear.
+    pub fn prompt_usage(&self) -> &BTreeMap<String, RolePromptUsage> {
+        &self.prompt_usage
+    }
+
+    /// Prompt/completion accounting summed over every role.
+    pub fn prompt_usage_total(&self) -> RolePromptUsage {
+        let mut total = RolePromptUsage::default();
+        for usage in self.prompt_usage.values() {
+            total.add(usage);
+        }
+        total
     }
 
     /// Resolved role → model map for the roles actually used so far.
@@ -1419,6 +1477,20 @@ impl LiveRouterPlanner {
                         || self.last_failure_detail.is_some(),
                     reasoning_effort: self.effort_for(role),
                 };
+                // ADR-075 measurement seam: this attempt is about to
+                // be sent, so its prompt bytes count — retries and
+                // fallback candidates included, because each one
+                // really re-sends the whole prompt.
+                {
+                    let usage = self.prompt_usage.entry(role.to_string()).or_default();
+                    usage.calls = usage.calls.saturating_add(1);
+                    usage.system_bytes = usage
+                        .system_bytes
+                        .saturating_add(messages[0].content.len() as u64);
+                    usage.user_bytes = usage
+                        .user_bytes
+                        .saturating_add(messages[1].content.len() as u64);
+                }
                 // The wire format selects the client: OpenAI chat
                 // completions for the router / local nodes / OpenAI-shaped
                 // providers, the Anthropic Messages client for direct
@@ -1474,6 +1546,13 @@ impl LiveRouterPlanner {
                 };
                 match completion {
                     Ok(result) => {
+                        // ADR-075: completion bytes that came back.
+                        {
+                            let usage = self.prompt_usage.entry(role.to_string()).or_default();
+                            usage.completion_bytes = usage
+                                .completion_bytes
+                                .saturating_add(result.content.len() as u64);
+                        }
                         if let Some(cost) = result.telemetry.cost_micros {
                             self.last_cost_micros = cost;
                             self.total_cost_micros = self.total_cost_micros.saturating_add(cost);
