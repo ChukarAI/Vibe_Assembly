@@ -1662,7 +1662,7 @@ impl LiveRouterPlanner {
              - `replacement` must be the complete new block text, preserving indentation.\n\
              - A FULL FILE section marked \"for reference\" shows the whole target file so the patch can reuse its structs, methods, and dispatch code; it is not a rewrite offer — patch the EXACT BLOCKS above.\n\
              - Author real code. Never emit placeholders such as `todo!()`.\n\
-             - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. The \"file\" field must be a non-empty path. At most {MAX_READ_ROUNDS} read rounds per step; any file inside the workspace may be read, but secret-looking files are refused.\n\
+             - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. The \"file\" field must be a non-empty path. At most {MAX_READ_ROUNDS} read rounds per step; any file inside the workspace may be read, but secret-looking files are refused. A file of at most {REFERENCE_MAX_BYTES} bytes is inlined whole even when you name one block, and everything you read stays inlined in this step's later prompts, so never ask for the same content twice.\n\
              - If no change is needed, reply {{\"done\":true}}.\n{}",
             self.task_text(),
             self.step_scope_line(),
@@ -1697,8 +1697,29 @@ impl LiveRouterPlanner {
         // step gets its own rounds and a fallback model is not
         // charged for the refusing model's reads.
         let mut read_rounds: Vec<(String, u32)> = Vec::new();
+        // Every read section inlined so far in this call, in the
+        // order first asked for (ADR-055). Completions are
+        // stateless, so a follow-up that carries only the latest
+        // read silently drops the earlier ones — live, the model
+        // re-read a block it had seen two rounds earlier because
+        // round 4's prompt no longer contained round 2's content,
+        // then died on the round cap. Every follow-up below
+        // therefore repeats all sections gathered so far. The
+        // list is shared across candidates: a fallback model
+        // inherits the content its predecessor gathered (its read
+        // *budget* still starts fresh, ADR-046 — inheriting
+        // content is context for free, inheriting spent rounds
+        // was the starvation).
+        let mut read_sections: Vec<String> = Vec::new();
         let mut outcome = self.interpret_code_value(&value)?;
-        outcome = self.handle_read_rounds(role, session, &prompt, outcome, &mut read_rounds)?;
+        outcome = self.handle_read_rounds(
+            role,
+            session,
+            &prompt,
+            outcome,
+            &mut read_rounds,
+            &mut read_sections,
+        )?;
         // The three one-shot re-prompts — empty-action (ADR-030),
         // missing-context abort (ADR-041), and malformed read
         // (ADR-051) — compose in any order (ADR-043). The loop
@@ -1719,10 +1740,11 @@ impl LiveRouterPlanner {
         // repeats the provably-false claim after its re-prompt
         // walks the role's fallback chain instead of killing the
         // step. The read-round budget is per candidate too
-        // (ADR-046): the fallback starts blind — it never saw the
-        // read content the refusing model asked for — so inheriting
-        // that model's spent rounds starved it before it had the
-        // context (expense-cli run 7). The bound is therefore
+        // (ADR-046): inheriting the refusing model's spent rounds
+        // starved the fallback before it had the context
+        // (expense-cli run 7) — though since ADR-055 the fallback
+        // does inherit the read *content* gathered so far, in its
+        // follow-up prompts. The bound is therefore
         // candidates × (one abort re-prompt + ≤4 read rounds) plus
         // one empty re-prompt and one malformed-read re-prompt, and
         // one JSON repair per completion. `value` tracks the reply
@@ -1751,16 +1773,21 @@ impl LiveRouterPlanner {
                 // ADR-054: the re-prompt repeats the original code
                 // prompt — completions are stateless, so a
                 // correction sent alone leaves the model with no
-                // TASK and no blocks to edit.
-                let reprompt = follow_up_prompt(
-                    &prompt,
-                    &format!(
-                        "Your previous reply asked to read a file but named none ({detail}), so nothing can be inlined. A read request must carry a non-empty \"file\" naming a path inside the workspace. Reply with ONLY JSON using exactly this schema:\n\
-                         {}\n\
-                         Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request naming a non-empty \"file\", or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
-                        self.patch_schema(),
-                    ),
+                // TASK and no blocks to edit. ADR-055: it also
+                // repeats every read section gathered so far, so
+                // the correction does not silently drop content
+                // the model already asked for.
+                let mut follow_up = format!(
+                    "Your previous reply asked to read a file but named none ({detail}), so nothing can be inlined. A read request must carry a non-empty \"file\" naming a path inside the workspace. "
                 );
+                follow_up.push_str(&reads_reminder(&read_sections));
+                follow_up.push_str(&format!(
+                    "Reply with ONLY JSON using exactly this schema:\n\
+                     {}\n\
+                     Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request naming a non-empty \"file\", or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
+                    self.patch_schema(),
+                ));
+                let reprompt = follow_up_prompt(&prompt, &follow_up);
                 value =
                     self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
                 outcome = self.interpret_code_value(&value)?;
@@ -1778,8 +1805,14 @@ impl LiveRouterPlanner {
                 // A well-formed read on the re-prompt reply spends
                 // the answering model's own read budget (ADR-046),
                 // not a fresh one.
-                outcome =
-                    self.handle_read_rounds(role, session, &prompt, outcome, &mut read_rounds)?;
+                outcome = self.handle_read_rounds(
+                    role,
+                    session,
+                    &prompt,
+                    outcome,
+                    &mut read_rounds,
+                    &mut read_sections,
+                )?;
                 self.emit(
                     AgentEventKind::MalformedRead {
                         role: role.to_string(),
@@ -1804,24 +1837,33 @@ impl LiveRouterPlanner {
                 empty_reprompt_used = true;
                 let detail = empty_action_detail(&value);
                 // ADR-054: carry the original code prompt (see the
-                // malformed-read re-prompt above).
-                let reprompt = follow_up_prompt(
-                    &prompt,
-                    &format!(
-                        "Your previous reply contained no patches, no rewrite, and done was not true ({detail}), so the run cannot proceed. Reply with ONLY JSON using exactly this schema:\n\
-                         {}\n\
-                         Return either one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. Do not reply with empty patches and done:false. No prose, no markdown fences, no commentary.",
-                        self.patch_schema(),
-                    ),
+                // malformed-read re-prompt above); ADR-055: and
+                // every read section gathered so far.
+                let mut follow_up = format!(
+                    "Your previous reply contained no patches, no rewrite, and done was not true ({detail}), so the run cannot proceed. "
                 );
+                follow_up.push_str(&reads_reminder(&read_sections));
+                follow_up.push_str(&format!(
+                    "Reply with ONLY JSON using exactly this schema:\n\
+                     {}\n\
+                     Return either one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. Do not reply with empty patches and done:false. No prose, no markdown fences, no commentary.",
+                    self.patch_schema(),
+                ));
+                let reprompt = follow_up_prompt(&prompt, &follow_up);
                 value =
                     self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
                 outcome = self.interpret_code_value(&value)?;
                 // A read request may also arrive on the re-prompt
                 // reply; it spends the answering model's own read
                 // budget (ADR-046), not a fresh one.
-                outcome =
-                    self.handle_read_rounds(role, session, &prompt, outcome, &mut read_rounds)?;
+                outcome = self.handle_read_rounds(
+                    role,
+                    session,
+                    &prompt,
+                    outcome,
+                    &mut read_rounds,
+                    &mut read_sections,
+                )?;
                 self.emit(
                     AgentEventKind::EmptyAction {
                         role: role.to_string(),
@@ -1891,13 +1933,16 @@ impl LiveRouterPlanner {
                         outcome = self.interpret_code_value(&value)?;
                         // A read request from the new model spends
                         // its own read budget (ADR-046), not the
-                        // refusing model's leftovers.
+                        // refusing model's leftovers — but its
+                        // follow-ups inherit the read content
+                        // gathered so far (ADR-055).
                         outcome = self.handle_read_rounds(
                             role,
                             session,
                             &prompt,
                             outcome,
                             &mut read_rounds,
+                            &mut read_sections,
                         )?;
                         continue;
                     }
@@ -1940,16 +1985,18 @@ impl LiveRouterPlanner {
             // reply live; the repeated prompt is the concrete
             // proof, and completions are stateless, so without it
             // the claim the model just made would be true of this
-            // prompt.)
-            let reprompt = follow_up_prompt(
-                &prompt,
-                &format!(
-                    "Your previous reply aborted claiming the task/ticket context is missing, but the TASK section IS inlined in the prompt above, together with the exact blocks to edit and their hashes. There is no ticket file to read and no further context to provide. Reply with ONLY JSON using exactly this schema:\n\
-                     {}\n\
-                     Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file inside the workspace, or {{\"done\":true}} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — do not repeat the missing-context claim. No prose, no markdown fences, no commentary.",
-                    self.patch_schema(),
-                ),
-            );
+            // prompt.) ADR-055: every read section gathered so
+            // far rides along too.
+            let mut follow_up = "Your previous reply aborted claiming the task/ticket context is missing, but the TASK section IS inlined in the prompt above, together with the exact blocks to edit and their hashes. There is no ticket file to read and no further context to provide. "
+                .to_string();
+            follow_up.push_str(&reads_reminder(&read_sections));
+            follow_up.push_str(&format!(
+                "Reply with ONLY JSON using exactly this schema:\n\
+                 {}\n\
+                 Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file inside the workspace, or {{\"done\":true}} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — do not repeat the missing-context claim. No prose, no markdown fences, no commentary.",
+                self.patch_schema(),
+            ));
+            let reprompt = follow_up_prompt(&prompt, &follow_up);
             value = self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
             outcome = self.interpret_code_value(&value)?;
             // A read request may also arrive on the re-prompt reply;
@@ -1957,7 +2004,14 @@ impl LiveRouterPlanner {
             // (ADR-046), not a fresh one. An empty reply loops back
             // to the empty-action budget above when that is still
             // unspent (ADR-043).
-            outcome = self.handle_read_rounds(role, session, &prompt, outcome, &mut read_rounds)?;
+            outcome = self.handle_read_rounds(
+                role,
+                session,
+                &prompt,
+                outcome,
+                &mut read_rounds,
+                &mut read_sections,
+            )?;
             let detail = truncate_chars(&claim, 200);
             self.emit(
                 AgentEventKind::AbortReprompt {
@@ -2258,22 +2312,25 @@ impl LiveRouterPlanner {
     }
 
     /// Render the content one read round inlines, reusing the ADR-031
-    /// mechanism: the whole file when it fits `REFERENCE_MAX_BYTES`,
-    /// else the requested block (resolved with the same
-    /// `lookup_block` the patch path uses, so a read and a patch
-    /// agree on what a hash names). Scope is the workspace, not the
-    /// plan (ADR-042): confinement escapes and secret-looking files
-    /// abort naming the rule and inline nothing (see
-    /// `resolve_read_target`). A missing path or a path that is not
-    /// a regular file re-prompts instead of aborting — asking for a
-    /// file that is not there is the same class of mistake as
-    /// asking for sliced-out context, and the round bound already
-    /// caps the cost. An unknown block hash falls back to the whole
-    /// file when it fits, and aborts naming the hash when it does
-    /// not; a whole-file read of a file over the cap aborts naming
-    /// the cap and telling the model to ask for one block instead.
-    /// A file that cannot be read aborts naming the read error —
-    /// the read round never inlines nothing silently.
+    /// mechanism: the whole file when it fits `REFERENCE_MAX_BYTES`
+    /// — even when a block hash was named (ADR-055), so one round
+    /// per small file suffices instead of gathering signatures
+    /// block by block until the round budget dies — else the
+    /// requested block (resolved with the same `lookup_block` the
+    /// patch path uses, so a read and a patch agree on what a hash
+    /// names). Scope is the workspace, not the plan (ADR-042):
+    /// confinement escapes and secret-looking files abort naming
+    /// the rule and inline nothing (see `resolve_read_target`). A
+    /// missing path or a path that is not a regular file re-prompts
+    /// instead of aborting — asking for a file that is not there is
+    /// the same class of mistake as asking for sliced-out context,
+    /// and the round bound already caps the cost. An unknown block
+    /// hash falls back to the whole file when it fits, and aborts
+    /// naming the hash when it does not; a whole-file read of a
+    /// file over the cap aborts naming the cap and telling the
+    /// model to ask for one block instead. A file that cannot be
+    /// read aborts naming the read error — the read round never
+    /// inlines nothing silently.
     fn read_inline(
         &self,
         file: &Path,
@@ -2325,15 +2382,31 @@ impl LiveRouterPlanner {
         let section = match block_hash {
             Some(hash_text) => match lookup_block(&content, hash_text) {
                 Some((_hash, block)) => {
-                    let lines: Vec<&str> = content.lines().collect();
-                    let body = lines[block.start_line - 1..block.end_line].join("\n");
-                    format!(
-                        "READ BLOCK {label} hash={:04X} lines={}-{}\n---\n{}\n---\n",
-                        (block.hash >> 48) as u16,
-                        block.start_line,
-                        block.end_line,
-                        body
-                    )
+                    if content.len() <= REFERENCE_MAX_BYTES {
+                        // ADR-055: a small file is inlined whole
+                        // even when a block was named — gathering
+                        // model/store/lib signatures block by
+                        // block blew the 4-round budget live
+                        // (expense-cli2 resume5) when one round
+                        // per file would have done. The label
+                        // says so, and names the asked-for block
+                        // so the model can find it in the whole.
+                        format!(
+                            "READ FILE {label} (whole file, {} bytes; you asked for block {hash_text})\n---\n{}\n---\n",
+                            content.len(),
+                            content
+                        )
+                    } else {
+                        let lines: Vec<&str> = content.lines().collect();
+                        let body = lines[block.start_line - 1..block.end_line].join("\n");
+                        format!(
+                            "READ BLOCK {label} hash={:04X} lines={}-{}\n---\n{}\n---\n",
+                            (block.hash >> 48) as u16,
+                            block.start_line,
+                            block.end_line,
+                            body
+                        )
+                    }
                 }
                 None => {
                     if content.len() <= REFERENCE_MAX_BYTES {
@@ -2378,32 +2451,46 @@ impl LiveRouterPlanner {
     /// request. `rounds` counts the rounds spent per answering
     /// model in this `code_action` call (ADR-046): each candidate
     /// gets its own `MAX_READ_ROUNDS` budget, mirroring the
-    /// per-candidate abort re-prompt (ADR-044), because the
-    /// fallback model starts blind — it never saw the read content
-    /// the refusing model asked for — and inheriting that model's
-    /// spent budget starved it before it had the context (expense-
-    /// cli run 7). A round is charged to the model that produced
-    /// the read request, resolved at the moment the request is
-    /// processed: fallbacks are sticky, so `resolve_model` names
-    /// the answering model whether the switch was the ADR-044
-    /// refusal advance or a completion fallback inside a read
-    /// round's own re-prompt. The bound per call is therefore
-    /// candidates × `MAX_READ_ROUNDS` rounds (chain ≤5 fallbacks,
-    /// so ≤24), each round one completion through `complete_json`,
-    /// so a malformed re-prompt reply still gets its one JSON
-    /// repair, and cost caps, cancel, the fallback chain, the
-    /// deadline reserve (checked inside `complete`, ADR-036) and
-    /// max_tokens all apply by construction — no separate
-    /// deadline-reserve interaction is needed. One `CodeRead` event
-    /// is emitted per round that resolves — including a missing /
-    /// not-a-regular-file re-prompt, which spends the round —
-    /// recording the workspace-relative file (and block when
-    /// present); its `round` restarts per candidate, matching the
-    /// budget that would refuse the next ask. A refused read
-    /// (confinement escape, secret-looking file, over-cap whole
-    /// file, unknown hash on a large file) emits no event: the
-    /// refusal is the error itself. A model's read request beyond
-    /// its budget in the step aborts naming the limit (ADR-048).
+    /// per-candidate abort re-prompt (ADR-044), because inheriting
+    /// the refusing model's spent budget starved the fallback
+    /// before it had the context (expense-cli run 7). A round is
+    /// charged to the model that produced the read request,
+    /// resolved at the moment the request is processed: fallbacks
+    /// are sticky, so `resolve_model` names the answering model
+    /// whether the switch was the ADR-044 refusal advance or a
+    /// completion fallback inside a read round's own re-prompt.
+    /// The bound per call is therefore candidates ×
+    /// `MAX_READ_ROUNDS` rounds (chain ≤5 fallbacks, so ≤24), each
+    /// round one completion through `complete_json`, so a
+    /// malformed re-prompt reply still gets its one JSON repair,
+    /// and cost caps, cancel, the fallback chain, the deadline
+    /// reserve (checked inside `complete`, ADR-036) and max_tokens
+    /// all apply by construction — no separate deadline-reserve
+    /// interaction is needed. One `CodeRead` event is emitted per
+    /// round that resolves — including a missing / not-a-regular-
+    /// file re-prompt, which spends the round — recording the
+    /// workspace-relative file (and block when present); its
+    /// `round` restarts per candidate, matching the budget that
+    /// would refuse the next ask. A refused read (confinement
+    /// escape, secret-looking file, over-cap whole file, unknown
+    /// hash on a large file) emits no event: the refusal is the
+    /// error itself. A model's read request beyond its budget in
+    /// the step aborts naming the limit (ADR-048).
+    ///
+    /// `read_sections` accumulates every section inlined so far
+    /// in the call (ADR-055), shared across candidates, and each
+    /// follow-up repeats all of them in the order first asked
+    /// for: completions are stateless, so carrying only the
+    /// latest read silently dropped the earlier ones — live, the
+    /// model re-read a block from two rounds earlier because
+    /// that content was no longer in its prompt, then died on
+    /// the round cap (expense-cli2 resume5). A byte-identical
+    /// section is not accumulated twice: files do not change
+    /// inside one `code_action` call, so a re-read of the same
+    /// content adds nothing but prompt size. The fallback
+    /// inherits the sections its predecessor gathered — context
+    /// for free — while its round budget still starts fresh
+    /// (ADR-046).
     fn handle_read_rounds(
         &mut self,
         role: &str,
@@ -2411,6 +2498,7 @@ impl LiveRouterPlanner {
         prompt: &str,
         mut outcome: CodeOutcome,
         rounds: &mut Vec<(String, u32)>,
+        read_sections: &mut Vec<String>,
     ) -> Result<CodeOutcome, EngineError> {
         while let CodeOutcome::Read { file, block_hash } = outcome {
             let model = self.resolve_model(role);
@@ -2439,7 +2527,15 @@ impl LiveRouterPlanner {
                 },
                 session,
             );
-            let intro = if inline.found {
+            // ADR-055: accumulate — every follow-up repeats all
+            // sections gathered so far, not just this round's.
+            // A byte-identical re-read is not stored twice.
+            if !read_sections.contains(&inline.section) {
+                read_sections.push(inline.section.clone());
+            }
+            let intro = if read_sections.len() > 1 {
+                "Here is all the content you asked to read so far in this step, in the order you first asked for it:"
+            } else if inline.found {
                 "Here is the content you asked to read:"
             } else {
                 "The read you asked for could not be inlined:"
@@ -2461,8 +2557,8 @@ impl LiveRouterPlanner {
                     "{intro}\n{}\n\
                      Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
-                     Return one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. You may ask to read again (at most {MAX_READ_ROUNDS} read rounds per step), but prefer patching with the content above. No prose, no markdown fences, no commentary.",
-                    inline.section,
+                     Return one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. You may ask to read again (at most {MAX_READ_ROUNDS} read rounds per step), but prefer patching with the content above — everything you already read stays inlined above, so do not ask for it again. No prose, no markdown fences, no commentary.",
+                    accumulated_reads(read_sections),
                     self.patch_schema(),
                 ),
             );
@@ -3799,9 +3895,46 @@ fn malformed_read_detail(value: &Value) -> String {
 /// original code prompt is ~4–5 KB and a call makes at most
 /// candidates × (one abort re-prompt + ≤4 read rounds) plus one
 /// empty and one malformed-read re-prompt, each with at most one
-/// JSON repair.
+/// JSON repair; since ADR-055 a follow-up also repeats every
+/// read section gathered so far (≤4 rounds × the 16 KiB inline
+/// cap per candidate, accumulated across candidates, byte-
+/// identical sections stored once).
 fn follow_up_prompt(original: &str, follow_up: &str) -> String {
     format!("{original}\n\n---\nFOLLOW-UP\n{follow_up}")
+}
+
+/// Render every read section inlined so far in this `code_action`
+/// call (ADR-055), numbered in the order first asked for. Each
+/// section already carries its own `READ FILE` / `READ BLOCK` /
+/// `READ PATH` header naming the file (and block); the number is
+/// the sequence within the step, shared across candidates, so a
+/// fallback model inheriting its predecessor's sections can tell
+/// what was already gathered. Sections end with a newline, so
+/// the render does too.
+fn accumulated_reads(sections: &[String]) -> String {
+    let mut rendered = String::new();
+    for (index, section) in sections.iter().enumerate() {
+        rendered.push_str(&format!("[read {}]\n{section}", index + 1));
+    }
+    rendered
+}
+
+/// The accumulated-reads reminder a corrective re-prompt carries
+/// (ADR-055): empty when nothing has been read yet in this call
+/// (the re-prompt is then byte-identical to its pre-ADR-055
+/// shape), otherwise every section gathered so far, so the
+/// correction never silently drops content the model asked for.
+/// The caller places it between the correction sentence (ending
+/// with a space) and the schema demand.
+fn reads_reminder(sections: &[String]) -> String {
+    if sections.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nContent you asked to read earlier in this step is repeated here so you do not lose it:\n{}",
+            accumulated_reads(sections)
+        )
+    }
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -5991,6 +6124,141 @@ mod tests {
     }
 
     #[test]
+    fn expense_two_block_reads_accumulate_and_run_finishes_ok() {
+        // The expense-cli2 resume5 shape (ADR-055), replayed:
+        // ADR-054 ended the refusals, and the model then gathered
+        // context block by block — model.rs CABD, model.rs 530C,
+        // store.rs 1ED1, model.rs 530C again — because each
+        // follow-up carried only the latest read and a named
+        // block inlined only that block; the fifth ask died on
+        // the round cap. Now a block read in a small file inlines
+        // the whole file, and every follow-up repeats all reads
+        // so far: two rounds gather model + store, the stubs are
+        // patched, the gate passes, the review accepts, `ok`.
+        let root = temp_root("accumulate-expense");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"expense\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod model;\npub mod report;\npub mod store;\n",
+        )
+        .unwrap();
+        let model = "pub struct Expense {\n    pub category: String,\n    pub cents: i64,\n}\n";
+        std::fs::write(root.join("src/model.rs"), model).unwrap();
+        let store = "pub fn load() -> Vec<String> {\n    Vec::new()\n}\n";
+        std::fs::write(root.join("src/store.rs"), store).unwrap();
+        let main_stub = "fn main() {}\n";
+        let report_stub = "// Reporting goes here.\n";
+        std::fs::write(root.join("src/main.rs"), main_stub).unwrap();
+        std::fs::write(root.join("src/report.rs"), report_stub).unwrap();
+        let task = "Build the expense CLI with add, list, total and remove commands and \
+                    per-category totals. Files: src/main.rs, src/model.rs, src/store.rs, \
+                    src/report.rs, src/lib.rs. Verify with cargo test.";
+        std::fs::write(root.join(".ai/active_task.md"), task).unwrap();
+        let short = |content: &str| {
+            let block = segment_blocks(content).first().cloned().unwrap();
+            format!("{:04X}", (block.hash >> 48) as u16)
+        };
+        let main_replacement = "fn main() {\n    let args: Vec<String> = std::env::args().collect();\n    match args.get(1).map(String::as_str) {\n        Some(\"add\") | Some(\"list\") | Some(\"total\") | Some(\"remove\") => println!(\"ok\"),\n        _ => println!(\"usage: add|list|total|remove\"),\n    }\n}";
+        let report_replacement =
+            "pub fn category_totals() -> Vec<(String, i64)> {\n    Vec::new()\n}";
+        let code_patches = format!(
+            "{{\"patches\":[{{\"file\":\"src/report.rs\",\"target_hash\":\"{}\",\"replacement\":{}}},{{\"file\":\"src/main.rs\",\"target_hash\":\"{}\",\"replacement\":{}}}],\"done\":false,\"abort\":null}}",
+            short(report_stub),
+            serde_json::to_string(report_replacement).unwrap(),
+            short(main_stub),
+            serde_json::to_string(main_replacement).unwrap(),
+        );
+        let boss_plan = r#"{"files":["src/report.rs","src/main.rs"],"verify":"cargo check --all-targets","done":false}"#;
+        // Block reads, as live: the model names one block of
+        // each context file.
+        let read_model = read_reply("src/model.rs", Some(&short(model)));
+        let read_store = read_reply("src/store.rs", Some(&short(store)));
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(boss_plan)),
+            (200, chat_body(&read_model)),
+            (200, chat_body(&read_store)),
+            (200, chat_body(&code_patches)),
+            (200, chat_body(REVIEW_ACCEPT)),
+        ]);
+        let (mut planner, events) = review_planner(&root, port);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        let records = engine
+            .run(&mut session, &mut planner)
+            .expect("the run patches the stubs and ends ok");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 5, "bodies: {bodies:?}");
+        // Round 1's follow-up: the whole model.rs, labelled as
+        // such, though only one block was named.
+        let first = user_prompt_of(&bodies[2]);
+        assert!(
+            first.contains("READ FILE src/model.rs (whole file,"),
+            "a block read in a small file inlines it whole: {first}"
+        );
+        assert!(
+            first.contains(&format!("you asked for block {}", short(model))),
+            "the label names the asked-for block: {first}"
+        );
+        assert!(
+            first.contains("pub struct Expense"),
+            "first follow-up carries the model: {first}"
+        );
+        // Round 2's follow-up: store.rs whole, and model.rs
+        // still there — accumulated, in ask order, on top of the
+        // original code prompt.
+        let second = user_prompt_of(&bodies[3]);
+        assert_follow_up_carries_original(
+            &second,
+            "Build the expense CLI with add, list, total and remove commands",
+            &short(report_stub),
+        );
+        assert!(
+            second.contains("READ FILE src/store.rs (whole file,"),
+            "the store block read inlines it whole: {second}"
+        );
+        assert!(
+            second.contains("pub fn load"),
+            "second follow-up carries the store: {second}"
+        );
+        let model_at = second
+            .find("READ FILE src/model.rs")
+            .expect("round 1 section kept");
+        let store_at = second
+            .find("READ FILE src/store.rs")
+            .expect("round 2 section present");
+        assert!(
+            model_at < store_at,
+            "sections accumulate in ask order: {second}"
+        );
+        assert!(
+            second.contains("pub struct Expense"),
+            "round 1 content survives into round 2's prompt: {second}"
+        );
+        // The stubs were really patched and the review accepted.
+        let main = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
+        assert!(
+            main.contains("usage: add|list|total|remove"),
+            "main: {main}"
+        );
+        let report = std::fs::read_to_string(root.join("src/report.rs")).unwrap();
+        assert!(report.contains("category_totals"), "report: {report}");
+        let reviews = completion_review_events(&events);
+        assert_eq!(reviews.len(), 1, "events: {:?}", events.borrow());
+        assert!(reviews[0].1, "the review accepts: {reviews:?}");
+        assert!(
+            !records.is_empty(),
+            "the run recorded its steps: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn refusal_loop_falls_back_and_stays_on_the_fallback() {
         // The expense-cli run-5 shape (ADR-044,
         // run-a21b570cb4ce02da): the read works, the model aborts
@@ -6481,6 +6749,35 @@ mod tests {
         assert_eq!(reads[0].2, "Cargo.toml");
         assert_eq!(reads[1].2, "src/model.rs");
         assert_eq!(reads[2].2, "src/store.rs");
+        // ADR-055 inheritance: the fallback's round *budget*
+        // starts fresh (above), but the read *content* its
+        // predecessor gathered rides into its follow-ups — the
+        // re-issued original call itself carries no read
+        // sections, and from the fallback's first follow-up on,
+        // the Cargo.toml section the primary read is present
+        // alongside the fallback's own reads, in ask order.
+        let reissued = user_prompt_of(&bodies[4]);
+        assert!(
+            !reissued.contains("READ FILE Cargo.toml"),
+            "the re-issued call is the original prompt: {reissued}"
+        );
+        let first_follow_up = user_prompt_of(&bodies[5]);
+        assert!(
+            first_follow_up.contains("READ FILE Cargo.toml"),
+            "the fallback inherits gathered read content: {first_follow_up}"
+        );
+        assert!(
+            first_follow_up.contains("READ FILE src/model.rs"),
+            "the fallback's own read is present too: {first_follow_up}"
+        );
+        let last = user_prompt_of(&bodies[6]);
+        let cargo_at = last.find("READ FILE Cargo.toml").expect("inherited");
+        let model_at = last.find("READ FILE src/model.rs").expect("own round 1");
+        let store_at = last.find("READ FILE src/store.rs").expect("own round 2");
+        assert!(
+            cargo_at < model_at && model_at < store_at,
+            "inherited and own sections accumulate in ask order: {last}"
+        );
         let reprompts = abort_reprompt_events(&events);
         assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
         assert!(!reprompts[0].2, "the abort re-prompt was answered empty");
@@ -6822,9 +7119,21 @@ mod tests {
     }
 
     #[test]
-    fn read_of_a_block_inlines_only_that_block() {
-        let (root, short, valid) = patch_lib_root("read-block");
-        let read = read_reply("src/lib.rs", Some(&short));
+    fn read_of_a_block_in_a_small_file_inlines_the_whole_file() {
+        // ADR-055 deliberate update of the ADR-037 block test: a
+        // file under the inline cap is shown whole even when a
+        // block was named, so one round per small file suffices
+        // instead of gathering signatures block by block until
+        // the round budget dies (expense-cli2 resume5). The label
+        // says whole file and names the asked-for block. The read
+        // targets a non-target file so content outside the named
+        // block can only have come from the read section.
+        let (root, _short, valid) = patch_lib_root("read-block");
+        let model = "pub struct Expense {\n    pub cents: i64,\n}\n\npub fn model_marker() -> i64 {\n    42\n}\n";
+        std::fs::write(root.join("src/model.rs"), model).unwrap();
+        let block = segment_blocks(model).first().cloned().unwrap();
+        let model_short = format!("{:04X}", (block.hash >> 48) as u16);
+        let read = read_reply("src/model.rs", Some(&model_short));
         let (port, server, bodies) =
             run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
         let (mut planner, events) = patch_lib_planner(&root, port);
@@ -6837,26 +7146,272 @@ mod tests {
         assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
         let prompt = user_prompt_of(&bodies[1]);
         assert!(
-            prompt.contains("READ BLOCK src/lib.rs"),
-            "re-prompt must inline the requested block: {prompt}"
+            prompt.contains("READ FILE src/model.rs (whole file,"),
+            "re-prompt must inline the whole small file: {prompt}"
         );
         assert!(
-            prompt.contains("pub fn add"),
+            prompt.contains(&format!("you asked for block {model_short}")),
+            "the label must name the asked-for block: {prompt}"
+        );
+        assert!(
+            prompt.contains("pub struct Expense"),
             "re-prompt must carry the block's content: {prompt}"
         );
         assert!(
-            !prompt.contains("READ FILE src/lib.rs"),
-            "a block read must not inline the whole file: {prompt}"
+            prompt.contains("model_marker"),
+            "re-prompt must carry content outside the named block: {prompt}"
+        );
+        assert!(
+            !prompt.contains("READ BLOCK src/model.rs"),
+            "a small file is not inlined block-only: {prompt}"
         );
         let reads = code_read_events(&events);
         assert_eq!(reads.len(), 1, "events: {:?}", events.borrow());
         assert_eq!(reads[0].1, 1);
-        assert_eq!(reads[0].2, "src/lib.rs");
-        assert_eq!(reads[0].3, Some(short));
+        assert_eq!(reads[0].2, "src/model.rs");
+        assert_eq!(reads[0].3, Some(model_short));
         match action {
             Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
             other => panic!("expected a Patch action, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_of_a_block_in_a_large_file_inlines_only_that_block() {
+        // ADR-055 boundary: whole-file inline stops at the cap.
+        // A block read in an over-cap file still inlines only
+        // that block — the rest of the file stays out.
+        let (root, _short, valid) = patch_lib_root("read-block-large");
+        let mut big = String::new();
+        let mut i = 0;
+        while big.len() <= REFERENCE_MAX_BYTES {
+            big.push_str(&format!(
+                "pub fn big_marker_{i}() -> u64 {{\n    {i}\n}}\n\n"
+            ));
+            i += 1;
+        }
+        std::fs::write(root.join("src/big.rs"), &big).unwrap();
+        let block = segment_blocks(&big).first().cloned().unwrap();
+        let big_short = format!("{:04X}", (block.hash >> 48) as u16);
+        let read = read_reply("src/big.rs", Some(&big_short));
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after the large-file block read yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("READ BLOCK src/big.rs"),
+            "an over-cap file inlines the requested block: {prompt}"
+        );
+        assert!(
+            prompt.contains("big_marker_0()"),
+            "re-prompt must carry the block's content: {prompt}"
+        );
+        assert!(
+            !prompt.contains(&format!("big_marker_{}()", i - 1)),
+            "re-prompt must not carry the rest of the large file: {prompt}"
+        );
+        assert!(
+            !prompt.contains("READ FILE src/big.rs"),
+            "an over-cap file is never inlined whole: {prompt}"
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(reads[0].2, "src/big.rs");
+        assert_eq!(reads[0].3, Some(big_short));
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_follow_ups_accumulate_every_read_so_far() {
+        // ADR-055, the expense-cli2 resume5 shape: read contents
+        // used to vanish from the next follow-up (stateless
+        // completions), so the model re-read a block from two
+        // rounds earlier and died on the round cap. Now every
+        // follow-up repeats all sections gathered so far, in the
+        // order first asked for — and a byte-identical re-read
+        // is not stored twice.
+        let (root, _short, valid) = patch_lib_root("read-accumulate");
+        std::fs::write(root.join("src/model.rs"), "pub struct ModelMarker;\n").unwrap();
+        std::fs::write(root.join("src/store.rs"), "pub struct StoreMarker;\n").unwrap();
+        std::fs::write(root.join("src/report.rs"), "pub fn report_marker() {}\n").unwrap();
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read_reply("src/model.rs", None))),
+            (200, chat_body(&read_reply("src/store.rs", None))),
+            (200, chat_body(&read_reply("src/model.rs", None))),
+            (200, chat_body(&read_reply("src/report.rs", None))),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("four reads then a patch yields the patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 5, "bodies: {bodies:?}");
+        // Round 1's follow-up: only the first read.
+        let first = user_prompt_of(&bodies[1]);
+        assert!(first.contains("ModelMarker"), "first follow-up: {first}");
+        assert!(
+            !first.contains("StoreMarker"),
+            "first follow-up cannot contain a later read: {first}"
+        );
+        // Round 2's follow-up: rounds 1+2, in ask order.
+        let second = user_prompt_of(&bodies[2]);
+        assert!(
+            second.contains("all the content you asked to read so far"),
+            "second follow-up must say it accumulates: {second}"
+        );
+        let model_at = second.find("ModelMarker").expect("round 1 content kept");
+        let store_at = second.find("StoreMarker").expect("round 2 content present");
+        assert!(model_at < store_at, "sections stay in ask order: {second}");
+        // Round 3 re-reads model.rs byte-identically: the
+        // follow-up still carries it exactly once.
+        let third = user_prompt_of(&bodies[3]);
+        assert_eq!(
+            third.matches("ModelMarker").count(),
+            1,
+            "a byte-identical re-read is not duplicated: {third}"
+        );
+        assert!(third.contains("StoreMarker"), "third follow-up: {third}");
+        // Round 4's follow-up: all three distinct reads, in order.
+        let fourth = user_prompt_of(&bodies[4]);
+        let model_at = fourth.find("ModelMarker").expect("model kept");
+        let store_at = fourth.find("StoreMarker").expect("store kept");
+        let report_at = fourth.find("report_marker").expect("report present");
+        assert!(
+            model_at < store_at && store_at < report_at,
+            "all reads accumulate in ask order: {fourth}"
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 4, "events: {:?}", events.borrow());
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_action_reprompt_after_a_read_carries_the_read_content() {
+        // ADR-055: a corrective re-prompt after a read repeats
+        // the gathered sections — the correction must not
+        // silently drop content the model asked for.
+        let (root, _short, valid) = patch_lib_root("empty-after-read");
+        std::fs::write(root.join("src/model.rs"), "pub struct ModelMarker;\n").unwrap();
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read_reply("src/model.rs", None))),
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after the empty re-prompt yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[2]);
+        assert!(
+            prompt.contains("contained no patches"),
+            "empty-action re-prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains("repeated here so you do not lose it"),
+            "re-prompt must repeat gathered reads: {prompt}"
+        );
+        assert!(
+            prompt.contains("ModelMarker"),
+            "re-prompt must carry the read content: {prompt}"
+        );
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn abort_reprompt_after_a_read_carries_the_read_content() {
+        // ADR-055: same for the missing-context abort re-prompt —
+        // read first, refuse, and the correction still carries
+        // what was read.
+        let (root, _short, valid) = patch_lib_root("abort-after-read");
+        std::fs::write(root.join("src/model.rs"), "pub struct ModelMarker;\n").unwrap();
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read_reply("src/model.rs", None))),
+            (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after the abort re-prompt yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[2]);
+        assert!(
+            prompt.contains("TASK section IS inlined"),
+            "abort re-prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains("repeated here so you do not lose it"),
+            "re-prompt must repeat gathered reads: {prompt}"
+        );
+        assert!(
+            prompt.contains("ModelMarker"),
+            "re-prompt must carry the read content: {prompt}"
+        );
+        let reprompts = abort_reprompt_events(&events);
+        assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
+        assert!(reprompts[0].2, "the re-prompt recovered: {reprompts:?}");
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_read_reprompt_after_a_read_carries_the_read_content() {
+        // ADR-055: same for the malformed-read re-prompt — a
+        // well-formed read, then a read naming no file, and the
+        // correction still carries the first read's content.
+        let (root, _short, valid) = patch_lib_root("malformed-after-read");
+        std::fs::write(root.join("src/model.rs"), "pub struct ModelMarker;\n").unwrap();
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read_reply("src/model.rs", None))),
+            (200, chat_body(&read_reply("", None))),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after the malformed re-prompt yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[2]);
+        assert!(
+            prompt.contains("named none"),
+            "malformed-read re-prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains("repeated here so you do not lose it"),
+            "re-prompt must repeat gathered reads: {prompt}"
+        );
+        assert!(
+            prompt.contains("ModelMarker"),
+            "re-prompt must carry the read content: {prompt}"
+        );
+        let malformed = malformed_read_events(&events);
+        assert_eq!(malformed.len(), 1, "events: {:?}", events.borrow());
+        assert!(malformed[0].2, "the re-prompt recovered: {malformed:?}");
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
