@@ -40,7 +40,7 @@ impl PinnedDiagnostic {
                 None => String::new(),
             };
 
-            let path_display = d.file_path.to_string_lossy().replace('\\', "/");
+            let path_display = crate::display_rel_path(&d.file_path);
             out.push_str(&format!(
                 "- {} {}{}: {}\n  --> Block: {} (lines {}..{})\n",
                 d.level.to_uppercase(),

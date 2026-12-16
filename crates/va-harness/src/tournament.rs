@@ -351,7 +351,7 @@ fn compute_simple_diff(rel_path: &Path, before: &str, after: &str) -> Vec<DiffLi
     let mut lines = Vec::new();
     let before_lines: Vec<&str> = before.lines().collect();
     let after_lines: Vec<&str> = after.lines().collect();
-    let path_str = rel_path.to_string_lossy().replace('\\', "/");
+    let path_str = crate::display_rel_path(rel_path);
 
     for b in &before_lines {
         if !after_lines.contains(b) {

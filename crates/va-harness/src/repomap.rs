@@ -212,7 +212,7 @@ impl RepoMap {
                     continue;
                 }
 
-                let path_display = path.to_string_lossy().replace('\\', "/");
+                let path_display = crate::display_rel_path(path);
                 let file_header = format!(
                     "{} [file: {}, {} blocks]:\n",
                     path_display,
@@ -283,7 +283,7 @@ impl RepoMap {
 }
 
 fn normalize_rel_path(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy().replace('\\', "/");
+    let s = crate::display_rel_path(p);
     let trimmed = s.trim_start_matches("./");
     PathBuf::from(trimmed)
 }

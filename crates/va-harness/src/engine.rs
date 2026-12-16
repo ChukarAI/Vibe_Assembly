@@ -18,6 +18,7 @@ use va_core::agent_roles::RoleScope;
 use va_core::modes::{ExecutionMode, LanguageLens};
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
+use crate::display_rel_path;
 use crate::experience::StepFailure;
 use crate::judge::{Judge, JudgeConfig, Verdict};
 use crate::patcher::{apply_patch, segment_blocks, PatchOp};
@@ -724,7 +725,7 @@ impl Engine {
                             let failure = StepFailure {
                                 language: self.language.as_str().to_string(),
                                 domain: self.mode.as_str().to_string(),
-                                file: Some(path.display().to_string()),
+                                file: Some(display_rel_path(&path)),
                                 block_hash: Some(op.target_hash),
                                 command: "patch".to_string(),
                                 detail: e.to_string(),
@@ -775,7 +776,7 @@ impl Engine {
                             let failure = StepFailure {
                                 language: self.language.as_str().to_string(),
                                 domain: self.mode.as_str().to_string(),
-                                file: Some(path.display().to_string()),
+                                file: Some(display_rel_path(&path)),
                                 block_hash: None,
                                 command: "rewrite".to_string(),
                                 detail: e.to_string(),
@@ -934,7 +935,7 @@ impl Engine {
                 std::io::ErrorKind::InvalidInput,
                 format!(
                     "patch path must stay inside the workspace: {}",
-                    path.display()
+                    display_rel_path(path)
                 ),
             )));
         }
@@ -998,7 +999,7 @@ impl Engine {
         self.last_failure = None;
         self.emit(
             AgentEventKind::PatchApplied {
-                path: path.display().to_string(),
+                path: display_rel_path(path),
                 bytes_before: before.len(),
                 bytes_after: after.len(),
             },
@@ -1007,7 +1008,7 @@ impl Engine {
         );
 
         session.push(NodeKind::Patch {
-            path: path.display().to_string(),
+            path: display_rel_path(path),
             summary: format!("{} bytes → {}", before.len(), after.len()),
         });
         session.commit()?;
@@ -1124,7 +1125,7 @@ impl Engine {
                 end_line: b.end_line,
             })
             .collect();
-        let rel = path.to_string_lossy().replace('\\', "/");
+        let rel = display_rel_path(path);
         if let Some(existing) = self.working_set.iter_mut().find(|e| e.path == rel) {
             existing.blocks = blocks;
         } else {
@@ -1135,8 +1136,8 @@ impl Engine {
 
 fn describe(action: &Action) -> String {
     match action {
-        Action::Patch { path, .. } => format!("patch {}", path.display()),
-        Action::Rewrite { path, .. } => format!("rewrite {}", path.display()),
+        Action::Patch { path, .. } => format!("patch {}", display_rel_path(path)),
+        Action::Rewrite { path, .. } => format!("rewrite {}", display_rel_path(path)),
         Action::Verify { command } => format!("verify `{command}`"),
         Action::Done => "done".to_string(),
         Action::Abort { reason } => format!("abort: {reason}"),

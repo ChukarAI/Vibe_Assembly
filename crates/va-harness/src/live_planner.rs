@@ -32,6 +32,7 @@ use va_core::router_client::{
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::components::HarnessLayers;
 use crate::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
+use crate::display_rel_path;
 use crate::engine::{Action, EngineError, Planner};
 use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate, StepFailure};
 use crate::patcher::{hash_file, segment_blocks, PatchOp};
@@ -1519,7 +1520,7 @@ impl LiveRouterPlanner {
     fn step_scope_line(&self) -> String {
         let mut files: Vec<String> = Vec::new();
         for target in &self.plan_targets {
-            let file = target.file.display().to_string();
+            let file = display_rel_path(&target.file);
             if !files.contains(&file) {
                 files.push(file);
             }
@@ -1536,7 +1537,7 @@ impl LiveRouterPlanner {
                 "Files from the Boss plan deferred to later steps: {}.",
                 self.plan_remainder_files
                     .iter()
-                    .map(|f| f.display().to_string())
+                    .map(|f| display_rel_path(f))
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -1558,12 +1559,15 @@ impl LiveRouterPlanner {
         for target in &targets {
             let full = self.config.repo_root.join(&target.file);
             let content = std::fs::read_to_string(&full).map_err(|e| {
-                EngineError::Aborted(format!("cannot read {}: {e}", target.file.display()))
+                EngineError::Aborted(format!(
+                    "cannot read {}: {e}",
+                    display_rel_path(&target.file)
+                ))
             })?;
             let file_hash = hash_file(&content);
             block_sections.push_str(&format!(
                 "\nFILE {}\nfile_hash={file_hash:016X}\n",
-                target.file.display()
+                display_rel_path(&target.file)
             ));
             let blocks = segment_blocks(&content);
             let mut emitted = 0usize;
@@ -1605,7 +1609,7 @@ impl LiveRouterPlanner {
             if content.len() <= REFERENCE_MAX_BYTES && !rewrite_files.contains(&target.file) {
                 reference_sections.push_str(&format!(
                     "\nFULL FILE {} ({} bytes — full content for reference: struct fields, method signatures, and dispatch code the patch must reuse)\n---\n{}\n---\n",
-                    target.file.display(),
+                    display_rel_path(&target.file),
                     content.len(),
                     content
                 ));
@@ -1641,7 +1645,7 @@ impl LiveRouterPlanner {
             if let Ok(content) = std::fs::read_to_string(&full) {
                 rewrite_sections.push_str(&format!(
                     "\nFULL FILE {} ({} bytes — rewrite mode: block patches already failed on this file, so you may return the complete corrected file in \"rewrite\" instead)\n---\n{}\n---\n",
-                    file.display(),
+                    display_rel_path(file),
                     content.len(),
                     content
                 ));
@@ -2065,7 +2069,7 @@ impl LiveRouterPlanner {
             CodeOutcome::Read { file, .. } => Ok(Action::Abort {
                 reason: format!(
                     "unresolved read request for {} reached the action match",
-                    file.display()
+                    display_rel_path(&file)
                 ),
             }),
         }
@@ -2215,13 +2219,13 @@ impl LiveRouterPlanner {
         let confinement = || {
             EngineError::Aborted(format!(
                 "code asked to read {} but it is outside the workspace — reads are limited to files inside the workspace",
-                file.display()
+                display_rel_path(file)
             ))
         };
         let secret = || {
             EngineError::Aborted(format!(
                 "code asked to read {} but secret-looking files are never inlined — reads refuse .env*, credentials*, private-key and similar secret files",
-                file.display()
+                display_rel_path(file)
             ))
         };
         match std::fs::canonicalize(&normalized) {
@@ -2249,7 +2253,7 @@ impl LiveRouterPlanner {
                     relative
                 };
                 let metadata = std::fs::metadata(&canonical).map_err(|e| {
-                    EngineError::Aborted(format!("cannot read {}: {e}", file.display()))
+                    EngineError::Aborted(format!("cannot read {}: {e}", display_rel_path(file)))
                 })?;
                 if metadata.is_file() {
                     Ok(ReadTarget::File {
@@ -2304,7 +2308,7 @@ impl LiveRouterPlanner {
                 } else {
                     Err(EngineError::Aborted(format!(
                         "cannot read {}: {e}",
-                        file.display()
+                        display_rel_path(file)
                     )))
                 }
             }
@@ -2342,7 +2346,7 @@ impl LiveRouterPlanner {
                 canonical,
             } => (relative, canonical),
             ReadTarget::Missing { relative } => {
-                let label = relative.display().to_string();
+                let label = display_rel_path(&relative);
                 return Ok(ReadInline {
                     section: format!(
                         "READ FILE {label} does not exist in the workspace. No content was inlined.\n"
@@ -2352,7 +2356,7 @@ impl LiveRouterPlanner {
                 });
             }
             ReadTarget::NotFile { relative } => {
-                let label = relative.display().to_string();
+                let label = display_rel_path(&relative);
                 return Ok(ReadInline {
                     section: format!(
                         "READ PATH {label} is not a regular file in the workspace. No content was inlined.\n"
@@ -2362,7 +2366,7 @@ impl LiveRouterPlanner {
                 });
             }
         };
-        let label = relative.display().to_string();
+        let label = display_rel_path(&relative);
         // A whole-file read over the cap is refused from metadata,
         // before the file is loaded: asking for a huge log must not
         // pull it into memory just to say no.
@@ -2596,12 +2600,13 @@ impl LiveRouterPlanner {
             return Ok(None);
         };
         let full = self.config.repo_root.join(&file);
-        let content = std::fs::read_to_string(&full)
-            .map_err(|e| EngineError::Aborted(format!("cannot read {}: {e}", file.display())))?;
+        let content = std::fs::read_to_string(&full).map_err(|e| {
+            EngineError::Aborted(format!("cannot read {}: {e}", display_rel_path(&file)))
+        })?;
         let Some((hash, block)) = lookup_block(&content, &hash_text) else {
             return Err(EngineError::Aborted(format!(
                 "code referenced unknown block hash `{hash_text}` in {}",
-                file.display()
+                display_rel_path(&file)
             )));
         };
         let first_in_file = self.response_files.insert(file.clone());
@@ -2640,16 +2645,17 @@ impl LiveRouterPlanner {
         if content.trim().is_empty() {
             return Err(EngineError::Aborted(format!(
                 "rewrite for {} has empty content — a rewrite must be the complete file",
-                file.display()
+                display_rel_path(&file)
             )));
         }
         let full = self.config.repo_root.join(&file);
-        let current = std::fs::read_to_string(&full)
-            .map_err(|e| EngineError::Aborted(format!("cannot read {}: {e}", file.display())))?;
+        let current = std::fs::read_to_string(&full).map_err(|e| {
+            EngineError::Aborted(format!("cannot read {}: {e}", display_rel_path(&file)))
+        })?;
         if current.len() > REWRITE_MAX_BYTES {
             return Err(EngineError::Aborted(format!(
                 "rewrite for {} refused: {} bytes exceeds the {}-byte rewrite cap — use block patches",
-                file.display(),
+                display_rel_path(&file),
                 current.len(),
                 REWRITE_MAX_BYTES
             )));
@@ -2658,7 +2664,7 @@ impl LiveRouterPlanner {
         if failures < REWRITE_AFTER_FAILED_VERIFICATIONS {
             return Err(EngineError::Aborted(format!(
                 "rewrite for {} was not offered: block patches have not failed on it yet ({} failed verifications)",
-                file.display(),
+                display_rel_path(&file),
                 failures
             )));
         }
@@ -3078,7 +3084,7 @@ impl LiveRouterPlanner {
         for rel in ordered.iter().take(MAX_INVENTORY_FILES) {
             let full = root.join(rel);
             let Ok(metadata) = std::fs::symlink_metadata(&full) else {
-                lines.push(format!("- {} — missing", rel.display()));
+                lines.push(format!("- {} — missing", display_rel_path(rel)));
                 continue;
             };
             if !metadata.is_file() {
@@ -3094,13 +3100,13 @@ impl LiveRouterPlanner {
                         }
                         lines.push(format!(
                             "- {} — {bytes} bytes, {count} lines",
-                            rel.display()
+                            display_rel_path(rel)
                         ));
                     }
-                    Err(_) => lines.push(format!("- {} — {bytes} bytes", rel.display())),
+                    Err(_) => lines.push(format!("- {} — {bytes} bytes", display_rel_path(rel))),
                 }
             } else {
-                lines.push(format!("- {} — {bytes} bytes", rel.display()));
+                lines.push(format!("- {} — {bytes} bytes", display_rel_path(rel)));
             }
         }
         if total > MAX_INVENTORY_FILES {
@@ -3142,7 +3148,10 @@ impl LiveRouterPlanner {
         };
         let full = self.config.repo_root.join(&file);
         let content = std::fs::read_to_string(&full).map_err(|e| {
-            EngineError::Aborted(format!("offline-mock cannot read {}: {e}", file.display()))
+            EngineError::Aborted(format!(
+                "offline-mock cannot read {}: {e}",
+                display_rel_path(&file)
+            ))
         })?;
         let blocks = segment_blocks(&content);
         let Some(block) = blocks.first() else {
@@ -9577,7 +9586,7 @@ mod tests {
             .iter()
             .map(|t| {
                 (
-                    t.file.display().to_string(),
+                    display_rel_path(&t.file),
                     t.block_hash
                         .map(|h| format!("{:04X}", (h >> 48) as u16))
                         .unwrap_or_default(),

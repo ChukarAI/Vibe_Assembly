@@ -1035,7 +1035,12 @@ impl ContextSurface {
             out.push_str("<working_set>\n");
             out.push_str("Fresh snapshot of modified files. Address patches by block hash only.\n");
             for entry in working_set {
-                out.push_str(&format!("{}\n", entry.path));
+                // ADR-056: forward slashes on every platform, even
+                // for entries recorded before the normalization.
+                out.push_str(&format!(
+                    "{}\n",
+                    crate::normalize_path_separators(&entry.path)
+                ));
                 for block in &entry.blocks {
                     out.push_str(&format!(
                         "  {} lines {}-{}\n",
@@ -1088,7 +1093,13 @@ impl ContextSurface {
                         ));
                     }
                     NodeKind::Patch { path, summary } => {
-                        out.push_str(&format!("[patch:{path}]: {summary}\n\n"));
+                        // ADR-056: forward slashes on every
+                        // platform, even for nodes recorded before
+                        // the normalization.
+                        out.push_str(&format!(
+                            "[patch:{}]: {summary}\n\n",
+                            crate::normalize_path_separators(path)
+                        ));
                     }
                     NodeKind::Verification { passed, detail } => {
                         out.push_str(&format!(

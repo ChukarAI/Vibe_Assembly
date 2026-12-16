@@ -890,7 +890,14 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if record.files_touched.is_empty() {
         lines.push("files touched: none".to_string());
     } else {
-        let shown: Vec<String> = record.files_touched.iter().take(10).cloned().collect();
+        // ADR-056: forward slashes on every platform, even for
+        // records written before the normalization.
+        let shown: Vec<String> = record
+            .files_touched
+            .iter()
+            .take(10)
+            .map(|f| crate::normalize_path_separators(f))
+            .collect();
         let extra = record.files_touched.len().saturating_sub(shown.len());
         lines.push(format!(
             "files touched ({}): {}{}",
