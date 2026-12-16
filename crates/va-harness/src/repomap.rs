@@ -1326,7 +1326,10 @@ fn call_names_in_line(line: &str) -> Vec<String> {
 
 /// Probe: binary exists AND runs (rustup shims fail this).
 pub fn probe_rust_analyzer() -> bool {
-    std::process::Command::new("rust-analyzer")
+    let mut command = std::process::Command::new("rust-analyzer");
+    // ADR-087: tool probes inherit the allowlist env only.
+    va_core::scrub_env(&mut command);
+    command
         .arg("--version")
         .output()
         .map(|out| {
@@ -1351,7 +1354,9 @@ pub fn rust_analyzer_edges(
     ));
     let _ = std::fs::create_dir_all(&scratch);
     let index_path = scratch.join("index.scip");
-    let mut child = std::process::Command::new("rust-analyzer")
+    let mut command = std::process::Command::new("rust-analyzer");
+    va_core::scrub_env(&mut command);
+    let mut child = command
         .arg("scip")
         .arg(root)
         .arg("--output")

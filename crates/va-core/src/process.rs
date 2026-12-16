@@ -65,6 +65,66 @@ pub fn quiet_command(command: &mut Command) {
     }
 }
 
+/// Environment allowlist for harness-spawned subprocesses
+/// (ADR-087): check/test/gate commands, eval checks, git
+/// plumbing, and tool probes inherit ONLY these variables.
+/// Everything else — credential-looking vars (`*_API_KEY`,
+/// `*_TOKEN`, …), VA/router config (`VIBE_ROUTER_*`, …), and
+/// build-shaping vars (`RUSTFLAGS`, `RUSTC`, `CARGO_TARGET_DIR`,
+/// `GIT_CONFIG_*`, `RUST_LOG`, …) — is stripped by omission, so
+/// a verification command (which may be model-proposed text)
+/// cannot read the operator's secrets or be silently reshaped
+/// by ambient config. What survives is what cargo/git need to
+/// run at all: `PATH`, home/temp locations, locale, toolchain
+/// homes, and the Windows command-resolution set.
+///
+/// The one VA-named exception is `VIBE_ASSEMBLY_DEPTH`: not
+/// config and not a credential, it is the nesting-depth guard
+/// state. Stripping it would let a verification command invoke
+/// a nested Assembly as a fresh top-level call and bypass the
+/// anti-recursion guard, so it is allowlisted deliberately.
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    // Windows command resolution / cargo needs.
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    // Nesting-depth guard state (see above).
+    "VIBE_ASSEMBLY_DEPTH",
+];
+
+/// Is `name` on the subprocess environment allowlist?
+/// Case-insensitive (Windows env names are), plus the `LC_*`
+/// locale family.
+pub fn env_allowlisted(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("LC_") || ENV_ALLOWLIST.contains(&upper.as_str())
+}
+
+/// Scrub `command`'s environment to the allowlist: clear
+/// everything, then copy back only allowlisted variables from
+/// the current process. Callers that must set a specific
+/// variable for the child (e.g. `GIT_INDEX_FILE`) set it AFTER
+/// scrubbing, explicitly.
+pub fn scrub_env(command: &mut Command) {
+    command.env_clear();
+    for (name, value) in std::env::vars_os() {
+        if env_allowlisted(&name.to_string_lossy()) {
+            command.env(name, value);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,6 +136,72 @@ mod tests {
         let mut command = Command::new("git");
         quiet_command(&mut command);
         assert_eq!(command.get_program(), "git");
+    }
+
+    #[test]
+    fn env_allowlist_keeps_toolchain_and_strips_secrets_and_config() {
+        for kept in [
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "LANG",
+            "LC_CTYPE",
+            "LC_ALL",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "SystemRoot",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            // The documented guard-state exception.
+            "VIBE_ASSEMBLY_DEPTH",
+        ] {
+            assert!(env_allowlisted(kept), "{kept} must survive scrubbing");
+        }
+        for stripped in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+            "VIBE_ROUTER_API_KEY",
+            "VIBE_ROUTER_BASE_URL",
+            "RUSTFLAGS",
+            "RUSTC",
+            "RUST_LOG",
+            "CARGO_TARGET_DIR",
+            "GIT_CONFIG_COUNT",
+            "VA_WAVE10_PLANTED_SECRET",
+        ] {
+            assert!(!env_allowlisted(stripped), "{stripped} must be stripped");
+        }
+    }
+
+    #[test]
+    fn scrubbed_child_cannot_see_planted_secret_but_keeps_path() {
+        // ADR-087: a planted secret in the parent environment
+        // must not reach the child; PATH must.
+        std::env::set_var("VA_WAVE10_PLANTED_SECRET", "planted-secret-value");
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg("set");
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg("env");
+            c
+        };
+        scrub_env(&mut command);
+        let out = command.output().expect("child runs");
+        std::env::remove_var("VA_WAVE10_PLANTED_SECRET");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("planted-secret-value"),
+            "child saw the planted secret: {text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.to_ascii_uppercase().starts_with("PATH=")),
+            "PATH must survive scrubbing: {text}"
+        );
     }
 
     #[test]

@@ -47,6 +47,9 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, ReviewError> {
     let mut command = Command::new("git");
     // Captured plumbing: never hand it a console window under a GUI parent.
     va_core::quiet_command(&mut command);
+    // ADR-087: git plumbing inherits the allowlist env only
+    // (GIT_INDEX_FILE, where needed, is set explicitly after).
+    va_core::scrub_env(&mut command);
     let out = command
         .args(args)
         .current_dir(repo)
@@ -86,6 +89,9 @@ impl TempIndex {
     fn git(&self, args: &[&str]) -> Result<String, ReviewError> {
         let mut command = Command::new("git");
         va_core::quiet_command(&mut command);
+        // ADR-087: allowlist env only; GIT_INDEX_FILE is set
+        // explicitly below, after scrubbing.
+        va_core::scrub_env(&mut command);
         let out = command
             .args(args)
             .current_dir(&self.repo)
@@ -134,6 +140,8 @@ impl Reviewer {
     pub fn is_repository(&self) -> bool {
         let mut command = Command::new("git");
         va_core::quiet_command(&mut command);
+        // ADR-087: allowlist env only.
+        va_core::scrub_env(&mut command);
         command
             .args(["rev-parse", "--is-inside-work-tree"])
             .current_dir(&self.repo)

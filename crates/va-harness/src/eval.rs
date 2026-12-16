@@ -574,6 +574,8 @@ fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     va_core::process::quiet_command(&mut command);
+    // ADR-087: fixture checks run with the allowlist env only.
+    va_core::process::scrub_env(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {

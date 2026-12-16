@@ -31,8 +31,19 @@ impl SandboxConfig {
             // builds into false verification failures.
             timeout: Duration::from_secs(300),
             max_output_bytes: 64 * 1024,
+            // ADR-087 allowlist (va_core::env_allowlisted is the
+            // authority; this list may only narrow it). `LC_*`
+            // is the locale family. RUST_LOG / processor / OS
+            // vars the old list passed are stripped now: ambient
+            // config must not reshape a verification command.
             env_whitelist: vec![
                 "PATH".into(),
+                "HOME".into(),
+                "TMPDIR".into(),
+                "LANG".into(),
+                "LC_*".into(),
+                "CARGO_HOME".into(),
+                "RUSTUP_HOME".into(),
                 "SYSTEMROOT".into(),
                 "SYSTEMDRIVE".into(),
                 "WINDIR".into(),
@@ -41,21 +52,11 @@ impl SandboxConfig {
                 "TEMP".into(),
                 "TMP".into(),
                 "USERPROFILE".into(),
-                "HOME".into(),
-                "ALLUSERSPROFILE".into(),
-                "PROGRAMDATA".into(),
-                "NUMBER_OF_PROCESSORS".into(),
-                "PROCESSOR_ARCHITECTURE".into(),
-                "OS".into(),
-                "CARGO_HOME".into(),
-                "RUSTUP_HOME".into(),
-                "RUST_LOG".into(),
-                "LANG".into(),
-                "LC_ALL".into(),
                 // The Assembly nesting-depth guard (agent runs): a
                 // verification command must inherit the depth of the run
                 // that spawned it, or a nested `vibe-assembly` call from
                 // inside a run would look like a fresh top-level call.
+                // Guard state, not config or a credential (ADR-087).
                 "VIBE_ASSEMBLY_DEPTH".into(),
             ],
         }
@@ -164,11 +165,29 @@ impl SandboxExecutor {
         cmd.arg(arg).arg(command);
         cmd.current_dir(&work_dir);
 
-        // Sanitize environment: clear all, pass only whitelisted vars
+        // Sanitize environment (ADR-087): clear all, pass only
+        // allowlisted vars the whitelist also names (an entry
+        // ending in `*` is a prefix, e.g. `LC_*`). The whitelist
+        // may narrow the allowlist, never widen it: a caller
+        // listing a credential var still cannot pass it through.
         cmd.env_clear();
-        for var in &self.config.env_whitelist {
-            if let Ok(val) = std::env::var(var) {
-                cmd.env(var, val);
+        for (name, value) in std::env::vars_os() {
+            let name_text = name.to_string_lossy();
+            if !va_core::env_allowlisted(&name_text) {
+                continue;
+            }
+            let whitelisted =
+                self.config
+                    .env_whitelist
+                    .iter()
+                    .any(|entry| match entry.strip_suffix('*') {
+                        Some(prefix) => name_text
+                            .to_ascii_uppercase()
+                            .starts_with(&prefix.to_ascii_uppercase()),
+                        None => entry.eq_ignore_ascii_case(&name_text),
+                    });
+            if whitelisted {
+                cmd.env(name, value);
             }
         }
 
@@ -335,6 +354,33 @@ mod tests {
         assert!(res.success, "chatty command must succeed: {}", res.stderr);
         assert!(!res.timed_out, "pipe deadlock masqueraded as a timeout");
         assert!(res.stdout.contains("output truncated"));
+    }
+
+    #[test]
+    fn verification_child_cannot_see_planted_secret_but_keeps_path() {
+        // ADR-087: the gate/check/test executor strips
+        // credential-looking and config vars; PATH survives so
+        // cargo still resolves.
+        std::env::set_var("VA_WAVE10_PLANTED_SECRET", "planted-secret-value");
+        let config =
+            SandboxConfig::default_for(&std::env::temp_dir()).with_timeout(Duration::from_secs(15));
+        let sandbox = SandboxExecutor::new(config);
+        let command = if cfg!(windows) { "set" } else { "env" };
+        let res = sandbox.execute(command, None).unwrap();
+        std::env::remove_var("VA_WAVE10_PLANTED_SECRET");
+        assert!(res.success, "env dump must succeed: {}", res.stderr);
+        assert!(
+            !res.stdout.contains("planted-secret-value"),
+            "child saw the planted secret: {}",
+            res.stdout
+        );
+        assert!(
+            res.stdout
+                .lines()
+                .any(|l| l.to_ascii_uppercase().starts_with("PATH=")),
+            "PATH must survive scrubbing: {}",
+            res.stdout
+        );
     }
 
     #[test]

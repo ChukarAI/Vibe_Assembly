@@ -39,7 +39,7 @@ pub use parser::{
     parse_active_task, parse_log_entries, parse_state_file, validate_contract, verified_steps,
     ActiveTask, QueueRow, Step, Ticket,
 };
-pub use process::quiet_command;
+pub use process::{env_allowlisted, quiet_command, scrub_env};
 pub use prompts::Role;
 pub use router::{fetch_live_assignment, resolve_assignment, RoleAllocation, RouterAssignment};
 pub use router_client::{
