@@ -4,6 +4,17 @@
 
 - **v2.0.0 Production Hardening and Feature Completion (ADR-018)**
 - Status: implementation complete; final verification gates green.
+- **v2.8.0 (2026-12-16, prepared locally — tag on hold, unpushed):** the
+  agent release (ADR-071). `vibe-assembly-agent` debuts alongside the human
+  desktop GUI/CLI under one shared version (ADR-023…026), with the
+  recovery stack (JSON repair, truncation recovery, re-prompts, refusal
+  fallback, follow-up context), canonical check+test gate, Boss completion
+  review, structured stop reason, `runs diff`, `doctor --probe`, budget
+  downgrade, per-call timeout, run experience in the Boss prompt, and
+  Router endpoint resolution (ADR-027…070). Five release binaries +
+  SHA256SUMS per `release.yml`. 740 tests in the workspace (738 passing
+  locally, 2 known sandbox UDP failures); no dependencies added. Computer
+  Use `SendInput` did not ship in v2.8.0 — still dry-run only.
 - **v2.7.1 (2026-11-30):** polish wave - one shared `va_core::quiet_command`
   (CREATE_NO_WINDOW) for every non-interactive desktop/harness spawn, so the
   GUI-subsystem desktop never flashes a console; the Liquid Glass workspace

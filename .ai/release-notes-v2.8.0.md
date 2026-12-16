@@ -1,0 +1,36 @@
+The agent release: Vibe Assembly becomes a tool other agents can drive, and the harness learns to recover instead of dying — still zero-cloud, still pure Rust, no new dependencies. 740 tests in the workspace (738 passing locally; the 2 failures are the pre-existing sandbox UDP-discovery tests in va-core `local_node_test`, where UDP loopback is unavailable).
+
+## Highlights
+
+- **Agent version debut** — `vibe-assembly-agent` is a distinct binary (new `va-agent` crate): an MCP server on stdio plus the agent commands as its whole surface, no `agent` prefix. It ships alongside the human desktop GUI and CLI under one shared version number and one tag, reusing the same `va-core`/`va-harness` so the two surfaces cannot drift; the human CLI's `agent` group and `mcp` subcommand are thin delegations into the agent crate. Around it: a per-role model map (`.ai/agent_roles.json`, schema v3 — v1/v2 files still load), external Boss roles, per-role fallback chains, streaming JSONL run events, a durable run registry (`runs`/`status`/`logs`/`resume`/`cancel`), one active run per workspace, dry-run preview, per-call credentials (in-memory only), run summaries, and structured errors with did-you-mean suggestions (ADR-023…026).
+- **The recovery stack** — the harness now gives a failing model bounded second chances instead of ending the run: one JSON repair for malformed code/debug replies and now Boss plan replies too (ADR-058); truncation recovery, where a cut-off giant patch re-prompts for one smaller patch instead of repairing the same giant (ADR-069); empty-action, provably-false-abort, and malformed-read re-prompts that compose in either order (ADR-030, ADR-041, ADR-043, ADR-051); a refusal fallback that walks the role's fallback chain when a missing-context abort survives its re-prompt (ADR-044…047); null-content replies treated as per-model failures (ADR-032); and follow-up prompts that carry the original code prompt and never drop gathered read content (ADR-054, ADR-055). Context reads widened to the whole workspace behind confinement and a secret denylist, with a per-candidate read budget raised to 4 rounds (ADR-037, ADR-042, ADR-046, ADR-048).
+- **Verification gate = check + test** — a run cannot finish `ok` on a model-planned check alone: the language's canonical check command and canonical test command must both pass on the final file state before `Done` (ADR-028, ADR-039).
+- **Boss completion review** — after the gate passes, the Boss judges whether the TASK's stated requirements are actually present, seeing file heads so a plausible-sized stub is still visible; a rejection sends the run back to planning with the missing items named (ADR-050, ADR-059).
+- **Structured stop reason** — every run ends with a typed `stop_reason` on the result, record, summary, and terminal event, so an outer agent can decide resume-vs-stop without parsing error text; `unparseable_output` joined the vocabulary, and an early checkpoint (persisted as soon as a plan exists) makes even a step-1 death resumable (ADR-061, ADR-070). `resumable` now means resume would actually work (ADR-040), and auto-resume retries a retryable resume failure at most 3 times (ADR-038).
+- **`runs diff`** — `agent runs diff <run-id>` (and the MCP `diff` action) renders a bounded unified diff from first-touch before-image snapshots (ADR-062).
+- **`doctor --probe`** — plain doctor proves a mapped model is advertised; the probe proves each role model actually answers, with one tiny completion per role (ADR-063).
+- **Budget downgrade** — at 80% of the run-wide cost cap, code/debug finish on a cheaper fallback instead of running full-price into the cliff (ADR-064). Per-role `max_tokens` (16384 default, fail-closed validation) and a per-call timeout knob with deadline-aware retry bound the other dimensions (ADR-027, ADR-065); a deadline-aware planner stops cleanly before starting work it cannot finish (ADR-036).
+- **Run experience in the Boss prompt** — the last finished runs teach the next plan: stop reasons and budget outcomes from run records become a bounded lessons section in the planning prompt (ADR-067). The Boss also sees a workspace inventory and has its step size enforced (6 targets / 2 files, the rest sliced to the next round) (ADR-052, ADR-035).
+- **Router endpoint resolution** — `VIBE_ROUTER_URL` and its component variables resolve as one endpoint for every Router call, completions included; a set-but-malformed value refuses the run with `invalid_router_endpoint` instead of silently falling back to the default Router (ADR-057). Transport timeout spellings on Linux and Windows normalize so the fallback chain walks instead of aborting (ADR-029, ADR-034).
+- **Smaller hardening** — sticky fallbacks persist across resume (ADR-049), session-context hygiene keeps recorded aborts out of write prompts (ADR-053), prompt-facing paths normalize to forward slashes (ADR-056), the debug whole-file rewrite cap is 16 KiB with a changed-code stagnation second chance (ADR-060), both CLI binaries run `main` on an 8 MiB-stack worker thread, and the desktop overlay model/rasterizer are gated to Windows+test so host clippy is clean (ADR-068).
+
+## Known limits
+
+- **Linux https fails closed by design** — direct https providers work on Windows through the OS WinHTTP TLS stack only; on other platforms https endpoints fail closed to the offline mock rather than downgrading. The Router path is plain http to a local endpoint.
+- **Unknown Router pricing reads as cost 0** — the Router publishes no prices, so measured spend can stay 0 and the budget downgrade (and cost caps) cannot engage on unmeasured spend; where pricing is unknown the downgrade target falls back to chain order.
+- **The refusal matcher is heuristic** — missing-context detection is a fast path plus an apparatus-mention-and-absence-claim structural match, not a semantic judgment; a refusal phrased outside those shapes can still end a step.
+- **Completion review is model judgment** — the Boss reviewing its own run's completeness can be wrong in both directions; the deterministic check+test gate underneath it is not.
+- Truncation detection is structural (no `finish_reason` reaches the harness): a reply cut off at or under 4000 characters stays on the repair path, and the smaller-patch demand is a prompt instruction, not an enforced cap.
+- A death during planning itself is still checkpoint-less; the early checkpoint exists once a plan does.
+- Computer Use remains dry-run only: the action protocol and safety policy core ship, but no OS input injection (`SendInput`) exists yet.
+
+## Asset naming
+
+Release files follow the scheme introduced in v2.7.0 — `vibe-assembly-<platform>-<arch>` for the desktop, `vibe-assembly-cli-<platform>-<arch>` for the CLI — extended with `vibe-assembly-agent-<platform>-<arch>` for the agent binary, plus one checksum file covering every asset. Five binaries plus the checksum file:
+
+- `vibe-assembly-windows-x64.exe` — Vibe Assembly (desktop, Windows)
+- `vibe-assembly-cli-windows-x64.exe` — Vibe Assembly CLI (Windows)
+- `vibe-assembly-agent-windows-x64.exe` — Vibe Assembly agent (Windows)
+- `vibe-assembly-cli-linux-x64` — Vibe Assembly CLI (Linux)
+- `vibe-assembly-agent-linux-x64` — Vibe Assembly agent (Linux)
+- `vibe-assembly-v2.8.0-SHA256SUMS.txt` — SHA-256 checksums for all of the above

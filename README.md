@@ -9,16 +9,18 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](LICENSE)
 
 
-**v2.7.0 - a production-hardened, pure-Rust multi-agent coding workspace closing the ChukarAI ecosystem triangle: Vibe Local zero-cost inference (127.0.0.1:20129) and LAN Pocket Workers (UDP :20131) are discovered, merged into the Liquid Glass model menu, and driven directly when the router is offline, with live tok/s and backend telemetry. Computer Use Phases 1–2 add a native Win32 click-through yellow cursor overlay with Per-Monitor v2 DPI mapping, eased motion, pre-click ring, click squash, fading ribbon trail, reduced-motion support, zero-idle redraws, and an `Esc` kill-switch. Phases 3–4 (v2.7.0) add the cross-platform action protocol and fail-closed safety policy core in `va-harness` — dry-run only: no mouse or keyboard input injection exists yet (live `SendInput` is planned for v2.8.0).**
+**v2.8.0 - the agent release: `vibe-assembly-agent`, an MCP-first binary other agents can drive, ships alongside the human desktop GUI and CLI under one shared version, and the harness learns to recover instead of dying — JSON repair, truncation recovery, empty/abort/malformed-read re-prompts, refusal fallback, a canonical check+test verification gate, Boss completion review, structured stop reasons, `runs diff`, `doctor --probe`, and budget downgrade. A production-hardened, pure-Rust multi-agent coding workspace closing the ChukarAI ecosystem triangle: Vibe Local zero-cost inference (127.0.0.1:20129) and LAN Pocket Workers (UDP :20131) are discovered, merged into the Liquid Glass model menu, and driven directly when the router is offline, with live tok/s and backend telemetry. Computer Use Phases 1–2 add a native Win32 click-through yellow cursor overlay with Per-Monitor v2 DPI mapping, eased motion, pre-click ring, click squash, fading ribbon trail, reduced-motion support, zero-idle redraws, and an `Esc` kill-switch. Phases 3–4 add the cross-platform action protocol and fail-closed safety policy core in `va-harness` — dry-run only: no mouse or keyboard input injection exists yet.**
 
 Vibe Assembly lets small, focused agents build and maintain large software
 projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 486 tests passing, clippy clean with `-D warnings`, all
-release binaries build. GitHub Actions runs the full workspace on Windows and
-the core/harness/CLI/agent crates on headless Linux. There is no browser runtime,
+**Current status:** 740 tests in the workspace (738 passing locally; the 2
+failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
+is unavailable), clippy clean with `-D warnings`, all release binaries
+build. GitHub Actions runs the full workspace on Windows and the
+core/harness/CLI/agent crates on headless Linux. There is no browser runtime,
 webview, or Node/npm toolchain.
 
 ## The problem
@@ -223,7 +225,7 @@ are capped at 60 fps and idle state burns zero frames. Windows reduced-motion pr
 
 This phase is **visual-only**. It contains no `SendInput`, mouse synthesis, or
 keyboard synthesis. The Phase 3–4 protocol and safety foundation ships in
-v2.7.0 (next section, dry-run only); live input injection and the Phase 5
+the next section (dry-run only); live input injection and the Phase 5
 screenshot transcript stream are not implemented yet.
 
 ### Computer Use action protocol & safety core (Phases 3–4, dry-run only)
@@ -276,7 +278,7 @@ A plan is either a bare array of actions, or an object with `target`,
 Verdicts are `allowed`, `needs_approval`, `takeover_required`, or `denied`.
 The same dry-run is exposed to other agents as the read-only MCP tool
 `vibe_assembly_computer_use_dry_run`. Live OS input injection (`SendInput`)
-and a Win32 capture driver remain planned for v2.8.0.
+and a Win32 capture driver remain planned for a future release.
 
 ### Paper & Ink editor workbench
 
@@ -539,7 +541,7 @@ desktop and the agent binary as separate release assets under the same tag
 put it on `PATH`, and check it answers:
 
 ```bash
-vibe-assembly-agent --version   # vibe-assembly-agent 2.7.1 (or later)
+vibe-assembly-agent --version   # vibe-assembly-agent 2.8.0 (or later)
 ```
 
 **Bootstrap a workspace.** The readiness probe is `up --json`; a fresh
@@ -650,17 +652,30 @@ vibe-assembly-agent logs run-9f2c41ab77        # the run's event log
 vibe-assembly-agent resume run-9f2c41ab77      # continue an interrupted/cancelled/failed run
 vibe-assembly-agent cancel run-9f2c41ab77      # stop a running run
 vibe-assembly-agent runs summary run-9f2c41ab77  # compact digest: what happened, what failed, what is left open
+vibe-assembly-agent runs diff run-9f2c41ab77     # bounded unified diff of what the run changed
+vibe-assembly-agent doctor --probe               # prove each role model answers, not just that it is advertised
 ```
 
 The result carries `status` (`ok` | `stagnation` | `error` |
 `router_unreachable` | `refused` | `cancelled`), `mode`, `run_id`, `models_used`, `steps`, `patches`,
 `error_kind` (`role_external` when a step needed an external role's model, `router_unreachable`, `cost_exceeded`, `scope_denied`, …),
 `verifications`, `judge_rejections`, `cost_micros`, `duration_ms`,
-`files_touched`, `estimated_cost_micros` + `cost_estimate_basis` (0 only when
+`files_touched`, a typed `stop_reason` (resume-vs-stop without parsing error
+text), `estimated_cost_micros` + `cost_estimate_basis` (0 only when
 every model is free or the run is offline-mock; otherwise `null` — unknown,
 never invented), and `answer` / `error`. Exit codes: 0 ok, 3 stagnation,
 1 anything else. The session is persisted to `.ai/session.jsonl`, so the
 run is a durable artifact, not just stdout.
+
+**Recovery, not death.** A run cannot finish `ok` unless the language's
+canonical check and test commands pass on the final file state, and the Boss
+then reviews completeness against the TASK before `Done`. Along the way the
+harness gives a failing model bounded second chances — one JSON repair,
+truncation recovery for cut-off giant patches, empty-action / false-abort /
+malformed-read re-prompts, and a refusal fallback that walks the role's
+fallback chain — while per-role `max_tokens`, a per-call timeout knob, and a
+budget downgrade at 80% of the cost cap bound the run. Past runs teach the
+next plan through a run-experience section in the Boss prompt.
 
 The same surface exists as MCP tools over stdio (`vibe-assembly-agent` with
 no args, or `vibe-assembly mcp`):
@@ -812,13 +827,14 @@ cargo build --release
 ```
 
 GitHub Actions runs the full workspace on Windows (with unlimited Bash stack)
-and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`, and
-`va-cli` are checked and tested headlessly. On Windows with limited resources,
+and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
+`va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **486 tests passing**, clippy clean, all release binaries
-built. GitHub Actions verifies the Windows workspace and the headless Linux
-core/harness/CLI crates. The live HTTP planner is tested against a local mock
+Current workspace: **740 tests (738 passing locally; 2 pre-existing sandbox
+UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
+Actions verifies the Windows workspace and the headless Linux
+core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
 OpenAI-compatible TCP server; unit tests cover compaction, think-trace eviction,
 observation slicing, repeated anchors, read-only enforcement, stagnation
 escalation, language detection, `EXPERIENCE.md` round-tripping, desktop CLI

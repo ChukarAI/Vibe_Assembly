@@ -1,6 +1,36 @@
 # Verification Record & Proven Baselines
 
-**Current feature proven:** v2.7.1 polish wave - one shared
+**Current feature proven:** v2.8.0 release prep (ADR-071, 2026-12-16) —
+workspace version 2.8.0 across all five crates, release notes committed,
+changelog retitled, README claims at measured numbers; tag on hold,
+nothing pushed. The release covers ADR-023…070 (agent binary debut plus
+the recovery/verification/observability stack); per-ADR proof lives in
+`.ai/decisions.md` and `.ai/changelog.md`.
+
+**Test suites and checks executed (v2.8.0 prep, Linux-local, nothing on
+127.0.0.1:20128; Windows full-workspace gates run in GitHub Actions CI
+once pushed):**
+
+- [x] `cargo test --workspace --no-fail-fast` - 738 passed, 740 total;
+      the only failures are the 2 pre-existing sandbox UDP-discovery
+      tests in va-core `local_node_test`
+      (`udp_discovery_collects_worker_announcements`,
+      `announced_worker_with_dead_http_is_marked_unreachable`)
+- [x] `cargo fmt --all -- --check` - clean
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` - clean
+- [x] `vibe-assembly-agent --version` - `vibe-assembly-agent 2.8.0`;
+      `vibe-assembly --version` - `vibe-assembly 2.8.0`
+- [x] Asset set read from `.github/workflows/release.yml`: five binaries
+      (`vibe-assembly-windows-x64.exe`,
+      `vibe-assembly-cli-windows-x64.exe`,
+      `vibe-assembly-agent-windows-x64.exe`,
+      `vibe-assembly-cli-linux-x64`, `vibe-assembly-agent-linux-x64`)
+      + `vibe-assembly-v2.8.0-SHA256SUMS.txt`; `verify-version`
+      requirements (tag `v2.8.0`, notes file committed) satisfied
+- [ ] Tag `v2.8.0` / push / release workflow - ON HOLD until the owner
+      says so; not run for this prep
+
+**Previous feature proven:** v2.7.1 polish wave - one shared
 `va_core::quiet_command` (CREATE_NO_WINDOW, `cfg(windows)`) on every
 non-interactive desktop/harness spawn; the Liquid Glass workspace index
 feeding the command sheet's file results and the Editor drawer (real files
@@ -40,7 +70,7 @@ conversion, ReadOnly/Mutating tiering), fail-closed `SafetyPolicy`
 (AskEveryTime default, allowlists, credential/payment takeover, pre-flight,
 budgets, kill-switch), `DryRunDriver`, mandatory post-action screenshot
 verification, and the JSONL audit log. Dry-run only: no OS input injection.
-Live `SendInput`/capture driver and Phase 5 remain pending for v2.8.0.
+Live `SendInput`/capture driver and Phase 5 remain pending for a future release (not shipped in v2.8.0).
 
 **Test suites and checks executed (v2.7.0, Linux-local; Windows full-workspace
 gates run in GitHub Actions CI):**

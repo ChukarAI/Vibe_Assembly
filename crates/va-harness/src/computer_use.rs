@@ -16,7 +16,7 @@
 //!
 //! **Dry-run only.** No live OS input injection (`SendInput` or any
 //! equivalent) exists in this module or anywhere in v2.7.0; a live Win32
-//! capture/input driver is planned for v2.8.0.
+//! capture/input driver is planned for a future release (not in v2.8.0).
 //!
 //! **Prompt-injection boundary:** screen text, OCR payloads, and any other
 //! content observed through a driver can never mutate the safety policy or
