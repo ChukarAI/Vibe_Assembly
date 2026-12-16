@@ -41,8 +41,44 @@ use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate,
 use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
 use crate::recipes::{discover_recipes, recipe_names, render_catalog, Recipe};
-use crate::repomap::{load_graph_cache, rust_analyzer_edges, store_graph_cache, RepoEdge, RepoMap};
+use crate::repomap::{
+    extract_symbols, load_graph_cache, rust_analyzer_edges, store_graph_cache, RepoEdge, RepoMap,
+};
 use crate::session::{hash_str, ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
+
+/// How much per-file evidence a workspace inventory carries.
+/// `Lean` is the Boss-plan inventory (paths and counts only).
+/// `Review` adds each listed file's whole-file symbol index and
+/// capped head inside the ADR-059 budget. `ExpandedReview` is
+/// the one targeted second look (ADR-090) after a rejecting
+/// review on truncated evidence: symbol signatures and file
+/// tails inside a larger, still bounded budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InventoryEvidence {
+    Lean,
+    Review,
+    ExpandedReview,
+}
+
+impl InventoryEvidence {
+    fn include_evidence(self) -> bool {
+        !matches!(self, InventoryEvidence::Lean)
+    }
+
+    fn per_file_cap(self) -> usize {
+        match self {
+            InventoryEvidence::ExpandedReview => MAX_INVENTORY_EXPANDED_EVIDENCE_BYTES,
+            _ => MAX_INVENTORY_HEAD_BYTES,
+        }
+    }
+
+    fn total_cap(self) -> usize {
+        match self {
+            InventoryEvidence::ExpandedReview => MAX_INVENTORY_EXPANDED_TOTAL_BYTES,
+            _ => MAX_INVENTORY_HEADS_TOTAL_BYTES,
+        }
+    }
+}
 
 /// Configuration for `LiveRouterPlanner`.
 #[derive(Debug, Clone)]
@@ -2353,7 +2389,7 @@ impl LiveRouterPlanner {
             completion_missing_section,
             experience_section,
             // Lean inventory, no file heads (ADR-059).
-            self.workspace_inventory(session, false),
+            self.workspace_inventory(session, InventoryEvidence::Lean),
             self.repomap_rendered.as_deref().unwrap_or(""),
             edge_section,
             // ADR-053: write prompts omit recorded abort thoughts.
@@ -4158,80 +4194,96 @@ impl LiveRouterPlanner {
         if !self.completion_review_applies() {
             return Ok(Action::Done);
         }
-        self.completion_reviews += 1;
-        let attempt = self.completion_reviews;
-        let prompt = self.completion_review_prompt(session);
-        let (complete, missing) = match self.complete_json(
-            "boss",
-            &prompt,
-            COMPLETION_REVIEW_SCHEMA,
-            session,
-            EnvelopeKind::CompletionReview,
-        ) {
-            Ok(value) => {
-                // ADR-083: a parsed review judgment is a usable
-                // envelope, accepting or rejecting.
-                self.note_format_success();
-                interpret_completion_review(&value)
-            }
-            // `complete_json` signals a reply that stayed unparseable
-            // after its one JSON repair with the typed
-            // `UnparseableOutput` variant (ADR-070); every other
-            // error is the call itself failing. The distinction is
-            // the design: unparseable is a rejecting review (the
-            // Boss answered, just not in schema), a failed call is
-            // an honest abort (no judgment was obtained).
-            Err(EngineError::UnparseableOutput(_)) => (
-                false,
-                vec!["completion review reply was not parseable".to_string()],
-            ),
-            Err(e) => {
-                let detail = truncate_chars(&format!("completion review call failed: {e}"), 300);
-                self.emit(
-                    AgentEventKind::CompletionReview {
-                        attempt,
-                        complete: false,
-                        missing_count: 0,
-                        detail,
-                    },
-                    session,
-                );
-                // Typed errors (cost cap, cancel, deadline reserve)
-                // keep their variant so their error kinds and
-                // resumability survive; a plain abort is wrapped so
-                // the record names the review failure. The original
-                // text stays embedded, so the auto-resume classifier
-                // (ADR-038) still sees a transport failure as one.
-                return Err(match e {
-                    EngineError::Aborted(msg) => EngineError::Aborted(format!(
-                        "completion review failed — refusing to finish ok without it: {msg}"
-                    )),
-                    // ADR-061: an upstream failure during the
-                    // review keeps its typed variant (and stop
-                    // reason) under the review wording.
-                    EngineError::UpstreamUnavailable(msg) => {
-                        EngineError::UpstreamUnavailable(format!(
+        // ADR-090: a parsed rejection on truncated evidence gets
+        // exactly one targeted expanded-evidence review before it
+        // counts as a rejection — the harness must not reject for
+        // invisibility it caused with its own caps. An accepting
+        // review, an unparseable reply, and a rejection on
+        // untruncated evidence never spend the extra call.
+        let mut expanded = false;
+        let (complete, missing) = loop {
+            self.completion_reviews += 1;
+            let attempt = self.completion_reviews;
+            let prompt = self.completion_review_prompt(session, expanded);
+            let (complete, missing, judged) = match self.complete_json(
+                "boss",
+                &prompt,
+                COMPLETION_REVIEW_SCHEMA,
+                session,
+                EnvelopeKind::CompletionReview,
+            ) {
+                Ok(value) => {
+                    // ADR-083: a parsed review judgment is a usable
+                    // envelope, accepting or rejecting.
+                    self.note_format_success();
+                    let (complete, missing) = interpret_completion_review(&value);
+                    (complete, missing, true)
+                }
+                // `complete_json` signals a reply that stayed unparseable
+                // after its one JSON repair with the typed
+                // `UnparseableOutput` variant (ADR-070); every other
+                // error is the call itself failing. The distinction is
+                // the design: unparseable is a rejecting review (the
+                // Boss answered, just not in schema), a failed call is
+                // an honest abort (no judgment was obtained).
+                Err(EngineError::UnparseableOutput(_)) => (
+                    false,
+                    vec!["completion review reply was not parseable".to_string()],
+                    false,
+                ),
+                Err(e) => {
+                    let detail =
+                        truncate_chars(&format!("completion review call failed: {e}"), 300);
+                    self.emit(
+                        AgentEventKind::CompletionReview {
+                            attempt,
+                            complete: false,
+                            missing_count: 0,
+                            detail,
+                        },
+                        session,
+                    );
+                    // Typed errors (cost cap, cancel, deadline reserve)
+                    // keep their variant so their error kinds and
+                    // resumability survive; a plain abort is wrapped so
+                    // the record names the review failure. The original
+                    // text stays embedded, so the auto-resume classifier
+                    // (ADR-038) still sees a transport failure as one.
+                    return Err(match e {
+                        EngineError::Aborted(msg) => EngineError::Aborted(format!(
+                            "completion review failed — refusing to finish ok without it: {msg}"
+                        )),
+                        // ADR-061: an upstream failure during the
+                        // review keeps its typed variant (and stop
+                        // reason) under the review wording.
+                        EngineError::UpstreamUnavailable(msg) => {
+                            EngineError::UpstreamUnavailable(format!(
                             "completion review failed — refusing to finish ok without it: {msg}"
                         ))
-                    }
-                    other => other,
-                });
+                        }
+                        other => other,
+                    });
+                }
+            };
+            let detail = if complete {
+                "task judged complete".to_string()
+            } else {
+                truncate_chars(&missing.join("; "), 300)
+            };
+            self.emit(
+                AgentEventKind::CompletionReview {
+                    attempt,
+                    complete,
+                    missing_count: missing.len() as u32,
+                    detail,
+                },
+                session,
+            );
+            if complete || expanded || !judged || !review_evidence_truncated(&prompt) {
+                break (complete, missing);
             }
+            expanded = true;
         };
-        let detail = if complete {
-            "task judged complete".to_string()
-        } else {
-            truncate_chars(&missing.join("; "), 300)
-        };
-        self.emit(
-            AgentEventKind::CompletionReview {
-                attempt,
-                complete,
-                missing_count: missing.len() as u32,
-                detail,
-            },
-            session,
-        );
         if complete {
             return Ok(Action::Done);
         }
@@ -4266,14 +4318,16 @@ impl LiveRouterPlanner {
 
     /// The completion-review prompt (ADR-050): the TASK, a bounded
     /// workspace inventory (paths with byte/line counts, plus —
-    /// review-only, ADR-059 — each listed file's capped head),
-    /// and the verification results the gate just produced. The
+    /// review-only, ADR-059/090 — each listed file's whole-file
+    /// symbol index and capped head, or symbol signatures and
+    /// tail on the expanded targeted round), and the
+    /// verification results the gate just produced. The
     /// instruction is narrow on purpose: judge only whether the
     /// TASK's stated requirements are present; a stub/placeholder
     /// head the TASK names means incomplete even when the file's
     /// size looks plausible; do not demand quality beyond the
     /// TASK.
-    fn completion_review_prompt(&self, session: &Session) -> String {
+    fn completion_review_prompt(&self, session: &Session, expanded: bool) -> String {
         format!(
             "COMPLETION REVIEW — judge whether the TASK below is complete in the workspace as it stands now.\n\n\
              TASK\n{}\n\n\
@@ -4281,15 +4335,22 @@ impl LiveRouterPlanner {
              VERIFICATION RESULTS\n{}\n\n\
              Rules:\n\
              - Judge only whether the TASK's stated requirements are present in the workspace. The verification results prove the code compiles and its tests pass; they do not prove the TASK is complete.\n\
-             - Use the file heads as evidence, not only the counts: a placeholder/stub head named by the TASK (for example a TODO/placeholder comment, an empty body, or a 1-line `fn main() {{}}` where the TASK demands a CLI) means the task is incomplete even if its byte/line counts look plausible, and a head showing the TASK's demanded behaviour is evidence it is present. A truncated or omitted head proves nothing by itself — judge it by the counts and the rest of the inventory.\n\
+             - Use the symbol index and file heads as evidence, not only the counts: the symbol index covers the whole file, so an implementation or test named there is present even when it sits below the head. A placeholder/stub head named by the TASK (for example a TODO/placeholder comment, an empty body, or a 1-line `fn main() {{}}` where the TASK demands a CLI) means the task is incomplete even if its byte/line counts look plausible, and evidence showing the TASK's demanded behaviour is evidence it is present. A truncated or omitted head or symbol index proves nothing by itself — never reject solely because evidence was cut; judge by the counts, symbols, verification, and the rest of the inventory, and name a concrete missing requirement if you reject.\n\
              - Do not demand quality, features, or tests beyond what the TASK states. A small file is complete when the TASK only asks for something small.\n\
              - Reply with JSON only, no prose, using exactly this schema:\n\
              {}\n\
              - If every requirement in the TASK is present, reply {{\"complete\":true,\"missing\":[]}}.\n\
              - Otherwise reply {{\"complete\":false,\"missing\":[\"each concrete requirement still missing, naming the file or behaviour\"]}}.",
             self.task_text(),
-            // Heads included: review-only (ADR-059).
-            self.workspace_inventory(session, true),
+            // Evidence included: review-only (ADR-059/090).
+            self.workspace_inventory(
+                session,
+                if expanded {
+                    InventoryEvidence::ExpandedReview
+                } else {
+                    InventoryEvidence::Review
+                },
+            ),
             self.verification_summary(),
             COMPLETION_REVIEW_SCHEMA,
         )
@@ -4339,23 +4400,23 @@ impl LiveRouterPlanner {
     /// files for the completion review (ADR-050) and the Boss plan
     /// prompt (ADR-052): relative paths with byte counts, plus
     /// line counts for files small enough to count cheaply. With
-    /// `include_heads` (the completion review only, ADR-059) each
-    /// listed regular file is followed by its capped head — first
-    /// `MAX_INVENTORY_HEAD_LINES` lines, at most
-    /// `MAX_INVENTORY_HEAD_BYTES` rendered bytes per file and
-    /// `MAX_INVENTORY_HEADS_TOTAL_BYTES` across the inventory,
-    /// separators and the omitted-heads note included, so the
-    /// headed inventory is at most that many bytes longer than the
-    /// lean one. The Boss plan passes `false` and its prompt is
-    /// byte-unchanged. Files the run touched and files the TASK
-    /// names come first (they are what completeness is judged on,
-    /// and they claim the head budget first), then the rest in
+    /// review evidence (ADR-059/090) each listed regular file is
+    /// followed by its whole-file symbol index and capped head —
+    /// or, expanded, symbol signatures and tail — at most the
+    /// evidence level's per-file rendered bytes and total across
+    /// the inventory, separators and the omitted-evidence note
+    /// included, so the evidence inventory is at most that total
+    /// longer than the lean one. The Boss plan passes `Lean` and
+    /// its prompt is byte-unchanged. Files the run touched and
+    /// files the TASK names come first (they are what
+    /// completeness is judged on, and they claim the evidence
+    /// budget first), then the rest in
     /// path order; the listing caps at `MAX_INVENTORY_FILES` and
     /// says so. `target/`, `.ai/`, `.git/` and `node_modules/` are
     /// excluded, secret-looking paths (the ADR-042 denylist) are
     /// excluded from listing and therefore from heads, and
     /// symlinks are not followed.
-    fn workspace_inventory(&self, session: &Session, include_heads: bool) -> String {
+    fn workspace_inventory(&self, session: &Session, evidence: InventoryEvidence) -> String {
         let root = self.config.repo_root.clone();
         // Files this run patched, from the session trajectory.
         let mut touched: Vec<PathBuf> = Vec::new();
@@ -4372,7 +4433,9 @@ impl LiveRouterPlanner {
             }
         }
         touched.sort();
-        let task_named = task_named_files(&self.task_text(), &root);
+        let task_text = self.task_text();
+        let task_lower = task_text.to_lowercase();
+        let task_named = task_named_files(&task_text, &root);
         // Bounded recursive walk for the remaining source files.
         let mut walked: Vec<PathBuf> = Vec::new();
         let mut visited = 0usize;
@@ -4425,11 +4488,13 @@ impl LiveRouterPlanner {
         }
         let total = ordered.len();
         let mut lines: Vec<String> = Vec::new();
-        // Head budget (ADR-059): the reserve keeps room for the
-        // omitted-heads note, so heads plus separators plus that
-        // note never grow the inventory past the total bound.
-        let mut heads_budget =
-            MAX_INVENTORY_HEADS_TOTAL_BYTES.saturating_sub(INVENTORY_HEAD_OMITTED_NOTE_RESERVE);
+        // Evidence budget (ADR-059/090): the reserve keeps room
+        // for the omitted-evidence note, so evidence plus
+        // separators plus that note never grow the inventory past
+        // the level's total bound.
+        let mut heads_budget = evidence
+            .total_cap()
+            .saturating_sub(INVENTORY_HEAD_OMITTED_NOTE_RESERVE);
         let mut heads_omitted = 0usize;
         for rel in ordered.iter().take(MAX_INVENTORY_FILES) {
             let full = root.join(rel);
@@ -4458,12 +4523,12 @@ impl LiveRouterPlanner {
             } else {
                 lines.push(format!("- {} — {bytes} bytes", display_rel_path(rel)));
             }
-            if include_heads {
+            if evidence.include_evidence() {
                 // The cap leaves one byte for the separator newline
-                // joining the head block to the inventory, so the
-                // budget accounts for every byte heads add.
-                let cap = MAX_INVENTORY_HEAD_BYTES.min(heads_budget.saturating_sub(1));
-                match inventory_head_block(&full, bytes, cap) {
+                // joining the evidence block to the inventory, so
+                // the budget accounts for every byte evidence adds.
+                let cap = evidence.per_file_cap().min(heads_budget.saturating_sub(1));
+                match inventory_evidence_block(rel, &full, bytes, cap, &task_lower, evidence) {
                     Some(block) => {
                         heads_budget -= block.len() + 1;
                         lines.push(block);
@@ -4474,7 +4539,8 @@ impl LiveRouterPlanner {
         }
         if heads_omitted > 0 {
             lines.push(format!(
-                "[file heads omitted for {heads_omitted} listed file(s): {MAX_INVENTORY_HEADS_TOTAL_BYTES}-byte head budget reached]"
+                "[file heads omitted for {heads_omitted} listed file(s): {}-byte head budget reached]",
+                evidence.total_cap()
             ));
         }
         if total > MAX_INVENTORY_FILES {
@@ -4920,6 +4986,13 @@ const MAX_INVENTORY_FILES: usize = 200;
 const MAX_INVENTORY_HEAD_LINES: usize = 12;
 const MAX_INVENTORY_HEAD_BYTES: usize = 1024;
 const MAX_INVENTORY_HEADS_TOTAL_BYTES: usize = 8192;
+/// Expanded targeted-review evidence caps (ADR-090): one extra
+/// review round only, after a rejection on truncated evidence,
+/// so the larger budget is spent exactly when invisibility may
+/// have caused the rejection — never on every review.
+const MAX_INVENTORY_EXPANDED_EVIDENCE_BYTES: usize = 4096;
+const MAX_INVENTORY_EXPANDED_TOTAL_BYTES: usize = 16_384;
+const MAX_INVENTORY_TAIL_LINES: usize = 24;
 /// Bytes of the total head budget held back for the
 /// omitted-heads note (74 bytes at the 200-file cap, plus its
 /// separator), so stating the omission never breaks the bound.
@@ -5069,24 +5142,51 @@ fn interpret_completion_review(value: &Value) -> (bool, Vec<String>) {
     }
 }
 
-/// One listed file's head block for the completion-review
-/// inventory (ADR-059), or `None` when even a marker cannot fit
-/// `cap` rendered bytes and the head must be omitted under the
-/// total budget. Only ever called for a file the inventory
-/// already lists, so the ADR-042 denylist, the excluded trees
-/// and the no-symlink rule have already decided; the metadata is
-/// re-checked here so a path swapped for a symlink since listing
-/// is not followed as far as metadata can tell. The read is
-/// bounded to `MAX_INVENTORY_HEAD_BYTES + 1` bytes — enough to
-/// fill the per-file cap and to know more content exists — so a
-/// huge or minified file costs a bounded read and renders a
-/// bounded, truncation-marked head. Content is lossy UTF-8,
-/// except binary-looking content (a NUL or a control byte other
-/// than tab/CR/LF in the sample, UTF-16 included), whose head is
-/// skipped with a marker line instead of sending raw bytes to
-/// the reviewer. An empty file and an unreadable file also get
-/// explicit marker lines: both are completeness evidence.
-fn inventory_head_block(full: &Path, file_bytes: u64, cap: usize) -> Option<String> {
+/// Whether a completion-review prompt's evidence was cut by the
+/// harness's own caps (ADR-090): a truncated head, omitted
+/// evidence/symbols, or a truncated inventory listing. A parsed
+/// rejection on such a prompt earns one expanded targeted
+/// review before it counts.
+fn review_evidence_truncated(prompt: &str) -> bool {
+    prompt.contains(INVENTORY_HEAD_TRUNCATED_MARKER)
+        || prompt.contains("[file heads omitted for ")
+        || prompt.contains("[inventory truncated:")
+        || prompt.contains("symbols omitted]")
+        || prompt.contains("(symbol index omitted;")
+}
+
+/// One listed file's evidence block for the completion-review
+/// inventory (ADR-059/090), or `None` when even a marker cannot
+/// fit `cap` rendered bytes and the evidence must be omitted
+/// under the total budget. Only ever called for a file the
+/// inventory already lists, so the ADR-042 denylist, the
+/// excluded trees and the no-symlink rule have already decided;
+/// the metadata is re-checked here so a path swapped for a
+/// symlink since listing is not followed as far as metadata can
+/// tell.
+///
+/// The symbol index comes first and covers the whole file (for
+/// files up to the line-count bound): an implementation or test
+/// below the head is named with its line, task-mentioned symbols
+/// first, so the reviewer cannot reject for invisibility the
+/// head cap caused — the wave-10 `add-todo-remove` false
+/// negative, where `remove` sat below a 12-line head. The
+/// ordinary review then shows the capped head; the expanded
+/// targeted review shows symbol signatures and the file tail
+/// instead (what the first round could not see). Reads are
+/// bounded (whole file only up to
+/// `INVENTORY_LINE_COUNT_MAX_BYTES`, else a head sample and a
+/// stated symbol-index omission), content is lossy UTF-8, and
+/// binary-looking content is skipped with a marker instead of
+/// sending raw bytes to the reviewer.
+fn inventory_evidence_block(
+    rel: &Path,
+    full: &Path,
+    file_bytes: u64,
+    cap: usize,
+    task_lower: &str,
+    evidence: InventoryEvidence,
+) -> Option<String> {
     let single = |text: &str| {
         let block = format!("{INVENTORY_HEAD_PREFIX}{text}");
         (block.len() <= cap).then_some(block)
@@ -5098,11 +5198,16 @@ fn inventory_head_block(full: &Path, file_bytes: u64, cap: usize) -> Option<Stri
         Ok(metadata) if metadata.is_file() => {}
         _ => return single("(head unavailable; file could not be read)"),
     }
+    let whole_file = file_bytes <= INVENTORY_LINE_COUNT_MAX_BYTES;
+    let read_limit = if whole_file {
+        file_bytes
+    } else {
+        MAX_INVENTORY_HEAD_BYTES as u64 + 1
+    };
     let sample = std::fs::File::open(full).and_then(|file| {
         use std::io::Read as _;
         let mut sample = Vec::new();
-        file.take(MAX_INVENTORY_HEAD_BYTES as u64 + 1)
-            .read_to_end(&mut sample)?;
+        file.take(read_limit).read_to_end(&mut sample)?;
         Ok(sample)
     });
     let sample = match sample {
@@ -5114,13 +5219,150 @@ fn inventory_head_block(full: &Path, file_bytes: u64, cap: usize) -> Option<Stri
     }) {
         return single("(binary-looking content; head omitted)");
     }
-    let text = String::from_utf8_lossy(&sample);
+    let text = String::from_utf8_lossy(&sample).into_owned();
+    let expanded = matches!(evidence, InventoryEvidence::ExpandedReview);
+    // Symbol index first: it is the whole-file evidence, so it
+    // claims its share of the cap before the head/tail.
+    let symbol_block = if whole_file {
+        let blocks = segment_blocks(&text);
+        let symbols = extract_symbols(rel, &text, &blocks);
+        let symbol_cap = if expanded {
+            (cap * 3 / 4).min(3072)
+        } else {
+            (cap / 2).min(512)
+        };
+        render_symbol_index(&symbols, task_lower, symbol_cap, expanded)
+    } else {
+        single("(symbol index omitted; file too large to index)")
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut remaining = cap;
+    if let Some(block) = symbol_block {
+        if block.len() <= remaining {
+            remaining -= block.len() + 1;
+            parts.push(block);
+        }
+    }
+    if remaining > INVENTORY_HEAD_PREFIX.len() {
+        let body = if expanded && whole_file {
+            inventory_tail_block(&text, remaining)
+        } else {
+            inventory_head_block(&text, file_bytes, sample.len(), remaining)
+        };
+        if let Some(block) = body {
+            parts.push(block);
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let block = parts.join("\n");
+    (block.len() <= cap).then_some(block)
+}
+
+/// Render a file's symbol index inside `cap` rendered bytes:
+/// `kind name@line` entries (signatures on the expanded round),
+/// task-mentioned symbols first — exact name before name-part —
+/// then line order, with the omitted count stated when the cap
+/// cuts the list. `None` when the file has no symbols or even
+/// the first entry cannot fit.
+fn render_symbol_index(
+    symbols: &[crate::repomap::SymbolEntry],
+    task_lower: &str,
+    cap: usize,
+    signatures: bool,
+) -> Option<String> {
+    if symbols.is_empty() || cap <= INVENTORY_HEAD_PREFIX.len() {
+        return None;
+    }
+    let mention_rank = |name: &str| {
+        let lower = name.to_lowercase();
+        if task_lower.contains(&lower) {
+            0
+        } else if lower
+            .split('_')
+            .any(|part| part.len() >= 3 && task_lower.contains(part))
+        {
+            1
+        } else {
+            2
+        }
+    };
+    let mut ordered: Vec<&crate::repomap::SymbolEntry> = symbols.iter().collect();
+    ordered.sort_by_key(|sym| (mention_rank(&sym.name), sym.line));
+    let prefix = if signatures {
+        format!("{INVENTORY_HEAD_PREFIX}symbols (whole file, signatures): ")
+    } else {
+        format!("{INVENTORY_HEAD_PREFIX}symbols (whole file): ")
+    };
+    let entry = |sym: &crate::repomap::SymbolEntry| {
+        if signatures {
+            format!("{} @{}", sym.signature, sym.line)
+        } else {
+            format!("{} {}@{}", sym.kind.as_str(), sym.name, sym.line)
+        }
+    };
+    let mut block = prefix;
+    let mut shown = 0usize;
+    for sym in &ordered {
+        let text = entry(sym);
+        let separator = if shown == 0 { "" } else { ", " };
+        // Reserve room for the omitted-count suffix whenever
+        // more symbols follow this one.
+        let remaining_after = ordered.len() - shown - 1;
+        let suffix_len = if remaining_after > 0 {
+            format!(", +{remaining_after} symbols omitted]").len()
+        } else {
+            0
+        };
+        if block.len() + separator.len() + text.len() + suffix_len > cap {
+            break;
+        }
+        block.push_str(separator);
+        block.push_str(&text);
+        shown += 1;
+    }
+    if shown == 0 {
+        // Even the first (task-mentioned) entry overflows: show
+        // it cut on a char boundary rather than nothing.
+        let text = entry(ordered[0]);
+        let room = cap.checked_sub(block.len() + 1)?;
+        if room == 0 {
+            return None;
+        }
+        let mut cut = room.min(text.len());
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut == 0 {
+            return None;
+        }
+        block.push_str(&text[..cut]);
+        block.push('…');
+        return Some(block);
+    }
+    let omitted = ordered.len() - shown;
+    if omitted > 0 {
+        block.push_str(&format!(", +{omitted} symbols omitted]"));
+    }
+    (block.len() <= cap).then_some(block)
+}
+
+/// The capped head of an already-read text sample (ADR-059):
+/// first `MAX_INVENTORY_HEAD_LINES` lines inside `cap` rendered
+/// bytes, truncation stated with the marker.
+fn inventory_head_block(
+    text: &str,
+    file_bytes: u64,
+    sample_bytes: usize,
+    cap: usize,
+) -> Option<String> {
     let mut head_lines: Vec<&str> = text.split('\n').collect();
     if text.ends_with('\n') {
         // The empty tail after a final newline is not a line.
         head_lines.pop();
     }
-    let truncated = file_bytes > sample.len() as u64 || head_lines.len() > MAX_INVENTORY_HEAD_LINES;
+    let truncated = file_bytes > sample_bytes as u64 || head_lines.len() > MAX_INVENTORY_HEAD_LINES;
     let mut block = head_lines
         .iter()
         .take(MAX_INVENTORY_HEAD_LINES)
@@ -5168,6 +5410,39 @@ fn inventory_head_block(full: &Path, file_bytes: u64, cap: usize) -> Option<Stri
     block.push('\n');
     block.push_str(INVENTORY_HEAD_TRUNCATED_MARKER);
     Some(block)
+}
+
+/// The capped tail of a whole file for the expanded targeted
+/// review (ADR-090): last `MAX_INVENTORY_TAIL_LINES` lines
+/// inside `cap` rendered bytes, keeping the final lines when
+/// the cap cuts — tests and late implementations live there.
+fn inventory_tail_block(text: &str, cap: usize) -> Option<String> {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if text.ends_with('\n') {
+        lines.pop();
+    }
+    let marker = format!("{INVENTORY_HEAD_PREFIX}[tail lines]");
+    if marker.len() > cap {
+        return None;
+    }
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = marker.len();
+    for line in lines.iter().rev().take(MAX_INVENTORY_TAIL_LINES) {
+        let rendered = format!(
+            "{INVENTORY_HEAD_PREFIX}{}",
+            line.strip_suffix('\r').unwrap_or(line)
+        );
+        if used + 1 + rendered.len() > cap {
+            break;
+        }
+        used += 1 + rendered.len();
+        kept.push(rendered);
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    kept.reverse();
+    Some(format!("{marker}\n{}", kept.join("\n")))
 }
 
 /// Whether an inventory path may be listed at all (ADR-050): inside
@@ -13704,10 +13979,90 @@ mod tests {
     }
 
     #[test]
+    fn completion_review_symbol_index_and_expanded_round_fix_invisibility_rejection() {
+        // Wave-10 live eval `add-todo-remove`: the work was done
+        // and the check passed, but the review rejected three
+        // times because the 12-line head truncated after `add`
+        // and the `remove` implementation/test below the fold
+        // were invisible (ADR-059 heads). Now the whole-file
+        // symbol index names `remove` in the first review, and a
+        // rejection on the still-truncated head earns one
+        // expanded targeted review (signatures + tail) before it
+        // counts — here the expanded round accepts and the run
+        // finishes ok with no re-plan.
+        let mut lib = String::from(
+            "pub struct TodoList {\n    items: Vec<String>,\n}\n\nimpl TodoList {\n    pub fn new() -> Self {\n        Self { items: Vec::new() }\n    }\n\n    pub fn add(&mut self, item: String) {\n        self.items.push(item);\n    }\n",
+        );
+        for i in 0..20 {
+            lib.push_str(&format!(
+                "\n    pub fn filler_{i}(&self) -> usize {{\n        self.items.len() + {i}\n    }}\n"
+            ));
+        }
+        lib.push_str(
+            "\n    pub fn remove(&mut self, index: usize) -> Option<String> {\n        if index < self.items.len() {\n            Some(self.items.remove(index))\n        } else {\n            None\n        }\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn remove_removes_the_item() {\n        let mut list = TodoList::new();\n        list.add(\"one\".to_string());\n        assert_eq!(list.remove(0).as_deref(), Some(\"one\"));\n    }\n}\n",
+        );
+        let root = cargo_project_root("review-remove-visible", &lib);
+        std::fs::write(
+            root.join(".ai/active_task.md"),
+            "Add a remove method to TodoList in src/lib.rs, with a test.",
+        )
+        .unwrap();
+        let boss = r#"{"files":["src/lib.rs"],"verify":"cargo check --all-targets","done":false}"#;
+        let reject = r#"{"complete":false,"missing":["remove implementation is not visible"]}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(boss)),
+            (200, chat_body(r#"{"done":true}"#)),
+            (200, chat_body(reject)),
+            (200, chat_body(REVIEW_ACCEPT)),
+        ]);
+        let (mut planner, events) = review_planner(&root, port);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        let records = engine
+            .run(&mut session, &mut planner)
+            .expect("the expanded review accepts and the run finishes ok");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
+        let first_review = user_prompt_of(&bodies[2]);
+        assert!(
+            first_review.contains("symbols (whole file):") && first_review.contains("fn remove@"),
+            "first review must name remove in the symbol index: {first_review}"
+        );
+        assert!(
+            first_review.contains("never reject solely because evidence was cut"),
+            "first review must carry the invisibility rule: {first_review}"
+        );
+        let expanded_review = user_prompt_of(&bodies[3]);
+        assert!(
+            expanded_review.contains("symbols (whole file, signatures):")
+                && expanded_review.contains("pub fn remove(&mut self, index: usize)"),
+            "expanded review must show the remove signature: {expanded_review}"
+        );
+        assert!(
+            expanded_review.contains("[tail lines]")
+                && expanded_review.contains("remove_removes_the_item"),
+            "expanded review must show the tail test: {expanded_review}"
+        );
+        let reviews = completion_review_events(&events);
+        assert_eq!(reviews.len(), 2, "events: {:?}", events.borrow());
+        assert_eq!((reviews[0].0, reviews[0].1), (1, false));
+        assert_eq!((reviews[1].0, reviews[1].1), (2, true));
+        assert!(
+            records.iter().any(|r| r.action == "done" && r.verified),
+            "records: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn completion_review_third_rejection_aborts_naming_still_missing() {
         // The bound: two rejections send the run back to planning;
         // the third aborts honestly naming the still-missing items
         // instead of looping (resumable — the checkpoint exists).
+        // Each rejection here is on a truncated head, so each first
+        // earns its one expanded targeted review (ADR-090) — six
+        // review calls, still three counted rejections.
         let root = cargo_project_root("review-bound", ADD_ONLY_LIB);
         let boss = r#"{"files":["src/lib.rs"],"verify":"cargo check --all-targets","done":false}"#;
         let code_done = r#"{"done":true}"#;
@@ -13716,11 +14071,14 @@ mod tests {
             (200, chat_body(boss)),
             (200, chat_body(code_done)),
             (200, chat_body(reject)),
-            (200, chat_body(boss)),
-            (200, chat_body(code_done)),
             (200, chat_body(reject)),
             (200, chat_body(boss)),
             (200, chat_body(code_done)),
+            (200, chat_body(reject)),
+            (200, chat_body(reject)),
+            (200, chat_body(boss)),
+            (200, chat_body(code_done)),
+            (200, chat_body(reject)),
             (200, chat_body(reject)),
         ]);
         let (mut planner, events) = review_planner(&root, port);
@@ -13748,9 +14106,9 @@ mod tests {
         }
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 9, "bodies: {bodies:?}");
+        assert_eq!(bodies.len(), 12, "bodies: {bodies:?}");
         let reviews = completion_review_events(&events);
-        assert_eq!(reviews.len(), 3, "events: {:?}", events.borrow());
+        assert_eq!(reviews.len(), 6, "events: {:?}", events.borrow());
         assert!(
             reviews
                 .iter()
@@ -14002,7 +14360,7 @@ mod tests {
             summary: "patched".to_string(),
         });
         session.commit().unwrap();
-        let inventory = planner.workspace_inventory(&session, false);
+        let inventory = planner.workspace_inventory(&session, InventoryEvidence::Lean);
         assert!(
             inventory.lines().next().unwrap().contains("src/store.rs"),
             "touched files list first: {inventory}"
@@ -14016,7 +14374,7 @@ mod tests {
             !inventory.contains(INVENTORY_HEAD_PREFIX),
             "lean inventory must carry no heads: {inventory}"
         );
-        let headed = planner.workspace_inventory(&session, true);
+        let headed = planner.workspace_inventory(&session, InventoryEvidence::Review);
         assert!(
             headed.contains("    | fn main() {}"),
             "headed inventory must show the listed stub's head: {headed}"
@@ -14306,7 +14664,7 @@ mod tests {
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
         let plan_prompt = user_prompt_of(&bodies[0]);
-        let review_prompt = planner.completion_review_prompt(&session);
+        let review_prompt = planner.completion_review_prompt(&session, false);
         // The reviewer sees the placeholder head and the real
         // file's head, and is told to judge on them.
         assert!(
@@ -14383,8 +14741,8 @@ mod tests {
         config.task_prompt = Some("Build the thing.".to_string());
         let planner = LiveRouterPlanner::with_config(config);
         let session = Session::new();
-        let lean = planner.workspace_inventory(&session, false);
-        let headed = planner.workspace_inventory(&session, true);
+        let lean = planner.workspace_inventory(&session, InventoryEvidence::Lean);
+        let headed = planner.workspace_inventory(&session, InventoryEvidence::Review);
         assert!(
             headed.len() - lean.len() <= MAX_INVENTORY_HEADS_TOTAL_BYTES,
             "headed inventory exceeds the stated bound: {} over lean",
@@ -14436,8 +14794,8 @@ mod tests {
         config.task_prompt = Some("Build the thing.".to_string());
         let planner = LiveRouterPlanner::with_config(config);
         let session = Session::new();
-        let lean = planner.workspace_inventory(&session, false);
-        let headed = planner.workspace_inventory(&session, true);
+        let lean = planner.workspace_inventory(&session, InventoryEvidence::Lean);
+        let headed = planner.workspace_inventory(&session, InventoryEvidence::Review);
         assert!(
             headed.len() - lean.len() <= MAX_INVENTORY_HEADS_TOTAL_BYTES,
             "headed inventory exceeds the stated bound: {} over lean",
