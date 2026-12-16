@@ -21,7 +21,7 @@ use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::display_rel_path;
 use crate::experience::StepFailure;
 use crate::judge::{Judge, JudgeConfig, Verdict};
-use crate::patcher::{apply_patch, segment_blocks, PatchOp};
+use crate::patcher::{apply_patch_with_tier, segment_blocks, PatchOp};
 use crate::review::{ReviewError, Reviewer};
 use crate::sandbox::{SandboxConfig, SandboxExecutor};
 use crate::session::{ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
@@ -1195,8 +1195,8 @@ impl Engine {
                     self.check_write(&path, session)?;
                     let full = self.repo.join(&path);
                     let before = std::fs::read_to_string(&full)?;
-                    let after = match apply_patch(&before, &op) {
-                        Ok(after) => after,
+                    let (after, edit_tier) = match apply_patch_with_tier(&before, &op) {
+                        Ok(resolved) => resolved,
                         Err(e) => {
                             let failure = StepFailure {
                                 language: self.language.as_str().to_string(),
@@ -1217,6 +1217,7 @@ impl Engine {
                         &path,
                         &before,
                         &after,
+                        edit_tier.as_str(),
                         &mut records,
                         session,
                     )? {
@@ -1268,6 +1269,7 @@ impl Engine {
                         &path,
                         &before,
                         &after,
+                        "rewrite",
                         &mut records,
                         session,
                     )? {
@@ -1456,12 +1458,17 @@ impl Engine {
     /// should retry (the planner addresses the feedback next step),
     /// `Ok(false)` when the write is accepted. A second judge
     /// rejection returns `Err(EngineError::Rejected)`.
+    // The edit tier (ADR-088) is the eighth argument; bundling
+    // the write's facts into a struct for two call sites would
+    // obscure more than it clarifies.
+    #[allow(clippy::too_many_arguments)]
     fn finish_file_write(
         &mut self,
         label: &str,
         path: &Path,
         before: &str,
         after: &str,
+        edit_tier: &str,
         records: &mut Vec<StepRecord>,
         session: &mut Session,
     ) -> Result<bool, EngineError> {
@@ -1488,6 +1495,7 @@ impl Engine {
                 path: display_rel_path(path),
                 bytes_before: before.len(),
                 bytes_after: after.len(),
+                edit_tier: edit_tier.to_string(),
             },
             self.stats.steps,
             session,

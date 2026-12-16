@@ -259,6 +259,10 @@ pub enum PatchError {
     /// Structural recovery found more than one block with the same normalized
     /// body. Even a correctly shifted anchor is rejected on repeated content.
     AmbiguousRepeatedAnchor { signature: String, count: usize },
+    /// A fallback edit tier (ADR-088) matched more than once:
+    /// uniqueness is required at every tier, so the occurrence
+    /// count is the error, never a guess.
+    AmbiguousFallback { tier: &'static str, count: usize },
 }
 
 impl std::fmt::Display for PatchError {
@@ -299,6 +303,10 @@ impl std::fmt::Display for PatchError {
                 f,
                 "repeated anchor `{signature}` appears {count} times - structurally shifted anchor rejected"
             ),
+            PatchError::AmbiguousFallback { tier, count } => write!(
+                f,
+                "edit anchor matches {count} times at the {tier} tier - refusing to guess; add context to disambiguate"
+            ),
         }
     }
 }
@@ -313,6 +321,44 @@ pub struct PatchOp {
     /// Whole-file hash at discovery time. If set, catches external file drift
     /// before block resolution (ported from oh-my-pi).
     pub expected_file_hash: Option<u64>,
+    /// Optional exact old-text anchor (ADR-088): the text the
+    /// model believes it is replacing. Only consulted when the
+    /// hash does not resolve — exact anchor, then
+    /// typographic-normalized, then trailing-whitespace-
+    /// insensitive line match, uniqueness required at each tier.
+    #[serde(default)]
+    pub anchor: Option<String>,
+}
+
+/// Which edit tier resolved a patch (ADR-088), recorded in the
+/// event log so a fallback application is never silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditTier {
+    /// Exact hash match: the hash contract, unchanged.
+    ExactHash,
+    /// Exact old-text anchor, unique in the file.
+    ExactAnchor,
+    /// Block re-identified by its recorded opening signature.
+    ExactSignature,
+    /// Anchor matched after typographic normalization (curly
+    /// quotes to straight, en/em dashes to hyphen, non-breaking
+    /// space to space), unique.
+    Typographic,
+    /// Anchor matched line-by-line ignoring trailing
+    /// whitespace, unique.
+    TrailingWhitespace,
+}
+
+impl EditTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EditTier::ExactHash => "exact_hash",
+            EditTier::ExactAnchor => "exact_anchor",
+            EditTier::ExactSignature => "exact_signature",
+            EditTier::Typographic => "typographic",
+            EditTier::TrailingWhitespace => "trailing_whitespace",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,6 +387,25 @@ pub enum RecoveryKind {
 ///    signature appears exactly once at a different position.
 /// 4. Hard failure. Ambiguity at any step is an error, never a guess.
 pub fn apply_patch(source: &str, op: &PatchOp) -> Result<String, PatchError> {
+    apply_patch_with_tier(source, op).map(|(updated, _tier)| updated)
+}
+
+/// Apply `op`, reporting which edit tier resolved it (ADR-088).
+///
+/// Resolution order, uniqueness required at every tier:
+/// 1. Whole-file staleness check (if `expected_file_hash` supplied).
+/// 2. Exact hash match — the hash contract, byte-identical to
+///    before the fallback tiers existed.
+/// 3. Exact old-text anchor (when the op carries one), unique.
+/// 4. Signature recovery: the block's opening signature appears
+///    exactly once (repeated-body guard included).
+/// 5. Typographic-normalized anchor (curly quotes to straight,
+///    en/em dashes to hyphen, non-breaking space to space), unique.
+/// 6. Trailing-whitespace-insensitive anchor line match, unique.
+/// 7. Hard failure. Ambiguity at any tier is an occurrence-count
+///    error naming the count, never a guess and never a fall
+///    through to a looser tier.
+pub fn apply_patch_with_tier(source: &str, op: &PatchOp) -> Result<(String, EditTier), PatchError> {
     if let Some(expected) = op.expected_file_hash {
         let actual = hash_file(source);
         if actual != expected {
@@ -353,17 +418,187 @@ pub fn apply_patch(source: &str, op: &PatchOp) -> Result<String, PatchError> {
     }
 
     let matches = find_blocks_by_hash(source, op.target_hash);
-
     match matches.len() {
         1 => {
             let block = matches[0].clone();
             let updated = replace_lines(source, &block, &op.replacement)?;
-            Ok(updated)
+            return Ok((updated, EditTier::ExactHash));
         }
-        0 => recover_or_fail(source, op),
-        n => Err(PatchError::Ambiguous {
-            hash: op.target_hash,
-            count: n,
+        0 => {}
+        n => {
+            return Err(PatchError::Ambiguous {
+                hash: op.target_hash,
+                count: n,
+            })
+        }
+    }
+
+    let anchor = op
+        .anchor
+        .as_deref()
+        .map(str::trim_end)
+        .filter(|a| !a.trim().is_empty());
+    if let Some(anchor) = anchor {
+        if let Some(updated) = anchor_exact(source, anchor, &op.replacement)? {
+            return Ok((updated, EditTier::ExactAnchor));
+        }
+    }
+
+    match recover_or_fail(source, op) {
+        Ok(updated) => return Ok((updated, EditTier::ExactSignature)),
+        Err(e) => {
+            // Ambiguity is a hard rejection at its tier; only a
+            // plain miss may fall through to the looser anchor
+            // tiers.
+            let miss = matches!(
+                e,
+                PatchError::NotFound { .. } | PatchError::ContextMismatch { .. }
+            );
+            if !miss || anchor.is_none() {
+                return Err(e);
+            }
+        }
+    }
+
+    let anchor = anchor.expect("anchor checked above");
+    if let Some(updated) = anchor_typographic(source, anchor, &op.replacement)? {
+        return Ok((updated, EditTier::Typographic));
+    }
+    if let Some(updated) = anchor_trailing_whitespace(source, anchor, &op.replacement)? {
+        return Ok((updated, EditTier::TrailingWhitespace));
+    }
+    Err(PatchError::NotFound {
+        hash: op.target_hash,
+    })
+}
+
+/// Tier: exact anchor substring, unique. `Ok(None)` = no match,
+/// fall through; ambiguity is the occurrence-count error.
+fn anchor_exact(
+    source: &str,
+    anchor: &str,
+    replacement: &str,
+) -> Result<Option<String>, PatchError> {
+    let starts: Vec<usize> = source.match_indices(anchor).map(|(i, _)| i).collect();
+    match starts.len() {
+        0 => Ok(None),
+        1 => {
+            let start = starts[0];
+            let mut updated = String::with_capacity(source.len() + replacement.len());
+            updated.push_str(&source[..start]);
+            updated.push_str(replacement);
+            updated.push_str(&source[start + anchor.len()..]);
+            Ok(Some(updated))
+        }
+        count => Err(PatchError::AmbiguousFallback {
+            tier: EditTier::ExactAnchor.as_str(),
+            count,
+        }),
+    }
+}
+
+/// Typographic normalization (ADR-088): curly quotes to
+/// straight, en/em dashes to hyphen, non-breaking space to
+/// space. Nothing else — no case folding, no whitespace
+/// collapsing, no content semantics.
+fn normalize_typographic(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201c}' | '\u{201d}' => '"',
+            '\u{2013}' | '\u{2014}' => '-',
+            '\u{00a0}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Tier: anchor matched after typographic normalization of both
+/// sides, unique. The matched span in the ORIGINAL source is
+/// replaced, so untouched text keeps its original characters.
+fn anchor_typographic(
+    source: &str,
+    anchor: &str,
+    replacement: &str,
+) -> Result<Option<String>, PatchError> {
+    let normalized_source = normalize_typographic(source);
+    let normalized_anchor = normalize_typographic(anchor);
+    if normalized_anchor.is_empty() {
+        return Ok(None);
+    }
+    let starts: Vec<usize> = normalized_source
+        .match_indices(&normalized_anchor)
+        .map(|(i, _)| i)
+        .collect();
+    match starts.len() {
+        0 => Ok(None),
+        1 => {
+            // Map the normalized byte span back to the original:
+            // normalization is one char to one char, so character
+            // indices line up even though byte widths differ.
+            let start_char = normalized_source[..starts[0]].chars().count();
+            let end_char = start_char + normalized_anchor.chars().count();
+            let mut char_bytes: Vec<usize> = source.char_indices().map(|(i, _)| i).collect();
+            char_bytes.push(source.len());
+            let (start, end) = (char_bytes[start_char], char_bytes[end_char]);
+            let mut updated = String::with_capacity(source.len() + replacement.len());
+            updated.push_str(&source[..start]);
+            updated.push_str(replacement);
+            updated.push_str(&source[end..]);
+            Ok(Some(updated))
+        }
+        count => Err(PatchError::AmbiguousFallback {
+            tier: EditTier::Typographic.as_str(),
+            count,
+        }),
+    }
+}
+
+/// Tier: anchor matched as a line sequence ignoring trailing
+/// whitespace on every line, unique.
+fn anchor_trailing_whitespace(
+    source: &str,
+    anchor: &str,
+    replacement: &str,
+) -> Result<Option<String>, PatchError> {
+    let anchor_lines: Vec<&str> = anchor.lines().map(str::trim_end).collect();
+    if anchor_lines.is_empty() || anchor_lines.iter().all(|l| l.is_empty()) {
+        return Ok(None);
+    }
+    let source_lines: Vec<&str> = source.lines().collect();
+    let mut starts: Vec<usize> = Vec::new();
+    if anchor_lines.len() <= source_lines.len() {
+        for start in 0..=source_lines.len() - anchor_lines.len() {
+            let matches = anchor_lines
+                .iter()
+                .enumerate()
+                .all(|(i, line)| source_lines[start + i].trim_end() == *line);
+            if matches {
+                starts.push(start);
+            }
+        }
+    }
+    match starts.len() {
+        0 => Ok(None),
+        1 => {
+            let start = starts[0];
+            let mut out: Vec<String> = Vec::with_capacity(source_lines.len() + 4);
+            out.extend(source_lines[..start].iter().map(|s| s.to_string()));
+            out.extend(replacement.lines().map(|s| s.to_string()));
+            out.extend(
+                source_lines[start + anchor_lines.len()..]
+                    .iter()
+                    .map(|s| s.to_string()),
+            );
+            let mut updated = out.join("\n");
+            if source.ends_with('\n') {
+                updated.push('\n');
+            }
+            Ok(Some(updated))
+        }
+        count => Err(PatchError::AmbiguousFallback {
+            tier: EditTier::TrailingWhitespace.as_str(),
+            count,
         }),
     }
 }
@@ -446,7 +681,16 @@ impl PatchOp {
             target_hash,
             replacement: replacement.into(),
             expected_file_hash: None,
+            anchor: None,
         }
+    }
+
+    /// Attach the exact old-text anchor for the fallback edit
+    /// tiers (ADR-088). Consulted only when the hash does not
+    /// resolve.
+    pub fn with_anchor(mut self, anchor: impl Into<String>) -> Self {
+        self.anchor = Some(anchor.into());
+        self
     }
 
     pub fn with_expected_file_hash(mut self, hash: u64) -> Self {
@@ -651,6 +895,72 @@ mod tests {
                 assert_eq!(count, 2, "both copies must be counted")
             }
             other => panic!("expected AmbiguousRepeatedAnchor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exact_hash_path_is_byte_identical_and_reports_its_tier() {
+        // ADR-088: the exact path is the hash contract unchanged;
+        // the tier is reported, the bytes are what apply_patch
+        // always produced.
+        let block = segment_blocks(SAMPLE)
+            .into_iter()
+            .find(|b| b.signature == "fn beta() {")
+            .unwrap();
+        let op = PatchOp::new(block.hash, "fn beta() {\n    let y = 99;\n    y\n}")
+            .with_anchor("fn beta() {\n    let y = 2;\n    y\n}");
+        let (out, tier) = apply_patch_with_tier(SAMPLE, &op).unwrap();
+        assert_eq!(tier, EditTier::ExactHash);
+        assert_eq!(out, apply_patch(SAMPLE, &op).unwrap());
+    }
+
+    #[test]
+    fn exact_anchor_resolves_when_hash_is_unknown() {
+        let op = PatchOp::new(u64::MAX, "let y = 99;").with_anchor("let y = 2;");
+        let (out, tier) = apply_patch_with_tier(SAMPLE, &op).unwrap();
+        assert_eq!(tier, EditTier::ExactAnchor);
+        assert!(out.contains("let y = 99;"));
+        assert!(out.contains("fn alpha() {"));
+    }
+
+    #[test]
+    fn typographic_anchor_matches_curly_quotes_dashes_and_nbsp() {
+        // File carries curly quotes, an em dash, and a
+        // non-breaking space; the model's anchor uses straight
+        // quotes, a hyphen, and a plain space.
+        let source =
+            "fn label() {\n    let s = \u{201c}well\u{2014}known\u{00a0}fact\u{201d};\n    s\n}\n";
+        let op = PatchOp::new(u64::MAX, "let s = \"updated\";")
+            .with_anchor("let s = \"well-known fact\";");
+        let (out, tier) = apply_patch_with_tier(source, &op).unwrap();
+        assert_eq!(tier, EditTier::Typographic);
+        assert!(out.contains("let s = \"updated\";"), "out: {out}");
+        assert!(out.starts_with("fn label() {"), "out: {out}");
+    }
+
+    #[test]
+    fn trailing_whitespace_anchor_matches_line_sequence() {
+        let source = "fn a() {\n    let x = 1;   \n    x\t\n}\n";
+        let op = PatchOp::new(u64::MAX, "fn a() {\n    let x = 2;\n    x\n}")
+            .with_anchor("fn a() {\n    let x = 1;\n    x\n}");
+        let (out, tier) = apply_patch_with_tier(source, &op).unwrap();
+        assert_eq!(tier, EditTier::TrailingWhitespace);
+        assert!(out.contains("let x = 2;"), "out: {out}");
+        assert!(out.ends_with("}\n"), "trailing newline kept: {out:?}");
+    }
+
+    #[test]
+    fn ambiguous_fallback_anchor_names_the_occurrence_count() {
+        // Two typographic matches: uniqueness required, count named.
+        let source = "let a = \u{201c}x\u{201d};\nlet a = \u{201c}x\u{201d};\n";
+        let op = PatchOp::new(u64::MAX, "let a = \"y\";").with_anchor("let a = \"x\";");
+        match apply_patch_with_tier(source, &op) {
+            Err(e @ PatchError::AmbiguousFallback { count, .. }) => {
+                assert_eq!(count, 2);
+                assert!(e.to_string().contains("matches 2 times"), "error: {e}");
+                assert!(e.to_string().contains("typographic"), "error: {e}");
+            }
+            other => panic!("expected AmbiguousFallback, got {other:?}"),
         }
     }
 

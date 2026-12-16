@@ -138,6 +138,9 @@ const PATCH_FIELDS: &[FieldSpec] = &[
     field("target_hash", FieldKind::Text),
     field("block_hash", FieldKind::Text),
     field("hash", FieldKind::Text),
+    // Optional exact old-text anchor for the fallback edit
+    // tiers (ADR-088).
+    field("anchor", FieldKind::Text),
     field("replacement", FieldKind::Text),
     field("content", FieldKind::Text),
     field("text", FieldKind::Text),
@@ -176,6 +179,7 @@ const CODE_PATCH_FIELDS: &[FieldSpec] = &[
     field("target_hash", FieldKind::Text),
     field("block_hash", FieldKind::Text),
     field("hash", FieldKind::Text),
+    field("anchor", FieldKind::Text),
     field("replacement", FieldKind::Text),
     field("content", FieldKind::Text),
     field("text", FieldKind::Text),

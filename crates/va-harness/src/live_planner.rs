@@ -3890,25 +3890,52 @@ impl LiveRouterPlanner {
             .or_else(|| item.get("text"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let (Some(hash_text), Some(replacement)) = (hash_text, replacement) else {
+        // ADR-088: the optional exact old-text anchor. With an
+        // anchor, a missing/unknown hash no longer aborts here:
+        // the patcher resolves exact anchor, then typographic,
+        // then trailing-whitespace tiers, uniqueness required.
+        let anchor = item
+            .get("anchor")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|a| !a.trim().is_empty());
+        let Some(replacement) = replacement else {
             return Ok(None);
         };
+        if hash_text.is_none() && anchor.is_none() {
+            return Ok(None);
+        }
         let full = self.config.repo_root.join(&file);
         let content = std::fs::read_to_string(&full).map_err(|e| {
             EngineError::Aborted(format!("cannot read {}: {e}", display_rel_path(&file)))
         })?;
-        let Some((hash, block)) = lookup_block(&content, &hash_text) else {
-            return Err(EngineError::Aborted(format!(
-                "code referenced unknown block hash `{hash_text}` in {}",
-                display_rel_path(&file)
-            )));
-        };
+        let resolved = hash_text
+            .as_deref()
+            .and_then(|hash_text| lookup_block(&content, hash_text));
         let first_in_file = self.response_files.insert(file.clone());
-        let mut op = PatchOp::new(hash, replacement).with_signature(&block.signature);
+        let (mut op, signature) = match resolved {
+            Some((hash, block)) => (
+                PatchOp::new(hash, replacement).with_signature(&block.signature),
+                Some(block.signature.clone()),
+            ),
+            None => match anchor {
+                Some(_) => (PatchOp::new(u64::MAX, replacement), None),
+                None => {
+                    return Err(EngineError::Aborted(format!(
+                        "code referenced unknown block hash `{}` in {}",
+                        hash_text.as_deref().unwrap_or_default(),
+                        display_rel_path(&file)
+                    )));
+                }
+            },
+        };
+        if let Some(anchor) = anchor {
+            op = op.with_anchor(anchor);
+        }
         if first_in_file {
             op = op.with_expected_file_hash(hash_file(&content));
         }
-        self.last_patch = Some((file.clone(), Some(block.signature.clone())));
+        self.last_patch = Some((file.clone(), signature));
         self.repomap_dirty = true;
         Ok(Some(Action::Patch { path: file, op }))
     }
@@ -4816,8 +4843,8 @@ pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
 /// is backward-compatible the same way `rewrite` was — old readers
 /// ignore it, old replies without it still parse — so neither variant
 /// needs a version bump; the schema text is the version.
-const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"done\":false,\"abort\":null}";
-const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"done\":false,\"abort\":null}";
+const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"exact current text of the block (optional)\",\"replacement\":\"complete replacement text for the block\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"done\":false,\"abort\":null}";
+const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"exact current text of the block (optional)\",\"replacement\":\"complete replacement text for the block\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"done\":false,\"abort\":null}";
 
 /// Maximum model-driven read rounds per model per `code_action`
 /// call (2026-12-11, ADR-037; per candidate since ADR-046; raised

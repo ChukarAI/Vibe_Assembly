@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::engine::{BudgetKind, NextAction, StopReason};
 use crate::session::Session;
 
+fn default_edit_tier() -> String {
+    "exact_hash".to_string()
+}
+
 /// One event in a run's stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentEvent {
@@ -76,6 +80,13 @@ pub enum AgentEventKind {
         path: String,
         bytes_before: usize,
         bytes_after: usize,
+        /// Which edit tier resolved the patch (ADR-088):
+        /// `exact_hash`, `exact_anchor`, `exact_signature`,
+        /// `typographic`, `trailing_whitespace`, or `rewrite`.
+        /// A fallback application is never silent. Old event
+        /// logs without the field read as `exact_hash`.
+        #[serde(default = "default_edit_tier")]
+        edit_tier: String,
     },
     Verification {
         command: String,
@@ -474,6 +485,19 @@ mod tests {
         assert_eq!(v["type"], "step_finished");
         assert_eq!(v["action"], "patch lib.rs");
         assert_eq!(v["verified"], true);
+    }
+
+    #[test]
+    fn old_patch_applied_without_edit_tier_reads_as_exact_hash() {
+        // ADR-088 additive field: pre-tier event logs still parse.
+        let line = r#"{"run_id":"run-old","step":1,"at_ms":5,"type":"patch_applied","path":"src/lib.rs","bytes_before":10,"bytes_after":12}"#;
+        let event: AgentEvent = serde_json::from_str(line).unwrap();
+        match event.kind {
+            AgentEventKind::PatchApplied { edit_tier, .. } => {
+                assert_eq!(edit_tier, "exact_hash");
+            }
+            other => panic!("expected PatchApplied, got {other:?}"),
+        }
     }
 
     #[test]
