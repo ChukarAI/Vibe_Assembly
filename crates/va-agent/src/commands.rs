@@ -582,6 +582,12 @@ fn format_run_story(record: &RunRecord, summary: &RunSummary) -> String {
     if summary.json_repairs > 0 {
         lines.push(format!("  json repairs: {}", summary.json_repairs));
     }
+    if summary.truncation_recoveries > 0 {
+        lines.push(format!(
+            "  truncation recoveries: {}",
+            summary.truncation_recoveries
+        ));
+    }
     if summary.empty_actions > 0 {
         lines.push(format!(
             "  empty-action re-prompts: {}",

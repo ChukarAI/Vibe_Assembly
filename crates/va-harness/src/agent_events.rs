@@ -133,6 +133,24 @@ pub enum AgentEventKind {
         succeeded: bool,
         detail: String,
     },
+    /// A code/debug reply was cut off mid-JSON — a giant patch whose
+    /// braces/brackets never closed (ADR-069) — so the run
+    /// re-prompted the same role once demanding a smaller reply: one
+    /// file, a replacement of at most ~120 lines, no rewrite.
+    /// `attempt` is always 1 today: exactly one recovery per
+    /// `complete_json` call, then the run aborts as before.
+    /// `succeeded` says whether the recovery output parsed; `detail`
+    /// names the truncation evidence (size and unclosed structure).
+    /// A distinct kind from `JsonRepair` on purpose: the JSON was
+    /// not merely malformed, it never finished arriving, and asking
+    /// for the same giant output corrected would truncate again —
+    /// the log should say which recovery ran.
+    TruncationRecovery {
+        role: String,
+        attempt: u32,
+        succeeded: bool,
+        detail: String,
+    },
     /// A role's JSON reply parsed but carried no action — no patches,
     /// no rewrite, and done was not true — so the run re-prompted the
     /// same role once and asked for patches, done:true, or an explicit

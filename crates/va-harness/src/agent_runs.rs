@@ -1292,6 +1292,10 @@ pub struct RunSummary {
     /// JSON-repair re-prompts, counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub json_repairs: u32,
+    /// Truncation-recovery re-prompts (ADR-069), counted from the
+    /// event log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub truncation_recoveries: u32,
     /// Empty-action re-prompts, counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub empty_actions: u32,
@@ -1347,6 +1351,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut scope_denials = 0u32;
     let mut cost_exceeded_events = 0u32;
     let mut json_repairs = 0u32;
+    let mut truncation_recoveries = 0u32;
     let mut empty_actions = 0u32;
     let mut malformed_reads = 0u32;
     let mut code_reads = 0u32;
@@ -1371,6 +1376,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             AgentEventKind::ScopeDenied { .. } => scope_denials += 1,
             AgentEventKind::CostExceeded { .. } => cost_exceeded_events += 1,
             AgentEventKind::JsonRepair { .. } => json_repairs += 1,
+            AgentEventKind::TruncationRecovery { .. } => truncation_recoveries += 1,
             AgentEventKind::EmptyAction { .. } => empty_actions += 1,
             AgentEventKind::MalformedRead { .. } => malformed_reads += 1,
             AgentEventKind::CodeRead { .. } => code_reads += 1,
@@ -1540,6 +1546,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if json_repairs > 0 {
         lines.push(format!("json repairs: {json_repairs}"));
     }
+    if truncation_recoveries > 0 {
+        lines.push(format!("truncation recoveries: {truncation_recoveries}"));
+    }
     if empty_actions > 0 {
         lines.push(format!("empty-action re-prompts: {empty_actions}"));
     }
@@ -1629,6 +1638,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         duration_ms: record.duration_ms,
         resumes: record.resumes,
         json_repairs,
+        truncation_recoveries,
         empty_actions,
         malformed_reads,
         code_reads,
@@ -2101,6 +2111,22 @@ mod tests {
                 },
             ),
         );
+        append_event(
+            &root,
+            "run-counts",
+            &AgentEvent::new(
+                "run-counts",
+                1,
+                17,
+                AgentEventKind::TruncationRecovery {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: true,
+                    detail: "the reply ran to 9000 characters and its JSON never closed"
+                        .to_string(),
+                },
+            ),
+        );
         let summary = summarize_run(&root, "run-counts").unwrap();
         assert_eq!(summary.budget_downgrades, 1);
         assert_eq!(
@@ -2108,6 +2134,7 @@ mod tests {
             vec!["code: primary-model → cheap-model at 800/1000 µ$ (pricing)".to_string()]
         );
         assert_eq!(summary.json_repairs, 1);
+        assert_eq!(summary.truncation_recoveries, 1);
         assert_eq!(summary.empty_actions, 1);
         assert_eq!(summary.malformed_reads, 1);
         assert_eq!(summary.code_reads, 1);
@@ -2116,6 +2143,10 @@ mod tests {
         assert_eq!(summary.duration_ms, 1234);
         assert_eq!(summary.resumes, 2);
         assert!(summary.lines.iter().any(|l| l.contains("json repairs: 1")));
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.contains("truncation recoveries: 1")));
         assert!(summary
             .lines
             .iter()
@@ -2171,6 +2202,7 @@ mod tests {
         assert_eq!(parsed.duration_ms, 0);
         assert_eq!(parsed.resumes, 0);
         assert_eq!(parsed.json_repairs, 0);
+        assert_eq!(parsed.truncation_recoveries, 0);
         assert_eq!(parsed.empty_actions, 0);
         assert_eq!(parsed.malformed_reads, 0);
         assert_eq!(parsed.code_reads, 0);

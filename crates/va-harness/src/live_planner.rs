@@ -1573,6 +1573,25 @@ impl LiveRouterPlanner {
     /// through `complete`, so the cost caps, the cancel marker and the
     /// fallback chain all still apply to it. One `JsonRepair` event is
     /// emitted for the attempt, recording whether it succeeded.
+    ///
+    /// Truncation recovery (ADR-069): a code/debug reply that looks
+    /// cut off — over [`TRUNCATION_MIN_CHARS`] characters with
+    /// braces/brackets (or a string) never closed — skips repair
+    /// entirely and goes straight to
+    /// [`Self::truncation_recovery`]: the repair prompt would cap
+    /// the raw reply at 4000 characters and ask for the same giant
+    /// output corrected, which truncates again (live: two wordfreq
+    /// runs died at step 1 exactly this way). A smaller unparseable
+    /// reply keeps the repair path unchanged — a missing bracket on
+    /// a small reply is malformed, not truncated — and only if the
+    /// repair reply itself comes back giant and cut off does the
+    /// one recovery follow it. So per call the extra completions
+    /// are bounded: at most one repair plus at most one recovery,
+    /// and the giant-first-reply case spends only the recovery.
+    /// Boss plan / completion-review replies never take the
+    /// recovery: their schemas carry no patch replacement to
+    /// shrink, so "one file, ~120 lines" would be meaningless
+    /// there; their repair path is unchanged.
     fn complete_json(
         &mut self,
         role: &str,
@@ -1584,6 +1603,15 @@ impl LiveRouterPlanner {
         let response = self.complete(role, prompt, session)?;
         if let Some(value) = extract_json(&response) {
             return Ok(value);
+        }
+        // ADR-069: a giant cut-off patch reply goes straight to
+        // truncation recovery — repair would re-ask for the same
+        // oversized output and truncate again. Patch roles only;
+        // boss/review replies keep the repair path below.
+        if is_patch_role(role) {
+            if let Some(detail) = truncation_detail(&response) {
+                return self.truncation_recovery(role, prompt, schema, session, label, detail);
+            }
         }
         let detail = parse_failure_kind(&response);
         let (capped, cut) = if response.chars().count() > 4000 {
@@ -1635,9 +1663,91 @@ impl LiveRouterPlanner {
                     },
                     session,
                 );
+                // ADR-069: the first reply was small enough to
+                // repair, but the repair reply itself came back
+                // giant and cut off — the one recovery follows.
+                // Any other second failure aborts exactly as
+                // before, with no third call.
+                if is_patch_role(role) {
+                    if let Some(detail) = truncation_detail(&repaired) {
+                        return self
+                            .truncation_recovery(role, prompt, schema, session, label, detail);
+                    }
+                }
                 Err(EngineError::Aborted(format!(
                     "{label} returned no parseable JSON: {}",
                     first_line(&repaired)
+                )))
+            }
+        }
+    }
+
+    /// The one truncation-recovery re-prompt (ADR-069): the
+    /// code/debug reply was cut off mid-JSON because the patch was
+    /// too large to finish, so ask the same role once for a
+    /// smaller reply — one file, at most one patch, a replacement
+    /// of at most ~120 lines, no whole-file rewrite — under the
+    /// same schema, with the full original prompt repeated above
+    /// the follow-up (ADR-054: completions are stateless, and the
+    /// smaller patch still needs the TASK, the step scope and the
+    /// blocks). The cut-off reply itself is not echoed back: it is
+    /// giant, incomplete, and re-sending it would spend the budget
+    /// the recovery is trying to save. Goes through `complete`,
+    /// so caps, cancel, the deadline reserve and the fallback
+    /// chain all apply. Exactly one attempt; a recovery reply
+    /// that still does not parse aborts with the same error shape
+    /// as a failed repair. One `TruncationRecovery` event records
+    /// the attempt and whether it succeeded.
+    fn truncation_recovery(
+        &mut self,
+        role: &str,
+        prompt: &str,
+        schema: &str,
+        session: &Session,
+        label: &str,
+        detail: String,
+    ) -> Result<Value, EngineError> {
+        let recovery_prompt = follow_up_prompt(
+            prompt,
+            &format!(
+                "Your previous reply was cut off before the JSON finished ({detail}) — \
+                 the patch was too large to complete. Reply again with a SMALLER patch:\n\
+                 - Patch ONE file only, with at most one patch.\n\
+                 - Keep the `replacement` to at most about 120 lines; if the step needs \
+                 more than that, do the first part only and leave the rest for a later step.\n\
+                 - Do not use a whole-file `rewrite` in this reply.\n\
+                 Reply with ONLY the JSON, using exactly this schema:\n\
+                 {schema}\n\
+                 No prose, no markdown fences, no commentary."
+            ),
+        );
+        let recovered = self.complete(role, &recovery_prompt, session)?;
+        match extract_json(&recovered) {
+            Some(value) => {
+                self.emit(
+                    AgentEventKind::TruncationRecovery {
+                        role: role.to_string(),
+                        attempt: 1,
+                        succeeded: true,
+                        detail,
+                    },
+                    session,
+                );
+                Ok(value)
+            }
+            None => {
+                self.emit(
+                    AgentEventKind::TruncationRecovery {
+                        role: role.to_string(),
+                        attempt: 1,
+                        succeeded: false,
+                        detail,
+                    },
+                    session,
+                );
+                Err(EngineError::Aborted(format!(
+                    "{label} returned no parseable JSON: {}",
+                    first_line(&recovered)
                 )))
             }
         }
@@ -4333,15 +4443,14 @@ fn task_named_files(task: &str, root: &Path) -> Vec<PathBuf> {
 /// diagnostics above it are only a summary.
 const VERIFY_STDERR_CHARS: usize = 2000;
 
-/// A short, honest classification of why `extract_json` failed, for the
-/// repair prompt and the `JsonRepair` event. It counts brace/bracket
-/// balance outside strings and never claims more than the text shows.
-fn parse_failure_kind(text: &str) -> String {
+/// Brace/bracket balance of a reply, counted outside strings:
+/// `(curly, square, in_string)` — net open counts (positive means
+/// closers are missing) and whether the text ends inside a string.
+/// Shared by `parse_failure_kind` and `truncation_detail` so the
+/// two classifications can never disagree about the shape.
+fn json_balance(text: &str) -> (i32, i32, bool) {
     let cleaned = va_core::router_client::strip_think_blocks(text);
     let trimmed = cleaned.trim();
-    if !trimmed.contains('{') {
-        return "no JSON object found in the reply".to_string();
-    }
     let mut curly = 0i32;
     let mut square = 0i32;
     let mut in_string = false;
@@ -4361,10 +4470,65 @@ fn parse_failure_kind(text: &str) -> String {
             _ => {}
         }
     }
+    (curly, square, in_string)
+}
+
+/// A short, honest classification of why `extract_json` failed, for the
+/// repair prompt and the `JsonRepair` event. It counts brace/bracket
+/// balance outside strings and never claims more than the text shows.
+fn parse_failure_kind(text: &str) -> String {
+    let cleaned = va_core::router_client::strip_think_blocks(text);
+    let trimmed = cleaned.trim();
+    if !trimmed.contains('{') {
+        return "no JSON object found in the reply".to_string();
+    }
+    let (curly, square, _) = json_balance(text);
     if curly != 0 || square != 0 {
         return "unbalanced braces/brackets in the JSON".to_string();
     }
     "the reply is not valid JSON (check quotes, commas and escaping)".to_string()
+}
+
+/// The roles whose replies carry patches — the only replies
+/// truncation recovery (ADR-069) applies to. Boss plan and
+/// completion-review replies have no replacement to shrink.
+fn is_patch_role(role: &str) -> bool {
+    role == "code" || role == "debug"
+}
+
+/// A reply longer than this many characters that never closes its
+/// JSON is treated as cut off, not merely malformed (ADR-069).
+/// The bound is the repair prompt's own raw-reply cap: past it,
+/// repair cannot even show the model its full reply, and asking
+/// for that much JSON corrected re-runs the truncation. At or
+/// under it, a missing closer is the small malformed shape repair
+/// already fixes, so the repair path stays first.
+const TRUNCATION_MIN_CHARS: usize = 4000;
+
+/// Truncation evidence for an unparseable reply (ADR-069), or
+/// `None` when the reply does not look cut off. Cut off means:
+/// over [`TRUNCATION_MIN_CHARS`] characters, a JSON object was
+/// started, and the structure never closed — net-open braces or
+/// brackets, or the text ends inside a string (a replacement cut
+/// mid-line). Extra closers (net-negative) are malformed, not
+/// truncated, and stay on the repair path. `complete` returns
+/// text only, so no `finish_reason` is available to consult; this
+/// structural evidence is what the reply itself shows, and the
+/// returned detail says exactly that much.
+fn truncation_detail(text: &str) -> Option<String> {
+    let cleaned = va_core::router_client::strip_think_blocks(text);
+    let trimmed = cleaned.trim();
+    let chars = trimmed.chars().count();
+    if chars <= TRUNCATION_MIN_CHARS || !trimmed.contains('{') {
+        return None;
+    }
+    let (curly, square, in_string) = json_balance(text);
+    if curly > 0 || square > 0 || in_string {
+        return Some(format!(
+            "the reply ran to {chars} characters and its JSON never closed"
+        ));
+    }
+    None
 }
 
 /// A short, honest classification of what an empty code/debug reply
@@ -4426,7 +4590,8 @@ fn malformed_read_detail(value: &Value) -> String {
 /// original code prompt is ~4–5 KB and a call makes at most
 /// candidates × (one abort re-prompt + ≤4 read rounds) plus one
 /// empty and one malformed-read re-prompt, each with at most one
-/// JSON repair; since ADR-055 a follow-up also repeats every
+/// JSON repair and at most one truncation recovery (ADR-069);
+/// since ADR-055 a follow-up also repeats every
 /// read section gathered so far (≤4 rounds × the 16 KiB inline
 /// cap per candidate, accumulated across candidates, byte-
 /// identical sections stored once).
@@ -5996,6 +6161,34 @@ mod tests {
             .collect()
     }
 
+    fn truncation_recovery_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(String, u32, bool, String)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::TruncationRecovery {
+                    role,
+                    attempt,
+                    succeeded,
+                    detail,
+                } => Some((role.clone(), *attempt, *succeeded, detail.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The wordfreq trial shape (2026-12-16): one giant patch whose
+    /// replacement runs past the output limit, so the reply ends
+    /// inside the replacement string and the JSON never closes.
+    fn giant_truncated_patch() -> String {
+        format!(
+            r#"{{"patches":[{{"file":"src/count.rs","target_hash":"ABCD","replacement":"{}"#,
+            "pub fn count() {}\\n".repeat(300)
+        )
+    }
+
     #[test]
     fn json_repair_recovers_a_missing_bracket() {
         let root = temp_root("json-repair-ok");
@@ -6523,6 +6716,207 @@ mod tests {
             "no repair event for valid JSON: {:?}",
             events.borrow()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncation_detail_only_names_giant_unclosed_replies() {
+        // The trial shape: giant, ends inside the replacement
+        // string, JSON never closes.
+        let giant = giant_truncated_patch();
+        assert!(giant.chars().count() > TRUNCATION_MIN_CHARS);
+        assert!(extract_json(&giant).is_none());
+        let detail = truncation_detail(&giant).expect("giant unclosed reply is truncated");
+        assert!(detail.contains("never closed"), "detail: {detail}");
+        // Small and unclosed is malformed, not truncated: the
+        // missing-bracket trial shape stays on the repair path.
+        assert_eq!(truncation_detail(MALFORMED_MISSING_BRACKET), None);
+        // Giant but balanced (a missing value, not a cut-off) is
+        // not truncation either.
+        let balanced = format!("{{\"a\":{}}}", " ".repeat(TRUNCATION_MIN_CHARS));
+        assert_eq!(truncation_detail(&balanced), None);
+        // Giant with extra closers is malformed, not cut off.
+        let extra = format!("{{\"a\":1}}{}", "}".repeat(TRUNCATION_MIN_CHARS));
+        assert_eq!(truncation_detail(&extra), None);
+        // No JSON object at all, however long, is not truncation.
+        assert_eq!(
+            truncation_detail(&"prose ".repeat(TRUNCATION_MIN_CHARS)),
+            None
+        );
+    }
+
+    #[test]
+    fn giant_truncated_patch_recovers_with_a_small_patch_that_applies() {
+        // ADR-069, the wordfreq death: the code model returns one
+        // giant patch, the reply is cut off, and repair would
+        // re-ask for the same giant output. Instead the one
+        // recovery demands a smaller patch, and the small valid
+        // patch it returns applies.
+        let (root, _short, valid) = patch_lib_root("truncation-recovery-e2e");
+        let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        let giant = giant_truncated_patch();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&giant)), (200, chat_body(&valid))]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the recovery patch yields a patch");
+        server.join().expect("fake Router thread");
+        // Exactly two completions: the giant first reply and the
+        // one recovery — repair was skipped, not spent first.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        // The recovery prompt repeats the original code prompt
+        // (ADR-054), names the cut-off, and demands the smaller
+        // shape; it does not ask for the giant reply corrected.
+        for needle in [
+            "Add a greet function.",
+            "FOLLOW-UP",
+            "cut off",
+            "ONE file only",
+            "120 lines",
+        ] {
+            assert!(
+                bodies[1].contains(needle),
+                "recovery prompt must contain {needle:?}: {}",
+                bodies[1]
+            );
+        }
+        assert!(
+            !bodies[1].contains("corrected JSON"),
+            "recovery is not a repair re-prompt: {}",
+            bodies[1]
+        );
+        let recoveries = truncation_recovery_events(&events);
+        assert_eq!(recoveries.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(recoveries[0].0, "code");
+        assert_eq!(recoveries[0].1, 1);
+        assert!(recoveries[0].2, "the recovery succeeded: {recoveries:?}");
+        assert!(
+            json_repair_events(&events).is_empty(),
+            "no repair event when recovery replaces repair: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let after = crate::patcher::apply_patch(&lib, &op)
+                    .expect("the recovery patch applies to the file");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncation_recovery_aborts_when_the_recovery_also_truncates() {
+        // ADR-069 bound: one recovery, then the honest abort with
+        // the same error shape a failed repair dies with — never a
+        // third call.
+        let root = temp_root("truncation-recovery-fail");
+        let giant = giant_truncated_patch();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&giant)), (200, chat_body(&giant))]);
+        let (mut planner, events) = repair_planner(&root, port);
+        let session = Session::new();
+        match planner.complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code") {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(
+                    msg.starts_with("code returned no parseable JSON:"),
+                    "message: {msg}"
+                );
+            }
+            other => panic!("expected Aborted(no parseable JSON), got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let recoveries = truncation_recovery_events(&events);
+        assert_eq!(recoveries.len(), 1, "events: {:?}", events.borrow());
+        assert!(!recoveries[0].2, "the recovery failed: {recoveries:?}");
+        assert!(json_repair_events(&events).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_truncated_garbage_keeps_the_repair_path_with_no_recovery() {
+        // Balanced but invalid JSON is malformed, not cut off:
+        // repair runs exactly as before and no recovery call is
+        // spent.
+        let root = temp_root("truncation-garbage-repair");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(r#"{"a": }"#)),
+            (200, chat_body(r#"{"done":true}"#)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        let session = Session::new();
+        let value = planner
+            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .expect("the repair output parses");
+        assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert!(
+            bodies[1].contains("corrected"),
+            "the second call is the repair re-prompt: {}",
+            bodies[1]
+        );
+        let repairs = json_repair_events(&events);
+        assert_eq!(repairs.len(), 1, "events: {:?}", events.borrow());
+        assert!(repairs[0].2);
+        assert!(
+            truncation_recovery_events(&events).is_empty(),
+            "no recovery for non-truncated garbage: {:?}",
+            events.borrow()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repair_reply_that_truncates_gets_the_one_recovery() {
+        // Composition bound (ADR-069): a small malformed reply
+        // earns its repair; when the repair reply itself comes
+        // back giant and cut off, the one recovery follows it —
+        // three completions total for the call, never more.
+        let root = temp_root("truncation-after-repair");
+        let giant = giant_truncated_patch();
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(MALFORMED_MISSING_BRACKET)),
+            (200, chat_body(&giant)),
+            (200, chat_body(r#"{"done":true}"#)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        let session = Session::new();
+        let value = planner
+            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .expect("the recovery output parses");
+        assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        assert!(
+            bodies[1].contains("corrected"),
+            "the second call is the repair: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[2].contains("cut off"),
+            "the third call is the recovery: {}",
+            bodies[2]
+        );
+        let repairs = json_repair_events(&events);
+        assert_eq!(repairs.len(), 1, "events: {:?}", events.borrow());
+        assert!(!repairs[0].2, "the repair failed: {repairs:?}");
+        let recoveries = truncation_recovery_events(&events);
+        assert_eq!(recoveries.len(), 1, "events: {:?}", events.borrow());
+        assert!(recoveries[0].2, "the recovery succeeded: {recoveries:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
