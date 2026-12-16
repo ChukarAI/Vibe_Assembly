@@ -1372,7 +1372,9 @@ impl LiveRouterPlanner {
         };
         // The Boss plans with the workspace inventory in view
         // (ADR-052): the same bounded paths-with-sizes listing the
-        // completion review judges on (ADR-050). Without it the
+        // completion review judges on (ADR-050), in its lean form
+        // — file heads are review-only (ADR-059), so this prompt
+        // is byte-unchanged by them. Without it the
         // Boss plans blind to file state — live, after a review
         // rejection named the main.rs/report.rs stubs, it kept
         // planning steps against the already-complete model.rs
@@ -1396,7 +1398,8 @@ impl LiveRouterPlanner {
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
             completion_missing_section,
-            self.workspace_inventory(session),
+            // Lean inventory, no file heads (ADR-059).
+            self.workspace_inventory(session, false),
             self.repomap_rendered.as_deref().unwrap_or(""),
             // ADR-053: write prompts omit recorded abort thoughts.
             surface.render_for_write_prompt(&working_set),
@@ -2990,28 +2993,31 @@ impl LiveRouterPlanner {
     }
 
     /// The completion-review prompt (ADR-050): the TASK, a bounded
-    /// workspace inventory (paths with byte/line counts, never
-    /// contents), and the verification results the gate just
-    /// produced. The instruction is narrow on purpose: judge only
-    /// whether the TASK's stated requirements are present; a
-    /// stub/placeholder file the TASK names means incomplete; do
-    /// not demand quality beyond the TASK.
+    /// workspace inventory (paths with byte/line counts, plus —
+    /// review-only, ADR-059 — each listed file's capped head),
+    /// and the verification results the gate just produced. The
+    /// instruction is narrow on purpose: judge only whether the
+    /// TASK's stated requirements are present; a stub/placeholder
+    /// head the TASK names means incomplete even when the file's
+    /// size looks plausible; do not demand quality beyond the
+    /// TASK.
     fn completion_review_prompt(&self, session: &Session) -> String {
         format!(
             "COMPLETION REVIEW — judge whether the TASK below is complete in the workspace as it stands now.\n\n\
              TASK\n{}\n\n\
-             WORKSPACE INVENTORY (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
+             WORKSPACE INVENTORY (source file paths with byte/line counts; a listed file may be followed by its first lines prefixed \"    | \" — its head, capped per file and in total; \"[head truncated]\" marks a cut head)\n{}\n\n\
              VERIFICATION RESULTS\n{}\n\n\
              Rules:\n\
              - Judge only whether the TASK's stated requirements are present in the workspace. The verification results prove the code compiles and its tests pass; they do not prove the TASK is complete.\n\
-             - A stub or placeholder file named by the TASK (for example a 1-line `fn main() {{}}` where the TASK demands a CLI, or a placeholder comment where it demands a module) means the task is incomplete. Byte/line counts are evidence: a file the TASK demands real behaviour from cannot be a few bytes.\n\
+             - Use the file heads as evidence, not only the counts: a placeholder/stub head named by the TASK (for example a TODO/placeholder comment, an empty body, or a 1-line `fn main() {{}}` where the TASK demands a CLI) means the task is incomplete even if its byte/line counts look plausible, and a head showing the TASK's demanded behaviour is evidence it is present. A truncated or omitted head proves nothing by itself — judge it by the counts and the rest of the inventory.\n\
              - Do not demand quality, features, or tests beyond what the TASK states. A small file is complete when the TASK only asks for something small.\n\
              - Reply with JSON only, no prose, using exactly this schema:\n\
              {}\n\
              - If every requirement in the TASK is present, reply {{\"complete\":true,\"missing\":[]}}.\n\
              - Otherwise reply {{\"complete\":false,\"missing\":[\"each concrete requirement still missing, naming the file or behaviour\"]}}.",
             self.task_text(),
-            self.workspace_inventory(session),
+            // Heads included: review-only (ADR-059).
+            self.workspace_inventory(session, true),
             self.verification_summary(),
             COMPLETION_REVIEW_SCHEMA,
         )
@@ -3059,16 +3065,25 @@ impl LiveRouterPlanner {
 
     /// A deterministic, bounded inventory of the workspace's source
     /// files for the completion review (ADR-050) and the Boss plan
-    /// prompt (ADR-052): relative paths
-    /// with byte counts, plus line counts for files small enough to
-    /// count cheaply. Contents are never included. Files the run
-    /// touched and files the TASK names come first (they are what
-    /// completeness is judged on), then the rest in path order; the
-    /// listing caps at `MAX_INVENTORY_FILES` and says so.
-    /// `target/`, `.ai/`, `.git/` and `node_modules/` are excluded,
-    /// secret-looking paths (the ADR-042 denylist) are excluded,
-    /// and symlinks are not followed.
-    fn workspace_inventory(&self, session: &Session) -> String {
+    /// prompt (ADR-052): relative paths with byte counts, plus
+    /// line counts for files small enough to count cheaply. With
+    /// `include_heads` (the completion review only, ADR-059) each
+    /// listed regular file is followed by its capped head — first
+    /// `MAX_INVENTORY_HEAD_LINES` lines, at most
+    /// `MAX_INVENTORY_HEAD_BYTES` rendered bytes per file and
+    /// `MAX_INVENTORY_HEADS_TOTAL_BYTES` across the inventory,
+    /// separators and the omitted-heads note included, so the
+    /// headed inventory is at most that many bytes longer than the
+    /// lean one. The Boss plan passes `false` and its prompt is
+    /// byte-unchanged. Files the run touched and files the TASK
+    /// names come first (they are what completeness is judged on,
+    /// and they claim the head budget first), then the rest in
+    /// path order; the listing caps at `MAX_INVENTORY_FILES` and
+    /// says so. `target/`, `.ai/`, `.git/` and `node_modules/` are
+    /// excluded, secret-looking paths (the ADR-042 denylist) are
+    /// excluded from listing and therefore from heads, and
+    /// symlinks are not followed.
+    fn workspace_inventory(&self, session: &Session, include_heads: bool) -> String {
         let root = self.config.repo_root.clone();
         // Files this run patched, from the session trajectory.
         let mut touched: Vec<PathBuf> = Vec::new();
@@ -3138,6 +3153,12 @@ impl LiveRouterPlanner {
         }
         let total = ordered.len();
         let mut lines: Vec<String> = Vec::new();
+        // Head budget (ADR-059): the reserve keeps room for the
+        // omitted-heads note, so heads plus separators plus that
+        // note never grow the inventory past the total bound.
+        let mut heads_budget =
+            MAX_INVENTORY_HEADS_TOTAL_BYTES.saturating_sub(INVENTORY_HEAD_OMITTED_NOTE_RESERVE);
+        let mut heads_omitted = 0usize;
         for rel in ordered.iter().take(MAX_INVENTORY_FILES) {
             let full = root.join(rel);
             let Ok(metadata) = std::fs::symlink_metadata(&full) else {
@@ -3165,6 +3186,24 @@ impl LiveRouterPlanner {
             } else {
                 lines.push(format!("- {} — {bytes} bytes", display_rel_path(rel)));
             }
+            if include_heads {
+                // The cap leaves one byte for the separator newline
+                // joining the head block to the inventory, so the
+                // budget accounts for every byte heads add.
+                let cap = MAX_INVENTORY_HEAD_BYTES.min(heads_budget.saturating_sub(1));
+                match inventory_head_block(&full, bytes, cap) {
+                    Some(block) => {
+                        heads_budget -= block.len() + 1;
+                        lines.push(block);
+                    }
+                    None => heads_omitted += 1,
+                }
+            }
+        }
+        if heads_omitted > 0 {
+            lines.push(format!(
+                "[file heads omitted for {heads_omitted} listed file(s): {MAX_INVENTORY_HEADS_TOTAL_BYTES}-byte head budget reached]"
+            ));
         }
         if total > MAX_INVENTORY_FILES {
             lines.push(format!(
@@ -3556,11 +3595,30 @@ const MAX_COMPLETION_REVIEW_REJECTIONS: u32 = 2;
 /// Caps for one completion review (ADR-050): at most this many
 /// missing items are carried into the next planning round (each
 /// already truncated), and the workspace inventory lists at most
-/// this many files, saying so when it truncates. The inventory is
-/// paths with byte/line counts only — never file contents — so the
-/// caps bound prompt size, not exposure.
+/// this many files, saying so when it truncates.
 const MAX_COMPLETION_MISSING_ITEMS: usize = 20;
 const MAX_INVENTORY_FILES: usize = 200;
+/// File-head caps for the completion-review inventory (ADR-059):
+/// at most this many lines per listed file, at most this many
+/// rendered bytes per head block (prefixes and the truncation
+/// marker included, so a minified one-line file cannot blow the
+/// budget), and at most this many bytes of heads across the whole
+/// inventory — separator newlines and the omitted-heads note
+/// included, so the headed inventory exceeds the lean one by at
+/// most the total. Touched and task-named files list first and
+/// claim the budget first; later heads are omitted and the note
+/// says how many. The Boss-plan inventory carries no heads.
+const MAX_INVENTORY_HEAD_LINES: usize = 12;
+const MAX_INVENTORY_HEAD_BYTES: usize = 1024;
+const MAX_INVENTORY_HEADS_TOTAL_BYTES: usize = 8192;
+/// Bytes of the total head budget held back for the
+/// omitted-heads note (74 bytes at the 200-file cap, plus its
+/// separator), so stating the omission never breaks the bound.
+const INVENTORY_HEAD_OMITTED_NOTE_RESERVE: usize = 96;
+/// Every head line carries this prefix, so file content cannot
+/// pose as an inventory line or a prompt heading.
+const INVENTORY_HEAD_PREFIX: &str = "    | ";
+const INVENTORY_HEAD_TRUNCATED_MARKER: &str = "    | [head truncated]";
 /// Walk bound for the inventory: directory entries visited before
 /// the listing is declared truncated, so a huge workspace cannot
 /// make the review itself unbounded work.
@@ -3742,6 +3800,107 @@ fn interpret_completion_review(value: &Value) -> (bool, Vec<String>) {
     } else {
         (false, missing)
     }
+}
+
+/// One listed file's head block for the completion-review
+/// inventory (ADR-059), or `None` when even a marker cannot fit
+/// `cap` rendered bytes and the head must be omitted under the
+/// total budget. Only ever called for a file the inventory
+/// already lists, so the ADR-042 denylist, the excluded trees
+/// and the no-symlink rule have already decided; the metadata is
+/// re-checked here so a path swapped for a symlink since listing
+/// is not followed as far as metadata can tell. The read is
+/// bounded to `MAX_INVENTORY_HEAD_BYTES + 1` bytes — enough to
+/// fill the per-file cap and to know more content exists — so a
+/// huge or minified file costs a bounded read and renders a
+/// bounded, truncation-marked head. Content is lossy UTF-8,
+/// except binary-looking content (a NUL or a control byte other
+/// than tab/CR/LF in the sample, UTF-16 included), whose head is
+/// skipped with a marker line instead of sending raw bytes to
+/// the reviewer. An empty file and an unreadable file also get
+/// explicit marker lines: both are completeness evidence.
+fn inventory_head_block(full: &Path, file_bytes: u64, cap: usize) -> Option<String> {
+    let single = |text: &str| {
+        let block = format!("{INVENTORY_HEAD_PREFIX}{text}");
+        (block.len() <= cap).then_some(block)
+    };
+    if file_bytes == 0 {
+        return single("(empty file)");
+    }
+    match std::fs::symlink_metadata(full) {
+        Ok(metadata) if metadata.is_file() => {}
+        _ => return single("(head unavailable; file could not be read)"),
+    }
+    let sample = std::fs::File::open(full).and_then(|file| {
+        use std::io::Read as _;
+        let mut sample = Vec::new();
+        file.take(MAX_INVENTORY_HEAD_BYTES as u64 + 1)
+            .read_to_end(&mut sample)?;
+        Ok(sample)
+    });
+    let sample = match sample {
+        Ok(sample) => sample,
+        Err(_) => return single("(head unavailable; file could not be read)"),
+    };
+    if sample.iter().any(|byte| {
+        *byte == 0 || (byte.is_ascii_control() && !matches!(byte, b'\t' | b'\n' | b'\r'))
+    }) {
+        return single("(binary-looking content; head omitted)");
+    }
+    let text = String::from_utf8_lossy(&sample);
+    let mut head_lines: Vec<&str> = text.split('\n').collect();
+    if text.ends_with('\n') {
+        // The empty tail after a final newline is not a line.
+        head_lines.pop();
+    }
+    let truncated = file_bytes > sample.len() as u64 || head_lines.len() > MAX_INVENTORY_HEAD_LINES;
+    let mut block = head_lines
+        .iter()
+        .take(MAX_INVENTORY_HEAD_LINES)
+        .map(|line| {
+            format!(
+                "{INVENTORY_HEAD_PREFIX}{}",
+                line.strip_suffix('\r').unwrap_or(line)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !truncated && block.len() <= cap {
+        return Some(block);
+    }
+    if truncated && block.len() + 1 + INVENTORY_HEAD_TRUNCATED_MARKER.len() <= cap {
+        block.push('\n');
+        block.push_str(INVENTORY_HEAD_TRUNCATED_MARKER);
+        return Some(block);
+    }
+    // Over cap: a long or minified line, lossy-UTF-8 expansion,
+    // or the marker itself pushed the block over. Cut the content
+    // on a char boundary so block plus marker fits exactly.
+    let content_cap = cap.checked_sub(1 + INVENTORY_HEAD_TRUNCATED_MARKER.len())?;
+    if content_cap <= INVENTORY_HEAD_PREFIX.len() {
+        return None;
+    }
+    let mut cut = content_cap.min(block.len());
+    while !block.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    block.truncate(cut);
+    // Drop a dangling prefix or blank tail left by the cut.
+    loop {
+        if block.ends_with(INVENTORY_HEAD_PREFIX) {
+            block.truncate(block.len() - INVENTORY_HEAD_PREFIX.len());
+        } else if block.ends_with('\n') {
+            block.pop();
+        } else {
+            break;
+        }
+    }
+    if block.is_empty() {
+        return None;
+    }
+    block.push('\n');
+    block.push_str(INVENTORY_HEAD_TRUNCATED_MARKER);
+    Some(block)
 }
 
 /// Whether an inventory path may be listed at all (ADR-050): inside
@@ -10572,10 +10731,12 @@ mod tests {
 
     #[test]
     fn workspace_inventory_lists_sizes_and_excludes_secrets_and_trees() {
-        // The inventory is paths with byte/line counts only:
-        // touched files first, task-named files included, and
-        // secret-looking paths plus target/.ai/node_modules never
-        // listed — no file content ever reaches the review prompt.
+        // The lean inventory is paths with byte/line counts only
+        // and the headed one (ADR-059) adds capped first lines for
+        // listed files: touched files first, task-named files
+        // included, and secret-looking paths plus
+        // target/.ai/node_modules never listed in either form —
+        // so no denylisted path or head ever reaches a prompt.
         let root = temp_root("review-inventory");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -10597,7 +10758,7 @@ mod tests {
             summary: "patched".to_string(),
         });
         session.commit().unwrap();
-        let inventory = planner.workspace_inventory(&session);
+        let inventory = planner.workspace_inventory(&session, false);
         assert!(
             inventory.lines().next().unwrap().contains("src/store.rs"),
             "touched files list first: {inventory}"
@@ -10607,6 +10768,15 @@ mod tests {
             "inventory: {inventory}"
         );
         assert!(inventory.contains("src/lib.rs"), "inventory: {inventory}");
+        assert!(
+            !inventory.contains(INVENTORY_HEAD_PREFIX),
+            "lean inventory must carry no heads: {inventory}"
+        );
+        let headed = planner.workspace_inventory(&session, true);
+        assert!(
+            headed.contains("    | fn main() {}"),
+            "headed inventory must show the listed stub's head: {headed}"
+        );
         for banned in [
             ".env",
             "credentials",
@@ -10618,6 +10788,10 @@ mod tests {
             assert!(
                 !inventory.contains(banned),
                 "inventory must not contain {banned}: {inventory}"
+            );
+            assert!(
+                !headed.contains(banned),
+                "headed inventory must not contain {banned}: {headed}"
             );
         }
         assert_eq!(
@@ -10696,6 +10870,208 @@ mod tests {
         assert!(
             !prompt.contains("[thought]: abort:"),
             "plan prompt must not re-show a recorded abort (ADR-053): {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completion_review_prompt_shows_file_heads_plan_prompt_stays_lean() {
+        // ADR-059: the review inventory carries each listed file's
+        // head, so a stub padded to a plausible size is visible as
+        // a stub; the Boss-plan inventory stays lean (no heads),
+        // and denylisted files appear in neither prompt — no path,
+        // no head.
+        let root = temp_root("review-heads");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut stub = String::from("// TODO: placeholder, the CLI is not implemented yet\n");
+        for _ in 0..40 {
+            stub.push_str("// filler comment line to pad the stub to a plausible size\n");
+        }
+        stub.push_str("fn main() {}\n");
+        std::fs::write(root.join("src/main.rs"), &stub).unwrap();
+        std::fs::write(
+            root.join("src/model.rs"),
+            "pub struct HeadEvidenceExpense {\n    pub category: String,\n    pub cents: i64,\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".env"), "SECRET=headsecretmarker\n").unwrap();
+        std::fs::write(
+            root.join("credentials.json"),
+            "{\"token\":\"headsecretmarker\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".ai/active_task.md"),
+            "Build the expense CLI in src/main.rs using src/model.rs.",
+        )
+        .unwrap();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let mut planner = gate_planner(&root, port);
+        let session = Session::new();
+        planner.boss_plan(&session).expect("boss plan parses");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let plan_prompt = user_prompt_of(&bodies[0]);
+        let review_prompt = planner.completion_review_prompt(&session);
+        // The reviewer sees the placeholder head and the real
+        // file's head, and is told to judge on them.
+        assert!(
+            review_prompt.contains("    | // TODO: placeholder"),
+            "review prompt must show the stub head: {review_prompt}"
+        );
+        assert!(
+            review_prompt.contains("    | pub struct HeadEvidenceExpense"),
+            "review prompt must show the real file's head: {review_prompt}"
+        );
+        assert!(
+            review_prompt.contains("placeholder/stub head"),
+            "review prompt must carry the head rule: {review_prompt}"
+        );
+        assert!(
+            review_prompt.contains("even if its byte/line counts look plausible"),
+            "review prompt must carry the head rule: {review_prompt}"
+        );
+        // The plan prompt is lean: sizes, but no head content and
+        // no head prefix lines.
+        assert!(
+            plan_prompt.contains("src/main.rs —"),
+            "plan prompt must keep the lean inventory: {plan_prompt}"
+        );
+        for head_only in [
+            "TODO: placeholder",
+            "HeadEvidenceExpense",
+            INVENTORY_HEAD_PREFIX,
+        ] {
+            assert!(
+                !plan_prompt.contains(head_only),
+                "plan prompt must not carry heads ({head_only}): {plan_prompt}"
+            );
+        }
+        // Denylisted files are absent entirely from both prompts.
+        for banned in [".env", "credentials", "headsecretmarker"] {
+            assert!(
+                !review_prompt.contains(banned),
+                "review prompt must not contain {banned}: {review_prompt}"
+            );
+            assert!(
+                !plan_prompt.contains(banned),
+                "plan prompt must not contain {banned}: {plan_prompt}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_inventory_heads_respect_per_file_and_total_caps() {
+        // ADR-059 caps: 12 lines and 1 KiB rendered per file (a
+        // minified one-line file truncates with the marker, never
+        // blows the prompt), 8 KiB of heads across the inventory
+        // (later heads omitted, the note says so, and the headed
+        // inventory stays within the stated bound over the lean
+        // one). Binary-looking and empty files get marker lines.
+        assert_eq!(MAX_INVENTORY_HEAD_LINES, 12);
+        assert_eq!(MAX_INVENTORY_HEAD_BYTES, 1024);
+        assert_eq!(MAX_INVENTORY_HEADS_TOTAL_BYTES, 8192);
+        let root = temp_root("review-head-caps");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/minified.rs"),
+            format!("pub const DATA: &str = \"{}\";\n", "q".repeat(5000)),
+        )
+        .unwrap();
+        let many: String = (1..=30).map(|i| format!("// head line {i:02}\n")).collect();
+        std::fs::write(root.join("src/many.rs"), many).unwrap();
+        std::fs::write(
+            root.join("src/blob.rs"),
+            b"pub fn blob() {}\x00binarysecretmarker\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/empty.rs"), "").unwrap();
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.task_prompt = Some("Build the thing.".to_string());
+        let planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        let lean = planner.workspace_inventory(&session, false);
+        let headed = planner.workspace_inventory(&session, true);
+        assert!(
+            headed.len() - lean.len() <= MAX_INVENTORY_HEADS_TOTAL_BYTES,
+            "headed inventory exceeds the stated bound: {} over lean",
+            headed.len() - lean.len()
+        );
+        assert!(
+            headed.contains(INVENTORY_HEAD_TRUNCATED_MARKER),
+            "over-cap heads must be marked truncated: {headed}"
+        );
+        let shown_q = headed.matches('q').count();
+        assert!(
+            (900..=MAX_INVENTORY_HEAD_BYTES).contains(&shown_q),
+            "minified head must fill but not exceed the per-file cap: {shown_q} q bytes"
+        );
+        assert!(
+            headed.contains("    | // head line 12"),
+            "head must show the twelfth line: {headed}"
+        );
+        assert!(
+            !headed.contains("head line 13"),
+            "head must stop at twelve lines: {headed}"
+        );
+        assert!(
+            headed.contains("(binary-looking content; head omitted)"),
+            "binary-looking head must be skipped with a marker: {headed}"
+        );
+        assert!(
+            !headed.contains("binarysecretmarker"),
+            "binary content must not reach the inventory: {headed}"
+        );
+        assert!(
+            headed.contains("(empty file)"),
+            "empty file must be marked: {headed}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Total budget: forty files whose heads each fill the
+        // per-file cap cannot all fit, so later heads are omitted
+        // (paths still listed) and the bound still holds.
+        let root = temp_root("review-head-total");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for i in 0..40 {
+            let content: String = (0..12)
+                .map(|_| format!("// headmarker{i:02} {}\n", "y".repeat(70)))
+                .collect();
+            std::fs::write(root.join("src").join(format!("f{i:02}.rs")), content).unwrap();
+        }
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.task_prompt = Some("Build the thing.".to_string());
+        let planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        let lean = planner.workspace_inventory(&session, false);
+        let headed = planner.workspace_inventory(&session, true);
+        assert!(
+            headed.len() - lean.len() <= MAX_INVENTORY_HEADS_TOTAL_BYTES,
+            "headed inventory exceeds the stated bound: {} over lean",
+            headed.len() - lean.len()
+        );
+        assert!(
+            headed.contains("[file heads omitted for "),
+            "omitted heads must be stated: {headed}"
+        );
+        assert!(
+            headed.contains("headmarker00"),
+            "early heads claim the budget first: {headed}"
+        );
+        assert!(
+            headed.contains("src/f39.rs —"),
+            "later files stay listed by path and size: {headed}"
+        );
+        assert!(
+            !headed.contains("headmarker39"),
+            "later heads must be omitted once the budget is spent: {headed}"
+        );
+        assert!(
+            !lean.contains("headmarker"),
+            "lean inventory must carry no head content: {lean}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
