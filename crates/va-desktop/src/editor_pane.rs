@@ -6,6 +6,7 @@ use gpui::prelude::*;
 use gpui::{div, px, Context, Div, FontWeight, Rgba};
 
 use crate::design::icon::icon;
+use crate::graph_view;
 use crate::state::{EditorView, Workbench};
 use crate::widgets;
 use crate::{theme, ui_kit};
@@ -133,6 +134,18 @@ pub fn render(
                 cx.notify();
             })),
         )
+        .item(
+            SegmentedPillBar::segment(
+                "view-graph",
+                "network",
+                "Graph",
+                state.editor_view == EditorView::Graph,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.set_editor_view(EditorView::Graph);
+                cx.notify();
+            })),
+        )
         .build();
 
     let header = div()
@@ -179,7 +192,11 @@ pub fn render(
                 .child(tabs),
         );
 
-    let body = if state.active_buffer().is_none() {
+    // The graph needs no open buffer: it draws the whole
+    // workspace's dependency data (ADR-093).
+    let body = if state.editor_view == EditorView::Graph {
+        graph_view::render(workbench, cx)
+    } else if state.active_buffer().is_none() {
         no_file_state()
     } else if state.editor_view == EditorView::Diff {
         render_diff(workbench, accent, cx)

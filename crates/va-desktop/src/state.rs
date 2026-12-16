@@ -73,6 +73,9 @@ pub enum BottomTab {
 pub enum EditorView {
     Code,
     Diff,
+    /// Node-link dependency graph (ADR-093) over the ADR-082
+    /// `GraphData` in `WorkbenchState::graph`.
+    Graph,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,6 +348,9 @@ pub struct WorkbenchState {
     pub show_inspector: bool,
     pub bottom_tab: BottomTab,
     pub editor_view: EditorView,
+    /// Selected node in the graph view (workspace-relative
+    /// path), if any (ADR-093).
+    pub graph_selected: Option<String>,
     pub mode: ExecutionMode,
     pub language: LanguageLens,
     pub model: String,
@@ -468,6 +474,7 @@ impl WorkbenchState {
             show_inspector: false,
             bottom_tab: BottomTab::Problems,
             editor_view: EditorView::Code,
+            graph_selected: None,
             mode,
             language,
             model,
@@ -1532,6 +1539,11 @@ impl WorkbenchState {
         self.tree = scan_project_tree(&self.root);
         self.repo_map = RepoMap::scan(&self.root);
         self.graph = self.repo_map.graph(&[]);
+        if let Some(selected) = &self.graph_selected {
+            if !self.graph.nodes.iter().any(|node| &node.id == selected) {
+                self.graph_selected = None;
+            }
+        }
         self.lock = check_task_lock(&self.root);
         self.git_branch = read_git_branch(&self.root);
         self.status_message = format!(

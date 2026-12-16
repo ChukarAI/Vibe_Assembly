@@ -16,6 +16,7 @@ mod branding;
 mod command_palette;
 mod design;
 mod editor_pane;
+mod graph_view;
 mod left_dock;
 mod overlay;
 mod spell;
