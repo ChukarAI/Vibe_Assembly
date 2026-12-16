@@ -40,6 +40,7 @@ use crate::envelope::{check_envelope, repair_envelope, EnvelopeKind};
 use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate, StepFailure};
 use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
+use crate::recipes::{discover_recipes, recipe_names, render_catalog, Recipe};
 use crate::repomap::{load_graph_cache, rust_analyzer_edges, store_graph_cache, RepoEdge, RepoMap};
 use crate::session::{hash_str, ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
 
@@ -485,6 +486,11 @@ pub struct LiveRouterPlanner {
     /// one); a streak from an earlier step never taxes a later
     /// one.
     format_failure_step: usize,
+    /// The recipe the Boss named for the current step (ADR-086):
+    /// its body attaches to this step's coder slice only, and it
+    /// is re-chosen on every planning round. `None` = no recipe
+    /// chosen, the coder prompt carries no recipe text.
+    plan_recipe: Option<Recipe>,
     /// Eight harness surfaces, strictly reset to base at every task start.
     layers: HarnessLayers,
     /// Offline-mock: the no-op patch has been produced.
@@ -633,6 +639,7 @@ impl LiveRouterPlanner {
             prompt_usage: BTreeMap::new(),
             format_failure_streak: 0,
             format_failure_step: 0,
+            plan_recipe: None,
             layers: HarnessLayers::base(),
             offline_patched: false,
         }
@@ -1013,6 +1020,7 @@ impl LiveRouterPlanner {
         self.action_role = None;
         self.format_failure_streak = 0;
         self.format_failure_step = 0;
+        self.plan_recipe = None;
         // A new task re-reads the run records (ADR-067): runs that
         // finished since the last task are history for this one.
         self.run_experience = None;
@@ -2317,10 +2325,18 @@ impl LiveRouterPlanner {
         // ADR-082: dependency edges near the task (<=1 KiB, empty
         // when nothing is near) so related files land in one step.
         let edge_section = self.boss_edge_section(session);
+        // ADR-086: the recipe catalog (name+description lines
+        // only, byte-bounded at discovery) rides the Boss prompt;
+        // bodies never do. A malformed workspace recipe refuses
+        // planning fail-closed, naming the file — an operator
+        // error, not text to silently skip.
+        let recipes = discover_recipes(&self.config.repo_root)
+            .map_err(|e| EngineError::Aborted(format!("recipe catalog refused: {e}")))?;
+        let catalog_section = render_catalog(&recipes);
         let prompt = format!(
             "TASK\n{}\n\n{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
              REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n{}\
-             SESSION CONTEXT\n{}\n\n\
+             SESSION CONTEXT\n{}\n\n{}\n\
              Your job: identify the files and exact blocks needed for the next step of the task.\n\
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
@@ -2342,6 +2358,7 @@ impl LiveRouterPlanner {
             edge_section,
             // ADR-053: write prompts omit recorded abort thoughts.
             surface.render_for_write_prompt(&working_set),
+            catalog_section,
             BOSS_PLAN_SCHEMA,
         );
 
@@ -2360,15 +2377,87 @@ impl LiveRouterPlanner {
         // below — done handling, target parsing, ADR-035 slicing
         // — is unchanged and judges the repaired value exactly as
         // it judged a first-try one.
-        let value = self.complete_json(
-            "boss",
-            &prompt,
-            BOSS_PLAN_SCHEMA,
-            session,
-            EnvelopeKind::BossPlan,
-        )?;
-        // ADR-083: a parsed Boss plan is a usable envelope; the
-        // format-failure streak resets before the code call.
+        // ADR-086: the plan's `recipe` name is strict-decoded
+        // against the catalog. An unknown (or non-string) recipe
+        // is a structured rejection with a denial hint listing
+        // the valid names; one denial re-prompt, then
+        // `envelope_rejected`. Rejections count toward the
+        // ADR-083 format budget. A done plan carries no recipe.
+        let mut denial_hint: Option<String> = None;
+        let value = loop {
+            let attempt_prompt = match &denial_hint {
+                None => prompt.clone(),
+                Some(hint) => follow_up_prompt(&prompt, hint),
+            };
+            let value = self.complete_json(
+                "boss",
+                &attempt_prompt,
+                BOSS_PLAN_SCHEMA,
+                session,
+                EnvelopeKind::BossPlan,
+            )?;
+            if value.get("done").and_then(Value::as_bool) == Some(true) {
+                self.plan_recipe = None;
+                break value;
+            }
+            let valid = recipe_names(&recipes).join(", ");
+            let chosen = match value.get("recipe") {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(name)) => match recipes.iter().find(|r| &r.name == name) {
+                    Some(recipe) => Ok(Some(recipe.clone())),
+                    None => Err(format!(
+                        "unknown recipe `{name}`; valid recipes: {valid}; name one of those or reply \"recipe\":null"
+                    )),
+                },
+                Some(_) => Err(format!(
+                    "recipe must be a recipe name or null; valid recipes: {valid}"
+                )),
+            };
+            match chosen {
+                Ok(recipe) => {
+                    if let Some(recipe) = &recipe {
+                        self.emit(
+                            AgentEventKind::RecipeAttached {
+                                name: recipe.name.clone(),
+                                source: recipe.source.clone(),
+                            },
+                            session,
+                        );
+                    }
+                    self.plan_recipe = recipe;
+                    break value;
+                }
+                Err(detail) => {
+                    self.emit(
+                        AgentEventKind::EnvelopeRejected {
+                            role: "boss".to_string(),
+                            field: "recipe".to_string(),
+                            detail: detail.clone(),
+                        },
+                        session,
+                    );
+                    self.note_format_failure(
+                        "boss",
+                        &format!("envelope rejected ({detail})"),
+                        session,
+                    )?;
+                    if denial_hint.is_some() {
+                        return Err(EngineError::EnvelopeRejected(format!(
+                            "boss envelope rejected after denial re-prompt: {detail}"
+                        )));
+                    }
+                    denial_hint = Some(format!(
+                        "Your previous reply was rejected: {detail}. \
+                         Reply with ONLY JSON using exactly this schema:\n\
+                         {BOSS_PLAN_SCHEMA}\n\
+                         No prose, no markdown fences, no commentary."
+                    ));
+                }
+            }
+        };
+        // ADR-083: a parsed Boss plan with a valid recipe choice
+        // is a usable envelope; the format-failure streak resets
+        // before the code call.
         self.note_format_success();
         // The missing-items section reached the Boss and its reply
         // parsed: consume it (see the section's construction above).
@@ -2770,8 +2859,21 @@ impl LiveRouterPlanner {
             "\n- Whole-file rewrite is available ONLY for the file(s) shown under FULL FILE with the rewrite-mode note above: return the COMPLETE corrected file in \"rewrite\" (every line, including the parts you do not change). Never drop existing functions or tests — a rewrite that loses code is worse than the breakage.\n- Use either \"patches\" or \"rewrite\" for a file, never both for the same file. Patches for other files may accompany a rewrite.\n- Never rewrite a file that is not listed under FULL FILE with the rewrite-mode note above.\n".to_string()
         };
 
+        // ADR-086: the Boss-chosen recipe's body attaches to
+        // this step's slice only. No recipe chosen = no section,
+        // byte-identical to before; the catalog never reaches
+        // the coder.
+        let recipe_section = match &self.plan_recipe {
+            Some(recipe) => format!(
+                "\nRECIPE {} (guidance for this step only; follow it while editing the blocks below)\n{}\n",
+                recipe.name, recipe.body
+            ),
+            // The bare newline keeps the no-recipe prompt
+            // byte-identical to before ADR-086.
+            None => "\n".to_string(),
+        };
         Ok(format!(
-            "TASK\n{}\n\n{}\n\nEXACT BLOCKS TO EDIT\n{}{}\n\nSESSION CONTEXT\n{}\n{}\
+            "TASK\n{}\n\n{}{}\nEXACT BLOCKS TO EDIT\n{}{}\n\nSESSION CONTEXT\n{}\n{}\
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
              Rules:\n\
@@ -2783,6 +2885,7 @@ impl LiveRouterPlanner {
              - If no change is needed, reply {{\"done\":true}}.\n{}",
             self.task_text(),
             self.step_scope_line(),
+            recipe_section,
             block_sections,
             full_sections,
             // ADR-053: write prompts omit recorded abort thoughts.
@@ -4755,7 +4858,7 @@ const MAX_CONSECUTIVE_FORMAT_FAILURES: u32 = 3;
 /// repair asks for the same shape the first call asked for. The
 /// text is the schema the plan prompt always carried inline,
 /// extracted unchanged.
-const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false}";
+const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\"}";
 
 /// The Boss completion-review reply schema (ADR-050), shared by the
 /// review prompt and its JSON-repair re-prompt like the patch schema.
@@ -7944,6 +8047,102 @@ mod tests {
             .filter(|k| matches!(k, AgentEventKind::EnvelopeRejected { .. }))
             .count();
         assert_eq!(rejected, 2, "both rejections logged: {:?}", events.borrow());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recipe_catalog_boss_only_body_in_chosen_slice_only() {
+        // ADR-086: the Boss prompt carries the catalog
+        // (name+description, no bodies); the chosen recipe's
+        // body attaches to the coder slice; the coder never sees
+        // the catalog or another recipe.
+        let (root, short, valid_patch) = patch_lib_root("recipe-slice");
+        let boss = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"true\",\"done\":false,\"recipe\":\"rename-symbol\"}}"
+        );
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&boss)),
+            (200, chat_body(&valid_patch)),
+        ]);
+        let mut planner = gate_planner(&root, port);
+        let session = Session::new();
+        planner.boss_plan(&session).expect("boss plan parses");
+        assert_eq!(
+            planner.plan_recipe.as_ref().map(|r| r.name.as_str()),
+            Some("rename-symbol")
+        );
+        planner.code_action(&session).expect("code patch parses");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2);
+        let boss_prompt = user_prompt_of(&bodies[0]);
+        assert!(boss_prompt.contains("RECIPE CATALOG"), "{boss_prompt}");
+        assert!(
+            boss_prompt.contains("- rename-symbol: Rename a function/type/variable"),
+            "{boss_prompt}"
+        );
+        assert!(
+            !boss_prompt.contains("Renaming a symbol safely"),
+            "recipe body must not reach the Boss prompt: {boss_prompt}"
+        );
+        let code_prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            code_prompt.contains("RECIPE rename-symbol"),
+            "{code_prompt}"
+        );
+        assert!(
+            code_prompt.contains("Renaming a symbol safely"),
+            "chosen body attaches to the slice: {code_prompt}"
+        );
+        assert!(
+            !code_prompt.contains("RECIPE CATALOG"),
+            "coder never sees the catalog: {code_prompt}"
+        );
+        assert!(
+            !code_prompt.contains("add-cli-command"),
+            "coder never sees other recipes: {code_prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unknown_recipe_rejected_with_valid_names_then_null_accepted() {
+        // ADR-086 denial-with-hint: unknown recipe names the
+        // valid set; the re-emit with recipe:null plans clean
+        // and the coder slice carries no recipe text.
+        let (root, short, valid_patch) = patch_lib_root("recipe-unknown");
+        let boss_unknown = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"true\",\"done\":false,\"recipe\":\"refactor-everything\"}}"
+        );
+        let boss_null = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"true\",\"done\":false,\"recipe\":null}}"
+        );
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&boss_unknown)),
+            (200, chat_body(&boss_null)),
+            (200, chat_body(&valid_patch)),
+        ]);
+        let mut planner = gate_planner(&root, port);
+        let session = Session::new();
+        planner.boss_plan(&session).expect("denial re-prompt plans");
+        assert!(planner.plan_recipe.is_none());
+        planner.code_action(&session).expect("code patch parses");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3);
+        let denial = user_prompt_of(&bodies[1]);
+        assert!(
+            denial.contains("unknown recipe `refactor-everything`"),
+            "{denial}"
+        );
+        assert!(
+            denial.contains(
+                "valid recipes: add-cli-command, add-json-field, fix-failing-test, rename-symbol"
+            ),
+            "hint lists valid names: {denial}"
+        );
+        let code_prompt = user_prompt_of(&bodies[2]);
+        assert!(!code_prompt.contains("RECIPE"), "{code_prompt}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -227,6 +227,15 @@ pub enum AgentEventKind {
         field: String,
         detail: String,
     },
+    /// The Boss named a recipe for this step (ADR-086): its body
+    /// attaches to this step's coder slice only. The catalog
+    /// (name+description lines) is Boss-prompt only and never
+    /// reaches the coder; no recipe chosen emits no event and
+    /// the coder prompt carries no recipe text.
+    RecipeAttached {
+        name: String,
+        source: String,
+    },
     /// Dependency-edge source for Boss slicing (ADR-082): whether
     /// rust-analyzer resolved edges were used, served from the
     /// fingerprint cache, or text edges carried the plan because

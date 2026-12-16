@@ -122,6 +122,10 @@ const BOSS_PLAN_FIELDS: &[FieldSpec] = &[
     nested("targets", FieldKind::Array, TARGET_FIELDS),
     field("verify", FieldKind::Text),
     field("done", FieldKind::Bool),
+    // The Boss names at most one recipe per step (ADR-086);
+    // null or absent means none chosen. The name itself is
+    // validated against the catalog in the planner.
+    field("recipe", FieldKind::Any),
 ];
 
 /// Code patch fields, including the legacy aliases (`path`,
