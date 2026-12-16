@@ -1305,6 +1305,10 @@ pub struct RunSummary {
     /// JSON-repair re-prompts, counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub json_repairs: u32,
+    /// Tolerant envelope extractions (ADR-092), counted from
+    /// the event log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub json_extractions: u32,
     /// Truncation-recovery re-prompts (ADR-069), counted from the
     /// event log.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1364,6 +1368,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut scope_denials = 0u32;
     let mut cost_exceeded_events = 0u32;
     let mut json_repairs = 0u32;
+    let mut json_extractions = 0u32;
     let mut truncation_recoveries = 0u32;
     let mut empty_actions = 0u32;
     let mut malformed_reads = 0u32;
@@ -1389,6 +1394,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             AgentEventKind::ScopeDenied { .. } => scope_denials += 1,
             AgentEventKind::CostExceeded { .. } => cost_exceeded_events += 1,
             AgentEventKind::JsonRepair { .. } => json_repairs += 1,
+            AgentEventKind::JsonExtraction { .. } => json_extractions += 1,
             AgentEventKind::TruncationRecovery { .. } => truncation_recoveries += 1,
             AgentEventKind::EmptyAction { .. } => empty_actions += 1,
             AgentEventKind::MalformedRead { .. } => malformed_reads += 1,
@@ -1573,6 +1579,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if json_repairs > 0 {
         lines.push(format!("json repairs: {json_repairs}"));
     }
+    if json_extractions > 0 {
+        lines.push(format!("json extractions: {json_extractions}"));
+    }
     if truncation_recoveries > 0 {
         lines.push(format!("truncation recoveries: {truncation_recoveries}"));
     }
@@ -1667,6 +1676,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         duration_ms: record.duration_ms,
         resumes: record.resumes,
         json_repairs,
+        json_extractions,
         truncation_recoveries,
         empty_actions,
         malformed_reads,

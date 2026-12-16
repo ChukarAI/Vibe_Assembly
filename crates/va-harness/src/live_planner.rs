@@ -36,7 +36,9 @@ use crate::components::HarnessLayers;
 use crate::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use crate::display_rel_path;
 use crate::engine::{Action, EngineError, Planner, StopReason};
-use crate::envelope::{check_envelope, repair_envelope, EnvelopeKind};
+use crate::envelope::{
+    check_envelope, parse_envelope_reply, repair_envelope, EnvelopeKind, ReplyParse,
+};
 use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate, StepFailure};
 use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
@@ -2075,6 +2077,40 @@ impl LiveRouterPlanner {
         ))
     }
 
+    /// Parse one live reply into its envelope value (ADR-092):
+    /// think blocks stripped, strict whole-reply parse first,
+    /// then tolerant extraction of exactly one action-bearing
+    /// candidate that passes repair + strict decoding (see
+    /// `crate::envelope::parse_envelope_reply` for the safety
+    /// bound). Every extraction is logged with the bytes
+    /// discarded; a clean reply logs nothing. `None` is the
+    /// existing unparseable path — format failure, JSON repair,
+    /// truncation recovery — unchanged for ambiguous replies.
+    fn parse_reply(
+        &mut self,
+        role: &str,
+        kind: EnvelopeKind,
+        text: &str,
+        session: &Session,
+    ) -> Option<Value> {
+        let cleaned = va_core::router_client::strip_think_blocks(text);
+        match parse_envelope_reply(kind, &cleaned) {
+            ReplyParse::Strict(value) => Some(value),
+            ReplyParse::Extracted(extraction) => {
+                self.emit(
+                    AgentEventKind::JsonExtraction {
+                        role: role.to_string(),
+                        discarded_bytes: extraction.discarded_bytes,
+                        detail: extraction.detail,
+                    },
+                    session,
+                );
+                Some(extraction.value)
+            }
+            ReplyParse::Unparseable => None,
+        }
+    }
+
     /// Deterministic input repair (ADR-084) on a parsed reply:
     /// stringified JSON objects/arrays, numeric strings, and
     /// boolean strings coerced where the envelope schema expects
@@ -2152,7 +2188,7 @@ impl LiveRouterPlanner {
             ),
         );
         let response = self.complete(role, &denial_prompt, session)?;
-        let Some(value) = extract_json(&response) else {
+        let Some(value) = self.parse_reply(role, kind, &response, session) else {
             self.note_format_failure(
                 role,
                 &format!(
@@ -2193,8 +2229,11 @@ impl LiveRouterPlanner {
         }
     }
 
-    /// Complete once for `role`, parse the reply as JSON, and — when the
-    /// reply does not parse — re-prompt the same role once with the raw
+    /// Complete once for `role`, parse the reply as JSON (strict,
+    /// then tolerant extraction of one action-bearing envelope
+    /// under ADR-092, logged with bytes discarded), and — when
+    /// the reply still does not parse — re-prompt the same role
+    /// once with the raw
     /// output (capped to the first 4000 characters) and the parse
     /// failure, asking for the corrected JSON only. Exactly one repair
     /// attempt per call; a second parse failure aborts with the same
@@ -2232,7 +2271,7 @@ impl LiveRouterPlanner {
     ) -> Result<Value, EngineError> {
         let label = kind.label();
         let response = self.complete(role, prompt, session)?;
-        if let Some(value) = extract_json(&response) {
+        if let Some(value) = self.parse_reply(role, kind, &response, session) {
             return self.accept_or_reprompt(role, kind, prompt, schema, session, value);
         }
         // ADR-083: an unparseable reply is a format failure,
@@ -2287,7 +2326,7 @@ impl LiveRouterPlanner {
             ),
         );
         let repaired = self.complete(role, &repair_prompt, session)?;
-        match extract_json(&repaired) {
+        match self.parse_reply(role, kind, &repaired, session) {
             Some(value) => {
                 self.emit(
                     AgentEventKind::JsonRepair {
@@ -2378,7 +2417,7 @@ impl LiveRouterPlanner {
             ),
         );
         let recovered = self.complete(role, &recovery_prompt, session)?;
-        match extract_json(&recovered) {
+        match self.parse_reply(role, kind, &recovered, session) {
             Some(value) => {
                 self.emit(
                     AgentEventKind::TruncationRecovery {
@@ -5734,7 +5773,7 @@ fn json_balance(text: &str) -> (i32, i32, bool) {
     (curly, square, in_string)
 }
 
-/// A short, honest classification of why `extract_json` failed, for the
+/// A short, honest classification of why reply parsing failed, for the
 /// repair prompt and the `JsonRepair` event. It counts brace/bracket
 /// balance outside strings and never claims more than the text shows.
 fn parse_failure_kind(text: &str) -> String {
@@ -5985,25 +6024,6 @@ fn is_missing_context_abort(reason: &str) -> bool {
     MARKERS.iter().any(|marker| reason.contains(marker))
         || (APPARATUS.iter().any(|marker| reason.contains(marker))
             && ABSENCE.iter().any(|marker| reason.contains(marker)))
-}
-
-/// Extract the first JSON object from model prose or fenced code.
-fn extract_json(text: &str) -> Option<Value> {
-    let cleaned = va_core::router_client::strip_think_blocks(text);
-    let trimmed = cleaned.trim();
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        return Some(value);
-    }
-    if let Some(start) = trimmed.find('{') {
-        if let Some(end) = trimmed.rfind('}') {
-            if end > start {
-                if let Ok(value) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
-                    return Some(value);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn first_line(text: &str) -> String {
@@ -8122,7 +8142,9 @@ mod tests {
         // string, JSON never closes.
         let giant = giant_truncated_patch();
         assert!(giant.chars().count() > TRUNCATION_MIN_CHARS);
-        assert!(extract_json(&giant).is_none());
+        assert!(parse_envelope_reply(EnvelopeKind::CodePatch, &giant)
+            .into_value()
+            .is_none());
         let detail = truncation_detail(&giant).expect("giant unclosed reply is truncated");
         assert!(detail.contains("never closed"), "detail: {detail}");
         // Small and unclosed is malformed, not truncated: the
@@ -8524,6 +8546,53 @@ mod tests {
     }
 
     #[test]
+    fn trailing_done_marker_extracts_patch_without_repair_call() {
+        // ADR-092 live regression (create-wordfreq-cli): the
+        // valid patch envelope plus a trailing `{"done":true}`
+        // object. Extraction retains the patch envelope, logs
+        // the discarded bytes, and spends no JSON-repair call;
+        // the patch applies and `done` is not claimed.
+        let (root, _short, valid) = patch_lib_root("json-extraction-e2e");
+        let reply = format!("{valid}\n{{\"done\":true}}");
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&reply))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the extracted envelope yields a patch");
+        server.join().expect("fake Router thread");
+        assert_eq!(
+            bodies.lock().expect("request recorder").len(),
+            1,
+            "no repair call spent"
+        );
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
+        let extractions: Vec<(usize, String)> = events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::JsonExtraction {
+                    discarded_bytes,
+                    detail,
+                    ..
+                } => Some((*discarded_bytes, detail.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            extractions,
+            vec![(
+                "\n{\"done\":true}".len(),
+                "trailing data discarded".to_string()
+            )],
+            "events: {:?}",
+            events.borrow()
+        );
+        assert!(json_repair_events(&events).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn unknown_envelope_field_gets_denial_reprompt_then_patch_applies() {
         // ADR-085: an unknown field is rejected by name with the
         // sanctioned next move; the model re-emits clean and the
@@ -8711,8 +8780,12 @@ mod tests {
         // patches array removed — the array never closes.
         let malformed = valid.replace("}],\"done\"", "},\"done\"");
         assert_ne!(malformed, valid);
-        assert!(extract_json(&malformed).is_none());
-        assert!(extract_json(&valid).is_some());
+        assert!(parse_envelope_reply(EnvelopeKind::CodePatch, &malformed)
+            .into_value()
+            .is_none());
+        assert!(parse_envelope_reply(EnvelopeKind::CodePatch, &valid)
+            .into_value()
+            .is_some());
 
         let (port, server, bodies) =
             run_fake_router_capturing(vec![(200, chat_body(&malformed)), (200, chat_body(&valid))]);
@@ -12925,8 +12998,12 @@ mod tests {
         // — the array never closes.
         let malformed = valid.replace("\"patches\":[]", "\"patches\":[");
         assert_ne!(malformed, valid);
-        assert!(extract_json(&malformed).is_none());
-        assert!(extract_json(&valid).is_some());
+        assert!(parse_envelope_reply(EnvelopeKind::CodePatch, &malformed)
+            .into_value()
+            .is_none());
+        assert!(parse_envelope_reply(EnvelopeKind::CodePatch, &valid)
+            .into_value()
+            .is_some());
         let (port, server, bodies) =
             run_fake_router_capturing(vec![(200, chat_body(&malformed)), (200, chat_body(&valid))]);
         let (mut planner, events) = broken_lib_planner(&root, port);
@@ -13712,8 +13789,12 @@ mod tests {
         // shape the code repair tests use.
         let malformed = valid.replace("],\"verify\"", "},\"verify\"");
         assert_ne!(malformed, valid);
-        assert!(extract_json(&malformed).is_none());
-        assert!(extract_json(&valid).is_some());
+        assert!(parse_envelope_reply(EnvelopeKind::CodePatch, &malformed)
+            .into_value()
+            .is_none());
+        assert!(parse_envelope_reply(EnvelopeKind::CodePatch, &valid)
+            .into_value()
+            .is_some());
         let (port, server, bodies) =
             run_fake_router_capturing(vec![(200, chat_body(&malformed)), (200, chat_body(&valid))]);
         let (mut planner, events) = review_planner(&root, port);
@@ -13799,7 +13880,9 @@ mod tests {
         let (root, hashes) = slice_fixture("boss-repair-fail");
         let valid = boss_plan_json(&[("src/a.rs", hashes[0][0].as_str())]);
         let malformed = valid.replace("],\"verify\"", "},\"verify\"");
-        assert!(extract_json(&malformed).is_none());
+        assert!(parse_envelope_reply(EnvelopeKind::CodePatch, &malformed)
+            .into_value()
+            .is_none());
         let still_malformed = "still not json";
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(&malformed)),
@@ -14540,7 +14623,13 @@ mod tests {
 
     #[test]
     fn interpret_completion_review_is_fail_closed() {
-        let parse = |text: &str| interpret_completion_review(&extract_json(text).unwrap());
+        let parse = |text: &str| {
+            interpret_completion_review(
+                &parse_envelope_reply(EnvelopeKind::CompletionReview, text)
+                    .into_value()
+                    .unwrap(),
+            )
+        };
         assert_eq!(parse(r#"{"complete":true,"missing":[]}"#), (true, vec![]));
         assert_eq!(parse(r#"{"complete":true}"#), (true, vec![]));
         // Contradictory: the missing list wins over complete:true.

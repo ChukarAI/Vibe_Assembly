@@ -225,6 +225,21 @@ pub enum AgentEventKind {
         field: String,
         coercion: String,
     },
+    /// A live reply carried data outside its one envelope
+    /// (ADR-092): strict parsing failed on the extra data
+    /// (leading prose, markdown fences, a trailing bare
+    /// `{"done":true}` marker) and exactly one action-bearing
+    /// candidate passed repair + strict decoding, so it was
+    /// extracted deterministically instead of spending a
+    /// JSON-repair call. `discarded_bytes` counts everything
+    /// outside the retained envelope; `detail` says where it
+    /// sat. Ambiguous replies (two action-bearing envelopes)
+    /// never produce this event — they keep the repair path.
+    JsonExtraction {
+        role: String,
+        discarded_bytes: usize,
+        detail: String,
+    },
     /// A live model envelope was rejected for an unknown field
     /// (ADR-085): strict exact-key decoding names the offending
     /// field path and the denial hint states the sanctioned next

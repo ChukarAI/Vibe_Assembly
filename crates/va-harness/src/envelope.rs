@@ -2,7 +2,21 @@
 //!
 //! The three envelopes a model reply can carry — Boss plan, code
 //! patch/action, completion review — decoded deterministically
-//! before the planner interprets them. Two stages live here:
+//! before the planner interprets them. Three stages live here, in
+//! this order (ADR-092):
+//!
+//! * **Tolerant extraction (ADR-092):** a strict whole-reply parse
+//!   first; only when that fails (extra data after a complete
+//!   envelope, leading prose, markdown fences) are balanced
+//!   top-level objects scanned as candidates. A candidate must
+//!   parse, survive input repair on a clone, and pass strict
+//!   decoding to count; extraction is accepted only when exactly
+//!   one action-bearing candidate exists (bare `done` markers
+//!   never compete with it) or a single candidate exists at all.
+//!   Two action-bearing envelopes are ambiguous and reject exactly
+//!   as before — the JSON-repair re-prompt decides, not a guess.
+//!   The retained value is the candidate as sent, so repair below
+//!   still logs every coercion it applies.
 //!
 //! * **Input repair (ADR-084, empty shapes ADR-089):** safe,
 //!   semantics-preserving coercions weak models commonly need —
@@ -225,6 +239,242 @@ const COMPLETION_REVIEW_FIELDS: &[FieldSpec] = &[
     field("complete", FieldKind::Bool),
     field("missing", FieldKind::Array),
 ];
+
+/// How a live reply yielded its envelope value (ADR-092).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReplyParse {
+    /// The whole reply (trimmed) was one strict JSON value.
+    Strict(Value),
+    /// Strict parsing failed on surrounding data; one candidate
+    /// envelope was extracted under the safety bound below.
+    Extracted(TolerantExtraction),
+    /// No usable envelope: nothing parsed, or extraction was
+    /// ambiguous. The caller keeps today's behaviour (format
+    /// failure, JSON-repair re-prompt, truncation recovery).
+    Unparseable,
+}
+
+impl ReplyParse {
+    pub fn into_value(self) -> Option<Value> {
+        match self {
+            ReplyParse::Strict(value) => Some(value),
+            ReplyParse::Extracted(extraction) => Some(extraction.value),
+            ReplyParse::Unparseable => None,
+        }
+    }
+}
+
+/// One accepted tolerant extraction (ADR-092): the retained
+/// envelope as sent (repair has not touched it yet), how many
+/// bytes outside it were discarded, and a short honest detail
+/// for the event log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TolerantExtraction {
+    pub value: Value,
+    pub discarded_bytes: usize,
+    pub detail: String,
+}
+
+/// Most balanced top-level objects extraction will consider.
+/// Past this the reply is noise, not an envelope with prose
+/// around it, and extraction refuses (fail-closed) instead of
+/// scanning without bound.
+const MAX_CANDIDATE_OBJECTS: usize = 32;
+
+/// Parse a live reply into its envelope value (ADR-092).
+/// `text` is the reply with think blocks already stripped.
+///
+/// Order: (1) strict whole-reply parse — a clean reply is
+/// returned untouched and no extraction is logged; (2) only on
+/// strict failure, scan balanced top-level objects (string- and
+/// escape-aware, so braces inside a replacement string never
+/// split a candidate, and an unclosed outer object stops the
+/// scan — an inner patch item of a truncated reply is never
+/// promoted to an envelope). Each balanced object that parses
+/// is a candidate only if a repaired clone (ADR-084/089) passes
+/// strict exact-key decoding (ADR-085); objects that fail
+/// either are discarded as prose/examples. Extraction accepts
+/// exactly one action-bearing candidate — a candidate carrying
+/// a meaningful field beyond `done` — with any other candidates
+/// limited to bare `done` markers / empty objects, which carry
+/// no action and never compete (the live wordfreq shape: a real
+/// patch envelope followed by a trailing `{"done":true}`; the
+/// patches win, `done` is never falsely claimed). A sole
+/// candidate is retained as-is for interpretation (a lone
+/// `{"done":true}` with prose around it, an empty action).
+/// Anything else — two action-bearing envelopes, an empty
+/// action plus a `done` marker, no candidate — is
+/// `Unparseable`, exactly today's rejection path.
+pub fn parse_envelope_reply(kind: EnvelopeKind, text: &str) -> ReplyParse {
+    let trimmed = text.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return ReplyParse::Strict(value);
+    }
+    let spans = balanced_object_spans(trimmed);
+    if spans.is_empty() || spans.len() > MAX_CANDIDATE_OBJECTS {
+        return ReplyParse::Unparseable;
+    }
+    struct Candidate {
+        value: Value,
+        start: usize,
+        end: usize,
+        action_bearing: bool,
+        bare_marker: bool,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut discarded_objects = 0usize;
+    for (start, end) in spans {
+        let Ok(value) = serde_json::from_str::<Value>(&trimmed[start..end]) else {
+            discarded_objects += 1;
+            continue;
+        };
+        // Candidacy is judged on a repaired clone so the
+        // retained value reaches repair (and its event log)
+        // exactly as sent.
+        let mut judged = value.clone();
+        repair_envelope(kind, &mut judged);
+        if check_envelope(kind, &judged).is_err() {
+            discarded_objects += 1;
+            continue;
+        }
+        candidates.push(Candidate {
+            action_bearing: is_action_bearing(&judged),
+            bare_marker: is_bare_marker(&judged),
+            value,
+            start,
+            end,
+        });
+    }
+    let retained = if candidates.len() == 1 {
+        candidates.into_iter().next()
+    } else {
+        let action: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.action_bearing)
+            .map(|(index, _)| index)
+            .collect();
+        match action.as_slice() {
+            [only]
+                if candidates
+                    .iter()
+                    .enumerate()
+                    .all(|(index, c)| index == *only || c.bare_marker) =>
+            {
+                Some(candidates.into_iter().nth(*only).expect("index in range"))
+            }
+            _ => None,
+        }
+    };
+    let Some(retained) = retained else {
+        return ReplyParse::Unparseable;
+    };
+    let discarded_bytes = trimmed.len() - (retained.end - retained.start);
+    let mut detail = match (retained.start > 0, retained.end < trimmed.len()) {
+        (true, true) => "leading and trailing data discarded".to_string(),
+        (true, false) => "leading data discarded".to_string(),
+        (false, true) => "trailing data discarded".to_string(),
+        (false, false) => "surrounding data discarded".to_string(),
+    };
+    if discarded_objects > 0 {
+        detail.push_str(&format!(
+            "; {discarded_objects} non-envelope object(s) discarded"
+        ));
+    }
+    ReplyParse::Extracted(TolerantExtraction {
+        value: retained.value,
+        discarded_bytes,
+        detail,
+    })
+}
+
+/// Balanced top-level `{…}` spans, in order. String- and
+/// escape-aware inside each object. An object that never closes
+/// ends the scan: everything after its `{` is inside it, so no
+/// inner object may be promoted (truncated-reply guard). A
+/// balanced span is skipped whole even when it does not parse,
+/// for the same reason.
+fn balanced_object_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut cursor = index;
+        let mut close = None;
+        while cursor < bytes.len() {
+            let byte = bytes[cursor];
+            if escaped {
+                escaped = false;
+            } else if in_string {
+                match byte {
+                    b'\\' => escaped = true,
+                    b'"' => in_string = false,
+                    _ => {}
+                }
+            } else {
+                match byte {
+                    b'"' => in_string = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(cursor + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cursor += 1;
+        }
+        let Some(end) = close else {
+            break;
+        };
+        spans.push((index, end));
+        index = end;
+    }
+    spans
+}
+
+/// A candidate carries an action when some field beyond `done`
+/// holds meaningful content after repair: non-empty patches /
+/// targets / files, a rewrite, a read, an abort reason, a
+/// review judgment (`complete`, false included), a verify
+/// command, single-patch fields. Empty placeholders were
+/// already omitted by repair, so what remains is attempted
+/// content.
+fn is_action_bearing(value: &Value) -> bool {
+    let Value::Object(map) = value else {
+        return false;
+    };
+    map.iter().any(|(key, slot)| {
+        key != "done"
+            && match slot {
+                Value::Null => false,
+                Value::Array(items) => !items.is_empty(),
+                Value::Object(child) => !child.is_empty(),
+                Value::String(text) => !text.trim().is_empty(),
+                Value::Bool(_) | Value::Number(_) => true,
+            }
+    })
+}
+
+/// A bare terminal marker: `{}` or `{"done":…}` and nothing
+/// else. It states no action, so it never competes with an
+/// action-bearing candidate (ADR-092).
+fn is_bare_marker(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.keys().all(|key| key == "done"),
+        _ => false,
+    }
+}
 
 /// Apply the deterministic input repairs for `kind` to a parsed
 /// reply, in place, returning one note per coercion in field
@@ -507,6 +757,114 @@ fn parse_numeric_string(text: &str) -> Option<serde_json::Number> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn trailing_done_marker_after_patch_envelope_extracts() {
+        // Live regression (create-wordfreq-cli): a valid patch
+        // envelope followed by a trailing `{"done":true}` object
+        // killed the step twice-class — strict parsing failed on
+        // the extra data and first-`{`-to-last-`}` spanned both
+        // objects. The patch envelope is the one action-bearing
+        // candidate; the bare marker is discarded and counted,
+        // never merged (merging would let `done` swallow the
+        // patches in interpretation).
+        let envelope = r#"{"patches":[{"file":"src/main.rs","target_hash":"1A2B","replacement":"fn main() { println!(\"{}\", 1); }"}],"read":{},"done":false}"#;
+        let reply = format!("{envelope}\n{{\"done\":true}}");
+        let ReplyParse::Extracted(extraction) =
+            parse_envelope_reply(EnvelopeKind::CodePatch, &reply)
+        else {
+            panic!("the wordfreq shape must extract");
+        };
+        assert_eq!(extraction.discarded_bytes, "\n{\"done\":true}".len());
+        assert!(
+            extraction.detail.contains("trailing"),
+            "detail: {}",
+            extraction.detail
+        );
+        // Retained as sent: repair still owns the `read:{}`
+        // omission (ADR-089) and its event.
+        assert_eq!(extraction.value["read"], json!({}));
+        let mut value = extraction.value;
+        let repairs = repair_envelope(EnvelopeKind::CodePatch, &mut value);
+        assert_eq!(repairs.len(), 1);
+        assert_eq!(repairs[0].coercion, "empty_object_omitted");
+        assert!(check_envelope(EnvelopeKind::CodePatch, &value).is_ok());
+        assert_eq!(value["done"], json!(false), "done is not claimed");
+    }
+
+    #[test]
+    fn leading_prose_and_fences_extract_single_envelope() {
+        let reply = "Here is the patch:\n```json\n{\"complete\":true,\"missing\":[]}\n```\nDone.";
+        let ReplyParse::Extracted(extraction) =
+            parse_envelope_reply(EnvelopeKind::CompletionReview, reply)
+        else {
+            panic!("fenced review must extract");
+        };
+        assert_eq!(extraction.value["complete"], json!(true));
+        assert!(extraction.discarded_bytes > 0);
+        assert!(extraction.detail.contains("leading and trailing"));
+
+        // A clean reply is strict: no extraction, nothing logged.
+        assert!(matches!(
+            parse_envelope_reply(EnvelopeKind::CodePatch, " {\"done\":true}\n"),
+            ReplyParse::Strict(_)
+        ));
+        // A lone bare marker with prose is the sole candidate and
+        // is retained for interpretation.
+        let ReplyParse::Extracted(extraction) =
+            parse_envelope_reply(EnvelopeKind::CodePatch, "No change needed. {\"done\":true}")
+        else {
+            panic!("sole done marker must extract");
+        };
+        assert_eq!(extraction.value, json!({"done": true}));
+    }
+
+    #[test]
+    fn ambiguous_or_unjudgeable_extraction_rejects_as_today() {
+        // Two action-bearing envelopes: ambiguous, never a guess.
+        let two_patches = concat!(
+            r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}],"done":false}"#,
+            "\n",
+            r#"{"patches":[{"file":"b.rs","target_hash":"3C4D","replacement":"y"}],"done":false}"#
+        );
+        assert_eq!(
+            parse_envelope_reply(EnvelopeKind::CodePatch, two_patches),
+            ReplyParse::Unparseable
+        );
+        // An empty action plus a done marker contradict each
+        // other; neither is action-bearing, so no extraction.
+        assert_eq!(
+            parse_envelope_reply(
+                EnvelopeKind::CodePatch,
+                "{\"patches\":[],\"done\":false}\n{\"done\":true}"
+            ),
+            ReplyParse::Unparseable
+        );
+        // An unknown field fails strict candidacy (ADR-085):
+        // prose around it does not launder it into acceptance.
+        assert_eq!(
+            parse_envelope_reply(
+                EnvelopeKind::CodePatch,
+                "patch: {\"thought\":\"hmm\",\"patches\":[],\"done\":false}"
+            ),
+            ReplyParse::Unparseable
+        );
+        // A truncated outer envelope never promotes its inner
+        // patch item (which is shaped like the single-patch
+        // form) to an envelope.
+        assert_eq!(
+            parse_envelope_reply(
+                EnvelopeKind::CodePatch,
+                r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}],"done":false"#
+            ),
+            ReplyParse::Unparseable
+        );
+        // No object at all stays unparseable.
+        assert_eq!(
+            parse_envelope_reply(EnvelopeKind::BossPlan, "I cannot do that."),
+            ReplyParse::Unparseable
+        );
+    }
 
     #[test]
     fn boolean_strings_coerce_where_bool_expected() {
