@@ -2326,9 +2326,9 @@ impl LiveRouterPlanner {
             diagnostics.push('\n');
         }
         if let Some(detail) = &self.last_failure_detail {
-            diagnostics.push_str("\nRAW FAILURE OUTPUT (verification stderr, first 2000 chars)\n");
-            for line in detail.lines().take(40) {
-                diagnostics.push_str(line);
+            diagnostics.push_str("\nRAW FAILURE OUTPUT (verification output, head+tail)\n");
+            diagnostics.push_str(detail);
+            if !detail.ends_with('\n') {
                 diagnostics.push('\n');
             }
         }
@@ -4082,8 +4082,13 @@ impl Planner for LiveRouterPlanner {
             .strip_prefix(feedback.as_str())
             .map(|s| s.trim_start_matches(['\n', ' ']))
             .unwrap_or(failure.detail.as_str());
-        let capped: String = raw.chars().take(VERIFY_STDERR_CHARS).collect();
-        self.last_failure_detail = Some(capped);
+        // ADR-080: head+tail observation shape — the first failure
+        // and the summary tail both survive; the middle elides
+        // with its exact byte count.
+        self.last_failure_detail = Some(crate::diagnostics::truncate_observation(
+            raw,
+            VERIFY_STDERR_BYTES,
+        ));
         // Count verification failures per file: a patch that fails to
         // apply (command "patch") is not a verification failure and
         // never makes a rewrite eligible. Verification failures carry
@@ -4640,11 +4645,11 @@ fn task_named_files(task: &str, root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Verification stderr shown to the Debug role, capped in chars
-/// (not bytes, so a multi-byte character is never split). The raw
+/// Verification output shown to the Debug role, shaped as one
+/// observation of at most this many bytes (ADR-080). The raw
 /// compiler output is what the model debugs against; the pinned
 /// diagnostics above it are only a summary.
-const VERIFY_STDERR_CHARS: usize = 2000;
+const VERIFY_STDERR_BYTES: usize = crate::diagnostics::OBSERVATION_MAX_BYTES;
 
 /// Brace/bracket balance of a reply, counted outside strings:
 /// `(curly, square, in_string)` — net open counts (positive means
@@ -10461,12 +10466,12 @@ mod tests {
     fn debug_prompt_contains_verification_stderr_and_caps_it() {
         let root = broken_lib_root("rewrite-stderr");
         // A long stderr: the error line first, then filler, then a
-        // marker past the 2000-char cap that must never reach the model.
+        // tail marker that head-only truncation used to cut.
         let long_detail = format!(
             "{RUSTC_UNCLOSED}\n{}\nTAIL_MARKER_MUST_BE_CUT",
             "filler line that says nothing\n".repeat(200)
         );
-        assert!(long_detail.chars().count() > VERIFY_STDERR_CHARS + 100);
+        assert!(long_detail.len() > VERIFY_STDERR_BYTES + 100);
         let (port, server, bodies) =
             run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
         let (mut planner, _events) = broken_lib_planner(&root, port);
@@ -10485,9 +10490,15 @@ mod tests {
             prompt.contains("src/lib.rs:21:5"),
             "prompt must carry the error location: {prompt}"
         );
+        // ADR-080: the tail survives (summary lines live there);
+        // the filler middle elides with its byte count.
         assert!(
-            !prompt.contains("TAIL_MARKER_MUST_BE_CUT"),
-            "stderr past the cap must not reach the model: {prompt}"
+            prompt.contains("TAIL_MARKER_MUST_BE_CUT"),
+            "observation tail must reach the model: {prompt}"
+        );
+        assert!(
+            prompt.contains("bytes elided"),
+            "elision must be stated: {prompt}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

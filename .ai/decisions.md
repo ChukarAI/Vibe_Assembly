@@ -940,3 +940,13 @@
 - **Boundary:** Pure Rust 2021, zero new dependencies. Files: `crates/va-harness/src/experience.rs`, `crates/va-harness/src/live_planner.rs`, `.ai/decisions.md`, `.ai/changelog.md`.
 - **Consequence:** Boss plans on the current workspace; lessons cannot grow the prompt without bound. Honest limit: external edits mid-run (not via this planner's patches) do not dirty the map until the next patch/failure or task.
 - **Tests:** 2 new (precondition cap newest-first with oldest dropped; repomap clean-cache reuse, dirty rescan sees new symbol, begin_task clears).
+
+## [ADR-080] Observation Shape: Head+Tail With Elided Count, First Failure Preserved
+- **Date:** 2026-12-16
+- **Status:** Implemented (unreleased)
+- **Context:** Failure evidence fed to debug/recovery was head-only and partly unbounded: raw verification output capped at the first 2,000 chars then first 40 lines (summary/exit lines at the tail were cut), and pinned-diagnostic feedback embedded whole-block snippets per diagnostic with no aggregate cap. mini-swe-agent and DeepSeek Harness converge on the same shape: bounded observation, head+tail, exact elided count, one teaching line.
+- **Decision:** `diagnostics::truncate_observation(text, max_bytes)` shapes one observation: ~60% head (first failure preserved), ~40% tail (summary preserved), cuts on line boundaries near the budget and never inside a UTF-8 character, marker states the exact elided byte count and teaches asking for one block by hash. Applied to raw failure detail in `on_failure` (`VERIFY_STDERR_BYTES` = 4,096, replacing the 2,000-char head cap; the prompt prints the shaped text whole under a head+tail heading) and to `PinnedDiagnostic::format_feedback` as one capped observation. Within-budget text is byte-identical.
+- **Bounds:** Each observation ≤4,096 B in the prompt (marker included by reserve). Engine detail strings that embed feedback shrink with it; the planner's prefix-strip of feedback from detail still matches exactly because both sides call the same function.
+- **Boundary:** Pure Rust 2021, zero new dependencies. Files: `crates/va-harness/src/diagnostics.rs`, `crates/va-harness/src/live_planner.rs`, `.ai/decisions.md`, `.ai/changelog.md`.
+- **Consequence:** Debug sees the first error and the final summary of long output instead of 40 lines of filler. Honest limit: a failure whose root cause sits only in the elided middle is hidden until a read round or a narrower verification; the marker says bytes were elided rather than pretending completeness.
+- **Tests:** New truncate_observation test (first failure + tail kept, elision stated, within-budget identity, multibyte safety); debug-stderr test updated to assert tail survival + stated elision.

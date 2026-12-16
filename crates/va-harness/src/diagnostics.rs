@@ -24,8 +24,64 @@ pub struct PinnedDiagnostic {
     pub snippet: String,
 }
 
+/// Byte cap for one rendered observation fed to a model (ADR-080).
+pub const OBSERVATION_MAX_BYTES: usize = 4096;
+
+/// Shape one observation (check/test output, diagnostic feedback)
+/// for a model prompt (ADR-080, mini-swe-agent/DeepSeek shape):
+/// head + tail with the exact elided byte count and one teaching
+/// line. The head preserves the first failure; the tail preserves
+/// the summary/exit lines head-only truncation used to cut. Cuts
+/// land on line boundaries when the text has them near the budget,
+/// never inside a UTF-8 character. Text within budget is returned
+/// unchanged.
+pub fn truncate_observation(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    // Reserve room for the marker; its exact size depends on the
+    // elided count, so budget generously and verify at the end.
+    let marker_reserve = 160;
+    let keep = max_bytes.saturating_sub(marker_reserve);
+    let head_budget = keep * 3 / 5;
+    let tail_budget = keep - head_budget;
+    let mut head_end = head_budget.min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    // Prefer ending the head at a line boundary (not before half
+    // the budget, so a single giant line still yields content).
+    if let Some(nl) = text[..head_end].rfind('\n') {
+        if nl >= head_budget / 2 {
+            head_end = nl + 1;
+        }
+    }
+    let mut tail_start = text.len().saturating_sub(tail_budget);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if let Some(nl) = text[tail_start..].find('\n') {
+        if nl <= tail_budget / 2 {
+            tail_start += nl + 1;
+        }
+    }
+    if tail_start <= head_end {
+        // Degenerate budgets: keep the head only.
+        tail_start = text.len();
+    }
+    let elided = tail_start - head_end;
+    format!(
+        "{}\n[... {elided} bytes elided; first failure above, tail below — ask for one block by hash instead of whole output ...]\n{}",
+        text[..head_end].trim_end_matches('\n'),
+        &text[tail_start..]
+    )
+}
+
 impl PinnedDiagnostic {
-    /// Format multiple pinned diagnostics into concise feedback for an agent prompt.
+    /// Format multiple pinned diagnostics into concise feedback for
+    /// an agent prompt, capped as one observation (ADR-080): many
+    /// diagnostics with whole-block snippets could otherwise flood
+    /// the debug prompt unbounded.
     pub fn format_feedback(diagnostics: &[PinnedDiagnostic]) -> String {
         if diagnostics.is_empty() {
             return String::new();
@@ -62,7 +118,7 @@ impl PinnedDiagnostic {
             }
         }
 
-        out
+        truncate_observation(&out, OBSERVATION_MAX_BYTES)
     }
 }
 
@@ -361,6 +417,28 @@ fn extract_block_snippet(content: &str, block: &Block) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_observation_keeps_first_failure_and_tail() {
+        let text = format!(
+            "error[E0308]: first failure here\n{}\ntest result: FAILED. 3 passed; 1 failed\n",
+            "filler line\n".repeat(1000)
+        );
+        let out = truncate_observation(&text, OBSERVATION_MAX_BYTES);
+        assert!(out.len() <= OBSERVATION_MAX_BYTES, "{}", out.len());
+        assert!(out.contains("first failure here"), "{out}");
+        assert!(out.contains("test result: FAILED"), "{out}");
+        assert!(out.contains("bytes elided"), "{out}");
+        // Within budget: unchanged.
+        assert_eq!(
+            truncate_observation("short", OBSERVATION_MAX_BYTES),
+            "short"
+        );
+        // Multibyte safety.
+        let uni = "é".repeat(5000);
+        let out = truncate_observation(&uni, 1024);
+        assert!(out.len() <= 1024 + 160, "{}", out.len());
+    }
 
     #[test]
     fn parses_windows_drive_letter_span_paths() {
