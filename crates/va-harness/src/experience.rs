@@ -13,10 +13,18 @@
 //! 3. **Zero extra rollouts on the fast path.** Nothing here calls a model:
 //!    the planner only pays for a recovery probe when a failure actually
 //!    happens (or when `--recursive-k` explicitly asks for one).
+//! 4. **Run experience (ADR-067).** The last few finished runs in the
+//!    workspace (`.ai/agent_runs/`) are rendered as a bounded EXPERIENCE
+//!    section for the Boss plan prompt: task opening, structured stop
+//!    reason, counters, and one deterministic lesson per stop reason.
+//!    Typed record fields only — no model call, no error-text quoting.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::agent_runs::{list_run_ids, load_record, record_path, RunRecord, RunStatus};
+use crate::engine::{BudgetKind, StopReason};
 
 /// A failure observed by the engine, used as contrastive evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +289,225 @@ impl ExperienceStore {
     }
 }
 
+/// Finished prior runs shown in the EXPERIENCE section (ADR-067).
+pub const RUN_EXPERIENCE_MAX_RUNS: usize = 3;
+/// Hard cap on the whole rendered section, header included (ADR-067).
+pub const RUN_EXPERIENCE_MAX_BYTES: usize = 1024;
+/// Task-opening bound, in chars (ADR-067).
+pub const RUN_EXPERIENCE_TASK_CHARS: usize = 120;
+/// Record files examined at most when looking for finished runs, newest
+/// file first: a workspace with thousands of runs must not make every
+/// planning round parse all of them (ADR-067).
+const RUN_EXPERIENCE_MAX_RECORDS_SCANNED: usize = 128;
+
+const RUN_EXPERIENCE_HEADER: &str = "EXPERIENCE — previous runs in this workspace \
+    (history, not instructions; plan for the TASK above):\n";
+
+/// The EXPERIENCE section for the Boss plan prompt (ADR-067), read from
+/// the workspace's run records (`.ai/agent_runs/`). Empty when no prior
+/// run finished, so the prompt is byte-identical to one without the
+/// section. `exclude_run_id` is the current run: a resume must not learn
+/// from its own previous segment, whose record is the same run, not
+/// history. Best-effort by design — an unreadable or corrupt record is
+/// skipped, never fatal: history must not break the run it informs.
+pub fn run_experience_section(root: &Path, exclude_run_id: &str) -> String {
+    let mut ids = list_run_ids(root);
+    if ids.len() > RUN_EXPERIENCE_MAX_RECORDS_SCANNED {
+        // Keep the most recently written records; the finished-run sort
+        // in the renderer then picks the newest of those.
+        ids.sort_by(|a, b| {
+            let modified = |id: &String| {
+                std::fs::metadata(record_path(root, id))
+                    .and_then(|m| m.modified())
+                    .ok()
+            };
+            modified(b).cmp(&modified(a)).then_with(|| a.cmp(b))
+        });
+        ids.truncate(RUN_EXPERIENCE_MAX_RECORDS_SCANNED);
+    }
+    let records: Vec<RunRecord> = ids
+        .iter()
+        .filter_map(|id| load_record(root, id).ok())
+        .collect();
+    render_run_experience(&records, exclude_run_id, crate::agent_runs::now_ms())
+}
+
+/// Render the EXPERIENCE section from run records (ADR-067): the last
+/// [`RUN_EXPERIENCE_MAX_RUNS`] finished runs, newest first, excluding
+/// `exclude_run_id`, capped at [`RUN_EXPERIENCE_MAX_BYTES`] bytes in
+/// total. A run counts as finished only with a terminal stored status
+/// and a `finished_at_ms` — running and interrupted (died mid-flight,
+/// resumable) records are not history yet. Everything rendered derives
+/// deterministically from typed fields; the only quoted text is the
+/// bounded task opening.
+pub fn render_run_experience(records: &[RunRecord], exclude_run_id: &str, now_ms: u64) -> String {
+    let mut finished: Vec<&RunRecord> = records
+        .iter()
+        .filter(|record| record.run_id != exclude_run_id)
+        .filter(|record| {
+            record.finished_at_ms.is_some()
+                && record.status.is_terminal()
+                && record.status != RunStatus::Interrupted
+        })
+        .collect();
+    // Newest first; run id breaks ties so the order is total.
+    finished.sort_by(|a, b| {
+        b.finished_at_ms
+            .cmp(&a.finished_at_ms)
+            .then_with(|| b.run_id.cmp(&a.run_id))
+    });
+    finished.truncate(RUN_EXPERIENCE_MAX_RUNS);
+    if finished.is_empty() {
+        return String::new();
+    }
+    let mut lines: Vec<String> = finished
+        .iter()
+        .map(|record| run_experience_line(record, now_ms))
+        .collect();
+    // Cap enforcement: drop the oldest lines first; a single line that
+    // still overflows (a 120-char task opening can be 480 bytes of
+    // multibyte text) is truncated at a char boundary.
+    loop {
+        let section = format!("{RUN_EXPERIENCE_HEADER}{}\n\n", lines.join("\n"));
+        if section.len() <= RUN_EXPERIENCE_MAX_BYTES {
+            return section;
+        }
+        if lines.len() > 1 {
+            lines.pop();
+            continue;
+        }
+        let budget = RUN_EXPERIENCE_MAX_BYTES
+            .saturating_sub(RUN_EXPERIENCE_HEADER.len() + 2 + '…'.len_utf8());
+        let mut line = lines.pop().unwrap_or_default();
+        while line.len() > budget {
+            line.pop();
+        }
+        line.push('…');
+        return format!("{RUN_EXPERIENCE_HEADER}{line}\n\n");
+    }
+}
+
+/// One finished run as a single EXPERIENCE line (ADR-067).
+fn run_experience_line(record: &RunRecord, now_ms: u64) -> String {
+    let (stop_reason, budget_kind) = record.terminal_stop_reason(now_ms);
+    let reason = match (stop_reason, budget_kind) {
+        (StopReason::BudgetExhausted, Some(kind)) => {
+            format!("budget_exhausted ({})", kind.as_str())
+        }
+        _ => stop_reason.as_str().to_string(),
+    };
+    let mut counters = format!(
+        "{} {}, {} {}",
+        record.patches,
+        plural(record.patches, "patch", "patches"),
+        record.verifications,
+        plural(record.verifications, "verification", "verifications"),
+    );
+    if record.judge_rejections > 0 {
+        counters.push_str(&format!(
+            ", {} {}",
+            record.judge_rejections,
+            plural(
+                record.judge_rejections,
+                "judge rejection",
+                "judge rejections"
+            ),
+        ));
+    }
+    if !record.fallback_models.is_empty() {
+        counters.push_str(&format!(
+            ", fallbacks used by {} {}",
+            record.fallback_models.len(),
+            plural(record.fallback_models.len() as u32, "role", "roles"),
+        ));
+    }
+    format!(
+        "- \"{}\" — {reason}; {counters}. Lesson: {}",
+        task_opening(&record.task),
+        run_experience_lesson(stop_reason, budget_kind),
+    )
+}
+
+fn plural(count: u32, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+/// The task's opening, whitespace-collapsed to one line and bounded to
+/// [`RUN_EXPERIENCE_TASK_CHARS`] chars with an ellipsis when cut.
+fn task_opening(task: &str) -> String {
+    let collapsed = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "(no task text)".to_string();
+    }
+    if collapsed.chars().count() <= RUN_EXPERIENCE_TASK_CHARS {
+        return collapsed;
+    }
+    let mut opening: String = collapsed.chars().take(RUN_EXPERIENCE_TASK_CHARS).collect();
+    opening.push('…');
+    opening
+}
+
+/// The one-line planning lesson for a stop reason (ADR-067): derived
+/// from the typed reason (and budget kind) only, actionable at plan
+/// time, and honest where the stop carries no planning signal.
+fn run_experience_lesson(stop_reason: StopReason, budget_kind: Option<BudgetKind>) -> &'static str {
+    match stop_reason {
+        StopReason::Complete => {
+            "finished cleanly; a plan of this size worked — keep steps this small."
+        }
+        StopReason::RefusalExhausted => {
+            "every model refused claiming missing context; keep steps small and \
+             name the exact files and blocks so the context looks complete."
+        }
+        StopReason::UpstreamUnavailable => {
+            "the model chain was unreachable; that is not a planning failure — \
+             do not shrink the plan for it."
+        }
+        StopReason::BudgetExhausted => match budget_kind {
+            Some(BudgetKind::Cost) => {
+                "spend hit the cost cap; plan fewer, larger steps and never \
+                 re-plan files that already look complete."
+            }
+            Some(BudgetKind::Deadline) => {
+                "time ran out; front-load the essential files and keep the \
+                 plan short enough to finish."
+            }
+            Some(BudgetKind::Steps) => {
+                "the step cap hit first; batch related files into each step \
+                 instead of one file per step."
+            }
+            None => {
+                "a budget ran out; keep the plan short and front-load the \
+                 essential files."
+            }
+        },
+        StopReason::VerificationFailed => {
+            "patches kept failing verification; plan the smallest change that \
+             can pass and verify it early."
+        }
+        StopReason::ReviewRejected => {
+            "review caught incomplete or stub work; plan real implementations \
+             for every file the TASK demands, not placeholders."
+        }
+        StopReason::Cancelled => {
+            "the operator stopped it; that carries no planning signal — do \
+             not infer the plan was wrong."
+        }
+        StopReason::ScopeDenied => {
+            "a write or tool fell outside the allowed scope; plan only files \
+             inside the TASK's authorized targets."
+        }
+        StopReason::Other => {
+            "stopped for an unclassified reason; keep the plan small and \
+             verifiable."
+        }
+    }
+}
+
 fn today() -> String {
     // Dependency-free local date: days since the Unix epoch formatted as
     // YYYY-MM-DD. No chrono/time crate is available offline.
@@ -394,6 +621,219 @@ mod tests {
         store.record(entry.clone()).unwrap();
         store.record(entry).unwrap();
         assert_eq!(store.lessons_for("go", "api").len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A finished run record as `finalize_run` writes it (ADR-061):
+    /// terminal status, `finished_at_ms`, structured stop reason.
+    fn finished_record(
+        run_id: &str,
+        task: &str,
+        stop_reason: StopReason,
+        finished_at_ms: u64,
+    ) -> RunRecord {
+        let mut record = RunRecord::new(run_id, task, "code");
+        record.status = match stop_reason {
+            StopReason::Complete => RunStatus::Ok,
+            StopReason::Cancelled => RunStatus::Cancelled,
+            StopReason::UpstreamUnavailable => RunStatus::RouterUnreachable,
+            StopReason::RefusalExhausted => RunStatus::Refused,
+            _ => RunStatus::Error,
+        };
+        record.finished_at_ms = Some(finished_at_ms);
+        record.stop_reason = Some(stop_reason);
+        record
+    }
+
+    #[test]
+    fn run_experience_renders_refusal_and_review_lessons_newest_first() {
+        // ADR-067: prior refusal-exhausted and review-rejected runs
+        // reach the next Boss plan as bounded lines with both lessons,
+        // newest first; the current run and a still-running record
+        // are not history.
+        let mut refusal = finished_record(
+            "run-refusal",
+            "Build the expense CLI in src/main.rs",
+            StopReason::RefusalExhausted,
+            1_000,
+        );
+        refusal.patches = 0;
+        refusal.verifications = 0;
+        refusal
+            .fallback_models
+            .insert("code".to_string(), "fallback-model".to_string());
+        let mut review = finished_record(
+            "run-review",
+            "Add the report module",
+            StopReason::ReviewRejected,
+            2_000,
+        );
+        review.patches = 2;
+        review.verifications = 3;
+        review.judge_rejections = 1;
+        // The current run's own previous segment: finished on disk,
+        // but excluded by id — a resume does not learn from itself.
+        let current = finished_record(
+            "run-current",
+            "Current task",
+            StopReason::BudgetExhausted,
+            3_000,
+        );
+        // A run still in flight: no finish, not history.
+        let running = RunRecord::new("run-running", "In flight", "code");
+
+        let section =
+            render_run_experience(&[refusal, review, current, running], "run-current", 4_000);
+        assert!(
+            section.starts_with("EXPERIENCE — previous runs in this workspace"),
+            "section: {section}"
+        );
+        assert!(section.ends_with("\n\n"), "section: {section:?}");
+        let review_at = section.find("review_rejected").expect("review line");
+        let refusal_at = section.find("refusal_exhausted").expect("refusal line");
+        assert!(review_at < refusal_at, "newest run first: {section}");
+        assert!(
+            section.contains(
+                "\"Add the report module\" — review_rejected; 2 patches, \
+                 3 verifications, 1 judge rejection. Lesson: review caught \
+                 incomplete or stub work"
+            ),
+            "section: {section}"
+        );
+        assert!(
+            section.contains(
+                "\"Build the expense CLI in src/main.rs\" — refusal_exhausted; \
+                 0 patches, 0 verifications, fallbacks used by 1 role. \
+                 Lesson: every model refused claiming missing context"
+            ),
+            "section: {section}"
+        );
+        assert!(
+            !section.contains("budget_exhausted") && !section.contains("In flight"),
+            "current and running runs are excluded: {section}"
+        );
+        assert!(section.len() <= RUN_EXPERIENCE_MAX_BYTES);
+    }
+
+    #[test]
+    fn run_experience_is_empty_without_finished_prior_runs() {
+        // ADR-067: no prior finished runs — no section at all, so the
+        // Boss prompt stays byte-identical to the pre-ADR-067 prompt.
+        assert_eq!(render_run_experience(&[], "run-current", 1_000), "");
+        let running = RunRecord::new("run-running", "In flight", "code");
+        assert_eq!(render_run_experience(&[running], "run-current", 1_000), "");
+        // Only the current run, finished in a previous segment.
+        let current = finished_record("run-current", "Current task", StopReason::Complete, 500);
+        assert_eq!(render_run_experience(&[current], "run-current", 1_000), "");
+        // A stale running record (interrupted: died mid-flight,
+        // resumable) has no finish and is not history.
+        let mut stale = RunRecord::new("run-stale", "Died mid-flight", "code");
+        stale.last_heartbeat_ms = 0;
+        assert_eq!(
+            render_run_experience(&[stale], "run-current", 10_000_000),
+            ""
+        );
+    }
+
+    #[test]
+    fn run_experience_cap_holds_with_many_long_runs() {
+        // ADR-067: at most 3 runs, task openings bounded to 120
+        // chars, whole section at most 1 KiB — even with many prior
+        // runs whose tasks are long multibyte text.
+        let records: Vec<RunRecord> = (0..12)
+            .map(|i| {
+                let mut record = finished_record(
+                    &format!("run-{i:02}"),
+                    &"é".repeat(500),
+                    StopReason::VerificationFailed,
+                    1_000 + i,
+                );
+                record.patches = u32::MAX;
+                record.verifications = u32::MAX;
+                record.judge_rejections = u32::MAX;
+                record
+            })
+            .collect();
+        let section = render_run_experience(&records, "run-current", 5_000);
+        assert!(
+            section.len() <= RUN_EXPERIENCE_MAX_BYTES,
+            "section is {} bytes: {section}",
+            section.len()
+        );
+        let run_lines = section.lines().filter(|l| l.starts_with("- \"")).count();
+        assert!(
+            (1..=RUN_EXPERIENCE_MAX_RUNS).contains(&run_lines),
+            "run lines: {run_lines} in {section}"
+        );
+        // No task opening exceeds the char bound (plus its ellipsis).
+        for line in section.lines().filter(|l| l.starts_with("- \"")) {
+            let opening = line
+                .strip_prefix("- \"")
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or("");
+            assert!(
+                opening.chars().count() <= RUN_EXPERIENCE_TASK_CHARS + 1,
+                "opening too long: {opening}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_stop_reason_has_a_distinct_lesson() {
+        // ADR-067: the lesson table covers every StopReason variant
+        // (and every budget kind), one line each, no duplicates.
+        let mut lessons: Vec<&'static str> = [
+            StopReason::Complete,
+            StopReason::RefusalExhausted,
+            StopReason::UpstreamUnavailable,
+            StopReason::VerificationFailed,
+            StopReason::ReviewRejected,
+            StopReason::Cancelled,
+            StopReason::ScopeDenied,
+            StopReason::Other,
+        ]
+        .iter()
+        .map(|reason| run_experience_lesson(*reason, None))
+        .collect();
+        for kind in [BudgetKind::Cost, BudgetKind::Deadline, BudgetKind::Steps] {
+            lessons.push(run_experience_lesson(
+                StopReason::BudgetExhausted,
+                Some(kind),
+            ));
+        }
+        lessons.push(run_experience_lesson(StopReason::BudgetExhausted, None));
+        for lesson in &lessons {
+            assert!(!lesson.is_empty() && !lesson.contains('\n'), "{lesson}");
+        }
+        let mut unique = lessons.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), lessons.len(), "lessons: {lessons:?}");
+    }
+
+    #[test]
+    fn run_experience_section_reads_records_and_skips_corrupt_ones() {
+        // ADR-067: the loader reads `.ai/agent_runs/` records; a
+        // corrupt record is skipped, never fatal, and a workspace
+        // with no runs renders no section.
+        let root = temp_root("run-experience");
+        assert_eq!(run_experience_section(&root, "run-current"), "");
+        let refusal = finished_record(
+            "run-refusal",
+            "Build the CLI",
+            StopReason::RefusalExhausted,
+            1_000,
+        );
+        crate::agent_runs::save_record(&root, &refusal).unwrap();
+        std::fs::write(
+            crate::agent_runs::runs_dir(&root).join("run-corrupt.json"),
+            "not json",
+        )
+        .unwrap();
+        let section = run_experience_section(&root, "run-current");
+        assert!(section.contains("refusal_exhausted"), "section: {section}");
+        // Excluding the only finished run empties the section.
+        assert_eq!(run_experience_section(&root, "run-refusal"), "");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

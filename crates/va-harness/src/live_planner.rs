@@ -384,6 +384,13 @@ pub struct LiveRouterPlanner {
     last_failure_detail: Option<String>,
     /// Durable lessons.
     experience: ExperienceStore,
+    /// The EXPERIENCE section for the Boss plan prompt (ADR-067),
+    /// rendered once from the workspace's finished run records on the
+    /// first planning round of a task — by then `run_id` is stamped,
+    /// so the current run excludes itself — and cached, so every
+    /// planning round of the task carries the identical section.
+    /// `None` until first rendered; reset by `begin_task`.
+    run_experience: Option<String>,
     /// Eight harness surfaces, strictly reset to base at every task start.
     layers: HarnessLayers,
     /// Offline-mock: the no-op patch has been produced.
@@ -524,6 +531,7 @@ impl LiveRouterPlanner {
             response_files: std::collections::HashSet::new(),
             last_failure_detail: None,
             experience,
+            run_experience: None,
             layers: HarnessLayers::base(),
             offline_patched: false,
         }
@@ -829,6 +837,23 @@ impl LiveRouterPlanner {
         self.offline_patched = false;
         self.last_failure_detail = None;
         self.action_role = None;
+        // A new task re-reads the run records (ADR-067): runs that
+        // finished since the last task are history for this one.
+        self.run_experience = None;
+    }
+
+    /// The EXPERIENCE section for the Boss plan prompt (ADR-067):
+    /// the last finished runs in this workspace, rendered once per
+    /// task and cached. Empty when no prior run finished, leaving
+    /// the prompt byte-identical to the pre-ADR-067 prompt.
+    fn run_experience_section(&mut self) -> String {
+        if self.run_experience.is_none() {
+            self.run_experience = Some(crate::experience::run_experience_section(
+                &self.config.repo_root,
+                &self.run_id,
+            ));
+        }
+        self.run_experience.clone().unwrap_or_default()
     }
 
     /// Model-authored patches are the only live path; nothing is synthesized.
@@ -1660,8 +1685,20 @@ impl LiveRouterPlanner {
         // refusal exhaustion with the stubs untouched. Sizes are
         // the evidence: a 1-line file the TASK demands behaviour
         // from is the work; a full-size file is not.
+        // The Boss also plans with the workspace's run history in
+        // view (ADR-067): the last finished runs' stop reasons and
+        // deterministic lessons, bounded to 1 KiB, between the TASK
+        // (and any completion-review missing items) and the
+        // inventory. Empty when no prior run finished, so a fresh
+        // workspace's prompt is byte-identical to before. Boss-only:
+        // the lessons are planning decisions (step size, batching,
+        // real implementations over stubs); the code prompt repeats
+        // every step and already carries the STEP SCOPE line, so
+        // repeating history there would spend tokens per step for
+        // decisions the Boss already made.
+        let experience_section = self.run_experience_section();
         let prompt = format!(
-            "TASK\n{}\n\n{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
+            "TASK\n{}\n\n{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
              REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n\
              SESSION CONTEXT\n{}\n\n\
              Your job: identify the files and exact blocks needed for the next step of the task.\n\
@@ -1676,6 +1713,7 @@ impl LiveRouterPlanner {
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
             completion_missing_section,
+            experience_section,
             // Lean inventory, no file heads (ADR-059).
             self.workspace_inventory(session, false),
             self.repomap_rendered.as_deref().unwrap_or(""),
@@ -12086,6 +12124,154 @@ mod tests {
             "plan prompt must not re-show a recorded abort (ADR-053): {prompt}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Save one finished run record as `finalize_run` writes it
+    /// (ADR-061), for the ADR-067 experience tests.
+    fn save_finished_record(
+        root: &Path,
+        run_id: &str,
+        task: &str,
+        stop_reason: StopReason,
+        finished_at_ms: u64,
+    ) {
+        use crate::agent_runs::{save_record, RunRecord, RunStatus};
+        let mut record = RunRecord::new(run_id, task, "code");
+        record.status = match stop_reason {
+            StopReason::Complete => RunStatus::Ok,
+            StopReason::RefusalExhausted => RunStatus::Refused,
+            _ => RunStatus::Error,
+        };
+        record.finished_at_ms = Some(finished_at_ms);
+        record.stop_reason = Some(stop_reason);
+        record.patches = 2;
+        record.verifications = 3;
+        save_record(root, &record).unwrap();
+    }
+
+    #[test]
+    fn boss_plan_prompt_carries_run_experience_from_prior_runs() {
+        // ADR-067: prior refusal-exhausted and review-rejected runs
+        // in this workspace reach the Boss plan prompt as a bounded
+        // EXPERIENCE section with both lessons, between the TASK and
+        // the WORKSPACE FILES inventory; the current run's own
+        // record is not history.
+        let root = temp_root("boss-plan-experience");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            root.join(".ai/active_task.md"),
+            "Build the expense CLI in src/main.rs.",
+        )
+        .unwrap();
+        save_finished_record(
+            &root,
+            "run-refusal",
+            "Build the expense CLI",
+            StopReason::RefusalExhausted,
+            1_000,
+        );
+        save_finished_record(
+            &root,
+            "run-review",
+            "Add the report module",
+            StopReason::ReviewRejected,
+            2_000,
+        );
+        // The current run, finished in a previous segment: excluded.
+        save_finished_record(
+            &root,
+            "run-current",
+            "Build the expense CLI in src/main.rs.",
+            StopReason::BudgetExhausted,
+            3_000,
+        );
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let mut planner = gate_planner(&root, port).with_run_id("run-current");
+        planner
+            .boss_plan(&Session::new())
+            .expect("boss plan parses");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[0]);
+        let experience_at = prompt
+            .find("EXPERIENCE — previous runs in this workspace")
+            .expect("experience section present");
+        let inventory_at = prompt.find("WORKSPACE FILES").expect("inventory");
+        assert!(
+            experience_at < inventory_at,
+            "experience before inventory: {prompt}"
+        );
+        assert!(
+            prompt.contains("refusal_exhausted")
+                && prompt.contains("every model refused claiming missing context"),
+            "refusal lesson: {prompt}"
+        );
+        assert!(
+            prompt.contains("review_rejected")
+                && prompt.contains("review caught incomplete or stub work"),
+            "review lesson: {prompt}"
+        );
+        assert!(
+            !prompt.contains("budget_exhausted"),
+            "current run excluded: {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_plan_prompt_is_byte_identical_without_prior_runs() {
+        // ADR-067: with no finished prior runs the section is skipped
+        // entirely — the prompt is byte-identical to a workspace with
+        // no run records at all, even when the current run's own
+        // record (and a stale interrupted one) are on disk.
+        let mut prompts = Vec::new();
+        for tag in ["boss-plan-no-experience-a", "boss-plan-no-experience-b"] {
+            let root = temp_root(tag);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+            std::fs::write(
+                root.join(".ai/active_task.md"),
+                "Build the expense CLI in src/main.rs.",
+            )
+            .unwrap();
+            if tag.ends_with("-b") {
+                // Current run finished in a previous segment, plus a
+                // stale running record: neither is prior history.
+                save_finished_record(
+                    &root,
+                    "run-current",
+                    "Build the expense CLI in src/main.rs.",
+                    StopReason::Complete,
+                    1_000,
+                );
+                let mut stale = crate::agent_runs::RunRecord::new("run-stale", "Died", "code");
+                stale.last_heartbeat_ms = 0;
+                crate::agent_runs::save_record(&root, &stale).unwrap();
+            }
+            let (port, server, bodies) =
+                run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+            let mut planner = gate_planner(&root, port).with_run_id("run-current");
+            planner
+                .boss_plan(&Session::new())
+                .expect("boss plan parses");
+            server.join().expect("fake Router thread");
+            let bodies = bodies.lock().expect("request recorder");
+            prompts.push(user_prompt_of(&bodies[0]));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            !prompts[1].contains("EXPERIENCE — previous runs"),
+            "no section without prior runs: {}",
+            prompts[1]
+        );
+        assert_eq!(
+            prompts[0], prompts[1],
+            "prompt must be byte-identical with no prior finished runs"
+        );
     }
 
     #[test]
