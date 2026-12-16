@@ -201,6 +201,19 @@ pub enum AgentEventKind {
         failures: u32,
         detail: String,
     },
+    /// One deterministic input repair on a live model envelope
+    /// (ADR-084): a stringified JSON object/array parsed, a
+    /// numeric string coerced to a number, or a boolean string
+    /// coerced to a bool, before schema interpretation. `field`
+    /// is the field path (`done`, `patches[0]`, `$` for a
+    /// stringified root); `coercion` names the rule. One event
+    /// per repair, so the log says exactly what the harness
+    /// changed about the reply it accepted.
+    InputRepair {
+        role: String,
+        field: String,
+        coercion: String,
+    },
     /// Dependency-edge source for Boss slicing (ADR-082): whether
     /// rust-analyzer resolved edges were used, served from the
     /// fingerprint cache, or text edges carried the plan because

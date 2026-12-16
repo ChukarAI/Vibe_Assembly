@@ -1,0 +1,426 @@
+//! Live model envelope decoding (`va-harness::envelope`).
+//!
+//! The three envelopes a model reply can carry — Boss plan, code
+//! patch/action, completion review — decoded deterministically
+//! before the planner interprets them. Two stages live here:
+//!
+//! * **Input repair (ADR-084):** safe, semantics-preserving
+//!   coercions weak models commonly need — a stringified JSON
+//!   object/array where the schema expects the object/array, a
+//!   numeric string where it expects a number, a boolean string
+//!   (`"true"`/`"false"`) where it expects a bool. Every repair
+//!   is returned as an [`InputRepair`] note so the caller can log
+//!   exactly what field was coerced and how. Nothing else is
+//!   repaired: missing fields are never invented, wrong types
+//!   beyond these three coercions are left for interpretation to
+//!   reject, and content semantics are never touched (a
+//!   replacement string is never rewritten, a hash never
+//!   "fixed").
+//!
+//! Recorded/legacy run JSON never passes through here: strictness
+//! and repair apply to live model envelopes only, so `runs show`
+//! / `runs diff` on old run files stay lenient.
+
+use serde_json::Value;
+
+/// Which live envelope a reply claims to be. The label is the
+/// word error messages have always used for the role's reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopeKind {
+    BossPlan,
+    CodePatch,
+    CompletionReview,
+}
+
+impl EnvelopeKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            EnvelopeKind::BossPlan => "boss",
+            EnvelopeKind::CodePatch => "code",
+            EnvelopeKind::CompletionReview => "completion review",
+        }
+    }
+
+    fn fields(&self) -> &'static [FieldSpec] {
+        match self {
+            EnvelopeKind::BossPlan => BOSS_PLAN_FIELDS,
+            EnvelopeKind::CodePatch => CODE_PATCH_FIELDS,
+            EnvelopeKind::CompletionReview => COMPLETION_REVIEW_FIELDS,
+        }
+    }
+}
+
+/// One deterministic coercion applied to one field (ADR-084).
+/// `field` is a path (`done`, `patches`, `patches[0]`, `read`,
+/// `$` for a stringified root); `coercion` names the rule that
+/// fired (`stringified_json`, `numeric_string`,
+/// `boolean_string`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputRepair {
+    pub field: String,
+    pub coercion: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Bool,
+    /// No current envelope field is numeric (ADR-084): the
+    /// numeric-string coercion is implemented and tested on the
+    /// field machinery, dormant until a schema gains a number.
+    #[allow(dead_code)]
+    Number,
+    Text,
+    Object,
+    Array,
+    /// Null-or-string (`abort`) and other shapes repair must not
+    /// touch.
+    Any,
+}
+
+struct FieldSpec {
+    name: &'static str,
+    kind: FieldKind,
+    /// Fields of an object value, or of each object item of an
+    /// array value. Empty for scalars and scalar arrays.
+    children: &'static [FieldSpec],
+}
+
+const fn field(name: &'static str, kind: FieldKind) -> FieldSpec {
+    FieldSpec {
+        name,
+        kind,
+        children: &[],
+    }
+}
+
+const fn nested(name: &'static str, kind: FieldKind, children: &'static [FieldSpec]) -> FieldSpec {
+    FieldSpec {
+        name,
+        kind,
+        children,
+    }
+}
+
+/// Boss plan fields, including the legacy target aliases
+/// (`path`, `hash`) the planner has always accepted.
+const TARGET_FIELDS: &[FieldSpec] = &[
+    field("file", FieldKind::Text),
+    field("path", FieldKind::Text),
+    field("block_hash", FieldKind::Text),
+    field("hash", FieldKind::Text),
+];
+
+const BOSS_PLAN_FIELDS: &[FieldSpec] = &[
+    field("files", FieldKind::Array),
+    nested("targets", FieldKind::Array, TARGET_FIELDS),
+    field("verify", FieldKind::Text),
+    field("done", FieldKind::Bool),
+];
+
+/// Code patch fields, including the legacy aliases (`path`,
+/// `filename`, `block_hash`, `hash`, `content`, `text`) the
+/// planner has always accepted.
+const PATCH_FIELDS: &[FieldSpec] = &[
+    field("file", FieldKind::Text),
+    field("path", FieldKind::Text),
+    field("filename", FieldKind::Text),
+    field("target_hash", FieldKind::Text),
+    field("block_hash", FieldKind::Text),
+    field("hash", FieldKind::Text),
+    field("replacement", FieldKind::Text),
+    field("content", FieldKind::Text),
+    field("text", FieldKind::Text),
+];
+
+const REWRITE_FIELDS: &[FieldSpec] = &[
+    field("file", FieldKind::Text),
+    field("path", FieldKind::Text),
+    field("filename", FieldKind::Text),
+    field("content", FieldKind::Text),
+    field("replacement", FieldKind::Text),
+    field("text", FieldKind::Text),
+];
+
+const READ_FIELDS: &[FieldSpec] = &[
+    field("file", FieldKind::Text),
+    field("path", FieldKind::Text),
+    field("filename", FieldKind::Text),
+    field("block_hash", FieldKind::Text),
+    field("hash", FieldKind::Text),
+];
+
+/// Code envelope fields. The top-level single-patch form
+/// (`{"target_hash": …, "replacement": …}` with no `patches`
+/// array) is a shape the planner has always accepted, so its
+/// fields are sanctioned at the top level too.
+const CODE_PATCH_FIELDS: &[FieldSpec] = &[
+    nested("patches", FieldKind::Array, PATCH_FIELDS),
+    nested("rewrite", FieldKind::Object, REWRITE_FIELDS),
+    nested("read", FieldKind::Object, READ_FIELDS),
+    field("done", FieldKind::Bool),
+    field("abort", FieldKind::Any),
+    field("file", FieldKind::Text),
+    field("path", FieldKind::Text),
+    field("filename", FieldKind::Text),
+    field("target_hash", FieldKind::Text),
+    field("block_hash", FieldKind::Text),
+    field("hash", FieldKind::Text),
+    field("replacement", FieldKind::Text),
+    field("content", FieldKind::Text),
+    field("text", FieldKind::Text),
+];
+
+const COMPLETION_REVIEW_FIELDS: &[FieldSpec] = &[
+    field("complete", FieldKind::Bool),
+    field("missing", FieldKind::Array),
+];
+
+/// Apply the deterministic input repairs for `kind` to a parsed
+/// reply, in place, returning one note per coercion in field
+/// order. A reply that needs no repair is returned byte-for-byte
+/// the value it was; a reply whose shapes fall outside the three
+/// coercions is left exactly as sent for interpretation (or
+/// rejection) downstream.
+pub fn repair_envelope(kind: EnvelopeKind, value: &mut Value) -> Vec<InputRepair> {
+    let mut repairs = Vec::new();
+    // A stringified root: the whole envelope arrived as a JSON
+    // string containing the object. Only an object/array result
+    // is a repair; a string containing a scalar stays a string.
+    if let Value::String(text) = value {
+        if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+            if parsed.is_object() || parsed.is_array() {
+                *value = parsed;
+                repairs.push(InputRepair {
+                    field: "$".to_string(),
+                    coercion: "stringified_json",
+                });
+            }
+        }
+    }
+    if let Value::Object(map) = value {
+        repair_fields(map, kind.fields(), "", &mut repairs);
+    }
+    repairs
+}
+
+fn repair_fields(
+    map: &mut serde_json::Map<String, Value>,
+    specs: &[FieldSpec],
+    prefix: &str,
+    repairs: &mut Vec<InputRepair>,
+) {
+    for spec in specs {
+        let Some(slot) = map.get_mut(spec.name) else {
+            // Never invent a missing field.
+            continue;
+        };
+        let path = if prefix.is_empty() {
+            spec.name.to_string()
+        } else {
+            format!("{prefix}.{}", spec.name)
+        };
+        repair_value(slot, spec, &path, repairs);
+    }
+}
+
+fn repair_value(slot: &mut Value, spec: &FieldSpec, path: &str, repairs: &mut Vec<InputRepair>) {
+    match spec.kind {
+        FieldKind::Bool => {
+            if let Value::String(text) = slot {
+                let parsed = match text.trim().to_ascii_lowercase().as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+                if let Some(parsed) = parsed {
+                    *slot = Value::Bool(parsed);
+                    repairs.push(InputRepair {
+                        field: path.to_string(),
+                        coercion: "boolean_string",
+                    });
+                }
+            }
+        }
+        FieldKind::Number => {
+            if let Value::String(text) = slot {
+                if let Some(number) = parse_numeric_string(text) {
+                    *slot = Value::Number(number);
+                    repairs.push(InputRepair {
+                        field: path.to_string(),
+                        coercion: "numeric_string",
+                    });
+                }
+            }
+        }
+        FieldKind::Object => {
+            if let Value::String(text) = slot {
+                if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+                    if parsed.is_object() {
+                        *slot = parsed;
+                        repairs.push(InputRepair {
+                            field: path.to_string(),
+                            coercion: "stringified_json",
+                        });
+                    }
+                }
+            }
+            if let Value::Object(map) = slot {
+                repair_fields(map, spec.children, path, repairs);
+            }
+        }
+        FieldKind::Array => {
+            if let Value::String(text) = slot {
+                if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+                    if parsed.is_array() {
+                        *slot = parsed;
+                        repairs.push(InputRepair {
+                            field: path.to_string(),
+                            coercion: "stringified_json",
+                        });
+                    }
+                }
+            }
+            if let Value::Array(items) = slot {
+                for (index, item) in items.iter_mut().enumerate() {
+                    let item_path = format!("{path}[{index}]");
+                    // A stringified object item (`patches` /
+                    // `targets` entries sent as strings).
+                    if !spec.children.is_empty() {
+                        if let Value::String(text) = item {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+                                if parsed.is_object() {
+                                    *item = parsed;
+                                    repairs.push(InputRepair {
+                                        field: item_path.clone(),
+                                        coercion: "stringified_json",
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if let Value::Object(map) = item {
+                        repair_fields(map, spec.children, &item_path, repairs);
+                    }
+                }
+            }
+        }
+        // Text and Any are never coerced: a number where text is
+        // expected stays a number for interpretation to judge.
+        FieldKind::Text | FieldKind::Any => {}
+    }
+}
+
+/// A numeric string as a JSON number: integer first (exact),
+/// then a finite float. Anything else (`"12x"`, `""`, `"NaN"`,
+/// `"inf"`) is not a number and stays a string.
+fn parse_numeric_string(text: &str) -> Option<serde_json::Number> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(int) = text.parse::<i64>() {
+        return Some(serde_json::Number::from(int));
+    }
+    if let Ok(uint) = text.parse::<u64>() {
+        return Some(serde_json::Number::from(uint));
+    }
+    let float = text.parse::<f64>().ok()?;
+    if float.is_finite() {
+        serde_json::Number::from_f64(float)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn boolean_strings_coerce_where_bool_expected() {
+        let mut value = json!({"done": "true", "patches": []});
+        let repairs = repair_envelope(EnvelopeKind::CodePatch, &mut value);
+        assert_eq!(value["done"], json!(true));
+        assert_eq!(
+            repairs,
+            vec![InputRepair {
+                field: "done".to_string(),
+                coercion: "boolean_string"
+            }]
+        );
+        let mut value = json!({"complete": " False ", "missing": []});
+        repair_envelope(EnvelopeKind::CompletionReview, &mut value);
+        assert_eq!(value["complete"], json!(false));
+    }
+
+    #[test]
+    fn stringified_objects_and_arrays_parse_where_expected() {
+        let mut value = json!({
+            "patches": "[{\"file\":\"src/lib.rs\",\"target_hash\":\"1A2B\",\"replacement\":\"x\"}]",
+            "read": "{\"file\":\"src/lib.rs\"}",
+            "done": false
+        });
+        let repairs = repair_envelope(EnvelopeKind::CodePatch, &mut value);
+        assert!(value["patches"].is_array(), "value: {value}");
+        assert_eq!(value["patches"][0]["file"], json!("src/lib.rs"));
+        assert_eq!(value["read"]["file"], json!("src/lib.rs"));
+        let fields: Vec<&str> = repairs.iter().map(|r| r.field.as_str()).collect();
+        assert_eq!(fields, vec!["patches", "read"]);
+        assert!(repairs.iter().all(|r| r.coercion == "stringified_json"));
+    }
+
+    #[test]
+    fn stringified_root_and_items_parse() {
+        let inner =
+            json!({"targets": ["{\"file\":\"a.rs\",\"block_hash\":\"1A2B\"}"], "done": false});
+        let mut value = Value::String(inner.to_string());
+        let repairs = repair_envelope(EnvelopeKind::BossPlan, &mut value);
+        assert_eq!(value["targets"][0]["file"], json!("a.rs"));
+        let fields: Vec<&str> = repairs.iter().map(|r| r.field.as_str()).collect();
+        assert_eq!(fields, vec!["$", "targets[0]"]);
+    }
+
+    #[test]
+    fn numeric_strings_coerce_where_number_expected() {
+        // No current envelope field is numeric, so the rule is
+        // exercised directly on the field machinery: it must be
+        // ready and exact before a schema gains a number, and it
+        // must never fire on a text field meanwhile.
+        let spec = field("count", FieldKind::Number);
+        let mut slot = json!("42");
+        let mut repairs = Vec::new();
+        repair_value(&mut slot, &spec, "count", &mut repairs);
+        assert_eq!(slot, json!(42));
+        assert_eq!(repairs[0].coercion, "numeric_string");
+        let mut slot = json!("-2.5");
+        repair_value(&mut slot, &spec, "count", &mut Vec::new());
+        assert_eq!(slot, json!(-2.5));
+    }
+
+    #[test]
+    fn shapes_outside_the_coercions_are_left_for_rejection() {
+        // "yes" is not a boolean string; 1 is not a bool; a
+        // stringified object is not an array; a missing field is
+        // never invented; a number is never coerced to text.
+        let mut value = json!({"done": "yes", "patches": "{\"file\":\"a.rs\"}"});
+        let repairs = repair_envelope(EnvelopeKind::CodePatch, &mut value);
+        assert!(repairs.is_empty(), "repairs: {repairs:?}");
+        assert_eq!(value["done"], json!("yes"));
+        assert!(value["patches"].is_string());
+
+        let mut value = json!({"done": 1});
+        assert!(repair_envelope(EnvelopeKind::CodePatch, &mut value).is_empty());
+        assert_eq!(value["done"], json!(1));
+        assert!(value.get("patches").is_none(), "nothing invented: {value}");
+
+        let spec = field("count", FieldKind::Number);
+        for bad in ["12x", "", "NaN", "inf"] {
+            let mut slot = json!(bad);
+            let mut repairs = Vec::new();
+            repair_value(&mut slot, &spec, "count", &mut repairs);
+            assert!(repairs.is_empty(), "{bad:?} must not coerce");
+            assert_eq!(slot, json!(bad));
+        }
+    }
+}

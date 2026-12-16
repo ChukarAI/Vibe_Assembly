@@ -23,6 +23,7 @@ pub mod components;
 pub mod computer_use;
 pub mod diagnostics;
 pub mod engine;
+pub mod envelope;
 pub mod eval;
 pub mod experience;
 pub mod judge;

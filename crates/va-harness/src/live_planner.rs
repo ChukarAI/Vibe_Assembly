@@ -36,6 +36,7 @@ use crate::components::HarnessLayers;
 use crate::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use crate::display_rel_path;
 use crate::engine::{Action, EngineError, Planner, StopReason};
+use crate::envelope::{repair_envelope, EnvelopeKind};
 use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate, StepFailure};
 use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
@@ -1911,6 +1912,35 @@ impl LiveRouterPlanner {
         }
     }
 
+    /// Deterministic input repair (ADR-084) on a parsed reply:
+    /// stringified JSON objects/arrays, numeric strings, and
+    /// boolean strings coerced where the envelope schema expects
+    /// the real type, one `InputRepair` event per coercion naming
+    /// the field and the rule. Runs on every accepted reply —
+    /// first try, JSON repair, truncation recovery — before the
+    /// caller interprets it. Content semantics are never
+    /// repaired and missing fields are never invented (see
+    /// `crate::envelope`).
+    fn accept_envelope(
+        &mut self,
+        role: &str,
+        kind: EnvelopeKind,
+        mut value: Value,
+        session: &Session,
+    ) -> Value {
+        for repair in repair_envelope(kind, &mut value) {
+            self.emit(
+                AgentEventKind::InputRepair {
+                    role: role.to_string(),
+                    field: repair.field,
+                    coercion: repair.coercion.to_string(),
+                },
+                session,
+            );
+        }
+        value
+    }
+
     /// Complete once for `role`, parse the reply as JSON, and — when the
     /// reply does not parse — re-prompt the same role once with the raw
     /// output (capped to the first 4000 characters) and the parse
@@ -1946,11 +1976,12 @@ impl LiveRouterPlanner {
         prompt: &str,
         schema: &str,
         session: &Session,
-        label: &str,
+        kind: EnvelopeKind,
     ) -> Result<Value, EngineError> {
+        let label = kind.label();
         let response = self.complete(role, prompt, session)?;
         if let Some(value) = extract_json(&response) {
-            return Ok(value);
+            return Ok(self.accept_envelope(role, kind, value, session));
         }
         // ADR-083: an unparseable reply is a format failure,
         // counted before any recovery call is placed — at the cap
@@ -1975,7 +2006,7 @@ impl LiveRouterPlanner {
         // oversized output and truncate again. Patch roles only;
         // boss/review replies keep the repair path below.
         if let Some(detail) = truncation {
-            return self.truncation_recovery(role, prompt, schema, session, label, detail);
+            return self.truncation_recovery(role, prompt, schema, session, kind, detail);
         }
         let detail = parse_failure_kind(&response);
         let (capped, cut) = if response.chars().count() > 4000 {
@@ -2015,7 +2046,7 @@ impl LiveRouterPlanner {
                     },
                     session,
                 );
-                Ok(value)
+                Ok(self.accept_envelope(role, kind, value, session))
             }
             None => {
                 self.emit(
@@ -2043,7 +2074,7 @@ impl LiveRouterPlanner {
                 if is_patch_role(role) {
                     if let Some(detail) = truncation_detail(&repaired) {
                         return self
-                            .truncation_recovery(role, prompt, schema, session, label, detail);
+                            .truncation_recovery(role, prompt, schema, session, kind, detail);
                     }
                 }
                 Err(EngineError::UnparseableOutput(format!(
@@ -2076,9 +2107,10 @@ impl LiveRouterPlanner {
         prompt: &str,
         schema: &str,
         session: &Session,
-        label: &str,
+        kind: EnvelopeKind,
         detail: String,
     ) -> Result<Value, EngineError> {
+        let label = kind.label();
         let recovery_prompt = follow_up_prompt(
             prompt,
             &format!(
@@ -2105,7 +2137,7 @@ impl LiveRouterPlanner {
                     },
                     session,
                 );
-                Ok(value)
+                Ok(self.accept_envelope(role, kind, value, session))
             }
             None => {
                 self.emit(
@@ -2239,7 +2271,13 @@ impl LiveRouterPlanner {
         // below — done handling, target parsing, ADR-035 slicing
         // — is unchanged and judges the repaired value exactly as
         // it judged a first-try one.
-        let value = self.complete_json("boss", &prompt, BOSS_PLAN_SCHEMA, session, "boss")?;
+        let value = self.complete_json(
+            "boss",
+            &prompt,
+            BOSS_PLAN_SCHEMA,
+            session,
+            EnvelopeKind::BossPlan,
+        )?;
         // ADR-083: a parsed Boss plan is a usable envelope; the
         // format-failure streak resets before the code call.
         self.note_format_success();
@@ -2676,7 +2714,13 @@ impl LiveRouterPlanner {
         // The patches (and the terminal action) this call produces act as
         // this role — the engine scopes them accordingly.
         self.action_role = Some(role.to_string());
-        let mut value = self.complete_json(role, &prompt, self.patch_schema(), session, "code")?;
+        let mut value = self.complete_json(
+            role,
+            &prompt,
+            self.patch_schema(),
+            session,
+            EnvelopeKind::CodePatch,
+        )?;
         self.last_diagnostics.clear();
         self.last_failure_detail = None;
         // Read rounds are bounded per `code_action` call (ADR-037)
@@ -2782,8 +2826,13 @@ impl LiveRouterPlanner {
                     self.patch_schema(),
                 ));
                 let reprompt = follow_up_prompt(&prompt, &follow_up);
-                value =
-                    self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
+                value = self.complete_json(
+                    role,
+                    &reprompt,
+                    self.patch_schema(),
+                    session,
+                    EnvelopeKind::CodePatch,
+                )?;
                 outcome = self.interpret_code_value(&value, session)?;
                 // `succeeded` records what this re-prompt's own
                 // reply carried (ADR-051) — patches, a rewrite,
@@ -2844,8 +2893,13 @@ impl LiveRouterPlanner {
                     self.patch_schema(),
                 ));
                 let reprompt = follow_up_prompt(&prompt, &follow_up);
-                value =
-                    self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
+                value = self.complete_json(
+                    role,
+                    &reprompt,
+                    self.patch_schema(),
+                    session,
+                    EnvelopeKind::CodePatch,
+                )?;
                 outcome = self.interpret_code_value(&value, session)?;
                 // A read request may also arrive on the re-prompt
                 // reply; it spends the answering model's own read
@@ -2922,7 +2976,7 @@ impl LiveRouterPlanner {
                             &prompt,
                             self.patch_schema(),
                             session,
-                            "code",
+                            EnvelopeKind::CodePatch,
                         )?;
                         outcome = self.interpret_code_value(&value, session)?;
                         // A read request from the new model spends
@@ -2995,7 +3049,13 @@ impl LiveRouterPlanner {
                 self.patch_schema(),
             ));
             let reprompt = follow_up_prompt(&prompt, &follow_up);
-            value = self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
+            value = self.complete_json(
+                role,
+                &reprompt,
+                self.patch_schema(),
+                session,
+                EnvelopeKind::CodePatch,
+            )?;
             outcome = self.interpret_code_value(&value, session)?;
             // A read request may also arrive on the re-prompt reply;
             // it spends the answering model's own read budget
@@ -3603,8 +3663,13 @@ impl LiveRouterPlanner {
                     self.patch_schema(),
                 ),
             );
-            let value =
-                self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
+            let value = self.complete_json(
+                role,
+                &reprompt,
+                self.patch_schema(),
+                session,
+                EnvelopeKind::CodePatch,
+            )?;
             outcome = self.interpret_code_value(&value, session)?;
         }
         Ok(outcome)
@@ -3882,7 +3947,7 @@ impl LiveRouterPlanner {
             &prompt,
             COMPLETION_REVIEW_SCHEMA,
             session,
-            "completion review",
+            EnvelopeKind::CompletionReview,
         ) {
             Ok(value) => {
                 // ADR-083: a parsed review judgment is a usable
@@ -6773,7 +6838,13 @@ mod tests {
         let (mut planner, events) = repair_planner(&root, port);
         let session = Session::new();
         let value = planner
-            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .complete_json(
+                "code",
+                "do the thing",
+                CODE_PATCH_SCHEMA,
+                &session,
+                EnvelopeKind::CodePatch,
+            )
             .expect("the repair output parses");
         assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
         server.join().expect("fake Router thread");
@@ -7228,7 +7299,13 @@ mod tests {
         let mut planner = LiveRouterPlanner::with_config(config);
         let session = Session::new();
         let value = planner
-            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .complete_json(
+                "code",
+                "do the thing",
+                CODE_PATCH_SCHEMA,
+                &session,
+                EnvelopeKind::CodePatch,
+            )
             .expect("the repair output parses");
         assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
         server.join().expect("fake Router thread");
@@ -7250,7 +7327,13 @@ mod tests {
         ]);
         let (mut planner, events) = repair_planner(&root, port);
         let session = Session::new();
-        match planner.complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code") {
+        match planner.complete_json(
+            "code",
+            "do the thing",
+            CODE_PATCH_SCHEMA,
+            &session,
+            EnvelopeKind::CodePatch,
+        ) {
             Err(EngineError::UnparseableOutput(msg)) => {
                 assert!(
                     msg.starts_with("code returned no parseable JSON:"),
@@ -7279,7 +7362,13 @@ mod tests {
         let (mut planner, events) = repair_planner(&root, port);
         let session = Session::new();
         let value = planner
-            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .complete_json(
+                "code",
+                "do the thing",
+                CODE_PATCH_SCHEMA,
+                &session,
+                EnvelopeKind::CodePatch,
+            )
             .expect("valid JSON parses on the first try");
         assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
         server.join().expect("fake Router thread");
@@ -7399,7 +7488,13 @@ mod tests {
             run_fake_router_capturing(vec![(200, chat_body(&giant)), (200, chat_body(&giant))]);
         let (mut planner, events) = repair_planner(&root, port);
         let session = Session::new();
-        match planner.complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code") {
+        match planner.complete_json(
+            "code",
+            "do the thing",
+            CODE_PATCH_SCHEMA,
+            &session,
+            EnvelopeKind::CodePatch,
+        ) {
             Err(EngineError::UnparseableOutput(msg)) => {
                 assert!(
                     msg.starts_with("code returned no parseable JSON:"),
@@ -7431,7 +7526,13 @@ mod tests {
         let (mut planner, events) = repair_planner(&root, port);
         let session = Session::new();
         let value = planner
-            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .complete_json(
+                "code",
+                "do the thing",
+                CODE_PATCH_SCHEMA,
+                &session,
+                EnvelopeKind::CodePatch,
+            )
             .expect("the repair output parses");
         assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
         server.join().expect("fake Router thread");
@@ -7469,7 +7570,13 @@ mod tests {
         let (mut planner, events) = repair_planner(&root, port);
         let session = Session::new();
         let value = planner
-            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .complete_json(
+                "code",
+                "do the thing",
+                CODE_PATCH_SCHEMA,
+                &session,
+                EnvelopeKind::CodePatch,
+            )
             .expect("the recovery output parses");
         assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
         server.join().expect("fake Router thread");
@@ -7602,7 +7709,13 @@ mod tests {
         ]);
         let (mut planner, events) = repair_planner(&root, port);
         let session = Session::new();
-        match planner.complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code") {
+        match planner.complete_json(
+            "code",
+            "do the thing",
+            CODE_PATCH_SCHEMA,
+            &session,
+            EnvelopeKind::CodePatch,
+        ) {
             Err(EngineError::FormatBudgetExhausted(msg)) => {
                 assert!(msg.contains("truncation-recovery"), "message: {msg}");
             }
@@ -7616,6 +7729,63 @@ mod tests {
         assert_eq!(format_budget_events(&events).len(), 1);
         assert_eq!(planner.total_cost_micros(), 30, "cost stays counted");
         assert_eq!(planner.prompt_usage_total().calls, 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn input_repair_coerces_stringified_patches_and_boolean_string() {
+        // ADR-084 end to end: `patches` as a stringified array and
+        // `done` as a boolean string are coerced deterministically,
+        // each repair is logged, and the patch applies — no extra
+        // model call is spent on shapes the harness can fix itself.
+        let (root, short, _valid) = patch_lib_root("input-repair-e2e");
+        let patches = serde_json::json!([{
+            "file": "src/lib.rs",
+            "target_hash": short,
+            "replacement": "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}"
+        }]);
+        let reply = serde_json::json!({
+            "patches": patches.to_string(),
+            "done": "false",
+            "abort": null
+        })
+        .to_string();
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&reply))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the repaired envelope yields a patch");
+        server.join().expect("fake Router thread");
+        assert_eq!(bodies.lock().expect("request recorder").len(), 1);
+        let repairs: Vec<(String, String)> = events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::InputRepair {
+                    field, coercion, ..
+                } => Some((field.clone(), coercion.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            repairs,
+            vec![
+                ("patches".to_string(), "stringified_json".to_string()),
+                ("done".to_string(), "boolean_string".to_string()),
+            ],
+            "events: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+                let after = crate::patcher::apply_patch(&lib, &op).expect("the patch applies");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7944,7 +8114,13 @@ mod tests {
         let (mut planner, events) = repair_planner(&root, port);
         let session = Session::new();
         let value = planner
-            .complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code")
+            .complete_json(
+                "code",
+                "do the thing",
+                CODE_PATCH_SCHEMA,
+                &session,
+                EnvelopeKind::CodePatch,
+            )
             .expect("the repair output parses");
         assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
         server.join().expect("fake Router thread");
