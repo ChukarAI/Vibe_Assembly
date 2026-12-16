@@ -88,6 +88,16 @@ pub struct LivePlannerConfig {
     /// a resumed run seeds it from the previous segment so the caps bound
     /// the whole logical run, not just the new segment.
     pub initial_cost_micros: u64,
+    /// Sticky fallbacks carried in from a previous segment of the
+    /// same run (role -> model now in use, ADR-049): a resumed run
+    /// seeds them from the run record so the role does not restart
+    /// on the primary that already failed or refused. Entries the
+    /// current role map no longer names (neither the primary nor
+    /// the fallback chain, or an external role) are dropped at
+    /// planner construction — an operator edit of the role map
+    /// between segments wins over history. A pinned `model` still
+    /// wins over a seeded fallback in `resolve_model`.
+    pub initial_fallback_models: BTreeMap<String, String>,
     /// Optional independent judge model (reported to the UI; the deterministic
     /// judge always runs regardless).
     pub judge_model: Option<String>,
@@ -139,6 +149,7 @@ impl LivePlannerConfig {
             max_cost_micros: 0,
             role_cost_caps: BTreeMap::new(),
             initial_cost_micros: 0,
+            initial_fallback_models: BTreeMap::new(),
             judge_model: None,
             reasoning_effort: ReasoningEffort::Auto,
             offline_mock: false,
@@ -337,6 +348,25 @@ impl LiveRouterPlanner {
     pub fn with_config(config: LivePlannerConfig) -> Self {
         let experience = ExperienceStore::load(&config.repo_root);
         let initial_cost = config.initial_cost_micros;
+        // Seed sticky fallbacks from the previous segment (ADR-049),
+        // keeping only entries the current role map still names:
+        // the primary itself or a chain member, never an external
+        // role. A stale entry (the operator edited the map between
+        // segments) is history, not an instruction.
+        let initial_fallbacks: BTreeMap<String, String> = config
+            .initial_fallback_models
+            .iter()
+            .filter(|(role, model)| {
+                let primary = config.role_models.get(*role);
+                primary.map(String::as_str) != Some(va_core::agent_roles::EXTERNAL_MODEL)
+                    && (primary == Some(*model)
+                        || config
+                            .role_fallbacks
+                            .get(*role)
+                            .is_some_and(|chain| chain.contains(model)))
+            })
+            .map(|(role, model)| (role.clone(), model.clone()))
+            .collect();
         Self {
             config,
             step_index: 0,
@@ -347,7 +377,7 @@ impl LiveRouterPlanner {
             last_tok_per_sec: None,
             last_backend: None,
             models: BTreeMap::new(),
-            fallback_models: BTreeMap::new(),
+            fallback_models: initial_fallbacks,
             total_cost_micros: initial_cost,
             role_cost_spent: BTreeMap::new(),
             event_sink: None,
@@ -544,6 +574,14 @@ impl LiveRouterPlanner {
     /// Only roles the run resolved appear here — never a guess.
     pub fn models_used(&self) -> &BTreeMap<String, String> {
         &self.models
+    }
+
+    /// Roles currently on a sticky fallback: role -> model in use.
+    /// Seeded from the run record on resume and updated by both
+    /// fallback paths (ADR-049); the run record persists it via
+    /// the `FallbackUsed` event.
+    pub fn fallback_models(&self) -> &BTreeMap<String, String> {
+        &self.fallback_models
     }
 
     /// Whether the cumulative spend already reached the configured cap.
@@ -3561,6 +3599,122 @@ mod tests {
             planner.models_used().get("code").map(|s| s.as_str()),
             Some("fallback-model")
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seeded_fallback_starts_mid_chain_and_walks_forward() {
+        // ADR-049: a resumed segment seeds the role's sticky
+        // fallback from the run record. The first completion goes
+        // to the seeded model — the primary that already failed or
+        // refused in the previous segment is never retried — and
+        // when the seeded model itself fails, the chain walks
+        // forward from its position, not from the top.
+        let root = temp_root("seeded-fallback");
+        let ok_body = r#"{"choices":[{"message":{"content":"done"}}],"model":"third-model"}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (429, r#"{"error":{"message":"rate limited"}}"#.to_string()),
+            (200, ok_body.to_string()),
+        ]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config.role_fallbacks.insert(
+            "code".to_string(),
+            vec!["fallback-model".to_string(), "third-model".to_string()],
+        );
+        config
+            .initial_fallback_models
+            .insert("code".to_string(), "fallback-model".to_string());
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        let answer = planner
+            .complete("code", "do the thing", &session)
+            .expect("the third model answers");
+        assert_eq!(answer, "done");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec!["fallback-model", "third-model"],
+            "seeded model first, then forward — never the primary: {bodies:?}"
+        );
+        assert_eq!(planner.active_model("code"), "third-model");
+        assert_eq!(
+            planner.fallback_models().get("code").map(|s| s.as_str()),
+            Some("third-model")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pinned_model_beats_a_seeded_fallback() {
+        // ADR-049 precedence: an explicit operator pin wins over
+        // persisted history, exactly as it wins over an in-run
+        // sticky fallback in `resolve_model`.
+        let root = temp_root("seeded-fallback-pin");
+        let ok_body = r#"{"choices":[{"message":{"content":"done"}}],"model":"pinned-model"}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![(200, ok_body.to_string())]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config.model = Some("pinned-model".to_string());
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        config
+            .initial_fallback_models
+            .insert("code".to_string(), "fallback-model".to_string());
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        let answer = planner
+            .complete("code", "do the thing", &session)
+            .expect("the pinned model answers");
+        assert_eq!(answer, "done");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(models_of(&bodies), vec!["pinned-model"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_seeded_fallback_is_dropped_for_the_current_role_map() {
+        // ADR-049: a seeded fallback the current role map no
+        // longer names — neither primary nor chain member — is
+        // history, not an instruction; the role resolves from the
+        // map as it does today. An external role never seeds.
+        let root = temp_root("seeded-fallback-stale");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        config
+            .initial_fallback_models
+            .insert("code".to_string(), "gone-model".to_string());
+        config.role_models.insert(
+            "debug".to_string(),
+            va_core::agent_roles::EXTERNAL_MODEL.to_string(),
+        );
+        config
+            .role_fallbacks
+            .insert("debug".to_string(), vec!["fallback-model".to_string()]);
+        config
+            .initial_fallback_models
+            .insert("debug".to_string(), "fallback-model".to_string());
+        let mut planner = LiveRouterPlanner::with_config(config);
+        assert!(planner.fallback_models().is_empty());
+        assert_eq!(planner.active_model("code"), "primary-model");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -111,6 +111,14 @@ pub struct RunRecord {
     pub cost_by_role: BTreeMap<String, u64>,
     pub duration_ms: u64,
     pub models_used: BTreeMap<String, String>,
+    /// Roles that fell back mid-run: role -> the fallback model now
+    /// in use (ADR-049). Persisted on every `FallbackUsed` event so
+    /// a resume restores the sticky fallback instead of restarting
+    /// the role on the primary that already failed or refused.
+    /// Absent in records written before ADR-049 — those resume
+    /// exactly as before, on the role-map primary.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fallback_models: BTreeMap<String, String>,
     pub files_touched: Vec<String>,
     pub current_step: u32,
     pub current_action: Option<String>,
@@ -154,6 +162,7 @@ impl RunRecord {
             cost_by_role: BTreeMap::new(),
             duration_ms: 0,
             models_used: BTreeMap::new(),
+            fallback_models: BTreeMap::new(),
             files_touched: Vec::new(),
             current_step: 0,
             current_action: None,
@@ -1017,6 +1026,37 @@ mod tests {
         assert_eq!(loaded.cost_micros, 42);
         assert_eq!(loaded.status, RunStatus::Running);
         assert_eq!(list_run_ids(&root), vec!["run-abc".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_models_round_trip_and_old_records_default_empty() {
+        // ADR-049: the sticky-fallback map persists in the record;
+        // a record written before the field existed (no key at
+        // all) loads with an empty map and resumes on the primary.
+        let root = temp_root("fallback-record");
+        let mut record = RunRecord::new("run-fb", "do a thing", "code");
+        record
+            .fallback_models
+            .insert("code".to_string(), "fallback-model".to_string());
+        save_record(&root, &record).unwrap();
+        let loaded = load_record(&root, "run-fb").unwrap();
+        assert_eq!(
+            loaded.fallback_models.get("code").map(|s| s.as_str()),
+            Some("fallback-model")
+        );
+        // Strip the key: the pre-ADR-049 on-disk shape.
+        let path = record_path(&root, "run-fb");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("fallback_models")
+            .expect("the field was serialized");
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        let loaded = load_record(&root, "run-fb").unwrap();
+        assert!(loaded.fallback_models.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

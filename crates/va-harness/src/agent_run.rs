@@ -855,6 +855,19 @@ fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &S
                 s.last_cost_by_role
                     .insert(role.clone(), *role_total_cost_micros);
             }
+            AgentEventKind::FallbackUsed {
+                role, next_model, ..
+            } => {
+                // Persist the sticky fallback immediately (ADR-049),
+                // not at the next checkpoint: the segment may die in
+                // this same step, and the resume must not restart
+                // the role on the model that just failed or refused.
+                s.record
+                    .fallback_models
+                    .insert(role.clone(), next_model.clone());
+                let record = s.record.clone();
+                let _ = save_record(&s.root, &record);
+            }
             _ => {}
         }
         if let AgentEventKind::StepFinished { action, .. } = &event.kind {
@@ -1451,6 +1464,11 @@ fn execute_run(
     config.reasoning_effort = req.effort;
     config.max_cost_micros = roles.limits.max_cost_micros;
     config.initial_cost_micros = base.cost_micros;
+    // Sticky fallbacks from the previous segment (ADR-049): the
+    // record carries each role's current model; the planner seeds
+    // from it (dropping entries the current role map no longer
+    // names) instead of re-paying the primary's refusal tax.
+    config.initial_fallback_models = state.borrow().record.fallback_models.clone();
     // Output cap (ADR-027): the per-call override rides in
     // `config.max_tokens`; per-role values ride in
     // `config.role_max_tokens`; the planner resolves the effective
@@ -1487,6 +1505,12 @@ fn execute_run(
     // whole map in an offline-mock run, where no live call happens).
     let models_used = |planner: &LiveRouterPlanner| -> BTreeMap<String, String> {
         let mut used = planner.models_used().clone();
+        // A seeded sticky fallback (ADR-049) is the model the role
+        // would call even if this segment never resolved it live;
+        // it outranks the role map's primary in the report.
+        for (role, model) in planner.fallback_models() {
+            used.entry(role.clone()).or_insert_with(|| model.clone());
+        }
         for (role, entry) in &roles.roles {
             used.entry(role.clone())
                 .or_insert_with(|| entry.model.clone());
@@ -2293,6 +2317,71 @@ mod tests {
         assert_eq!(record.resumes, 1);
         assert_eq!(record.status, crate::agent_runs::RunStatus::Ok);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_restores_the_persisted_sticky_fallback() {
+        // ADR-049: a role that fell back in an earlier segment
+        // resumes on the fallback, not back on the primary that
+        // already failed or refused. The record is the carrier:
+        // segment 1 ends step-capped, the fallback is written into
+        // its record (as the FallbackUsed sink writes it live),
+        // and the resumed segment reports the fallback as the
+        // code model. A record without the field (pre-ADR-049)
+        // resumes on the role-map primary, exactly as before.
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        for (tag, persisted, expected) in [
+            ("resume-fallback", true, "fallback-model"),
+            ("resume-no-fallback", false, "mapped-code-model"),
+        ] {
+            let root = temp_root(tag);
+            std::fs::write(root.join("README.md"), "# Title\n\nSome text.\n").unwrap();
+            let roles = parse_agent_roles(
+                r#"{"version": 3, "roles": {"code": {"model": "mapped-code-model", "fallbacks": ["fallback-model"]}}}"#,
+            )
+            .unwrap();
+            va_core::agent_roles::save_agent_roles(&root, &roles).unwrap();
+            let first = run_agent_task(
+                &root,
+                AgentRunRequest {
+                    task: "add nothing".to_string(),
+                    mode: ExecutionMode::Code,
+                    offline_mock: true,
+                    max_steps: Some(1),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(first.status, "error", "error: {:?}", first.error);
+            if persisted {
+                let mut record = crate::agent_runs::load_record(&root, &first.run_id).unwrap();
+                record
+                    .fallback_models
+                    .insert("code".to_string(), "fallback-model".to_string());
+                crate::agent_runs::save_record(&root, &record).unwrap();
+            }
+            let resumed = resume_agent_run(
+                &root,
+                &first.run_id,
+                ResumeRequest {
+                    max_steps: Some(5),
+                    ..Default::default()
+                },
+                None,
+            );
+            assert_eq!(resumed.status, "ok", "error: {:?}", resumed.error);
+            assert_eq!(
+                resumed.models_used.get("code").map(|s| s.as_str()),
+                Some(expected),
+                "persisted={persisted}"
+            );
+            let record = crate::agent_runs::load_record(&root, &first.run_id).unwrap();
+            assert_eq!(
+                record.fallback_models.get("code").map(|s| s.as_str()),
+                persisted.then_some("fallback-model"),
+                "the persisted fallback survives the resumed segment"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
