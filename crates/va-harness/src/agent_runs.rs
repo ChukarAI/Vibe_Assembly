@@ -294,6 +294,517 @@ pub fn cancel_path(root: &Path, run_id: &str) -> PathBuf {
     runs_dir(root).join(format!("{run_id}.cancel"))
 }
 
+/// Where a run's first-touch before-images live (ADR-062), in a
+/// subdirectory so `list_run_ids` never mistakes a snapshot file
+/// for a run record.
+pub fn snapshots_path(root: &Path, run_id: &str) -> PathBuf {
+    runs_dir(root)
+        .join("snapshots")
+        .join(format!("{run_id}.json"))
+}
+
+/// Snapshot bounds (ADR-062): a before-image is observability, so
+/// it is capped hard — per file, in total per run, and in file
+/// count. A file beyond a bound records *why* no image was kept,
+/// and `runs diff` reports that instead of inventing a diff.
+pub const SNAPSHOT_MAX_FILE_BYTES: usize = 256 * 1024;
+pub const SNAPSHOT_MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+pub const SNAPSHOT_MAX_FILES: usize = 128;
+/// Output bound for one `runs diff` (ADR-062); truncation is
+/// stated in the output, never silent.
+pub const DIFF_MAX_BYTES: usize = 64 * 1024;
+const DIFF_CONTEXT_LINES: usize = 3;
+const DIFF_MAX_NOTES: usize = 50;
+
+/// One file's before-image, or why none was kept.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct RunSnapshots {
+    #[serde(default)]
+    files: BTreeMap<String, SnapshotEntry>,
+}
+
+/// The per-run snapshot store (ADR-062): lazy first-touch
+/// before-images, persisted beside the run record so they survive
+/// resume segments. First touch wins — a file first patched in an
+/// earlier segment keeps that segment's before-image, and a file
+/// first patched after a resume snapshots at that later touch.
+pub struct SnapshotStore {
+    root: PathBuf,
+    run_id: String,
+    data: RunSnapshots,
+    stored_bytes: usize,
+    /// The on-disk store existed but did not parse: never
+    /// overwrite it (the images it holds may still be recoverable
+    /// by hand), and capture nothing new.
+    unreadable: bool,
+}
+
+impl SnapshotStore {
+    pub fn load(root: &Path, run_id: &str) -> Self {
+        let path = snapshots_path(root, run_id);
+        let (data, unreadable) = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<RunSnapshots>(&text) {
+                Ok(data) => (data, false),
+                Err(_) => (RunSnapshots::default(), true),
+            },
+            Err(_) => (RunSnapshots::default(), false),
+        };
+        let stored_bytes = data
+            .files
+            .values()
+            .filter_map(|e| e.before.as_ref().map(|b| b.len()))
+            .sum();
+        Self {
+            root: root.to_path_buf(),
+            run_id: run_id.to_string(),
+            data,
+            stored_bytes,
+            unreadable,
+        }
+    }
+
+    /// Record `before` as the before-image for `rel` if this run
+    /// has not touched the file before. Returns true when the
+    /// store changed and should be saved. Secret-looking paths
+    /// (the ADR-042 denylist) and over-cap files record an
+    /// unavailable reason instead of content — a patched secret
+    /// is never duplicated into the run record area.
+    pub fn record_first_touch(&mut self, rel: &Path, before: &str) -> bool {
+        if self.unreadable {
+            return false;
+        }
+        let key = crate::display_rel_path(rel);
+        if self.data.files.contains_key(&key) {
+            return false;
+        }
+        if self.data.files.len() >= SNAPSHOT_MAX_FILES {
+            // Beyond the file cap nothing is recorded at all —
+            // not even an unavailable entry, so the store itself
+            // stays bounded. `runs diff` reports the missing
+            // snapshot for such files.
+            return false;
+        }
+        let entry = if crate::is_secret_path(rel) {
+            SnapshotEntry {
+                before: None,
+                unavailable: Some(
+                    "secret-looking file: before-image withheld (ADR-042 denylist)".to_string(),
+                ),
+            }
+        } else if before.len() > SNAPSHOT_MAX_FILE_BYTES {
+            SnapshotEntry {
+                before: None,
+                unavailable: Some(format!(
+                    "file is {} bytes, over the {SNAPSHOT_MAX_FILE_BYTES}-byte snapshot cap",
+                    before.len()
+                )),
+            }
+        } else if self.stored_bytes + before.len() > SNAPSHOT_MAX_TOTAL_BYTES {
+            SnapshotEntry {
+                before: None,
+                unavailable: Some(format!(
+                    "run snapshot total cap ({SNAPSHOT_MAX_TOTAL_BYTES} bytes) reached"
+                )),
+            }
+        } else {
+            self.stored_bytes += before.len();
+            SnapshotEntry {
+                before: Some(before.to_string()),
+                unavailable: None,
+            }
+        };
+        self.data.files.insert(key, entry);
+        true
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        if self.unreadable {
+            return Err("snapshot store is unreadable; not overwriting it".to_string());
+        }
+        let path = snapshots_path(&self.root, &self.run_id);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let text = serde_json::to_string(&self.data)
+            .map_err(|e| format!("cannot serialize snapshots: {e}"))?;
+        va_core::runtime::AtomicStateSync::write_atomic(&path, text.as_bytes())
+            .map_err(|e| format!("cannot write snapshots: {e}"))
+    }
+}
+
+/// One run's diff (ADR-062): unified-diff text of what the run
+/// changed, plus honest notes for every touched file that could
+/// not be diffed. The basis is each file's first-touch
+/// before-image against the file's *current* workspace content,
+/// so edits made after the run are included — the notes and the
+/// `basis` field say so rather than pretending otherwise.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunDiff {
+    pub run_id: String,
+    pub status: String,
+    pub basis: String,
+    pub diff: String,
+    pub notes: Vec<String>,
+    pub files_changed: u32,
+    pub files_unavailable: u32,
+    pub truncated: bool,
+}
+
+/// Build the diff for one run. Read-only: it never writes the
+/// workspace or the run record, and it works for finished,
+/// resumable, and still-running runs alike. An unknown run id is
+/// the same structured `unknown_run` error every other run
+/// surface returns.
+pub fn run_diff(root: &Path, run_id: &str) -> Result<RunDiff, AgentError> {
+    let record = load_record(root, run_id)?;
+    let status = record.effective_status(now_ms());
+    let mut notes: Vec<String> = Vec::new();
+    let note = |notes: &mut Vec<String>, text: String| {
+        if notes.len() < DIFF_MAX_NOTES {
+            notes.push(text);
+        }
+    };
+    let (snapshots, store_unreadable) = match std::fs::read_to_string(snapshots_path(root, run_id))
+    {
+        Ok(text) => match serde_json::from_str::<RunSnapshots>(&text) {
+            Ok(data) => (data, false),
+            Err(_) => (RunSnapshots::default(), true),
+        },
+        Err(_) => (RunSnapshots::default(), false),
+    };
+    if store_unreadable {
+        note(
+            &mut notes,
+            "snapshot store exists but is unreadable; no before-images could be used".to_string(),
+        );
+    }
+    let mut files: Vec<String> = record
+        .files_touched
+        .iter()
+        .map(|f| crate::normalize_path_separators(f))
+        .collect();
+    for key in snapshots.files.keys() {
+        if !files.contains(key) {
+            files.push(key.clone());
+        }
+    }
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        note(&mut notes, "the run touched no files".to_string());
+    }
+    let mut diff = String::new();
+    let mut files_changed = 0u32;
+    let mut files_unavailable = 0u32;
+    let mut truncated = false;
+    for file in &files {
+        let rel = Path::new(file);
+        let unavailable = |notes: &mut Vec<String>, reason: String| {
+            note(notes, format!("{file}: {reason}"));
+        };
+        // Fail-closed path handling: a record is harness-written,
+        // but a diff must never read outside the workspace.
+        let path_ok = !rel.is_absolute()
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !path_ok {
+            files_unavailable += 1;
+            unavailable(&mut notes, "not a workspace-relative path".to_string());
+            continue;
+        }
+        if crate::is_secret_path(rel) {
+            files_unavailable += 1;
+            unavailable(
+                &mut notes,
+                "secret-looking file: diff withheld (ADR-042 denylist)".to_string(),
+            );
+            continue;
+        }
+        let Some(entry) = snapshots.files.get(file) else {
+            files_unavailable += 1;
+            unavailable(
+                &mut notes,
+                "no before-image recorded (the run predates ADR-062, or the snapshot caps were reached)"
+                    .to_string(),
+            );
+            continue;
+        };
+        if let Some(reason) = &entry.unavailable {
+            files_unavailable += 1;
+            unavailable(&mut notes, reason.clone());
+            continue;
+        }
+        let Some(before) = &entry.before else {
+            files_unavailable += 1;
+            unavailable(&mut notes, "snapshot entry carries no content".to_string());
+            continue;
+        };
+        let full = root.join(rel);
+        let (current, deleted) = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    // A symlink swapped in after the run must not
+                    // pull outside content into the diff.
+                    let inside = match (std::fs::canonicalize(&full), std::fs::canonicalize(root)) {
+                        (Ok(target), Ok(base)) => target.starts_with(&base),
+                        _ => false,
+                    };
+                    if !inside {
+                        files_unavailable += 1;
+                        unavailable(
+                            &mut notes,
+                            "current path is a symlink leaving the workspace".to_string(),
+                        );
+                        continue;
+                    }
+                }
+                if !meta.is_file() && !meta.file_type().is_symlink() {
+                    files_unavailable += 1;
+                    unavailable(&mut notes, "current path is not a regular file".to_string());
+                    continue;
+                }
+                if meta.len() > SNAPSHOT_MAX_FILE_BYTES as u64 {
+                    files_unavailable += 1;
+                    unavailable(
+                        &mut notes,
+                        format!(
+                            "current file is {} bytes, over the {SNAPSHOT_MAX_FILE_BYTES}-byte diff cap",
+                            meta.len()
+                        ),
+                    );
+                    continue;
+                }
+                match std::fs::read_to_string(&full) {
+                    Ok(text) => (text, false),
+                    Err(_) => {
+                        files_unavailable += 1;
+                        unavailable(
+                            &mut notes,
+                            "current file is not readable UTF-8 text".to_string(),
+                        );
+                        continue;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), true),
+            Err(e) => {
+                files_unavailable += 1;
+                unavailable(&mut notes, format!("current file cannot be read: {e}"));
+                continue;
+            }
+        };
+        if !deleted && current == *before {
+            // Touched but back to its before-image (or the write
+            // never landed): no hunk, honestly absent.
+            continue;
+        }
+        files_changed += 1;
+        if truncated {
+            continue;
+        }
+        let section = unified_diff(file, before, &current, deleted);
+        if diff.len() + section.len() <= DIFF_MAX_BYTES {
+            diff.push_str(&section);
+        } else {
+            // Truncate at a line boundary, reserving room for
+            // the marker appended after the loop.
+            truncated = true;
+            let room = DIFF_MAX_BYTES.saturating_sub(diff.len() + 192);
+            let mut cut = room.min(section.len());
+            while cut > 0 && !section.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if let Some(nl) = section[..cut].rfind('\n') {
+                diff.push_str(&section[..=nl]);
+            }
+        }
+    }
+    if truncated {
+        diff.push_str(&format!(
+            "# diff truncated at {DIFF_MAX_BYTES} bytes ({files_changed} file(s) changed in total); inspect files individually for the rest\n"
+        ));
+    }
+    if notes.len() >= DIFF_MAX_NOTES {
+        notes.push("further per-file notes omitted".to_string());
+    }
+    Ok(RunDiff {
+        run_id: record.run_id.clone(),
+        status: status.as_str().to_string(),
+        basis: "first-touch before-image vs current workspace content; edits made after the run are included"
+            .to_string(),
+        diff,
+        notes,
+        files_changed,
+        files_unavailable,
+        truncated,
+    })
+}
+
+/// One diff operation with the before/after line cursors at its
+/// position, so hunk headers need no second pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffOp {
+    Equal(usize, usize),
+    Delete(usize, usize),
+    Insert(usize, usize),
+}
+
+/// Render one file's unified diff: `diff --git` + `--- a/` +
+/// `+++ b/` headers (forward-slash path, ADR-056), hunks with
+/// three context lines. Line equality includes the line ending,
+/// so a final-newline-only change still shows, with the standard
+/// `\ No newline at end of file` marker.
+fn unified_diff(path: &str, before: &str, after: &str, deleted: bool) -> String {
+    let before_lines: Vec<&str> = before.split_inclusive('\n').collect();
+    let after_lines: Vec<&str> = after.split_inclusive('\n').collect();
+    let ops = diff_ops(&before_lines, &after_lines);
+    let mut out = format!("diff --git a/{path} b/{path}\n--- a/{path}\n");
+    if deleted {
+        out.push_str("+++ /dev/null\n");
+    } else {
+        out.push_str(&format!("+++ b/{path}\n"));
+    }
+    // Group changes into hunks with context, merging groups whose
+    // context windows touch.
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        if matches!(op, DiffOp::Equal(..)) {
+            continue;
+        }
+        let start = i.saturating_sub(DIFF_CONTEXT_LINES);
+        let end = (i + DIFF_CONTEXT_LINES + 1).min(ops.len());
+        match groups.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => groups.push((start, end)),
+        }
+    }
+    let cursors = |op: &DiffOp| match *op {
+        DiffOp::Equal(b, a) | DiffOp::Delete(b, a) | DiffOp::Insert(b, a) => (b, a),
+    };
+    for (start, end) in groups {
+        let (before_cursor, after_cursor) = cursors(&ops[start]);
+        let before_count = ops[start..end]
+            .iter()
+            .filter(|op| !matches!(op, DiffOp::Insert(..)))
+            .count();
+        let after_count = ops[start..end]
+            .iter()
+            .filter(|op| !matches!(op, DiffOp::Delete(..)))
+            .count();
+        let before_start = if before_count == 0 {
+            before_cursor
+        } else {
+            before_cursor + 1
+        };
+        let after_start = if after_count == 0 {
+            after_cursor
+        } else {
+            after_cursor + 1
+        };
+        out.push_str(&format!(
+            "@@ -{before_start},{before_count} +{after_start},{after_count} @@\n"
+        ));
+        for op in &ops[start..end] {
+            let (prefix, line) = match *op {
+                DiffOp::Equal(b, _) => (' ', before_lines[b]),
+                DiffOp::Delete(b, _) => ('-', before_lines[b]),
+                DiffOp::Insert(_, a) => ('+', after_lines[a]),
+            };
+            out.push(prefix);
+            out.push_str(line);
+            if !line.ends_with('\n') {
+                out.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    out
+}
+
+/// Line diff via common prefix/suffix trim plus an LCS table on
+/// the differing middle. The table is capped: a middle whose
+/// line-count product exceeds the cap falls back to a whole-block
+/// replace (every old line deleted, every new line inserted) —
+/// still a valid unified diff, just without inner context.
+fn diff_ops(before: &[&str], after: &[&str]) -> Vec<DiffOp> {
+    let mut ops = Vec::new();
+    let mut prefix = 0;
+    while prefix < before.len() && prefix < after.len() && before[prefix] == after[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < before.len() - prefix
+        && suffix < after.len() - prefix
+        && before[before.len() - 1 - suffix] == after[after.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    for i in 0..prefix {
+        ops.push(DiffOp::Equal(i, i));
+    }
+    let b_mid = &before[prefix..before.len() - suffix];
+    let a_mid = &after[prefix..after.len() - suffix];
+    const LCS_MAX_CELLS: usize = 2_000_000;
+    if b_mid.len().saturating_mul(a_mid.len()) <= LCS_MAX_CELLS {
+        // dp[i][j] = LCS length of b_mid[i..] and a_mid[j..].
+        let mut dp = vec![vec![0u32; a_mid.len() + 1]; b_mid.len() + 1];
+        for i in (0..b_mid.len()).rev() {
+            for j in (0..a_mid.len()).rev() {
+                dp[i][j] = if b_mid[i] == a_mid[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < b_mid.len() && j < a_mid.len() {
+            if b_mid[i] == a_mid[j] {
+                ops.push(DiffOp::Equal(prefix + i, prefix + j));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                ops.push(DiffOp::Delete(prefix + i, prefix + j));
+                i += 1;
+            } else {
+                ops.push(DiffOp::Insert(prefix + i, prefix + j));
+                j += 1;
+            }
+        }
+        while i < b_mid.len() {
+            ops.push(DiffOp::Delete(prefix + i, prefix + j));
+            i += 1;
+        }
+        while j < a_mid.len() {
+            ops.push(DiffOp::Insert(prefix + i, prefix + j));
+            j += 1;
+        }
+    } else {
+        for (i, _) in b_mid.iter().enumerate() {
+            ops.push(DiffOp::Delete(prefix + i, prefix));
+        }
+        for (j, _) in a_mid.iter().enumerate() {
+            ops.push(DiffOp::Insert(prefix + b_mid.len(), prefix + j));
+        }
+    }
+    for s in 0..suffix {
+        ops.push(DiffOp::Equal(
+            before.len() - suffix + s,
+            after.len() - suffix + s,
+        ));
+    }
+    ops
+}
+
 /// Ids of all known runs (record files present), sorted.
 pub fn list_run_ids(root: &Path) -> Vec<String> {
     let dir = runs_dir(root);
@@ -1603,6 +2114,188 @@ mod tests {
         // parses with the honest default, not an invented reason.
         assert_eq!(parsed.stop_reason, StopReason::Other);
         assert_eq!(parsed.budget_kind, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A finished run record touching `files`, for diff tests.
+    fn diff_record(root: &Path, run_id: &str, files: &[&str]) {
+        let mut record = RunRecord::new(run_id, "change things", "code");
+        record.status = RunStatus::Ok;
+        record.files_touched = files.iter().map(|f| f.to_string()).collect();
+        save_record(root, &record).unwrap();
+    }
+
+    #[test]
+    fn run_diff_shows_both_patched_files_and_omits_untouched() {
+        // ADR-062: two patched files produce two sections with
+        // correct headers/hunks; an untouched file is absent; a
+        // touched-but-unchanged file is absent too.
+        let root = temp_root("diff-two");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "one\nTWO\nthree\n").unwrap();
+        std::fs::write(root.join("src/b.rs"), "alpha\nbeta\ngamma\ndelta\n").unwrap();
+        std::fs::write(root.join("src/untouched.rs"), "same\n").unwrap();
+        std::fs::write(root.join("src/reverted.rs"), "back\n").unwrap();
+        diff_record(
+            &root,
+            "run-diff",
+            &["src/a.rs", "src/b.rs", "src/reverted.rs"],
+        );
+        let mut store = SnapshotStore::load(&root, "run-diff");
+        assert!(store.record_first_touch(Path::new("src/a.rs"), "one\ntwo\nthree\n"));
+        assert!(store.record_first_touch(Path::new("src/b.rs"), "alpha\nbeta\ngamma\n"));
+        assert!(store.record_first_touch(Path::new("src/reverted.rs"), "back\n"));
+        store.save().unwrap();
+        let result = run_diff(&root, "run-diff").unwrap();
+        assert_eq!(result.files_changed, 2, "diff: {}", result.diff);
+        assert_eq!(result.files_unavailable, 0, "notes: {:?}", result.notes);
+        assert!(!result.truncated);
+        assert!(
+            result.diff.contains("diff --git a/src/a.rs b/src/a.rs"),
+            "{}",
+            result.diff
+        );
+        assert!(
+            result.diff.contains("--- a/src/a.rs\n+++ b/src/a.rs"),
+            "{}",
+            result.diff
+        );
+        assert!(result.diff.contains("@@ -1,3 +1,3 @@"), "{}", result.diff);
+        assert!(result.diff.contains("-two\n+TWO\n"), "{}", result.diff);
+        assert!(
+            result.diff.contains("--- a/src/b.rs\n+++ b/src/b.rs"),
+            "{}",
+            result.diff
+        );
+        assert!(result.diff.contains("@@ -1,3 +1,4 @@"), "{}", result.diff);
+        assert!(result.diff.contains("+delta\n"), "{}", result.diff);
+        assert!(!result.diff.contains("untouched"), "{}", result.diff);
+        assert!(!result.diff.contains("reverted"), "{}", result.diff);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_diff_deleted_file_and_no_newline_marker() {
+        let root = temp_root("diff-deleted");
+        std::fs::write(root.join("kept.txt"), "line one\nline two").unwrap();
+        diff_record(&root, "run-del", &["gone.txt", "kept.txt"]);
+        let mut store = SnapshotStore::load(&root, "run-del");
+        assert!(store.record_first_touch(Path::new("gone.txt"), "was here\n"));
+        assert!(store.record_first_touch(Path::new("kept.txt"), "line one\nline 2\n"));
+        store.save().unwrap();
+        let result = run_diff(&root, "run-del").unwrap();
+        assert_eq!(result.files_changed, 2, "diff: {}", result.diff);
+        assert!(
+            result.diff.contains("--- a/gone.txt\n+++ /dev/null"),
+            "{}",
+            result.diff
+        );
+        assert!(result.diff.contains("-was here\n"), "{}", result.diff);
+        assert!(
+            result
+                .diff
+                .contains("+line two\n\\ No newline at end of file\n"),
+            "{}",
+            result.diff
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_diff_truncates_at_the_cap_and_says_so() {
+        let root = temp_root("diff-truncate");
+        let before: String = (0..3000)
+            .map(|i| format!("old line {i} padding padding\n"))
+            .collect();
+        let after: String = (0..3000)
+            .map(|i| format!("new line {i} padding padding\n"))
+            .collect();
+        std::fs::write(root.join("big.txt"), &after).unwrap();
+        diff_record(&root, "run-big", &["big.txt"]);
+        let mut store = SnapshotStore::load(&root, "run-big");
+        assert!(store.record_first_touch(Path::new("big.txt"), &before));
+        store.save().unwrap();
+        let result = run_diff(&root, "run-big").unwrap();
+        assert!(result.truncated);
+        assert_eq!(result.files_changed, 1);
+        assert!(
+            result.diff.len() <= DIFF_MAX_BYTES,
+            "diff is {} bytes, cap {DIFF_MAX_BYTES}",
+            result.diff.len()
+        );
+        assert!(
+            result.diff.contains("# diff truncated at 65536 bytes"),
+            "tail: {}",
+            &result.diff[result.diff.len().saturating_sub(200)..]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_diff_unknown_run_is_the_structured_error() {
+        let root = temp_root("diff-unknown");
+        let err = run_diff(&root, "run-nope").unwrap_err();
+        assert_eq!(err.code, "unknown_run");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_diff_without_snapshots_says_unavailable_not_invented() {
+        // A pre-ADR-062 run: files touched, no before-images. The
+        // diff is empty and the note says why — never a diff
+        // fabricated from current content or git state.
+        let root = temp_root("diff-legacy");
+        std::fs::write(root.join("a.txt"), "current\n").unwrap();
+        diff_record(&root, "run-legacy", &["a.txt"]);
+        let result = run_diff(&root, "run-legacy").unwrap();
+        assert_eq!(result.files_changed, 0);
+        assert_eq!(result.files_unavailable, 1);
+        assert!(result.diff.is_empty(), "{}", result.diff);
+        assert!(
+            result
+                .notes
+                .iter()
+                .any(|n| n.contains("no before-image recorded")),
+            "notes: {:?}",
+            result.notes
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_first_touch_wins_and_secret_is_withheld() {
+        let root = temp_root("diff-snapshot");
+        let mut store = SnapshotStore::load(&root, "run-snap");
+        assert!(store.record_first_touch(Path::new("src/a.rs"), "original\n"));
+        // A later segment touching the same file must not
+        // overwrite the first before-image.
+        assert!(!store.record_first_touch(Path::new("src/a.rs"), "changed later\n"));
+        assert!(store.record_first_touch(Path::new(".env"), "TOKEN=secret\n"));
+        store.save().unwrap();
+        // The secret content never reached disk.
+        let on_disk = std::fs::read_to_string(snapshots_path(&root, "run-snap")).unwrap();
+        assert!(
+            !on_disk.contains("TOKEN=secret"),
+            "snapshot leaked a secret"
+        );
+        assert!(on_disk.contains("original"));
+        // Reloaded (the resume shape): first touch still wins.
+        let mut store = SnapshotStore::load(&root, "run-snap");
+        assert!(!store.record_first_touch(Path::new("src/a.rs"), "third\n"));
+        // And the diff withholds the secret file by name.
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "changed later\n").unwrap();
+        std::fs::write(root.join(".env"), "TOKEN=other\n").unwrap();
+        diff_record(&root, "run-snap", &["src/a.rs", ".env"]);
+        let result = run_diff(&root, "run-snap").unwrap();
+        assert_eq!(result.files_changed, 1, "diff: {}", result.diff);
+        assert_eq!(result.files_unavailable, 1);
+        assert!(
+            result.diff.contains("-original\n+changed later\n"),
+            "{}",
+            result.diff
+        );
+        assert!(!result.diff.contains("TOKEN"), "{}", result.diff);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

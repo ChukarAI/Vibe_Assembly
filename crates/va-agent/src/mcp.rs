@@ -56,7 +56,8 @@ use va_harness::agent_run::{
     preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    load_record, now_ms, read_events, read_run_lock, request_cancel, summarize_run, CancelOutcome,
+    load_record, now_ms, read_events, read_run_lock, request_cancel, run_diff, summarize_run,
+    CancelOutcome,
 };
 use va_harness::computer_use::{
     ComputerAction, ComputerUseRunner, DryRunDriver, PolicyDecision, SafetyPolicy, ScreenRect,
@@ -301,11 +302,11 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_runs",
-                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any). status: state, current step, cost so far, elapsed, models used. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint.",
+                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any). status: state, current step, cost so far, elapsed, models used. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "action": { "type": "string", "enum": ["list", "status", "logs", "summary", "cancel", "resume"], "description": "What to do with the run" },
+                            "action": { "type": "string", "enum": ["list", "status", "logs", "summary", "diff", "cancel", "resume"], "description": "What to do with the run" },
                             "run_id": { "type": "string", "description": "Run id (run-...) — not needed for list" },
                             "tail": { "type": "integer", "description": "For logs: only the last N events" },
                             "max_steps": { "type": "integer", "description": "For resume: step cap for the resumed segment" },
@@ -1341,6 +1342,12 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                         &serde_json::to_value(&summary).unwrap_or(Value::Null),
                     ))
                 }
+                "diff" => {
+                    let result = run_diff(r, &run_id).map_err(|e| agent_error_json(&e))?;
+                    Ok(tool_text(
+                        &serde_json::to_value(&result).unwrap_or(Value::Null),
+                    ))
+                }
                 "cancel" => match request_cancel(r, &run_id) {
                     Ok(CancelOutcome::Requested) => Ok(tool_text(&json!({
                         "run_id": run_id,
@@ -1384,7 +1391,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     }))
                 }
                 _ => Err(
-                    json!({"code": -32602, "message": "Invalid `action` (expected list|status|logs|summary|cancel|resume)"}),
+                    json!({"code": -32602, "message": "Invalid `action` (expected list|status|logs|summary|diff|cancel|resume)"}),
                 ),
             }
         }
@@ -2645,6 +2652,42 @@ mod tests {
         let listed = call_tool(&root, "vibe_assembly_agent_runs", json!({"action": "list"}));
         let doc = tool_doc(&listed);
         assert_eq!(doc["locked_by"], Value::Null);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_agent_runs_diff_shows_what_the_run_changed() {
+        // ADR-062 end to end: an offline-mock code run patches
+        // README.md (first-touch snapshot captured by the
+        // engine sink), and the runs `diff` action returns the
+        // unified diff; an unknown run is the structured error.
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = mcp_temp_root("runs-diff");
+        std::fs::write(root.join("README.md"), "# Title\n\nSome text.\n").unwrap();
+        let run = call_tool(
+            &root,
+            "vibe_assembly_run_task",
+            json!({"task": "add nothing", "mode": "code", "offline_mock": true, "run_id": "run-mcp-diff"}),
+        );
+        assert_eq!(run["result"]["isError"], false, "run: {run}");
+        let diff = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "diff", "run_id": "run-mcp-diff"}),
+        );
+        assert_eq!(diff["result"]["isError"], false, "diff: {diff}");
+        let doc = tool_doc(&diff);
+        assert_eq!(doc["run_id"], "run-mcp-diff");
+        assert!(doc["files_changed"].as_u64().unwrap() >= 1, "doc: {doc}");
+        let text = doc["diff"].as_str().unwrap();
+        assert!(text.contains("--- a/README.md"), "diff: {text}");
+        assert!(text.contains("+++ b/README.md"), "diff: {text}");
+        let unknown = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "diff", "run_id": "run-nope"}),
+        );
+        assert_eq!(unknown["error"]["data"]["code"], "unknown_run", "{unknown}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

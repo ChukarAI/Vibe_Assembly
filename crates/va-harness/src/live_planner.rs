@@ -36,6 +36,7 @@ use crate::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use crate::display_rel_path;
 use crate::engine::{Action, EngineError, Planner, StopReason};
 use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate, StepFailure};
+use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{hash_file, segment_blocks, PatchOp};
 use crate::repomap::RepoMap;
 use crate::session::{hash_str, ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
@@ -3736,55 +3737,6 @@ fn normalize_path_lexically(path: &Path) -> PathBuf {
         normalized.push(".");
     }
     normalized
-}
-
-/// Whether a workspace-relative read path names an obvious secret
-/// file (ADR-042). Inlining sends the content to the model
-/// provider, so secret-looking files are refused outright, before
-/// any content is read. The check is name-based and
-/// case-insensitive (Windows filesystems fold case), and it runs
-/// over every path component, so `.ssh/config` and
-/// `credentials/prod.json` are refused as surely as `.env` itself.
-/// The exact list: any component named `.ssh`, `.aws`, `.gnupg`,
-/// `.git`, `.hg`, or `.svn`; any component starting with `.env`,
-/// `credentials`, `id_rsa`, `id_ed25519`, `id_ecdsa`, or `id_dsa`;
-/// a component named exactly `.netrc`, `.npmrc`, `.pypirc`,
-/// `.git-credentials`, or `secrets`, or starting with `secrets.`;
-/// and any component ending with `.key`, `.pem`, `.p12`, `.pfx`,
-/// `.ppk`, `.keystore`, `.jks`, `.kdbx`, or `.secret`. It is a
-/// denylist of obvious shapes, not a proof: a
-/// secret under an unlisted name can still be inlined if asked.
-fn is_secret_read_path(relative: &Path) -> bool {
-    relative.components().any(|component| {
-        let name = component.as_os_str().to_string_lossy().to_lowercase();
-        matches!(
-            name.as_str(),
-            ".ssh" | ".aws" | ".gnupg" | ".git" | ".hg" | ".svn"
-        ) || name.starts_with(".env")
-            || name.starts_with("credentials")
-            || name.starts_with("id_rsa")
-            || name.starts_with("id_ed25519")
-            || name.starts_with("id_ecdsa")
-            || name.starts_with("id_dsa")
-            || matches!(
-                name.as_str(),
-                ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "secrets"
-            )
-            || name.starts_with("secrets.")
-            || [
-                ".key",
-                ".pem",
-                ".p12",
-                ".pfx",
-                ".ppk",
-                ".keystore",
-                ".jks",
-                ".kdbx",
-                ".secret",
-            ]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
-    })
 }
 
 /// Interpret one completion-review reply (ADR-050) as

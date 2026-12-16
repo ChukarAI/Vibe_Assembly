@@ -38,8 +38,8 @@ use va_harness::agent_run::{
     should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    list_run_ids, load_record, now_ms, read_events, read_run_lock, request_cancel, summarize_run,
-    CancelOutcome, RunRecord, RunSummary,
+    list_run_ids, load_record, now_ms, read_events, read_run_lock, request_cancel, run_diff,
+    summarize_run, CancelOutcome, RunRecord, RunSummary,
 };
 
 use crate::doctor::run_doctor_checks;
@@ -796,6 +796,16 @@ pub enum RunsCommand {
     Show {
         /// Run id (run-...)
         run_id: String,
+    },
+    /// Unified diff of what the run changed in the workspace
+    /// (ADR-062): first-touch before-images against current file
+    /// content, bounded, with unavailable files named
+    Diff {
+        /// Run id (run-...)
+        run_id: String,
+        /// Emit machine-readable JSON (diff + notes + counts)
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1906,6 +1916,35 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     Err(e) => agent_error_structured(&e, *json),
                 };
             }
+            if let Some(RunsCommand::Diff {
+                run_id,
+                json: diff_json,
+            }) = action
+            {
+                return match run_diff(root, run_id) {
+                    Ok(result) => {
+                        if *diff_json || *json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&result).unwrap_or_default()
+                            );
+                        } else {
+                            print!("{}", result.diff);
+                            if !result.diff.is_empty() && !result.diff.ends_with('\n') {
+                                println!();
+                            }
+                            for note in &result.notes {
+                                eprintln!("# {note}");
+                            }
+                            if result.diff.is_empty() && result.notes.is_empty() {
+                                eprintln!("# no changes recorded for this run");
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => agent_error_structured(&e, *diff_json || *json),
+                };
+            }
             if let Some(RunsCommand::Summary {
                 run_id,
                 json: summary_json,
@@ -2899,6 +2938,47 @@ mod tests {
         assert!(story.contains("empty-action re-prompts: 1"), "{story}");
         assert!(story.contains("malformed-read re-prompts: 1"), "{story}");
         assert!(story.contains("code reads: 1"), "{story}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runs_diff_command_succeeds_and_unknown_run_fails_structured() {
+        // ADR-062 CLI surface: `agent runs diff <id>` over a
+        // record + snapshot; an unknown id exits non-zero with
+        // the structured error instead of an empty diff.
+        let root = temp_root("diff-cli");
+        std::fs::write(root.join("a.txt"), "new\n").unwrap();
+        let mut record = RunRecord::new("run-cli-diff", "change a", "code");
+        record.status = RunStatus::Ok;
+        record.files_touched = vec!["a.txt".to_string()];
+        save_record(&root, &record).unwrap();
+        let mut store = va_harness::agent_runs::SnapshotStore::load(&root, "run-cli-diff");
+        assert!(store.record_first_touch(std::path::Path::new("a.txt"), "old\n"));
+        store.save().unwrap();
+        let ok = run_agent(
+            &root,
+            &AgentCommand::Runs {
+                action: Some(RunsCommand::Diff {
+                    run_id: "run-cli-diff".to_string(),
+                    json: true,
+                }),
+                json: false,
+            },
+            &Style::plain(),
+        );
+        assert_eq!(ok, ExitCode::SUCCESS);
+        let unknown = run_agent(
+            &root,
+            &AgentCommand::Runs {
+                action: Some(RunsCommand::Diff {
+                    run_id: "run-nope".to_string(),
+                    json: true,
+                }),
+                json: false,
+            },
+            &Style::plain(),
+        );
+        assert_eq!(unknown, ExitCode::from(1));
         let _ = std::fs::remove_dir_all(&root);
     }
 

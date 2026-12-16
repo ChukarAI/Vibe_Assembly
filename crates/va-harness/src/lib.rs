@@ -54,6 +54,58 @@ pub(crate) fn display_rel_path(path: &Path) -> String {
     normalize_path_separators(&path.to_string_lossy())
 }
 
+/// Whether a workspace-relative path names an obvious secret
+/// file (ADR-042). Inlining sends the content to the model
+/// provider, so secret-looking files are refused outright, before
+/// any content is read; the run-diff snapshot store (ADR-062)
+/// applies the same denylist before persisting a before-image, so
+/// a patched secret-looking file is never duplicated into the run
+/// record area. The check is name-based and
+/// case-insensitive (Windows filesystems fold case), and it runs
+/// over every path component, so `.ssh/config` and
+/// `credentials/prod.json` are refused as surely as `.env` itself.
+/// The exact list: any component named `.ssh`, `.aws`, `.gnupg`,
+/// `.git`, `.hg`, or `.svn`; any component starting with `.env`,
+/// `credentials`, `id_rsa`, `id_ed25519`, `id_ecdsa`, or `id_dsa`;
+/// a component named exactly `.netrc`, `.npmrc`, `.pypirc`,
+/// `.git-credentials`, or `secrets`, or starting with `secrets.`;
+/// and any component ending with `.key`, `.pem`, `.p12`, `.pfx`,
+/// `.ppk`, `.keystore`, `.jks`, `.kdbx`, or `.secret`. It is a
+/// denylist of obvious shapes, not a proof: a
+/// secret under an unlisted name can still be inlined if asked.
+pub(crate) fn is_secret_path(relative: &Path) -> bool {
+    relative.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy().to_lowercase();
+        matches!(
+            name.as_str(),
+            ".ssh" | ".aws" | ".gnupg" | ".git" | ".hg" | ".svn"
+        ) || name.starts_with(".env")
+            || name.starts_with("credentials")
+            || name.starts_with("id_rsa")
+            || name.starts_with("id_ed25519")
+            || name.starts_with("id_ecdsa")
+            || name.starts_with("id_dsa")
+            || matches!(
+                name.as_str(),
+                ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "secrets"
+            )
+            || name.starts_with("secrets.")
+            || [
+                ".key",
+                ".pem",
+                ".p12",
+                ".pfx",
+                ".ppk",
+                ".keystore",
+                ".jks",
+                ".kdbx",
+                ".secret",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -61,6 +61,12 @@ pub trait Planner {
     fn set_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 }
 
+/// First-touch snapshot sink (ADR-062): called with the
+/// workspace-relative path and the file's pre-write content
+/// immediately before a write, so the caller can persist the
+/// before-image a later `runs diff` compares against.
+pub type SnapshotSink = Box<dyn FnMut(&Path, &str)>;
+
 /// Why a run stopped, as a structured value an outer agent can switch
 /// on without parsing the error text (ADR-061). Derived where the run
 /// ends, from the typed [`EngineError`] variant or the planner state
@@ -498,6 +504,15 @@ pub struct Engine {
     /// Live event stream (agent runs only). `None` keeps the historical
     /// silent behaviour for human/desktop runs.
     event_sink: Option<EventSink>,
+    /// First-touch snapshot sink (ADR-062): called with the
+    /// workspace-relative path and the file's current content
+    /// immediately before the first write to it in this engine
+    /// segment, so the agent layer can persist the before-image
+    /// a later `runs diff` compares against. The sink decides
+    /// first-touch across segments and all storage bounds; the
+    /// engine only guarantees the call happens before the write.
+    /// `None` (human/desktop runs) captures nothing.
+    snapshot_sink: Option<SnapshotSink>,
     /// Run id stamped on every emitted event.
     run_id: String,
     /// Clock for event `at_ms`; starts when the sink is attached.
@@ -535,6 +550,7 @@ impl Engine {
             last_failure: None,
             working_set: Vec::new(),
             event_sink: None,
+            snapshot_sink: None,
             run_id: String::new(),
             event_clock: None,
             tool_scopes: BTreeMap::new(),
@@ -619,6 +635,15 @@ impl Engine {
     pub fn with_event_sink(mut self, sink: EventSink) -> Self {
         self.event_sink = Some(sink);
         self.event_clock = Some(std::time::Instant::now());
+        self
+    }
+
+    /// Attach the first-touch snapshot sink (ADR-062). It is
+    /// called before every file write with the path and the
+    /// pre-write content; persisting only the first touch per
+    /// run (across resume segments) is the sink's job.
+    pub fn with_snapshot_sink(mut self, sink: SnapshotSink) -> Self {
+        self.snapshot_sink = Some(sink);
         self
     }
 
@@ -1197,6 +1222,13 @@ impl Engine {
         records: &mut Vec<StepRecord>,
         session: &mut Session,
     ) -> Result<bool, EngineError> {
+        // ADR-062: hand the before-image to the snapshot sink
+        // before touching disk. A snapshot is observability, not
+        // a safety gate: the sink is best-effort and a failure to
+        // persist must never block the write it describes.
+        if let Some(sink) = self.snapshot_sink.as_mut() {
+            sink(path, before);
+        }
         // Atomic replace: a crash mid-write must never corrupt the
         // source file the harness is trusted to edit.
         let full = self.repo.join(path);

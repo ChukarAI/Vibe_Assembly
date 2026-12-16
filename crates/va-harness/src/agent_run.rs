@@ -46,9 +46,9 @@ use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::agent_runs::{
     acquire_run_lock, append_event, cancel_path, load_record, new_run_id, now_ms, record_path,
     save_checkpoint_session, save_record, summarize_run, touch_lock_file, FileLockGuard,
-    RunCheckpoint, RunRecord, RunStatus,
+    RunCheckpoint, RunRecord, RunStatus, SnapshotStore,
 };
-use crate::engine::{BudgetKind, Engine, EngineError, StagnationPolicy, StopReason};
+use crate::engine::{BudgetKind, Engine, EngineError, SnapshotSink, StagnationPolicy, StopReason};
 use crate::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use crate::session::{ContextWindowConfig, NodeKind, Session};
 
@@ -880,6 +880,11 @@ struct SinkState {
     /// heartbeat is refreshed on every finished step so a long run is
     /// never mistaken for a dead one.
     lock_path: Option<PathBuf>,
+    /// First-touch before-images for `runs diff` (ADR-062),
+    /// loaded lazily on the segment's first write so a chat or
+    /// read-only segment never touches the store. The store
+    /// itself enforces first-touch across segments.
+    snapshots: Option<SnapshotStore>,
 }
 
 /// The single funnel for a run's events: normalizes the step number
@@ -952,6 +957,29 @@ fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &S
 
 fn make_sink(state: Rc<RefCell<SinkState>>) -> EventSink {
     Box::new(move |event, session| forward_event(&state, event, session))
+}
+
+/// The engine's first-touch snapshot sink (ADR-062): persists the
+/// before-image of every file this run writes, first touch only,
+/// so `agent runs diff` can show what the run changed. Best
+/// effort by design — a snapshot that cannot be saved leaves the
+/// diff honestly unavailable for that file; it never blocks or
+/// fails the write it describes.
+fn make_snapshot_sink(state: Rc<RefCell<SinkState>>) -> SnapshotSink {
+    Box::new(move |rel, before| {
+        let mut s = state.borrow_mut();
+        if s.snapshots.is_none() {
+            s.snapshots = Some(SnapshotStore::load(
+                &s.root.clone(),
+                &s.record.run_id.clone(),
+            ));
+        }
+        if let Some(store) = s.snapshots.as_mut() {
+            if store.record_first_touch(rel, before) {
+                let _ = store.save();
+            }
+        }
+    })
 }
 
 /// Whether every role this run will use is external (map or override).
@@ -1382,6 +1410,7 @@ fn execute_run(
         last_cost_by_role: base.cost_by_role.clone(),
         caller_sink,
         lock_path,
+        snapshots: None,
     }));
     let emit_state = state.clone();
     let emit = |kind: AgentEventKind, session: &Session| {
@@ -1695,6 +1724,7 @@ fn execute_run(
         .with_stagnation_policy(StagnationPolicy::EscalateTournament)
         .with_deadline(Duration::from_millis(roles.limits.run_timeout_ms))
         .with_event_sink(make_sink(state.clone()))
+        .with_snapshot_sink(make_snapshot_sink(state.clone()))
         .with_run_id(run_id.clone())
         .with_tool_scopes(scopes)
         .with_cancel_file(cancel_path(root, &run_id));
@@ -2918,6 +2948,7 @@ mod tests {
                 last_cost_by_role: BTreeMap::new(),
                 caller_sink: None,
                 lock_path: None,
+                snapshots: None,
             }));
             let session = Session::new();
             let mut result = empty_result("code", &run_id, Some(0), None);
