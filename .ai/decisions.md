@@ -1047,3 +1047,51 @@
 - **Boundary:** Pure Rust 2021, zero new dependencies, no sibling-repo edits. Files: `crates/va-harness/src/live_planner.rs`, `.ai/decisions.md`, `.ai/changelog.md`.
 - **Consequence:** `remove` below the head is named in the first review, and an invisibility rejection is re-judged on signatures + tail before it can send the run back to planning. Honest limits: the symbol extractor is structural, not type-resolved (a macro-generated or unusually-shaped definition may not index); a genuine rejection on a long file now costs one extra Boss call; the expanded round is still a model judgment and can still wrongly reject, bounded as before.
 - **Tests:** 1 new end-to-end (long TodoList file: first review names `fn remove@…` in the symbol index, scripted invisibility rejection triggers the expanded round showing the `remove` signature and tail test, expanded accept finishes ok, 2 review events, no re-plan); the rejection-bound test re-scripted for the expanded round (6 review calls, still 3 counted rejections).
+
+## ADR-091: Per-step transport-retry wall-clock budget; hung primary goes straight to fallback
+
+**Date:** 2026-12-16. **Status:** Accepted (wave 11, live-eval failure 3).
+
+**Context:** The wave-10 live eval's `add-json-escape` fixture burned 734 s
+with zero patches: both models read-timed-out. ADR-036's deadline reserve
+only gates *starting* a completion when less than one call timeout
+remains before the run deadline, and ADR-065 clamps each attempt to the
+deadline — neither bounds the total wait inside one step when the run
+deadline is ample. With a 180 s call timeout the chain arithmetic was
+first attempt + same-model retry + fallback + fallback retry = 720 s
+plus overhead, matching the observed burn. One fixture was 36% of the
+eval's wall time.
+
+**Decision:** A per-step wall-clock budget for transport retries across
+the fallback chain. `limits.transport_retry_budget_ms` in the role map
+(additive, schema v3, written only when non-default), default 180,000 ms
+— one default call timeout — fail-closed 10,000..=600,000 on read. The
+first attempt of each completion is never charged and never clamped by
+the budget, so a legitimately slow model keeps its full call timeout;
+every later attempt in the step (same-model retry or fallback candidate,
+including in later completions of the same step) is charged its measured
+wait and its timeout is clamped to the remaining budget. With nothing
+left, no further attempt is placed. A timeout with an untried fallback
+goes straight to the fallback instead of retrying the model that just
+hung — that retry would spend the whole budget re-asking it and starve
+the healthy candidate; quick transient faults (502, reset) keep their
+same-model retry. Exhaustion is typed:
+`EngineError::TransportRetryBudgetExhausted`, stop reason
+`transport_retry_budget_exhausted`, next action
+`resume_with_different_model` (the same chain would burn the same
+budget; auto-resume deliberately does not retry it), one
+`TransportRetryBudgetExhausted` event naming role, budget, measured
+spend, models tried, and last failure. Worst case at defaults is now
+first attempt + one budget = 360 s per completion instead of 720 s.
+
+**Consequences:** A chain whose members all hang stops in about half the
+previous worst case and says so structurally. A fallback that would have
+answered after more than the remaining budget no longer gets that time —
+the operator raises `transport_retry_budget_ms` (to at most 600 s) when
+their models are legitimately that slow; the first attempt is unaffected
+either way. Charged wait is measured wall clock, so an attempt whose
+connect and read phases each take the clamped timeout can overshoot the
+remaining budget once; the next attempt is then refused, so the overshoot
+does not compound. The budget is per planner step, not per run: a fresh
+step gets a fresh budget, and the run deadline/cost caps still bound the
+whole run.

@@ -116,6 +116,13 @@ pub enum StopReason {
     /// known fields). Recorded run JSON is never judged by this:
     /// strictness applies to live envelopes only.
     EnvelopeRejected,
+    /// The per-step transport-retry wall-clock budget fired
+    /// (ADR-091): same-model retries and fallback candidates
+    /// together spent the budget without an answer. Distinct
+    /// from `UpstreamUnavailable` (the chain exhausted below the
+    /// budget): here the harness stopped the burn itself, and
+    /// resuming on the same models repeats it.
+    TransportRetryBudgetExhausted,
     /// Anything else, and the default for records/summaries/events
     /// written before ADR-061.
     #[default]
@@ -137,6 +144,7 @@ impl StopReason {
             StopReason::UnparseableOutput => "unparseable_output",
             StopReason::FormatBudgetExhausted => "format_budget_exhausted",
             StopReason::EnvelopeRejected => "envelope_rejected",
+            StopReason::TransportRetryBudgetExhausted => "transport_retry_budget_exhausted",
             StopReason::Other => "other",
         }
     }
@@ -272,7 +280,8 @@ impl NextAction {
             StopReason::RefusalExhausted
             | StopReason::UnparseableOutput
             | StopReason::FormatBudgetExhausted
-            | StopReason::EnvelopeRejected => NextAction::ResumeWithDifferentModel,
+            | StopReason::EnvelopeRejected
+            | StopReason::TransportRetryBudgetExhausted => NextAction::ResumeWithDifferentModel,
             StopReason::ReviewRejected | StopReason::VerificationFailed => {
                 NextAction::FixTaskThenResume
             }
@@ -449,6 +458,13 @@ pub enum EngineError {
     /// next move; the variant is what lets the run layer report
     /// `envelope_rejected` without reading it.
     EnvelopeRejected(String),
+    /// The per-step transport-retry budget fired (ADR-091): the
+    /// message names the role, the budget, the time spent on
+    /// retry/fallback attempts, and the models tried; the
+    /// variant is what lets the run layer report
+    /// `transport_retry_budget_exhausted` (next action:
+    /// resume with a different model) without reading it.
+    TransportRetryBudgetExhausted(String),
     /// The step cap was reached before the planner reported Done
     /// (ADR-061). Distinct from the deadline errors, which name the
     /// wall clock; this one names the step budget.
@@ -535,6 +551,7 @@ impl std::fmt::Display for EngineError {
             EngineError::UnparseableOutput(r) => write!(f, "aborted: {r}"),
             EngineError::FormatBudgetExhausted(r) => write!(f, "aborted: {r}"),
             EngineError::EnvelopeRejected(r) => write!(f, "aborted: {r}"),
+            EngineError::TransportRetryBudgetExhausted(r) => write!(f, "aborted: {r}"),
             EngineError::StepCapExceeded { max_steps } => write!(
                 f,
                 "aborted: step cap ({max_steps}) reached before the planner reported Done"
@@ -599,6 +616,9 @@ impl EngineError {
             EngineError::UnparseableOutput(_) => (StopReason::UnparseableOutput, None),
             EngineError::FormatBudgetExhausted(_) => (StopReason::FormatBudgetExhausted, None),
             EngineError::EnvelopeRejected(_) => (StopReason::EnvelopeRejected, None),
+            EngineError::TransportRetryBudgetExhausted(_) => {
+                (StopReason::TransportRetryBudgetExhausted, None)
+            }
             EngineError::StepCapExceeded { .. } => {
                 (StopReason::BudgetExhausted, Some(BudgetKind::Steps))
             }
@@ -641,6 +661,9 @@ impl EngineError {
             Some(StopReason::UnparseableOutput) => EngineError::UnparseableOutput(reason),
             Some(StopReason::FormatBudgetExhausted) => EngineError::FormatBudgetExhausted(reason),
             Some(StopReason::EnvelopeRejected) => EngineError::EnvelopeRejected(reason),
+            Some(StopReason::TransportRetryBudgetExhausted) => {
+                EngineError::TransportRetryBudgetExhausted(reason)
+            }
             _ => EngineError::Aborted(reason),
         }
     }

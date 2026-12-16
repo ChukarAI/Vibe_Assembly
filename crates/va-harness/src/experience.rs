@@ -539,6 +539,9 @@ fn run_experience_lesson(stop_reason: StopReason, budget_kind: Option<BudgetKind
              plan smaller steps and prefer a model that holds the \
              exact JSON shape."
         }
+        StopReason::TransportRetryBudgetExhausted => {
+            "transport retries burned the step's wall-clock budget;              prefer a model that answers, and do not shrink the plan              for an upstream that hangs."
+        }
         StopReason::Other => {
             "stopped for an unclassified reason; keep the plan small and \
              verifiable."

@@ -243,6 +243,20 @@ pub enum AgentEventKind {
     /// (name+description lines) is Boss-prompt only and never
     /// reaches the coder; no recipe chosen emits no event and
     /// the coder prompt carries no recipe text.
+    /// The per-step transport-retry wall-clock budget fired
+    /// (ADR-091): same-model retries and fallback candidates
+    /// together spent `budget_ms` in this step without an
+    /// answer, so the run stopped instead of placing another
+    /// attempt. `spent_ms` is the measured retry/fallback wait;
+    /// `detail` names the models tried and the last failure.
+    /// The first attempt of each completion is never charged:
+    /// a legitimately slow model keeps its full call timeout.
+    TransportRetryBudgetExhausted {
+        role: String,
+        budget_ms: u64,
+        spent_ms: u64,
+        detail: String,
+    },
     RecipeAttached {
         name: String,
         source: String,

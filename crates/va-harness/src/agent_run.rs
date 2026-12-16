@@ -1773,6 +1773,7 @@ fn execute_run(
     config.offline_mock = req.offline_mock;
     config.reasoning_effort = req.effort;
     config.max_cost_micros = roles.limits.max_cost_micros;
+    config.transport_retry_budget_ms = roles.limits.transport_retry_budget_ms;
     config.initial_cost_micros = base.cost_micros;
     // Sticky fallbacks from the previous segment (ADR-049): the
     // record carries each role's current model; the planner seeds
@@ -2070,6 +2071,7 @@ fn apply_terminal_error(r: &mut AgentRunResult, e: &EngineError) {
         | EngineError::UnparseableOutput(_)
         | EngineError::FormatBudgetExhausted(_)
         | EngineError::EnvelopeRejected(_)
+        | EngineError::TransportRetryBudgetExhausted(_)
         | EngineError::ReviewRejected(_)
         | EngineError::StepCapExceeded { .. }
         | EngineError::Verify { .. }

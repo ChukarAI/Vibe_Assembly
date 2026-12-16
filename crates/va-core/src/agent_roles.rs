@@ -113,6 +113,20 @@ pub const DEFAULT_MAX_DEPTH: u32 = 1;
 /// `max_cost_micros: 0` explicitly; the default is deliberately NOT 0.
 /// The owner tunes this number (ADR-024).
 pub const DEFAULT_MAX_COST_MICROS: u64 = 1_000_000;
+/// Default per-step transport-retry wall-clock budget (ADR-091):
+/// same-model retries and fallback candidates together may wait
+/// at most this long in one step. The first attempt of each
+/// completion is never charged, so a legitimately slow model
+/// keeps its full per-call timeout; the budget bounds only the
+/// burn after a failure. 180 s equals one default call timeout:
+/// worst case one completion waits first-attempt + one budget
+/// (360 s at defaults) instead of first + retry + fallback +
+/// fallback-retry (720 s, the wave-10 live-eval burn).
+pub const DEFAULT_TRANSPORT_RETRY_BUDGET_MS: u64 = 180_000;
+/// Bounds for an explicit `transport_retry_budget_ms` limit,
+/// enforced fail-closed on read like `call_timeout_ms`.
+pub const MIN_TRANSPORT_RETRY_BUDGET_MS: u64 = 10_000;
+pub const MAX_TRANSPORT_RETRY_BUDGET_MS: u64 = 600_000;
 
 /// Hard bounds for the limits, enforced on read. `max_steps` above 1000
 /// is a runaway; a run deadline above one hour is a runaway; a depth
@@ -242,6 +256,10 @@ pub struct AgentLimits {
     pub run_timeout_ms: u64,
     /// Maximum `VIBE_ASSEMBLY_DEPTH` an agent run tolerates.
     pub max_depth: u32,
+    /// Per-step transport-retry wall-clock budget, milliseconds
+    /// (ADR-091). Additive optional limit: absent means the
+    /// default; written only when non-default.
+    pub transport_retry_budget_ms: u64,
 }
 
 impl Default for AgentLimits {
@@ -251,6 +269,7 @@ impl Default for AgentLimits {
             max_cost_micros: DEFAULT_MAX_COST_MICROS,
             run_timeout_ms: DEFAULT_RUN_TIMEOUT_MS,
             max_depth: DEFAULT_MAX_DEPTH,
+            transport_retry_budget_ms: DEFAULT_TRANSPORT_RETRY_BUDGET_MS,
         }
     }
 }
@@ -643,6 +662,20 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                     }
                     out.limits.run_timeout_ms = n;
                 }
+                "transport_retry_budget_ms" => {
+                    if version != u64::from(AGENT_ROLES_VERSION) {
+                        return Err(format!(
+                            "invalid {AGENT_ROLES_FILE}: `transport_retry_budget_ms` needs schema version {AGENT_ROLES_VERSION}"
+                        ));
+                    }
+                    if !(MIN_TRANSPORT_RETRY_BUDGET_MS..=MAX_TRANSPORT_RETRY_BUDGET_MS).contains(&n)
+                    {
+                        return Err(format!(
+                            "invalid {AGENT_ROLES_FILE}: `transport_retry_budget_ms` must be {MIN_TRANSPORT_RETRY_BUDGET_MS}..={MAX_TRANSPORT_RETRY_BUDGET_MS}"
+                        ));
+                    }
+                    out.limits.transport_retry_budget_ms = n;
+                }
                 "max_depth" => {
                     if n < 1 || n > u64::from(MAX_DEPTH_LIMIT) {
                         return Err(format!(
@@ -726,6 +759,12 @@ pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
         Value::from(roles.limits.run_timeout_ms),
     );
     limits.insert("max_depth".to_string(), Value::from(roles.limits.max_depth));
+    if roles.limits.transport_retry_budget_ms != DEFAULT_TRANSPORT_RETRY_BUDGET_MS {
+        limits.insert(
+            "transport_retry_budget_ms".to_string(),
+            Value::from(roles.limits.transport_retry_budget_ms),
+        );
+    }
     let mut root = serde_json::Map::new();
     root.insert("version".to_string(), Value::from(AGENT_ROLES_VERSION));
     root.insert("roles".to_string(), Value::Object(roles_json));
@@ -1115,6 +1154,64 @@ mod tests {
             assert_eq!(
                 parse_agent_roles(&doc).unwrap().roles["code"].call_timeout_ms,
                 Some(ok)
+            );
+        }
+    }
+
+    #[test]
+    fn transport_retry_budget_limit_parses_bounds_and_round_trips() {
+        // ADR-091: absent means the 180 s default and stays absent
+        // from the serialized map (old documents unchanged); an
+        // explicit value round-trips; out-of-range and pre-v3
+        // documents fail closed.
+        let plain =
+            parse_agent_roles(r#"{"version": 3, "roles": {"code": {"model": "x"}}}"#).unwrap();
+        assert_eq!(
+            plain.limits.transport_retry_budget_ms,
+            DEFAULT_TRANSPORT_RETRY_BUDGET_MS
+        );
+        assert!(
+            !serialize_agent_roles(&plain).contains("transport_retry_budget_ms"),
+            "{}",
+            serialize_agent_roles(&plain)
+        );
+        let doc = r#"{"version": 3, "roles": {"code": {"model": "x"}},
+            "limits": {"transport_retry_budget_ms": 60000}}"#;
+        let parsed = parse_agent_roles(doc).unwrap();
+        assert_eq!(parsed.limits.transport_retry_budget_ms, 60_000);
+        let serialized = serialize_agent_roles(&parsed);
+        assert!(
+            serialized.contains("\"transport_retry_budget_ms\": 60000"),
+            "{serialized}"
+        );
+        assert_eq!(parse_agent_roles(&serialized).unwrap(), parsed);
+        for (doc, needle) in [
+            (
+                r#"{"version": 3, "roles": {}, "limits": {"transport_retry_budget_ms": 9999}}"#,
+                "transport_retry_budget_ms` must be 10000..=600000",
+            ),
+            (
+                r#"{"version": 3, "roles": {}, "limits": {"transport_retry_budget_ms": 600001}}"#,
+                "transport_retry_budget_ms` must be 10000..=600000",
+            ),
+            (
+                r#"{"version": 2, "roles": {}, "limits": {"transport_retry_budget_ms": 60000}}"#,
+                "needs schema version 3",
+            ),
+        ] {
+            let err = parse_agent_roles(doc).unwrap_err();
+            assert!(err.contains(needle), "doc {doc} -> {err}");
+        }
+        for ok in [10_000, 600_000] {
+            let doc = format!(
+                r#"{{"version": 3, "roles": {{}}, "limits": {{"transport_retry_budget_ms": {ok}}}}}"#
+            );
+            assert_eq!(
+                parse_agent_roles(&doc)
+                    .unwrap()
+                    .limits
+                    .transport_retry_budget_ms,
+                ok
             );
         }
     }

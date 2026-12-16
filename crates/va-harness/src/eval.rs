@@ -438,6 +438,7 @@ fn run_attempt_in(
     config.language = LanguageLens::Auto;
     config.task_prompt = Some(fixture.task.clone());
     config.max_cost_micros = roles.limits.max_cost_micros;
+    config.transport_retry_budget_ms = roles.limits.transport_retry_budget_ms;
     for (role, entry) in &roles.roles {
         config.role_models.insert(role.clone(), entry.model.clone());
         if !entry.fallbacks.is_empty() {

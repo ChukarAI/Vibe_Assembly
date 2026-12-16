@@ -196,6 +196,13 @@ pub struct LivePlannerConfig {
     /// in this map was validated 10000..=600000 when the role map was
     /// read, so the planner trusts it without re-checking.
     pub role_call_timeout_ms: BTreeMap<String, u64>,
+    /// Per-step transport-retry wall-clock budget, milliseconds
+    /// (ADR-091): same-model retries and fallback candidates in
+    /// one step together wait at most this long. The first
+    /// attempt of each completion is never charged. Filled from
+    /// the role map's `limits.transport_retry_budget_ms` by the
+    /// run/eval layers; the default is one default call timeout.
+    pub transport_retry_budget_ms: u64,
     /// Operator-pinned strength tiers from `.ai/agent_roles.json`
     /// (role slug -> tier, ADR-081). A pin beats derivation for
     /// that role entirely: step sizing and harness weight follow
@@ -268,6 +275,7 @@ impl LivePlannerConfig {
             role_max_tokens: BTreeMap::new(),
             call_timeout_ms: None,
             role_call_timeout_ms: BTreeMap::new(),
+            transport_retry_budget_ms: va_core::agent_roles::DEFAULT_TRANSPORT_RETRY_BUDGET_MS,
             role_tier_overrides: BTreeMap::new(),
             model_signals: BTreeMap::new(),
             role_model_hints: BTreeMap::new(),
@@ -522,6 +530,14 @@ pub struct LiveRouterPlanner {
     /// one); a streak from an earlier step never taxes a later
     /// one.
     format_failure_step: usize,
+    /// Transport-retry wait already spent in the current step
+    /// (ADR-091), milliseconds of retry/fallback attempt time.
+    /// Reset lazily when `step_index` moves on, like the format
+    /// streak; the first attempt of each completion never adds
+    /// to it.
+    transport_retry_spent_ms: u64,
+    /// The `step_index` the retry spend above belongs to.
+    transport_retry_step: usize,
     /// The recipe the Boss named for the current step (ADR-086):
     /// its body attaches to this step's coder slice only, and it
     /// is re-chosen on every planning round. `None` = no recipe
@@ -675,6 +691,8 @@ impl LiveRouterPlanner {
             prompt_usage: BTreeMap::new(),
             format_failure_streak: 0,
             format_failure_step: 0,
+            transport_retry_spent_ms: 0,
+            transport_retry_step: 0,
             plan_recipe: None,
             layers: HarnessLayers::base(),
             offline_patched: false,
@@ -1056,6 +1074,8 @@ impl LiveRouterPlanner {
         self.action_role = None;
         self.format_failure_streak = 0;
         self.format_failure_step = 0;
+        self.transport_retry_spent_ms = 0;
+        self.transport_retry_step = 0;
         self.plan_recipe = None;
         // A new task re-reads the run records (ADR-067): runs that
         // finished since the last task are history for this one.
@@ -1756,8 +1776,19 @@ impl LiveRouterPlanner {
         // whole answer for the role), and candidates an earlier
         // fallback already passed are never retried.
         let candidates = self.remaining_role_candidates(role);
+        // ADR-091: the transport-retry budget is per planner
+        // step. Reset lazily when the step moved on; the first
+        // attempt of each completion is never charged, so a
+        // legitimately slow model keeps its full call timeout
+        // and only retry/fallback wait counts against the cap.
+        if self.transport_retry_step != self.step_index {
+            self.transport_retry_step = self.step_index;
+            self.transport_retry_spent_ms = 0;
+        }
         let mut tried: Vec<String> = Vec::new();
         let mut candidate = 0;
+        let mut attempt_number = 0usize;
+        let mut last_transport_error = String::new();
         loop {
             let model = candidates[candidate].clone();
             tried.push(model.clone());
@@ -1781,7 +1812,34 @@ impl LiveRouterPlanner {
                 // entry above; re-gating a continuation attempt by a
                 // whole call timeout would throw away a fallback that
                 // could still answer inside the time left.)
-                let attempt_timeout_ms = self.attempt_timeout_ms(role)?;
+                let mut attempt_timeout_ms = self.attempt_timeout_ms(role)?;
+                // ADR-091: every attempt after this completion's
+                // first — same-model retry or fallback candidate —
+                // is charged to the step's retry budget and its
+                // timeout is clamped to what remains. With nothing
+                // left, no further attempt is placed: the run
+                // stops structured instead of burning another
+                // full call timeout per chain link (the wave-10
+                // live eval waited 734 s this way: 180 s first +
+                // retry + fallback + fallback-retry).
+                let charged_to_retry_budget = attempt_number > 0;
+                if charged_to_retry_budget {
+                    let remaining = self
+                        .config
+                        .transport_retry_budget_ms
+                        .saturating_sub(self.transport_retry_spent_ms);
+                    if remaining == 0 {
+                        return Err(self.transport_retry_budget_error(
+                            role,
+                            &tried,
+                            &last_transport_error,
+                            session,
+                        ));
+                    }
+                    attempt_timeout_ms = attempt_timeout_ms.min(remaining);
+                }
+                attempt_number += 1;
+                let attempt_started = std::time::Instant::now();
                 let ctx = RequestContext {
                     role: Some(role.to_string()),
                     node_id: session.head(),
@@ -1858,6 +1916,11 @@ impl LiveRouterPlanner {
                         attempt_timeout_ms,
                     ),
                 };
+                if charged_to_retry_budget {
+                    self.transport_retry_spent_ms = self
+                        .transport_retry_spent_ms
+                        .saturating_add(attempt_started.elapsed().as_millis() as u64);
+                }
                 match completion {
                     Ok(result) => {
                         // ADR-075: completion bytes that came back.
@@ -1896,9 +1959,19 @@ impl LiveRouterPlanner {
                         break Ok(result.content);
                     }
                     Err(e) => {
+                        last_transport_error = e.clone();
                         let retryable =
                             !e.contains("401") && !e.contains("403") && !e.contains("HTTP 4");
-                        if retried || !retryable {
+                        // ADR-091: a timeout with a fallback still
+                        // untried goes straight to the fallback.
+                        // Retrying the model that just hung would
+                        // spend the whole retry budget re-asking
+                        // it and starve the healthy candidate;
+                        // quick transient faults (502, reset)
+                        // keep their same-model retry.
+                        let timeout_with_fallback =
+                            completion_failure_is_timeout(&e) && candidate + 1 < candidates.len();
+                        if retried || !retryable || timeout_with_fallback {
                             break Err(e);
                         }
                         // One transparent retry for transport / 5xx faults;
@@ -1910,6 +1983,21 @@ impl LiveRouterPlanner {
             match outcome {
                 Ok(content) => return Ok(content),
                 Err(e) => {
+                    // ADR-091: a charged attempt that spent the
+                    // last of the budget ends the step structured,
+                    // even when chain links remain — placing the
+                    // next one is exactly the unbounded burn the
+                    // budget exists to stop. (An uncharged first
+                    // attempt never lands here with a spent
+                    // budget of its own making; earlier charged
+                    // spend in the same step still counts, which
+                    // is the per-step scope.)
+                    if attempt_number > 1
+                        && self.transport_retry_spent_ms >= self.config.transport_retry_budget_ms
+                        && completion_failure_is_fallback_eligible(&e)
+                    {
+                        return Err(self.transport_retry_budget_error(role, &tried, &e, session));
+                    }
                     // Fallback, and only for the failures it is for:
                     // rate-limits, unreachable endpoints, 5xx. Auth
                     // failures, other 4xx, scope denials and cost caps
@@ -1954,6 +2042,37 @@ impl LiveRouterPlanner {
                 }
             }
         }
+    }
+
+    /// The structured ADR-091 stop: emit the budget event and
+    /// build the typed error naming role, budget, measured
+    /// retry/fallback wait, models tried, and last failure.
+    /// Next action is resume-with-different-model (engine
+    /// mapping): the same chain would burn the same budget.
+    fn transport_retry_budget_error(
+        &mut self,
+        role: &str,
+        tried: &[String],
+        last_error: &str,
+        session: &Session,
+    ) -> EngineError {
+        let budget_ms = self.config.transport_retry_budget_ms;
+        let spent_ms = self.transport_retry_spent_ms;
+        let tried_list = tried.join(", ");
+        let detail = format!("tried {tried_list}; last failure: {last_error}");
+        self.emit(
+            AgentEventKind::TransportRetryBudgetExhausted {
+                role: role.to_string(),
+                budget_ms,
+                spent_ms,
+                detail: detail.clone(),
+            },
+            session,
+        );
+        EngineError::TransportRetryBudgetExhausted(format!(
+            "transport retry budget exhausted for role `{role}` in step {}:              retry/fallback attempts waited {spent_ms} ms of the {budget_ms} ms              per-step budget ({detail}); resume with a different model or raise              limits.transport_retry_budget_ms",
+            self.step_index
+        ))
     }
 
     /// Deterministic input repair (ADR-084) on a parsed reply:
@@ -4879,6 +4998,15 @@ impl Planner for LiveRouterPlanner {
 /// `agent_run`) calls this same function instead of keeping a second
 /// list, so a class added here is retried there and a class removed
 /// here stops being retried — the two can never drift apart.
+/// Whether a completion failure is a read/connect timeout in
+/// either spelling the router client produces (ADR-091): the
+/// normalized `timed out` and the raw Linux EAGAIN spelling.
+/// Used to send a hung primary straight to its fallback instead
+/// of spending the retry budget re-asking it.
+pub fn completion_failure_is_timeout(err: &str) -> bool {
+    err.contains("timed out") || err.contains("Resource temporarily unavailable")
+}
+
 pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
     err.contains("HTTP 429")
         || err.contains("HTTP 5")
@@ -6353,6 +6481,118 @@ mod tests {
     }
 
     #[test]
+    fn transport_retry_budget_caps_the_hanging_chain_burn() {
+        // ADR-091, the add-json-escape live-eval shape scaled
+        // down: primary hangs, fallback hangs. Pre-ADR-091 this
+        // waited first + same-model retry + fallback +
+        // fallback-retry (4 x call timeout); now the hung
+        // primary goes straight to the fallback and the
+        // fallback's wait is clamped to the step budget, then
+        // the run stops structured — two attempts, about
+        // first-timeout + budget of wall clock, never four.
+        let root = temp_root("transport-retry-budget");
+        let (port, server, bodies) = run_fake_router_delayed(vec![
+            (200, chat_body("too late"), 5_000),
+            (200, chat_body("too late"), 5_000),
+        ]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 300;
+        config.transport_retry_budget_ms = 300;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let events: std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let capture = events.clone();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(Box::new(
+            move |event, _session| {
+                capture.borrow_mut().push(event.kind.clone());
+            },
+        ));
+        let session = Session::new();
+        let started = std::time::Instant::now();
+        let err = planner
+            .complete("code", "do the thing", &session)
+            .expect_err("the hanging chain stops on the budget");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, EngineError::TransportRetryBudgetExhausted(_)),
+            "err: {err:?}"
+        );
+        let (reason, _) = err.stop_reason();
+        assert_eq!(reason, StopReason::TransportRetryBudgetExhausted);
+        assert_eq!(
+            crate::engine::NextAction::derive(reason, None, true, true),
+            crate::engine::NextAction::ResumeWithDifferentModel
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_500),
+            "burn bounded near first+budget, took {elapsed:?}"
+        );
+        server.join().expect("fake Router thread");
+        // Exactly two attempts: primary once (no same-model
+        // retry after a hang), fallback once.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec!["primary-model".to_string(), "fallback-model".to_string()],
+            "bodies: {bodies:?}"
+        );
+        drop(bodies);
+        let kinds = events.borrow();
+        assert!(
+            kinds.iter().any(|k| matches!(
+                k,
+                AgentEventKind::TransportRetryBudgetExhausted {
+                    role,
+                    budget_ms: 300,
+                    spent_ms,
+                    ..
+                } if role == "code" && *spent_ms >= 300
+            )),
+            "events: {kinds:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transport_retry_budget_never_charges_the_first_attempt() {
+        // ADR-091: a legitimately slow first attempt keeps its
+        // full call timeout even when the retry budget is far
+        // smaller than its latency — the budget bounds retries,
+        // not slow models.
+        let root = temp_root("transport-retry-first-free");
+        let (port, server, _bodies) =
+            run_fake_router_delayed(vec![(200, chat_body("slow but done"), 400)]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config.transport_retry_budget_ms = 10;
+        config
+            .role_models
+            .insert("code".to_string(), "slow-model".to_string());
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        let started = std::time::Instant::now();
+        let answer = planner
+            .complete("code", "do the thing", &session)
+            .expect("the slow first attempt answers");
+        assert_eq!(answer, "slow but done");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(350),
+            "the first attempt really waited"
+        );
+        server.join().expect("fake Router thread");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn seeded_fallback_starts_mid_chain_and_walks_forward() {
         // ADR-049: a resumed segment seeds the role's sticky
         // fallback from the run record. The first completion goes
@@ -7555,8 +7795,9 @@ mod tests {
     #[test]
     fn slow_primary_honours_the_configured_call_timeout_and_falls_back() {
         // ADR-065: a short configured timeout aborts a hung primary
-        // (and its transport retry) in well under the 180 s default,
-        // and the fallback answers. Small values are set directly on
+        // in well under the 180 s default, and the fallback answers.
+        // (ADR-091: the hung primary is not retried — the fallback
+        // is tried straight away, so the script is primary, fallback.) Small values are set directly on
         // the planner config, below the 10 s floor the agent surfaces
         // validate — the planner trusts its config (see the field
         // docs), which is what makes this testable in milliseconds.
@@ -7565,7 +7806,6 @@ mod tests {
         for (role_timeout, override_timeout) in [(Some(250), None), (Some(60_000), Some(250))] {
             let root = temp_root("call-timeout-slow");
             let (port, server, bodies) = run_fake_router_delayed(vec![
-                (200, chat_body("too late"), 3_000),
                 (200, chat_body("too late"), 3_000),
                 (200, chat_body("fallback answer"), 0),
             ]);
@@ -7595,14 +7835,14 @@ mod tests {
             assert_eq!(answer, "fallback answer");
             assert!(
                 elapsed < std::time::Duration::from_secs(2),
-                "two 250 ms timeouts + a fast fallback, not the 180 s default: {elapsed:?}"
+                "one 250 ms timeout + a fast fallback, not the 180 s default: {elapsed:?}"
             );
             server.join().expect("fake Router thread");
             let bodies = bodies.lock().expect("request recorder");
             assert_eq!(
                 models_of(&bodies),
-                vec!["primary-model", "primary-model", "fallback-model"],
-                "primary, its transport retry, then the fallback: {bodies:?}"
+                vec!["primary-model", "fallback-model"],
+                "hung primary straight to fallback (ADR-091): {bodies:?}"
             );
             let _ = std::fs::remove_dir_all(&root);
         }
