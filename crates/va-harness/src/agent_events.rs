@@ -261,6 +261,10 @@ pub enum AgentEventKind {
     DeadlineWarning {
         remaining_ms: u64,
     },
+    /// A Boss plan exists and the code call it leads to is about
+    /// to happen (ADR-070): the run layer persists the session
+    /// checkpoint on this event, so a death in that first code
+    /// call is resumable instead of checkpoint-less.
     Checkpoint {
         session_head: Option<u64>,
     },

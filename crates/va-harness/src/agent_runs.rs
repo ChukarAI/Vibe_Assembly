@@ -2198,7 +2198,7 @@ mod tests {
             "events_seen": 0,
             "events_skipped": 0
         });
-        let parsed: RunSummary = serde_json::from_value(old).unwrap();
+        let parsed: RunSummary = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(parsed.duration_ms, 0);
         assert_eq!(parsed.resumes, 0);
         assert_eq!(parsed.json_repairs, 0);
@@ -2215,6 +2215,13 @@ mod tests {
         // parses with the honest default, not an invented reason.
         assert_eq!(parsed.stop_reason, StopReason::Other);
         assert_eq!(parsed.budget_kind, None);
+        // ADR-070: a summary written before `unparseable_output`
+        // existed, carrying a pre-existing reason, still parses
+        // with that reason — the new variant is additive.
+        let mut old_with_reason = old.clone();
+        old_with_reason["stop_reason"] = serde_json::json!("scope_denied");
+        let parsed: RunSummary = serde_json::from_value(old_with_reason).unwrap();
+        assert_eq!(parsed.stop_reason, StopReason::ScopeDenied);
         let _ = std::fs::remove_dir_all(&root);
     }
 

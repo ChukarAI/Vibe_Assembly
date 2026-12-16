@@ -501,6 +501,11 @@ fn run_experience_lesson(stop_reason: StopReason, budget_kind: Option<BudgetKind
             "a write or tool fell outside the allowed scope; plan only files \
              inside the TASK's authorized targets."
         }
+        StopReason::UnparseableOutput => {
+            "a model reply stayed unparseable after repair/recovery; plan \
+             smaller steps, one file per step, so replies stay short \
+             enough to finish as valid JSON."
+        }
         StopReason::Other => {
             "stopped for an unclassified reason; keep the plan small and \
              verifiable."
@@ -790,6 +795,7 @@ mod tests {
             StopReason::ReviewRejected,
             StopReason::Cancelled,
             StopReason::ScopeDenied,
+            StopReason::UnparseableOutput,
             StopReason::Other,
         ]
         .iter()

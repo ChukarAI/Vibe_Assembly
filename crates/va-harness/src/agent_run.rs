@@ -176,7 +176,8 @@ pub struct AgentRunResult {
     /// Why the run stopped, structured (ADR-061): `complete` |
     /// `refusal_exhausted` | `upstream_unavailable` |
     /// `budget_exhausted` | `verification_failed` |
-    /// `review_rejected` | `cancelled` | `scope_denied` | `other`.
+    /// `review_rejected` | `cancelled` | `scope_denied` |
+    /// `unparseable_output` | `other`.
     /// Derived from the typed terminal error where the run ends,
     /// never from the error text — this is the field an outer
     /// agent switches on to decide resume-vs-stop.
@@ -250,8 +251,11 @@ pub fn should_auto_resume(error: Option<&str>, error_kind: Option<&str>) -> bool
 /// (ADR-061) deciding first: `upstream_unavailable` is exactly
 /// the retryable class, and every other classified reason —
 /// refusal exhausted, review rejected, verification failed, a
-/// budget, cancellation, scope — is never retried, whatever
-/// retryable-looking substring its message carries (a completion
+/// budget, cancellation, scope, and `unparseable_output`
+/// (ADR-070: the same model re-asked the same prompt truncates
+/// or garbles the same way; an operator resume after changing
+/// the model or the task is the honest retry) — is never retried,
+/// whatever retryable-looking substring its message carries (a completion
 /// review's missing item can legitimately mention an HTTP 500).
 /// Only `other` (an unclassified abort, or a record from before
 /// ADR-061) falls through to the ADR-038 text classifier. The
@@ -927,8 +931,9 @@ struct SinkState {
 /// The single funnel for a run's events: normalizes the step number
 /// (planner completion events carry the planner's counter; the log uses
 /// the engine's), tracks the latest spend, persists a checkpoint on
-/// every finished step, appends the event to the run's log, and forwards
-/// it to the caller's sink. Never panics and never fails the run: a
+/// every finished step and on every plan (ADR-070, before the code
+/// call the plan leads to), appends the event to the run's log, and
+/// forwards it to the caller's sink. Never panics and never fails the run: a
 /// persistence failure here is best-effort (the terminal record write
 /// at the end of the run is authoritative).
 fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &Session) {
@@ -978,6 +983,34 @@ fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &S
                 let _ = save_record(&s.root, &record);
             }
             _ => {}
+        }
+        if let AgentEventKind::Checkpoint { .. } = &event.kind {
+            // Early checkpoint (ADR-070): a plan exists and the
+            // code call it leads to has not happened yet. Persist
+            // the session now, so a death in that call — step 1,
+            // before any StepFinished checkpoint — resumes instead
+            // of refusing with `run_checkpoint_missing`. The
+            // checkpoint's step is the completed-step count so
+            // far (0 for the first plan): no step has finished,
+            // and claiming one would inflate the record. Cost and
+            // heartbeat ride along exactly as on StepFinished, so
+            // a resumed segment seeds spend honestly and the run
+            // is not mistaken for stale while the code call runs.
+            s.record.cost_micros = s.last_cost_micros;
+            s.record.cost_by_role = s.last_cost_by_role.clone();
+            s.record.last_heartbeat_ms = now_ms();
+            let completed_steps = s.record.steps;
+            s.record.checkpoints.push(RunCheckpoint {
+                step: completed_steps,
+                session_head: session.head(),
+                at_ms: event.at_ms,
+            });
+            let _ = save_checkpoint_session(&s.root, &s.record.run_id, session);
+            let record = s.record.clone();
+            let _ = save_record(&s.root, &record);
+            if let Some(lock_path) = &s.lock_path {
+                touch_lock_file(lock_path);
+            }
         }
         if let AgentEventKind::StepFinished { action, .. } = &event.kind {
             let step = s.step_offset + event.step;
@@ -1918,6 +1951,7 @@ fn apply_terminal_error(r: &mut AgentRunResult, e: &EngineError) {
         // reclassify the kind (or trip the auto-resume gate).
         EngineError::RefusalExhausted(_)
         | EngineError::UpstreamUnavailable(_)
+        | EngineError::UnparseableOutput(_)
         | EngineError::ReviewRejected(_)
         | EngineError::StepCapExceeded { .. }
         | EngineError::Verify { .. }
@@ -3184,6 +3218,14 @@ mod tests {
                 None,
             ),
             (
+                "stop-unparseable",
+                Some(EngineError::UnparseableOutput(
+                    "code returned no parseable JSON: {\"patches\":[{\"file\":\"src/count.rs\"}".to_string(),
+                )),
+                StopReason::UnparseableOutput,
+                None,
+            ),
+            (
                 "stop-other",
                 Some(EngineError::Aborted(
                     "the ticket needs a file that does not exist".to_string(),
@@ -3286,6 +3328,15 @@ mod tests {
             Some("code completion refused on every candidate (tried a, b)"),
             Some("error"),
             StopReason::RefusalExhausted,
+        ));
+        // ADR-070: an unparseable death is never auto-retried —
+        // the same model re-asked the same prompt garbles the
+        // same way — even when the unparseable reply's first line
+        // carries a retryable-looking substring.
+        assert!(!should_auto_resume_with_stop_reason(
+            Some("aborted: code returned no parseable JSON: HTTP 500 handling in src/count.rs {{{"),
+            Some("error"),
+            StopReason::UnparseableOutput,
         ));
         // The kind gate still wins: a pre-flight router failure
         // is upstream-flavoured but not resumable.

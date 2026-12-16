@@ -1674,7 +1674,7 @@ impl LiveRouterPlanner {
                             .truncation_recovery(role, prompt, schema, session, label, detail);
                     }
                 }
-                Err(EngineError::Aborted(format!(
+                Err(EngineError::UnparseableOutput(format!(
                     "{label} returned no parseable JSON: {}",
                     first_line(&repaired)
                 )))
@@ -1745,7 +1745,7 @@ impl LiveRouterPlanner {
                     },
                     session,
                 );
-                Err(EngineError::Aborted(format!(
+                Err(EngineError::UnparseableOutput(format!(
                     "{label} returned no parseable JSON: {}",
                     first_line(&recovered)
                 )))
@@ -1856,6 +1856,7 @@ impl LiveRouterPlanner {
             self.boss_done = true;
             self.plan_targets.clear();
             self.plan_remainder_files.clear();
+            self.emit_plan_checkpoint(session);
             return Ok(());
         }
 
@@ -1946,7 +1947,30 @@ impl LiveRouterPlanner {
         // session context — plans the remainder. A whole plan keeps
         // today's `boss_done = true`.
         self.boss_done = !sliced;
+        self.emit_plan_checkpoint(session);
         Ok(())
+    }
+
+    /// Announce that a plan exists (ADR-070): the run layer's sink
+    /// persists the session checkpoint on this event, before the
+    /// first code call the plan leads to. A run that then dies in
+    /// that call — the wordfreq step-1 unparseable death — has a
+    /// checkpoint to resume from instead of refusing with
+    /// `run_checkpoint_missing`. The plan itself is planner state
+    /// and is not persisted; a resume re-plans from the restored
+    /// session, which is the existing resume semantics. Emitted on
+    /// every successful planning round, not only the first: a
+    /// re-plan after a review rejection or a drained slice is the
+    /// same shape (a code call is about to happen that no finished
+    /// step has checkpointed since). No sink attached (unit tests,
+    /// `ask`) means no event and no behaviour change.
+    fn emit_plan_checkpoint(&mut self, session: &Session) {
+        self.emit(
+            AgentEventKind::Checkpoint {
+                session_head: session.head(),
+            },
+            session,
+        );
     }
 
     /// Whether the next call is a Debug round: a previous step failed
@@ -3347,20 +3371,16 @@ impl LiveRouterPlanner {
         ) {
             Ok(value) => interpret_completion_review(&value),
             // `complete_json` signals a reply that stayed unparseable
-            // after its one JSON repair with this exact error shape
-            // (label + "returned no parseable JSON"); every other
+            // after its one JSON repair with the typed
+            // `UnparseableOutput` variant (ADR-070); every other
             // error is the call itself failing. The distinction is
             // the design: unparseable is a rejecting review (the
             // Boss answered, just not in schema), a failed call is
             // an honest abort (no judgment was obtained).
-            Err(EngineError::Aborted(msg))
-                if msg.starts_with("completion review returned no parseable JSON:") =>
-            {
-                (
-                    false,
-                    vec!["completion review reply was not parseable".to_string()],
-                )
-            }
+            Err(EngineError::UnparseableOutput(_)) => (
+                false,
+                vec!["completion review reply was not parseable".to_string()],
+            ),
             Err(e) => {
                 let detail = truncate_chars(&format!("completion review call failed: {e}"), 300);
                 self.emit(
@@ -6677,13 +6697,13 @@ mod tests {
         let (mut planner, events) = repair_planner(&root, port);
         let session = Session::new();
         match planner.complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code") {
-            Err(EngineError::Aborted(msg)) => {
+            Err(EngineError::UnparseableOutput(msg)) => {
                 assert!(
                     msg.starts_with("code returned no parseable JSON:"),
                     "message: {msg}"
                 );
             }
-            other => panic!("expected Aborted(no parseable JSON), got {other:?}"),
+            other => panic!("expected UnparseableOutput(no parseable JSON), got {other:?}"),
         }
         server.join().expect("fake Router thread");
         // Bounded: exactly two completions — the first call and the one
@@ -6826,13 +6846,13 @@ mod tests {
         let (mut planner, events) = repair_planner(&root, port);
         let session = Session::new();
         match planner.complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code") {
-            Err(EngineError::Aborted(msg)) => {
+            Err(EngineError::UnparseableOutput(msg)) => {
                 assert!(
                     msg.starts_with("code returned no parseable JSON:"),
                     "message: {msg}"
                 );
             }
-            other => panic!("expected Aborted(no parseable JSON), got {other:?}"),
+            other => panic!("expected UnparseableOutput(no parseable JSON), got {other:?}"),
         }
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
@@ -11698,13 +11718,13 @@ mod tests {
         planner.pending_completion_missing = vec!["src/main.rs CLI".to_string()];
         let session = Session::new();
         match planner.boss_plan(&session) {
-            Err(EngineError::Aborted(msg)) => {
+            Err(EngineError::UnparseableOutput(msg)) => {
                 assert_eq!(
                     msg,
                     format!("boss returned no parseable JSON: {still_malformed}")
                 );
             }
-            other => panic!("expected Aborted(no parseable JSON), got {other:?}"),
+            other => panic!("expected UnparseableOutput(no parseable JSON), got {other:?}"),
         }
         server.join().expect("fake Router thread");
         // Bounded: exactly two completions — the plan call and the

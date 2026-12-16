@@ -98,6 +98,10 @@ pub enum StopReason {
     /// A role tried to use a tool outside its scope, or a write was
     /// attempted in a read-only mode.
     ScopeDenied,
+    /// A model reply stayed unparseable after `complete_json`'s
+    /// bounded recovery (the one JSON repair, plus the one
+    /// truncation recovery for a cut-off patch reply, ADR-069/070).
+    UnparseableOutput,
     /// Anything else, and the default for records/summaries/events
     /// written before ADR-061.
     #[default]
@@ -116,6 +120,7 @@ impl StopReason {
             StopReason::ReviewRejected => "review_rejected",
             StopReason::Cancelled => "cancelled",
             StopReason::ScopeDenied => "scope_denied",
+            StopReason::UnparseableOutput => "unparseable_output",
             StopReason::Other => "other",
         }
     }
@@ -218,6 +223,14 @@ pub enum EngineError {
     /// The Boss completion review rejected the work terminally
     /// (ADR-050/061): still incomplete after its rejections.
     ReviewRejected(String),
+    /// A model reply stayed unparseable after `complete_json`'s
+    /// bounded recovery — the one JSON repair, plus the one
+    /// truncation recovery when a patch reply was cut off
+    /// (ADR-069/070). The message is the same text the plain
+    /// abort carried (`{label} returned no parseable JSON: …`);
+    /// the variant is what lets the run layer report
+    /// `unparseable_output` without reading it.
+    UnparseableOutput(String),
     /// The step cap was reached before the planner reported Done
     /// (ADR-061). Distinct from the deadline errors, which name the
     /// wall clock; this one names the step budget.
@@ -301,6 +314,7 @@ impl std::fmt::Display for EngineError {
             EngineError::RefusalExhausted(r) => write!(f, "aborted: {r}"),
             EngineError::UpstreamUnavailable(r) => write!(f, "aborted: {r}"),
             EngineError::ReviewRejected(r) => write!(f, "aborted: {r}"),
+            EngineError::UnparseableOutput(r) => write!(f, "aborted: {r}"),
             EngineError::StepCapExceeded { max_steps } => write!(
                 f,
                 "aborted: step cap ({max_steps}) reached before the planner reported Done"
@@ -362,6 +376,7 @@ impl EngineError {
             }
             EngineError::RefusalExhausted(_) => (StopReason::RefusalExhausted, None),
             EngineError::UpstreamUnavailable(_) => (StopReason::UpstreamUnavailable, None),
+            EngineError::UnparseableOutput(_) => (StopReason::UnparseableOutput, None),
             EngineError::StepCapExceeded { .. } => {
                 (StopReason::BudgetExhausted, Some(BudgetKind::Steps))
             }
@@ -401,6 +416,7 @@ impl EngineError {
             Some(StopReason::RefusalExhausted) => EngineError::RefusalExhausted(reason),
             Some(StopReason::UpstreamUnavailable) => EngineError::UpstreamUnavailable(reason),
             Some(StopReason::ReviewRejected) => EngineError::ReviewRejected(reason),
+            Some(StopReason::UnparseableOutput) => EngineError::UnparseableOutput(reason),
             _ => EngineError::Aborted(reason),
         }
     }
