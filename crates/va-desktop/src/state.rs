@@ -1581,7 +1581,7 @@ impl WorkbenchState {
 
     pub fn reset_harness(&mut self) {
         self.harness.reset_to_base();
-        let message = "Harness² c1..c8 reset to the pristine base overlays".to_string();
+        let message = "Harness² surfaces reset to the pristine base overlays".to_string();
         self.thread.push(ThreadItem::System {
             text: message.clone(),
         });

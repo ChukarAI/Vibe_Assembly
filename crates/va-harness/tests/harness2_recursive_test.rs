@@ -1,4 +1,4 @@
-//! Integration tests for the Harness² modules: c1..c8 reset-to-base isolation
+//! Integration tests for the Harness² modules: surface reset-to-base isolation
 //! and the Propose -> Probe -> Compose contrastive loop's DAG branching.
 
 use std::path::PathBuf;
@@ -57,7 +57,7 @@ fn c1_c8_reset_to_base_isolates_successive_tasks() {
     task_a
         .set_overlay("c1_system_prompt", "task-a poison")
         .unwrap();
-    task_a.set_overlay("c6_skills", "task-a skill").unwrap();
+    task_a.set_overlay("c5_subagents", "task-a skill").unwrap();
     assert!(!task_a.layers().is_pristine());
 
     // A brand-new task must not inherit task-a's overlays.

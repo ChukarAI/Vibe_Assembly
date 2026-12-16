@@ -874,7 +874,7 @@ impl LiveRouterPlanner {
         self.last_diagnostics = diags;
     }
 
-    /// Start a new task: strict reset-to-base for all eight harness surfaces.
+    /// Start a new task: strict reset-to-base for all harness surfaces.
     pub fn begin_task(&mut self) {
         self.layers.reset_to_base();
         self.step_index = 0;
@@ -11017,7 +11017,7 @@ mod tests {
 
         let chat = planner.system_prompt("chat");
         assert!(chat.contains("Product Chatbot"), "chat prompt: {chat}");
-        assert!(chat.contains("[c6_skills]"), "chat prompt: {chat}");
+        assert!(chat.contains("[c5_subagents]"), "chat prompt: {chat}");
         for absent in [
             "[c2_guardrails]",
             "[c4_tool_guidance]",
@@ -11111,8 +11111,7 @@ mod tests {
             agent.contains("Docs & Release Herald"),
             "agent prompt: {agent}"
         );
-        assert!(agent.contains("[c6_skills]"), "agent prompt: {agent}");
-        assert!(agent.contains("[c8_plugins]"), "agent prompt: {agent}");
+        assert!(agent.contains("[c3_memory]"), "agent prompt: {agent}");
         for absent in [
             "[c2_guardrails]",
             "[c4_tool_guidance]",
@@ -11168,7 +11167,7 @@ mod tests {
             .unwrap();
         planner
             .layers
-            .set("c6_skills", "CUSTOM SKILL OVERLAY")
+            .set("c5_subagents", "CUSTOM SKILL OVERLAY")
             .unwrap();
         assert!(!planner.layers.is_pristine());
 
@@ -11179,7 +11178,7 @@ mod tests {
         );
         assert!(
             !code.contains("CUSTOM SKILL OVERLAY"),
-            "c6 overlay is not rendered for code: {code}"
+            "c5 overlay is not rendered for code: {code}"
         );
         let chat = planner.system_prompt("chat");
         assert!(
@@ -11187,7 +11186,7 @@ mod tests {
             "chat renders both overlays: {chat}"
         );
         assert_eq!(
-            planner.layers.get("c6_skills"),
+            planner.layers.get("c5_subagents"),
             Some("CUSTOM SKILL OVERLAY"),
             "rendering must not mutate the stored layers"
         );

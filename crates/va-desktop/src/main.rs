@@ -1,7 +1,7 @@
 //! Vibe Assembly desktop - a native Zed-style workbench.
 //!
 //! The workbench reads the real `.ai/` workspace, the RepoMap, the immutable
-//! session DAG, compiler diagnostics, and the eight harness surfaces. It uses
+//! session DAG, compiler diagnostics, and the harness surfaces. It uses
 //! GPUI directly: no web view, no npm runtime, no Electron shell.
 
 // Release builds are a GUI application: on Windows they link the GUI

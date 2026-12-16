@@ -64,7 +64,7 @@ impl ProbeCandidate {
                     "c2_guardrails".into(),
                     format!("Project guardrail: {lesson}"),
                 ),
-                ("c6_skills".into(), format!("Prefer: {lesson}")),
+                ("c3_memory".into(), format!("Prefer: {lesson}")),
             ],
             lesson,
             evidence,

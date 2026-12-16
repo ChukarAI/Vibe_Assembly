@@ -1,4 +1,4 @@
-//! The eight modular harness surfaces (`c1`..`c8`).
+//! The six modular harness surfaces (`c1`..`c5`, `c7`).
 //!
 //! Every task starts from the pristine, immutable baseline loaded from
 //! `va-core::prompts`. Per-task overlays live in
@@ -14,16 +14,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::experience::ExperienceStore;
 
-/// Stable ids of the eight harness surfaces, in render order.
-pub const SURFACE_IDS: [&str; 8] = [
+/// Stable ids of the six harness surfaces, in render order.
+/// The former `c6_skills`/`c8_plugins` surfaces were removed in
+/// ADR-077: no skills or plugins exist, so their filler text only
+/// taxed every prompt. Overlay files under those names on disk
+/// are ignored.
+pub const SURFACE_IDS: [&str; 6] = [
     "c1_system_prompt",
     "c2_guardrails",
     "c3_memory",
     "c4_tool_guidance",
     "c5_subagents",
-    "c6_skills",
     "c7_scripts",
-    "c8_plugins",
 ];
 
 /// One modular harness surface.
@@ -33,7 +35,7 @@ pub struct HarnessSurface {
     pub content: String,
 }
 
-/// The eight surfaces that make up the harness overlay.
+/// The six surfaces that make up the harness overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessLayers {
     surfaces: BTreeMap<String, String>,
@@ -69,8 +71,12 @@ impl HarnessLayers {
                  verification. Stop after two identical failures and escalate.",
                 va_core::prompts::CODE_INSTRUCTIONS
             ),
-            "c3_memory" => "Use the immutable trajectory DAG for history. Use .ai/EXPERIENCE.md for durable \
-             lessons. Never re-read a file whose block hash you already hold."
+            // ADR-077: only state what the model can use. The old
+            // text pointed at a trajectory DAG and EXPERIENCE.md
+            // the model cannot read and hashes it does not hold —
+            // refusal-shaped apparatus in every role.
+            "c3_memory" => "The history and lessons inlined in this prompt are all the history \
+             you have; nothing else can be read or recalled."
                 .into(),
             "c4_tool_guidance" => format!(
                 "{}\nAddress edits by block hash, never by line number. Verify with the \
@@ -82,17 +88,11 @@ impl HarnessLayers {
                  and may not patch.",
                 va_core::prompts::CHAT_ROLE_DEFINITION
             ),
-            "c6_skills" => "Keep instructions short and composable; load only the skill needed for the current \
-             ticket."
-                .into(),
             "c7_scripts" => format!(
                 "{}\nPrefer deterministic, re-runnable scripts over ad-hoc shell sequences. \
                  Capture exit codes as evidence.",
                 va_core::prompts::DEBUG_INSTRUCTIONS
             ),
-            "c8_plugins" => "Plugins must be optional. A missing plugin degrades gracefully and never blocks the \
-             core loop."
-                .into(),
             _ => String::new(),
         }
     }
@@ -130,7 +130,7 @@ impl HarnessLayers {
         *self == Self::base()
     }
 
-    /// Render the overlay for a system prompt, in c1..c8 order.
+    /// Render the overlay for a system prompt, in surface order.
     pub fn render(&self) -> String {
         let mut out = String::new();
         for id in SURFACE_IDS {
@@ -154,7 +154,7 @@ impl HarnessLayers {
     pub fn render_for_role(&self, role: &str) -> String {
         let ids: &[&str] = match role {
             "boss" => &["c1_system_prompt", "c3_memory"],
-            "chat" => &["c1_system_prompt", "c3_memory", "c5_subagents", "c6_skills"],
+            "chat" => &["c1_system_prompt", "c3_memory", "c5_subagents"],
             "code" | "judge" => &[
                 "c1_system_prompt",
                 "c2_guardrails",
@@ -168,7 +168,7 @@ impl HarnessLayers {
                 "c4_tool_guidance",
                 "c7_scripts",
             ],
-            "agent" => &["c1_system_prompt", "c3_memory", "c6_skills", "c8_plugins"],
+            "agent" => &["c1_system_prompt", "c3_memory"],
             _ => &SURFACE_IDS,
         };
         let mut out = String::new();
@@ -441,9 +441,9 @@ mod tests {
     }
 
     #[test]
-    fn eight_surfaces_are_all_present_and_non_empty() {
+    fn six_surfaces_are_all_present_and_non_empty() {
         let layers = HarnessLayers::base();
-        assert_eq!(layers.surfaces().len(), 8);
+        assert_eq!(layers.surfaces().len(), 6);
         for id in SURFACE_IDS {
             assert!(!layers.get(id).unwrap_or("").is_empty(), "{id} is empty");
         }
@@ -537,9 +537,9 @@ mod tests {
         let root = temp_root("portable");
         let experience = ExperienceStore::load(&root);
         let mut tree = ComponentTree::begin(&root, "t1", true, &experience, "rust", "workspace");
-        tree.set_overlay("c6_skills", "ram only").unwrap();
+        tree.set_overlay("c5_subagents", "ram only").unwrap();
         assert!(!HarnessLayers::overlay_dir(&root, "t1").exists());
-        assert_eq!(tree.layers().get("c6_skills").unwrap(), "ram only");
+        assert_eq!(tree.layers().get("c5_subagents").unwrap(), "ram only");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

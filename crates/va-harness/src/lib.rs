@@ -2,7 +2,7 @@
 //!
 //! * [`session`] - append-only transactional trajectory DAG with fork, rollback,
 //!   replay, and per-node state hashing.
-//! * [`components`] - the eight modular harness surfaces (c1..c8) with strict
+//! * [`components`] - the six modular harness surfaces with strict
 //!   reset-to-base isolation and per-task overlays.
 //! * [`recursive`] - the Propose -> Probe -> Compose contrastive recovery loop.
 //! * [`patcher`] - deterministic hash-anchored source patching with 1-hop

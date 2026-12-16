@@ -1,5 +1,5 @@
 //! Bottom drawer: pinned compiler problems, verification output, and the
-//! c1..c8 harness overlay inspector.
+//! harness overlay inspector.
 
 use gpui::prelude::*;
 use gpui::{div, px, Context, Div, Rgba};
