@@ -8,6 +8,7 @@ pub mod bootstrap;
 pub mod knowledge;
 pub mod local_node;
 pub mod lock;
+pub mod model_profile;
 pub mod model_recommend;
 pub mod modes;
 pub mod parser;

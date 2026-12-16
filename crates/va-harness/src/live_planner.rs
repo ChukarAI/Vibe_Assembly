@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use va_core::model_profile::{ModelSignals, StrengthTier};
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::parser::parse_active_task;
 use va_core::router_client::{
@@ -157,6 +158,24 @@ pub struct LivePlannerConfig {
     /// in this map was validated 10000..=600000 when the role map was
     /// read, so the planner trusts it without re-checking.
     pub role_call_timeout_ms: BTreeMap<String, u64>,
+    /// Operator-pinned strength tiers from `.ai/agent_roles.json`
+    /// (role slug -> tier, ADR-081). A pin beats derivation for
+    /// that role entirely: step sizing and harness weight follow
+    /// the pin even when Router signals say otherwise.
+    pub role_tier_overrides: BTreeMap<String, StrengthTier>,
+    /// Router-advertised model signals by model id (ADR-081):
+    /// assignment class/context/ticket and `/v1/models` effort
+    /// ladders, merged by the run layer. The planner also records
+    /// what its own assignment fetch returns. Empty (offline, no
+    /// Router, desktop direct provider) derives nothing: tiers
+    /// fall back to a parameter count in the model id, then to
+    /// Standard — today's behaviour.
+    pub model_signals: BTreeMap<String, ModelSignals>,
+    /// Assignment role -> model hints (ADR-081), so a role's tier
+    /// is known at Boss-plan time even before that role's model
+    /// was resolved by a call. A role-map model or a sticky
+    /// fallback outranks the hint, exactly as in `resolve_model`.
+    pub role_model_hints: BTreeMap<String, String>,
     pub context: ContextWindowConfig,
     /// Explicit task text from `vibe-assembly prompt/chat`.
     pub task_prompt: Option<String>,
@@ -211,6 +230,9 @@ impl LivePlannerConfig {
             role_max_tokens: BTreeMap::new(),
             call_timeout_ms: None,
             role_call_timeout_ms: BTreeMap::new(),
+            role_tier_overrides: BTreeMap::new(),
+            model_signals: BTreeMap::new(),
+            role_model_hints: BTreeMap::new(),
             context: ContextWindowConfig::default(),
             task_prompt: None,
             wire_format: WireFormat::OpenAi,
@@ -1052,7 +1074,9 @@ impl LiveRouterPlanner {
             );
         }
         out.push_str("\n<harness_surfaces>\n");
-        out.push_str(&self.layers.render_for_role(role));
+        // ADR-081: a Strong coder/debug gets the light surfaces;
+        // every other role/tier renders exactly as before.
+        out.push_str(&self.layers.render_for_role_tier(role, self.role_tier(role)));
         out.push_str("</harness_surfaces>\n");
         let experience = self
             .experience
@@ -1062,6 +1086,42 @@ impl LiveRouterPlanner {
             out.push_str(&experience);
         }
         out
+    }
+
+    /// The strength tier of a role's model (ADR-081): operator pin
+    /// first, then the tier derived from Router-advertised signals
+    /// for the model the role will actually call (pinned model,
+    /// sticky fallback, role map, resolution cache, assignment
+    /// hint — the `resolve_model` precedence, read without
+    /// resolving), then a parameter count in that model's id.
+    /// No pin, no signals and no id figure is Standard: today's
+    /// caps and prompt, byte-identical. An external role has no
+    /// coder to size for and reports Standard.
+    pub fn role_tier(&self, role: &str) -> StrengthTier {
+        if let Some(tier) = self.config.role_tier_overrides.get(role) {
+            return *tier;
+        }
+        let model = self
+            .config
+            .model
+            .as_deref()
+            .or_else(|| self.fallback_models.get(role).map(String::as_str))
+            .or_else(|| self.config.role_models.get(role).map(String::as_str))
+            .or_else(|| self.models.get(role).map(String::as_str))
+            .or_else(|| self.config.role_model_hints.get(role).map(String::as_str));
+        let Some(model) = model else {
+            return StrengthTier::Standard;
+        };
+        if model == va_core::agent_roles::EXTERNAL_MODEL {
+            return StrengthTier::Standard;
+        }
+        let signals = self
+            .config
+            .model_signals
+            .get(model)
+            .cloned()
+            .unwrap_or_default();
+        signals.derive(model).unwrap_or(StrengthTier::Standard)
     }
 
     /// Resolve the model for a role: pinned override, agent role map,
@@ -1143,6 +1203,22 @@ impl LiveRouterPlanner {
         if assignment.status == RouterStatus::Live {
             for r in &assignment.roles {
                 self.models.insert(r.mode.clone(), r.model.clone());
+                // ADR-081: record the assignment's tier signals so
+                // later planning rounds size steps for the model
+                // each role will actually call.
+                self.config
+                    .role_model_hints
+                    .insert(r.mode.clone(), r.model.clone());
+                self.config
+                    .model_signals
+                    .entry(r.model.clone())
+                    .or_default()
+                    .merge(ModelSignals {
+                        class: r.class.clone(),
+                        context_window: r.context_window,
+                        ticket_size: r.recommended_ticket_size.clone(),
+                        effort_levels: None,
+                    });
             }
             if let Some(model) = self.models.get(role) {
                 return model.clone();
@@ -1901,6 +1977,12 @@ impl LiveRouterPlanner {
         // repeating history there would spend tokens per step for
         // decisions the Boss already made.
         let experience_section = self.run_experience_section();
+        // ADR-081: step size follows the coder's strength tier.
+        // The Boss is told the cap it plans inside (before this,
+        // slicing surprised it); enforcement below uses the same
+        // numbers, so prompt and validation cannot disagree.
+        let code_tier = self.role_tier("code");
+        let (max_targets, max_files) = code_tier.step_caps();
         let prompt = format!(
             "TASK\n{}\n\n{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
              REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n\
@@ -1913,6 +1995,7 @@ impl LiveRouterPlanner {
              - Never invent a hash; copy it from the map.\n\
              - Plan steps only for work the WORKSPACE FILES inventory shows is missing or stub-sized. Do not plan steps for a file that already looks complete unless the TASK demands changing it.\n\
              - If a still-missing section is present above, the plan must target exactly those items.\n\
+             - Step size: at most {max_targets} targets across at most {max_files} file(s) in one step (coder tier: {code_tier}). Plan finer steps than that when the work allows; targets past the cap are deferred to later steps, not executed now.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
@@ -1988,9 +2071,10 @@ impl LiveRouterPlanner {
         // De-duplicate on (file, hash).
         let mut seen = std::collections::HashSet::new();
         targets.retain(|t| seen.insert((t.file.clone(), t.block_hash)));
-        // Cap the step (ADR-035): at most MAX_PLAN_TARGETS targets
-        // across at most MAX_PLAN_FILES distinct files, in the Boss's
-        // order. A target is kept only while the kept count is below
+        // Cap the step (ADR-035, scaled by coder tier in ADR-081):
+        // at most `max_targets` targets across at most `max_files`
+        // distinct files, in the Boss's order. A target is kept
+        // only while the kept count is below
         // the cap and its file is among the first distinct files seen;
         // a target in a later file is skipped, not fatal — later
         // targets in the first files are still collected, up to the
@@ -2002,7 +2086,7 @@ impl LiveRouterPlanner {
         let mut kept: Vec<Target> = Vec::new();
         let mut remainder_files: Vec<PathBuf> = Vec::new();
         for target in targets {
-            if kept.len() >= MAX_PLAN_TARGETS {
+            if kept.len() >= max_targets {
                 sliced = true;
                 if !seen_files.contains(&target.file) && !remainder_files.contains(&target.file) {
                     remainder_files.push(target.file.clone());
@@ -2010,7 +2094,7 @@ impl LiveRouterPlanner {
                 continue;
             }
             if !seen_files.contains(&target.file) {
-                if seen_files.len() >= MAX_PLAN_FILES {
+                if seen_files.len() >= max_files {
                     sliced = true;
                     if !remainder_files.contains(&target.file) {
                         remainder_files.push(target.file.clone());
@@ -2166,6 +2250,11 @@ impl LiveRouterPlanner {
         // the budget are elided with a note (read rounds can fetch
         // them) instead of silently blowing the prompt.
         let rewrite_files = self.rewrite_candidates();
+        // ADR-081: the slice content budget scales with the
+        // coder's tier, like the step caps that produced the
+        // targets. The code tier sizes the step; a debug round
+        // reuses the same slice shape.
+        let slice_budget = self.role_tier("code").slice_budget_bytes();
         let targets = self.plan_targets.clone();
         // Group target hashes by file, preserving first-seen order.
         // `None` in a file's list means "all blocks" (no hash named).
@@ -2255,8 +2344,7 @@ impl LiveRouterPlanner {
             }
             let use_full = match &full_section {
                 Some(section) => {
-                    is_rewrite
-                        || content_bytes + refs.len() + section.len() <= SLICE_CONTENT_BUDGET_BYTES
+                    is_rewrite || content_bytes + refs.len() + section.len() <= slice_budget
                 }
                 None => false,
             };
@@ -2266,9 +2354,7 @@ impl LiveRouterPlanner {
                 let section = full_section.expect("use_full implies a full section");
                 content_bytes += section.len();
                 full_sections.push_str(&section);
-            } else if content_bytes + verbatim.len() <= SLICE_CONTENT_BUDGET_BYTES
-                || content_bytes == 0
-            {
+            } else if content_bytes + verbatim.len() <= slice_budget || content_bytes == 0 {
                 // First file always lands whole: a slice with no
                 // block text at all cannot be patched, and one
                 // file's blocks are bounded by the 24-block cap.
@@ -2292,7 +2378,7 @@ impl LiveRouterPlanner {
                         block.end_line,
                         block_body(block)
                     );
-                    if content_bytes + emitted.len() + piece.len() <= SLICE_CONTENT_BUDGET_BYTES {
+                    if content_bytes + emitted.len() + piece.len() <= slice_budget {
                         emitted.push_str(&piece);
                     } else {
                         elided += 1;
@@ -2307,7 +2393,7 @@ impl LiveRouterPlanner {
                 }
                 if elided > 0 {
                     emitted.push_str(&format!(
-                        "[{elided} block(s) elided by the {SLICE_CONTENT_BUDGET_BYTES}-byte slice budget]\n"
+                        "[{elided} block(s) elided by the {slice_budget}-byte slice budget]\n"
                     ));
                 }
                 content_bytes += emitted.len();
@@ -4284,16 +4370,14 @@ const MAX_INVENTORY_ENTRIES_VISITED: usize = 5000;
 /// needs the line count of a huge file.
 const INVENTORY_LINE_COUNT_MAX_BYTES: u64 = 256 * 1024;
 
-/// Maximum targets (file + block) and distinct files one Boss-planned
-/// step may carry (2026-12-11, ADR-035). The successful todo step 2
-/// used 2 files, and 6 blocks fit a coherent small change: a function,
-/// its tests, and its call sites.
-///
-/// Above either cap the Boss is planning a whole task as one step,
-/// which is how the todo CLI got planned as a single 2-file step and
-/// needed manual bite-sized retries.
-const MAX_PLAN_TARGETS: usize = 6;
-const MAX_PLAN_FILES: usize = 2;
+// Maximum targets (file + block) and distinct files one
+// Boss-planned step may carry live on the coder's strength tier
+// since ADR-081 (`StrengthTier::step_caps`): Weak 3/1, Standard
+// 6/2 (ADR-035 unchanged — the successful todo step 2 used 2
+// files, and 6 blocks fit a coherent small change), Strong 12/4.
+// Above either cap the Boss is planning a whole task as one step
+// for that coder, which is how the todo CLI got planned as a
+// single 2-file step and needed manual bite-sized retries.
 
 /// Byte cap for whole-file rewrite mode (2026-12-09, live-trial fix;
 /// raised 4 KiB → 16 KiB by ADR-060). The cap now aligns with
@@ -4332,13 +4416,12 @@ const REWRITE_AFTER_FAILED_VERIFICATIONS: u32 = 1;
 /// targeting several large files inlines each one under the cap.
 const REFERENCE_MAX_BYTES: usize = 16 * 1024;
 
-/// Aggregate byte budget for all block/full-file content in one
-/// code/debug slice (ADR-076). Per-file caps alone allowed two
-/// 16 KiB reference inlines plus their duplicated blocks — over
-/// 64 KB of content in one prompt. 28 KiB keeps one whole file
-/// plus a second file's blocks (the common 2-file step) while
-/// forcing the second whole file to fall back to its blocks.
-const SLICE_CONTENT_BUDGET_BYTES: usize = 28 * 1024;
+// The aggregate byte budget for block/full-file content in one
+// code/debug slice (ADR-076) lives on the coder's strength tier
+// since ADR-081 (`StrengthTier::slice_budget_bytes`): Weak
+// 16 KiB, Standard 28 KiB (ADR-076 unchanged — one whole file
+// plus a second file's blocks, the common 2-file step), Strong
+// 48 KiB.
 
 /// Lexically normalize an absolute path: drop `.` components and
 /// resolve `..` against the components before it, without touching
@@ -10757,7 +10840,7 @@ mod tests {
         let content_start = prompt.find("EXACT BLOCKS TO EDIT").unwrap();
         let content_end = prompt.find("\n\nSESSION CONTEXT").unwrap();
         assert!(
-            content_end - content_start <= SLICE_CONTENT_BUDGET_BYTES + 64,
+            content_end - content_start <= StrengthTier::Standard.slice_budget_bytes() + 64,
             "slice content {} exceeds budget",
             content_end - content_start
         );
@@ -11966,10 +12049,142 @@ mod tests {
 
     #[test]
     fn boss_plan_caps_are_pinned() {
-        // ADR-035: the caps are the design; a silent change must fail
-        // here, not ship as a bigger step.
-        assert_eq!(MAX_PLAN_TARGETS, 6);
-        assert_eq!(MAX_PLAN_FILES, 2);
+        // ADR-035 caps, scaled by tier in ADR-081: the caps are
+        // the design; a silent change must fail here, not ship as
+        // a bigger step. Standard is ADR-035 unchanged.
+        assert_eq!(StrengthTier::Weak.step_caps(), (3, 1));
+        assert_eq!(StrengthTier::Standard.step_caps(), (6, 2));
+        assert_eq!(StrengthTier::Strong.step_caps(), (12, 4));
+    }
+
+    #[test]
+    fn boss_plan_caps_follow_the_code_tier() {
+        // ADR-081: the same ten-target plan slices to 3/1 for a
+        // Weak coder, 6/2 Standard (the ADR-035 shape above), and
+        // executes whole under Strong's 12/4. The Boss prompt
+        // states the cap it plans inside, per tier.
+        for (tier, kept, files, sliced) in [
+            (StrengthTier::Weak, 3, 1, true),
+            (StrengthTier::Standard, 6, 2, true),
+            (StrengthTier::Strong, 10, 3, false),
+        ] {
+            let (root, hashes) = slice_fixture(&format!("boss-tier-{}", tier.as_str()));
+            let plan = ten_target_plan(&hashes);
+            let big = boss_plan_json(
+                &plan
+                    .iter()
+                    .map(|(f, h)| (f.as_str(), h.as_str()))
+                    .collect::<Vec<_>>(),
+            );
+            let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&big))]);
+            let mut planner = gate_planner(&root, port);
+            planner
+                .config
+                .role_tier_overrides
+                .insert("code".to_string(), tier);
+            let session = Session::new();
+            planner.boss_plan(&session).expect("boss plan parses");
+            server.join().expect("fake Router thread");
+            assert_eq!(planner.plan_targets.len(), kept, "{tier} kept targets");
+            let mut kept_files: Vec<&PathBuf> =
+                planner.plan_targets.iter().map(|t| &t.file).collect();
+            kept_files.sort();
+            kept_files.dedup();
+            assert_eq!(kept_files.len(), files, "{tier} kept files");
+            assert_eq!(planner.boss_done, !sliced, "{tier} sliced={sliced}");
+            let bodies = bodies.lock().unwrap();
+            let (max_targets, max_files) = tier.step_caps();
+            assert!(
+                bodies[0].contains(&format!(
+                    "at most {max_targets} targets across at most {max_files} file(s)"
+                )),
+                "{tier} boss prompt must state its cap: {}",
+                bodies[0]
+            );
+            assert!(
+                bodies[0].contains(&format!("coder tier: {tier}")),
+                "{tier} boss prompt must name the tier"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn role_tier_derives_from_signals_and_pin_beats_derivation() {
+        // ADR-081 resolution order: pin > derived signals > id
+        // figure > Standard. No signals and no figure is Standard
+        // (today), an assignment hint alone sizes the role before
+        // its first call.
+        let root = temp_root("role-tier");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config
+            .role_models
+            .insert("code".to_string(), "qwen3-1.7b".to_string());
+        config
+            .role_models
+            .insert("debug".to_string(), "some-model".to_string());
+        config
+            .role_model_hints
+            .insert("boss".to_string(), "big-model".to_string());
+        config.model_signals.insert(
+            "big-model".to_string(),
+            ModelSignals {
+                class: Some("flagship".to_string()),
+                context_window: Some(131_072),
+                ticket_size: None,
+                effort_levels: None,
+            },
+        );
+        let mut planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(planner.role_tier("code"), StrengthTier::Weak);
+        assert_eq!(planner.role_tier("debug"), StrengthTier::Standard);
+        assert_eq!(planner.role_tier("boss"), StrengthTier::Strong);
+        assert_eq!(planner.role_tier("chat"), StrengthTier::Standard);
+        planner
+            .config
+            .role_tier_overrides
+            .insert("code".to_string(), StrengthTier::Strong);
+        assert_eq!(planner.role_tier("code"), StrengthTier::Strong);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn coder_system_prompt_bytes_by_tier() {
+        // ADR-081 measured weight: Weak and Standard are today's
+        // prompt byte-identical; Strong is strictly lighter for
+        // code/debug and unchanged for every other role. Absence
+        // of any profile data is Standard, byte-identical to an
+        // explicit Standard pin.
+        let root = temp_root("tier-prompt-bytes");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.language = LanguageLens::Rust;
+        let mut planner = LiveRouterPlanner::with_config(config);
+        for role in ["code", "debug"] {
+            let absence = planner.system_prompt(role);
+            planner
+                .config
+                .role_tier_overrides
+                .insert(role.to_string(), StrengthTier::Standard);
+            assert_eq!(planner.system_prompt(role), absence, "{role} absence");
+            planner
+                .config
+                .role_tier_overrides
+                .insert(role.to_string(), StrengthTier::Weak);
+            assert_eq!(planner.system_prompt(role), absence, "{role} weak");
+            planner
+                .config
+                .role_tier_overrides
+                .insert(role.to_string(), StrengthTier::Strong);
+            let strong = planner.system_prompt(role);
+            assert!(
+                strong.len() < absence.len(),
+                "{role} strong {} !< standard {}",
+                strong.len(),
+                absence.len()
+            );
+            planner.config.role_tier_overrides.remove(role);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

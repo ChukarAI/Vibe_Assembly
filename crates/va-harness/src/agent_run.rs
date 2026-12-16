@@ -35,11 +35,13 @@ use va_core::agent_roles::{
     AGENT_DEPTH_ENV,
 };
 use va_core::knowledge::context_window_tokens;
+use va_core::model_profile::ModelSignals;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::router_client::{
-    fetch_v1_models_detailed_with_auth, resolve_models_timeout_ms, resolve_router_endpoint,
-    validate_call_timeout_ms, validate_max_tokens, GatewayModel, RouterAuth, RouterEndpoint,
-    DEFAULT_CHAT_TIMEOUT_MS, DEFAULT_MODELS_TIMEOUT_MS,
+    fetch_assignment_with_context, fetch_v1_models_detailed_with_auth, resolve_models_timeout_ms,
+    resolve_router_endpoint, validate_call_timeout_ms, validate_max_tokens, GatewayModel,
+    RequestContext, RouterAuth, RouterEndpoint, RouterStatus, DEFAULT_CHAT_TIMEOUT_MS,
+    DEFAULT_MODELS_TIMEOUT_MS,
 };
 use va_core::runtime::AtomicStateSync;
 
@@ -1798,6 +1800,60 @@ fn execute_run(
         if let Some(price) = model.price_micros {
             config.model_pricing_micros.insert(model.id.clone(), price);
         }
+        // ADR-081: the advertised effort ladder is a tier signal.
+        if model.effort_levels.is_some() {
+            config
+                .model_signals
+                .entry(model.id.clone())
+                .or_default()
+                .merge(ModelSignals {
+                    effort_levels: model.effort_levels.clone(),
+                    ..ModelSignals::default()
+                });
+        }
+    }
+    // ADR-081: one assignment fetch for tier signals (class,
+    // context window, ticket size, role->model hints), so the
+    // Boss sizes the first step for the coder that will run it.
+    // Best-effort: an offline or malformed assignment derives
+    // nothing and the run proceeds exactly as before — the
+    // pre-flight above already proved the Router answers models,
+    // and a missing assignment endpoint must not refuse a run
+    // that worked yesterday. Skipped with the pre-flight
+    // (offline mock / all-external: `router_endpoint` is None).
+    if let Some(endpoint) = &router_endpoint {
+        let ctx = RequestContext {
+            role: None,
+            node_id: None,
+            profile: Some(mode.as_str().to_string()),
+            is_retry: false,
+            reasoning_effort: ReasoningEffort::Auto,
+        };
+        let assignment = fetch_assignment_with_context(
+            &endpoint.host,
+            endpoint.port,
+            &endpoint.assignment_path,
+            &config.auth,
+            &ctx,
+            DEFAULT_CHAT_TIMEOUT_MS.min(2_000),
+        );
+        if assignment.status == RouterStatus::Live {
+            for role in &assignment.roles {
+                config
+                    .role_model_hints
+                    .insert(role.mode.clone(), role.model.clone());
+                config
+                    .model_signals
+                    .entry(role.model.clone())
+                    .or_default()
+                    .merge(ModelSignals {
+                        class: role.class.clone(),
+                        context_window: role.context_window,
+                        ticket_size: role.recommended_ticket_size.clone(),
+                        effort_levels: None,
+                    });
+            }
+        }
     }
     for (role, entry) in &roles.roles {
         config.role_models.insert(role.clone(), entry.model.clone());
@@ -1817,6 +1873,9 @@ fn execute_run(
         }
         if let Some(n) = roles.role_call_timeout_ms(role) {
             config.role_call_timeout_ms.insert(role.clone(), n);
+        }
+        if let Some(tier) = roles.role_tier(role) {
+            config.role_tier_overrides.insert(role.clone(), tier);
         }
     }
     let mut planner = LiveRouterPlanner::with_config(config)

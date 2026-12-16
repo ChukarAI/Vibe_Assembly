@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use va_core::model_profile::StrengthTier;
+
 use crate::experience::ExperienceStore;
 
 /// Stable ids of the six harness surfaces, in render order.
@@ -181,6 +183,55 @@ impl HarnessLayers {
         out
     }
 
+    /// Render for a role at a strength tier (ADR-081). Weak and
+    /// Standard render exactly as [`Self::render_for_role`] — the
+    /// full scaffolding is what lifts a weak coder, and Standard is
+    /// today's prompt byte-identical. A Strong coder/debug gets the
+    /// light form: the format contract and the load-bearing rules
+    /// (allowlist, complete replacement, no placeholders, harness
+    /// verifies, hash addressing) without the ceremony around them
+    /// — no c3 memory line, a two-line c1, a one-line c7. The gate,
+    /// anchoring and recovery never lighten; only prose does.
+    /// Custom overlays still render verbatim at every tier: an
+    /// operator override is never silently rewritten or dropped.
+    pub fn render_for_role_tier(&self, role: &str, tier: StrengthTier) -> String {
+        if tier != StrengthTier::Strong || !matches!(role, "code" | "debug") {
+            return self.render_for_role(role);
+        }
+        let ids: &[&str] = if role == "debug" {
+            &[
+                "c1_system_prompt",
+                "c2_guardrails",
+                "c3_memory",
+                "c4_tool_guidance",
+                "c7_scripts",
+            ]
+        } else {
+            &[
+                "c1_system_prompt",
+                "c2_guardrails",
+                "c3_memory",
+                "c4_tool_guidance",
+            ]
+        };
+        let mut out = String::new();
+        for id in ids {
+            if let Some(content) = self.surfaces.get(*id) {
+                if content != &Self::base_surface_content(id) {
+                    out.push_str(&format!("[{id}]\n{content}\n\n"));
+                    continue;
+                }
+                // Exact-base surfaces get the light form; c3 is
+                // dropped entirely (its one line restates what the
+                // step text already shows).
+                if let Some(rendered) = light_base_surface(id, role) {
+                    out.push_str(&format!("[{id}]\n{rendered}\n\n"));
+                }
+            }
+        }
+        out
+    }
+
     /// Directory holding one task's ephemeral overlays.
     pub fn overlay_dir(root: &Path, task_id: &str) -> PathBuf {
         root.join(".ai").join("harness_overlays").join(task_id)
@@ -311,6 +362,36 @@ fn scoped_guardrails(role: &str) -> Option<String> {
             "Judge against the TASK, authorized targets, and verification evidence. Reject \
              placeholders, swallowed errors, unsafe primitives, scope creep, and any \
              self-approved failing verification."
+                .into(),
+        ),
+        _ => None,
+    }
+}
+
+/// Light exact-base surface for a Strong coder/debug (ADR-081), or
+/// `None` to drop the surface. c1 keeps the role line and the
+/// TASK-is-the-ticket guarantee (the refusal-shaped failure it
+/// prevents is not strength-dependent); c2/c4 are already one rule
+/// each after the ADR-078 diet and render as scoped; c7 keeps its
+/// smallest-patch rule in one line.
+fn light_base_surface(id: &str, role: &str) -> Option<String> {
+    match id {
+        "c1_system_prompt" => Some(
+            if role == "debug" {
+                "You are Debug: smallest corrective patch. The TASK section is the complete \
+                 ticket; work only from what the prompt inlines, never abort for lack of a file."
+            } else {
+                "You are Code: implement this step exactly as specified. The TASK section is \
+                 the complete ticket; work only from what the prompt inlines, never abort for \
+                 lack of a file."
+            }
+            .into(),
+        ),
+        "c2_guardrails" | "c4_tool_guidance" => {
+            scoped_base_surface(id, role).or_else(|| Some(HarnessLayers::base_surface_content(id)))
+        }
+        "c7_scripts" => Some(
+            "Diagnose from the failure evidence; smallest localized patch, no global refactors."
                 .into(),
         ),
         _ => None,
@@ -496,6 +577,64 @@ mod tests {
             .unwrap()
             .contains("check the error"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strong_coder_render_is_lighter_and_keeps_load_bearing_rules() {
+        // ADR-081: Weak/Standard are today's render byte-identical;
+        // Strong code/debug drops ceremony, keeps the rules.
+        let layers = HarnessLayers::base();
+        for role in ["code", "debug"] {
+            let standard = layers.render_for_role(role);
+            assert_eq!(
+                layers.render_for_role_tier(role, StrengthTier::Weak),
+                standard
+            );
+            assert_eq!(
+                layers.render_for_role_tier(role, StrengthTier::Standard),
+                standard
+            );
+            let strong = layers.render_for_role_tier(role, StrengthTier::Strong);
+            assert!(
+                strong.len() < standard.len(),
+                "{role} strong {} !< standard {}",
+                strong.len(),
+                standard.len()
+            );
+            for kept in [
+                "complete ticket",
+                "never abort for lack of a file",
+                "files_allowed",
+                "never placeholders",
+                "never self-approve",
+                "block hash, never by line number",
+            ] {
+                assert!(strong.contains(kept), "{role} strong lost `{kept}`");
+            }
+            assert!(
+                !strong.contains("c3_memory"),
+                "{role} strong kept the c3 ceremony: {strong}"
+            );
+        }
+        // Non-coder roles never lighten.
+        for role in ["boss", "chat", "judge", "agent"] {
+            assert_eq!(
+                layers.render_for_role_tier(role, StrengthTier::Strong),
+                layers.render_for_role(role),
+                "{role} must not lighten"
+            );
+        }
+    }
+
+    #[test]
+    fn strong_render_keeps_custom_overlays_verbatim() {
+        let mut layers = HarnessLayers::base();
+        layers.set("c3_memory", "OPERATOR MEMORY OVERLAY").unwrap();
+        let strong = layers.render_for_role_tier("code", StrengthTier::Strong);
+        assert!(
+            strong.contains("OPERATOR MEMORY OVERLAY"),
+            "overlay dropped at Strong tier: {strong}"
+        );
     }
 
     #[test]

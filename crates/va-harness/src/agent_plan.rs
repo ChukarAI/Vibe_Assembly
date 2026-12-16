@@ -1039,6 +1039,7 @@ mod tests {
                 fallbacks: Vec::new(),
                 max_tokens: None,
                 call_timeout_ms: None,
+                tier: None,
             },
         );
         let base = AgentRunRequest {
@@ -1137,6 +1138,7 @@ mod tests {
                 fallbacks: Vec::new(),
                 max_tokens: None,
                 call_timeout_ms: None,
+                tier: None,
             },
         );
         let base = AgentRunRequest {

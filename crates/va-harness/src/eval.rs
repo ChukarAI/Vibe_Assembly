@@ -221,6 +221,11 @@ pub struct EvalRunReport {
     pub user_bytes: u64,
     pub completion_bytes: u64,
     pub usage_by_role: BTreeMap<String, RolePromptUsage>,
+    /// Coder strength tier the attempt ran under (ADR-081), so a
+    /// baseline comparison can tell a sizing/weight change from a
+    /// model change. `standard` in reports written before ADR-081.
+    #[serde(default)]
+    pub code_tier: va_core::model_profile::StrengthTier,
     pub cost_micros: u64,
     /// Engine wall time (check command excluded).
     pub wall_ms: u64,
@@ -452,6 +457,9 @@ fn run_attempt_in(
         if let Some(n) = roles.role_call_timeout_ms(role) {
             config.role_call_timeout_ms.insert(role.clone(), n);
         }
+        if let Some(tier) = roles.role_tier(role) {
+            config.role_tier_overrides.insert(role.clone(), tier);
+        }
     }
 
     // Offline: a fresh fake Router per attempt serving the script
@@ -530,6 +538,7 @@ fn run_attempt_in(
         user_bytes: total.user_bytes,
         completion_bytes: total.completion_bytes,
         usage_by_role: usage,
+        code_tier: planner.role_tier("code"),
         cost_micros: planner.total_cost_micros(),
         wall_ms,
         check_exit: check.exit,

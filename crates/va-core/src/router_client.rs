@@ -203,6 +203,15 @@ pub struct RouterRole {
     pub class: Option<String>,
     /// Recommended ticket size, e.g. "S" or "M".
     pub recommended_ticket_size: Option<String>,
+    /// Context window in tokens, when the assignment states one
+    /// (ADR-081: a strength-tier signal). Absent means not
+    /// advertised, never zero.
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    /// Live status (`ready` / `cooling` / `rate_limited` /
+    /// `unavailable`), when the assignment states one.
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1101,8 +1110,8 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
             continue;
         }
 
-        let (model, class) = match value {
-            serde_json::Value::String(s) => (s.clone(), None),
+        let (model, class, context_window, status, role_size) = match value {
+            serde_json::Value::String(s) => (s.clone(), None, None, None, None),
             serde_json::Value::Object(o) => {
                 let m = o
                     .get("model")
@@ -1112,16 +1121,38 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
                     .ok_or_else(|| format!("role {norm_mode} has no model"))?
                     .to_string();
                 let c = o.get("class").and_then(|v| v.as_str()).map(String::from);
-                (m, c)
+                // ADR-081 signals: only stated values are kept — a
+                // non-integer context or a non-string status is
+                // "not advertised", never coerced.
+                let context_window = o
+                    .get("context_window")
+                    .or_else(|| o.get("context_length"))
+                    .and_then(|v| v.as_u64())
+                    .filter(|n| *n > 0);
+                let status = o.get("status").and_then(|v| v.as_str()).map(String::from);
+                let role_size = o
+                    .get("recommended_ticket_size")
+                    .or_else(|| o.get("ticket_size"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                (m, c, context_window, status, role_size)
             }
             _ => continue,
         };
-        let size = sizes.get(&norm_mode).cloned();
+        // A per-role ticket size stated on the role itself wins
+        // over the top-level map (the current Router states it
+        // per role, on `code`).
+        let size = role_size.or_else(|| sizes.get(&norm_mode).cloned());
+        if let Some(size) = &size {
+            sizes.insert(norm_mode.clone(), size.clone());
+        }
         roles.push(RouterRole {
             mode: norm_mode,
             model,
             class,
             recommended_ticket_size: size,
+            context_window,
+            status,
         });
     }
 
@@ -1277,6 +1308,8 @@ pub fn assignment_from_models(models: &[String], source: &str) -> RouterAssignme
             model: a.model,
             class: Some(a.role.as_str().to_string()),
             recommended_ticket_size: Some("M".to_string()),
+            context_window: None,
+            status: None,
         });
         sizes.insert(mode, "M".to_string());
     }
@@ -2100,6 +2133,35 @@ mod tests {
         assert_eq!(boss.recommended_ticket_size.as_deref(), Some("S"));
         let code = a.roles.iter().find(|r| r.mode == "code").unwrap();
         assert_eq!(code.recommended_ticket_size.as_deref(), Some("M"));
+    }
+
+    #[test]
+    fn parses_per_role_tier_signals() {
+        // ADR-081: the current Router states class, context window,
+        // status and (on code) the ticket size per role. All are
+        // kept; a per-role ticket size wins over the top-level map;
+        // unstated fields stay absent, never zero.
+        let body = r#"{"roles":{
+            "boss":{"model":"big","class":"flagship","context_window":131072,"status":"ready"},
+            "code":{"model":"small","class":"coder","context_window":65536,"status":"cooling","recommended_ticket_size":"S"},
+            "chat":{"model":"tiny","class":"fast"}},
+            "recommended_ticket_sizes":{"code":"M"}}"#;
+        let a = parse_assignment(body).unwrap();
+        let boss = a.roles.iter().find(|r| r.mode == "boss").unwrap();
+        assert_eq!(boss.context_window, Some(131_072));
+        assert_eq!(boss.status.as_deref(), Some("ready"));
+        assert_eq!(boss.recommended_ticket_size, None);
+        let code = a.roles.iter().find(|r| r.mode == "code").unwrap();
+        assert_eq!(code.context_window, Some(65_536));
+        assert_eq!(code.status.as_deref(), Some("cooling"));
+        assert_eq!(code.recommended_ticket_size.as_deref(), Some("S"));
+        assert_eq!(
+            a.recommended_ticket_sizes.get("code").map(String::as_str),
+            Some("S")
+        );
+        let chat = a.roles.iter().find(|r| r.mode == "chat").unwrap();
+        assert_eq!(chat.context_window, None);
+        assert_eq!(chat.status, None);
     }
 
     #[test]

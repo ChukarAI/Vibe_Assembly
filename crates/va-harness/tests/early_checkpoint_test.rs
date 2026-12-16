@@ -157,15 +157,24 @@ fn death_at_first_code_call_is_unparseable_and_resumable() {
     let _env = EnvGuard::cleared();
     let repo = temp_repo();
     let garbage = "not json at all {{{";
+    // ADR-081: each segment also fetches the assignment once for
+    // tier signals; the scripted assignment (coder, 64k, ticket S)
+    // derives Standard, so sizing is exactly as before.
+    let assignment = r#"{"roles":{"code":{"model":"mock-model","class":"coder","context_window":65536,"recommended_ticket_size":"S"}}}"#
+        .to_string();
     let (port, seen) = scripted_router(vec![
-        // Segment 1: pre-flight, Boss plan, code garbage, repair garbage.
+        // Segment 1: pre-flight, assignment, Boss plan, code
+        // garbage, repair garbage.
         r#"{"data":[{"id":"mock-model"}]}"#.to_string(),
+        assignment.clone(),
         chat_body(r#"{"files":["src/lib.rs"],"done":false}"#),
         chat_body(garbage),
         chat_body(garbage),
-        // Segment 2 (resume): pre-flight, Boss re-plans and says
-        // done, completion review accepts after the gate passes.
+        // Segment 2 (resume): pre-flight, assignment, Boss
+        // re-plans and says done, completion review accepts after
+        // the gate passes.
         r#"{"data":[{"id":"mock-model"}]}"#.to_string(),
+        assignment,
         chat_body(r#"{"done":true}"#),
         chat_body(r#"{"complete":true,"missing":[]}"#),
     ]);

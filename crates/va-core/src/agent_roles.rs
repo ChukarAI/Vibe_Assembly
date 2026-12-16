@@ -54,7 +54,10 @@
 //! `call_timeout_ms` override wins over it for every role. It is an
 //! additive optional field inside schema version 3 (no version bump):
 //! maps written before it parse unchanged, and it is written only when
-//! set.
+//! set. A role may likewise pin a strength `tier`
+//! (`weak|standard|strong`, ADR-081) that overrides the tier derived
+//! from Router-advertised signals for step sizing and harness weight;
+//! same additive-optional shape, fail-closed on an unknown slug.
 //!
 //! `max_cost_micros: 0` in `limits` means "no cost cap" (the historical
 //! behaviour, still honoured when an operator sets it explicitly); the
@@ -67,6 +70,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::knowledge::Role;
+use crate::model_profile::StrengthTier;
 use crate::modes::ReasoningEffort;
 use crate::router_client::{validate_call_timeout_ms, validate_max_tokens, GatewayModel};
 use crate::runtime::AtomicStateSync;
@@ -193,6 +197,12 @@ pub struct RoleModel {
     /// 10000..=600000 on read. Inert on an external role (no model
     /// call is placed), exactly like `max_tokens`.
     pub call_timeout_ms: Option<u64>,
+    /// Operator-pinned strength tier for this role's model
+    /// (ADR-081): step sizing and harness weight follow it instead
+    /// of the tier derived from Router-advertised signals. `None`
+    /// means derive (and, with no signals at all, today's Standard
+    /// behaviour). Written only when set, like `call_timeout_ms`.
+    pub tier: Option<StrengthTier>,
 }
 
 impl RoleModel {
@@ -205,6 +215,7 @@ impl RoleModel {
             fallbacks: Vec::new(),
             max_tokens: None,
             call_timeout_ms: None,
+            tier: None,
         }
     }
 
@@ -277,6 +288,12 @@ impl AgentRoles {
         self.model_for(role).and_then(|m| m.call_timeout_ms)
     }
 
+    /// The operator-pinned strength tier for a role, when the map
+    /// sets one (ADR-081). Beats any derived tier.
+    pub fn role_tier(&self, role: &str) -> Option<StrengthTier> {
+        self.model_for(role).and_then(|m| m.tier)
+    }
+
     /// The effective tool scope for a role: the map's override when set,
     /// else the role's default. Unmapped roles get their default too —
     /// the scope only matters once the role acts.
@@ -313,6 +330,7 @@ impl AgentRoles {
             fallbacks,
             max_tokens: existing.and_then(|e| e.max_tokens),
             call_timeout_ms: existing.and_then(|e| e.call_timeout_ms),
+            tier: existing.and_then(|e| e.tier),
         };
         self.roles.insert(role.as_str().to_string(), entry);
     }
@@ -374,7 +392,7 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
             for ekey in entry_obj.keys() {
                 let v3_only = matches!(
                     ekey.as_str(),
-                    "fallbacks" | "max_tokens" | "call_timeout_ms"
+                    "fallbacks" | "max_tokens" | "call_timeout_ms" | "tier"
                 );
                 let known = matches!(
                     ekey.as_str(),
@@ -389,6 +407,8 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                             " (max_tokens needs schema version 3)"
                         } else if ekey == "call_timeout_ms" {
                             " (call_timeout_ms needs schema version 3)"
+                        } else if ekey == "tier" {
+                            " (tier needs schema version 3)"
                         } else {
                             ""
                         }
@@ -479,6 +499,21 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                     })?;
                     Some(
                         validate_call_timeout_ms(n)
+                            .map_err(|e| format!("invalid {AGENT_ROLES_FILE}: role `{key}` {e}"))?,
+                    )
+                }
+                None => None,
+            };
+            // Operator-pinned strength tier (ADR-081): one of the
+            // three slugs, fail-closed — a typo is a schema error,
+            // never a silent Standard.
+            let tier = match entry_obj.get("tier") {
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        format!("invalid {AGENT_ROLES_FILE}: role `{key}` `tier` must be a string")
+                    })?;
+                    Some(
+                        s.parse::<StrengthTier>()
                             .map_err(|e| format!("invalid {AGENT_ROLES_FILE}: role `{key}` {e}"))?,
                     )
                 }
@@ -576,6 +611,7 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                     fallbacks,
                     max_tokens,
                     call_timeout_ms,
+                    tier,
                 },
             );
         }
@@ -655,6 +691,9 @@ pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
         }
         if let Some(n) = entry.call_timeout_ms {
             e.insert("call_timeout_ms".to_string(), Value::from(n));
+        }
+        if let Some(tier) = entry.tier {
+            e.insert("tier".to_string(), Value::String(tier.as_str().to_string()));
         }
         if let Some(tools) = entry.tools {
             let mut t = serde_json::Map::new();
@@ -1077,6 +1116,49 @@ mod tests {
                 parse_agent_roles(&doc).unwrap().roles["code"].call_timeout_ms,
                 Some(ok)
             );
+        }
+    }
+
+    #[test]
+    fn version_three_adds_per_role_tier_pin() {
+        // ADR-081: the pin parses, round-trips through the
+        // serializer, and survives set_role; an unset tier stays
+        // absent from the serialized map.
+        let doc = r#"{"version": 3, "roles": {
+            "code": {"model": "x", "tier": "weak"},
+            "debug": {"model": "y", "tier": "strong"},
+            "boss": {"model": "z"}}}"#;
+        let mut roles = parse_agent_roles(doc).unwrap();
+        assert_eq!(roles.role_tier("code"), Some(StrengthTier::Weak));
+        assert_eq!(roles.role_tier("debug"), Some(StrengthTier::Strong));
+        assert_eq!(roles.role_tier("boss"), None);
+        let serialized = serialize_agent_roles(&roles);
+        assert!(serialized.contains("\"tier\": \"weak\""), "{serialized}");
+        assert!(serialized.contains("\"tier\": \"strong\""), "{serialized}");
+        let reparsed = parse_agent_roles(&serialized).unwrap();
+        assert_eq!(reparsed, roles);
+        roles.set_role(Role::Code, "other", ReasoningEffort::Auto);
+        assert_eq!(roles.role_tier("code"), Some(StrengthTier::Weak));
+    }
+
+    #[test]
+    fn version_three_rejects_bad_tier() {
+        for (doc, needle) in [
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "tier": "huge"}}}"#,
+                "unknown tier `huge`",
+            ),
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "tier": 3}}}"#,
+                "`tier` must be a string",
+            ),
+            (
+                r#"{"version": 2, "roles": {"code": {"model": "x", "tier": "weak"}}}"#,
+                "tier needs schema version 3",
+            ),
+        ] {
+            let err = parse_agent_roles(doc).unwrap_err();
+            assert!(err.contains(needle), "doc {doc} -> {err}");
         }
     }
 
