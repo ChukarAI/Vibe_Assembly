@@ -214,6 +214,19 @@ pub enum AgentEventKind {
         field: String,
         coercion: String,
     },
+    /// A live model envelope was rejected for an unknown field
+    /// (ADR-085): strict exact-key decoding names the offending
+    /// field path and the denial hint states the sanctioned next
+    /// move (re-emit with only known fields). Emitted for the
+    /// first rejection (which earns one denial re-prompt) and
+    /// for a repeat (which stops the step as
+    /// `envelope_rejected`). Recorded run JSON never produces
+    /// this event: strictness is live-envelope only.
+    EnvelopeRejected {
+        role: String,
+        field: String,
+        detail: String,
+    },
     /// Dependency-edge source for Boss slicing (ADR-082): whether
     /// rust-analyzer resolved edges were used, served from the
     /// fingerprint cache, or text edges carried the plan because

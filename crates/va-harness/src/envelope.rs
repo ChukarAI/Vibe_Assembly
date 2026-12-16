@@ -16,6 +16,13 @@
 //!   reject, and content semantics are never touched (a
 //!   replacement string is never rewritten, a hash never
 //!   "fixed").
+//! * **Strict exact-key decoding (ADR-085):** after repair, every
+//!   key in the envelope (nested objects included) must be a
+//!   field the schema carries, legacy aliases included. An
+//!   unknown field is a structured rejection naming the field,
+//!   with a denial hint stating the sanctioned next move
+//!   (re-emit with only known fields); the planner spends one
+//!   denial re-prompt on it, then stops as `envelope_rejected`.
 //!
 //! Recorded/legacy run JSON never passes through here: strictness
 //! and repair apply to live model envelopes only, so `runs show`
@@ -310,6 +317,79 @@ fn repair_value(slot: &mut Value, spec: &FieldSpec, path: &str, repairs: &mut Ve
     }
 }
 
+/// One strict-decoding rejection (ADR-085): the offending field
+/// path and the known fields at that level, so the denial hint
+/// can name both the fault and the sanctioned next move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvelopeRejection {
+    pub field: String,
+    pub known: Vec<&'static str>,
+}
+
+impl EnvelopeRejection {
+    /// The denial-with-hint detail: what was rejected and the
+    /// one sanctioned next move.
+    pub fn detail(&self) -> String {
+        format!(
+            "unknown field `{}`; re-emit with only known fields: {}",
+            self.field,
+            self.known.join(", ")
+        )
+    }
+}
+
+/// Strict exact-key decoding for a live envelope (ADR-085):
+/// every key, at the top level and inside nested objects
+/// (`patches[0]`, `targets[0]`, `read`, `rewrite`), must be a
+/// field the schema carries — legacy aliases included, since
+/// the planner has always accepted them. The first unknown key
+/// (in the reply's own key order) is the rejection. A
+/// non-object reply is not judged here: null/empty shapes keep
+/// their existing interpretation (empty-action re-prompt,
+/// review rejection), because their fault is absence, not an
+/// unknown field. Wrong types are likewise left to
+/// interpretation; this check is exact-key only.
+pub fn check_envelope(kind: EnvelopeKind, value: &Value) -> Result<(), EnvelopeRejection> {
+    if let Value::Object(map) = value {
+        check_fields(map, kind.fields(), "")?;
+    }
+    Ok(())
+}
+
+fn check_fields(
+    map: &serde_json::Map<String, Value>,
+    specs: &[FieldSpec],
+    prefix: &str,
+) -> Result<(), EnvelopeRejection> {
+    for (key, slot) in map {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        let Some(spec) = specs.iter().find(|s| s.name == key) else {
+            return Err(EnvelopeRejection {
+                field: path,
+                known: specs.iter().map(|s| s.name).collect(),
+            });
+        };
+        match slot {
+            Value::Object(child) if !spec.children.is_empty() => {
+                check_fields(child, spec.children, &path)?;
+            }
+            Value::Array(items) if !spec.children.is_empty() => {
+                for (index, item) in items.iter().enumerate() {
+                    if let Value::Object(child) = item {
+                        check_fields(child, spec.children, &format!("{path}[{index}]"))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// A numeric string as a JSON number: integer first (exact),
 /// then a finite float. Anything else (`"12x"`, `""`, `"NaN"`,
 /// `"inf"`) is not a number and stays a string.
@@ -396,6 +476,31 @@ mod tests {
         let mut slot = json!("-2.5");
         repair_value(&mut slot, &spec, "count", &mut Vec::new());
         assert_eq!(slot, json!(-2.5));
+    }
+
+    #[test]
+    fn strict_decoding_names_the_unknown_field() {
+        // Top level and nested: the first unknown key is named
+        // with its path, and the hint lists the known fields.
+        let value = json!({"patches": [], "done": false, "thought": "hmm"});
+        let rejection = check_envelope(EnvelopeKind::CodePatch, &value).unwrap_err();
+        assert_eq!(rejection.field, "thought");
+        assert!(rejection.detail().contains("unknown field `thought`"));
+        assert!(rejection
+            .detail()
+            .contains("re-emit with only known fields"));
+        assert!(rejection.known.contains(&"patches"));
+
+        let value = json!({"targets": [{"file": "a.rs", "line": 3}], "done": false});
+        let rejection = check_envelope(EnvelopeKind::BossPlan, &value).unwrap_err();
+        assert_eq!(rejection.field, "targets[0].line");
+
+        // Legacy aliases and the top-level single-patch form are
+        // sanctioned shapes, not unknown fields.
+        let value = json!({"path": "a.rs", "hash": "1A2B", "content": "x"});
+        assert!(check_envelope(EnvelopeKind::CodePatch, &value).is_ok());
+        // Non-objects keep their existing interpretation.
+        assert!(check_envelope(EnvelopeKind::CodePatch, &Value::Null).is_ok());
     }
 
     #[test]

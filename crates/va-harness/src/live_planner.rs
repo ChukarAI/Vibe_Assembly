@@ -36,7 +36,7 @@ use crate::components::HarnessLayers;
 use crate::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use crate::display_rel_path;
 use crate::engine::{Action, EngineError, Planner, StopReason};
-use crate::envelope::{repair_envelope, EnvelopeKind};
+use crate::envelope::{check_envelope, repair_envelope, EnvelopeKind};
 use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate, StepFailure};
 use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
@@ -1941,6 +1941,95 @@ impl LiveRouterPlanner {
         value
     }
 
+    /// Strict envelope decoding with denial-with-hint (ADR-085):
+    /// after deterministic input repair, an unknown field is a
+    /// structured rejection naming the field — the model gets
+    /// exactly one denial re-prompt stating the sanctioned next
+    /// move (re-emit with only known fields, under the same
+    /// schema, original prompt repeated per ADR-054), and a
+    /// repeat stops the step as `envelope_rejected`. Each
+    /// rejection counts toward the ADR-083 format budget, so a
+    /// rejection arriving on a streak of two fires the budget
+    /// instead of spending the re-prompt. A denial reply that
+    /// does not parse is likewise a format failure and stops as
+    /// `envelope_rejected` naming the original field — no JSON
+    /// repair is stacked on the denial re-prompt. Recorded run
+    /// JSON never passes through here.
+    fn accept_or_reprompt(
+        &mut self,
+        role: &str,
+        kind: EnvelopeKind,
+        prompt: &str,
+        schema: &str,
+        session: &Session,
+        value: Value,
+    ) -> Result<Value, EngineError> {
+        let value = self.accept_envelope(role, kind, value, session);
+        let rejection = match check_envelope(kind, &value) {
+            Ok(()) => return Ok(value),
+            Err(rejection) => rejection,
+        };
+        let detail = rejection.detail();
+        self.emit(
+            AgentEventKind::EnvelopeRejected {
+                role: role.to_string(),
+                field: rejection.field.clone(),
+                detail: detail.clone(),
+            },
+            session,
+        );
+        self.note_format_failure(role, &format!("envelope rejected ({detail})"), session)?;
+        let denial_prompt = follow_up_prompt(
+            prompt,
+            &format!(
+                "Your previous reply was rejected: {detail}. \
+                 Reply with ONLY JSON using exactly this schema:\n\
+                 {schema}\n\
+                 No prose, no markdown fences, no commentary."
+            ),
+        );
+        let response = self.complete(role, &denial_prompt, session)?;
+        let Some(value) = extract_json(&response) else {
+            self.note_format_failure(
+                role,
+                &format!(
+                    "denial re-prompt reply was not usable JSON (after unknown field `{}`)",
+                    rejection.field
+                ),
+                session,
+            )?;
+            return Err(EngineError::EnvelopeRejected(format!(
+                "{} envelope rejected ({detail}); the denial re-prompt reply was not parseable JSON: {}",
+                kind.label(),
+                first_line(&response)
+            )));
+        };
+        let value = self.accept_envelope(role, kind, value, session);
+        match check_envelope(kind, &value) {
+            Ok(()) => Ok(value),
+            Err(rejection) => {
+                let detail = rejection.detail();
+                self.emit(
+                    AgentEventKind::EnvelopeRejected {
+                        role: role.to_string(),
+                        field: rejection.field.clone(),
+                        detail: detail.clone(),
+                    },
+                    session,
+                );
+                self.note_format_failure(
+                    role,
+                    &format!("envelope rejected again ({detail})"),
+                    session,
+                )?;
+                Err(EngineError::EnvelopeRejected(format!(
+                    "{} envelope rejected after denial re-prompt: {detail}",
+                    kind.label()
+                )))
+            }
+        }
+    }
+
     /// Complete once for `role`, parse the reply as JSON, and — when the
     /// reply does not parse — re-prompt the same role once with the raw
     /// output (capped to the first 4000 characters) and the parse
@@ -1981,7 +2070,7 @@ impl LiveRouterPlanner {
         let label = kind.label();
         let response = self.complete(role, prompt, session)?;
         if let Some(value) = extract_json(&response) {
-            return Ok(self.accept_envelope(role, kind, value, session));
+            return self.accept_or_reprompt(role, kind, prompt, schema, session, value);
         }
         // ADR-083: an unparseable reply is a format failure,
         // counted before any recovery call is placed — at the cap
@@ -2046,7 +2135,7 @@ impl LiveRouterPlanner {
                     },
                     session,
                 );
-                Ok(self.accept_envelope(role, kind, value, session))
+                self.accept_or_reprompt(role, kind, prompt, schema, session, value)
             }
             None => {
                 self.emit(
@@ -2137,7 +2226,7 @@ impl LiveRouterPlanner {
                     },
                     session,
                 );
-                Ok(self.accept_envelope(role, kind, value, session))
+                self.accept_or_reprompt(role, kind, prompt, schema, session, value)
             }
             None => {
                 self.emit(
@@ -7786,6 +7875,75 @@ mod tests {
             }
             other => panic!("expected a Patch action, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unknown_envelope_field_gets_denial_reprompt_then_patch_applies() {
+        // ADR-085: an unknown field is rejected by name with the
+        // sanctioned next move; the model re-emits clean and the
+        // patch applies. The rejection is logged.
+        let (root, _short, valid) = patch_lib_root("envelope-denial-ok");
+        let with_thought = format!("{{\"thought\":\"let me think\",{}", &valid[1..]);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&with_thought)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the denial re-prompt yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("unknown field `thought`"),
+            "denial prompt names the field: {prompt}"
+        );
+        assert!(
+            prompt.contains("re-emit with only known fields"),
+            "denial prompt states the sanctioned move: {prompt}"
+        );
+        let rejected: Vec<String> = events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::EnvelopeRejected { field, .. } => Some(field.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected, vec!["thought".to_string()]);
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repeated_unknown_envelope_field_stops_as_envelope_rejected() {
+        let (root, _short, valid) = patch_lib_root("envelope-denial-twice");
+        let with_thought = format!("{{\"thought\":\"let me think\",{}", &valid[1..]);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&with_thought)),
+            (200, chat_body(&with_thought)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Err(e @ EngineError::EnvelopeRejected(_)) => {
+                assert_eq!(e.stop_reason(), (StopReason::EnvelopeRejected, None));
+                assert!(e.to_string().contains("`thought`"), "error: {e}");
+            }
+            other => panic!("expected EnvelopeRejected, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        assert_eq!(bodies.lock().expect("request recorder").len(), 2);
+        let rejected = events
+            .borrow()
+            .iter()
+            .filter(|k| matches!(k, AgentEventKind::EnvelopeRejected { .. }))
+            .count();
+        assert_eq!(rejected, 2, "both rejections logged: {:?}", events.borrow());
         let _ = std::fs::remove_dir_all(&root);
     }
 

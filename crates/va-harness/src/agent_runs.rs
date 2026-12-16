@@ -1767,6 +1767,51 @@ mod tests {
     }
 
     #[test]
+    fn legacy_run_json_with_unknown_fields_still_reads_leniently() {
+        // ADR-085 boundary: strict exact-key decoding applies to
+        // live model envelopes only. A recorded run file carrying
+        // fields this build does not know (written by a newer or
+        // older build) must still load, summarize (`runs show`),
+        // and diff (`runs diff`) — never reject history.
+        let root = temp_root("legacy-unknown-fields");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "one\n").unwrap();
+        let mut record = RunRecord::new("run-legacy", "do a thing", "code");
+        record.status = RunStatus::Ok;
+        record.files_touched = vec!["src/a.rs".to_string()];
+        save_record(&root, &record).unwrap();
+        // Inject unknown fields at the top level and nested.
+        let path = record_path(&root, "run-legacy");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["future_field"] = serde_json::json!({"nested": [1, 2, 3]});
+        value["another_unknown"] = serde_json::json!("from a newer build");
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        // An event line with an unknown field, too.
+        {
+            use std::io::Write;
+            let dir = runs_dir(&root);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut f = std::fs::File::create(events_path(&root, "run-legacy")).unwrap();
+            writeln!(
+                f,
+                "{{\"run_id\":\"run-legacy\",\"step\":1,\"at_ms\":5,\"type\":\"step_started\",\"action\":\"patch\",\"role\":\"code\",\"future_field\":true}}"
+            )
+            .unwrap();
+        }
+        let loaded = load_record(&root, "run-legacy").expect("legacy record loads");
+        assert_eq!(loaded.run_id, "run-legacy");
+        let summary = summarize_run(&root, "run-legacy").expect("runs show summarizes");
+        assert_eq!(summary.run_id, "run-legacy");
+        let diff = run_diff(&root, "run-legacy").expect("runs diff reads");
+        assert_eq!(diff.files_unavailable, 1, "no before-image, honestly noted");
+        let (events, skipped) = read_events(&root, "run-legacy").expect("events read");
+        assert_eq!(events.len(), 1);
+        assert_eq!(skipped, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn fresh_running_is_not_interrupted() {
         let record = RunRecord::new("run-new", "do a thing", "code");
         assert_eq!(record.effective_status(now_ms()), RunStatus::Running);

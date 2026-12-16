@@ -109,6 +109,13 @@ pub enum StopReason {
     /// `UnparseableOutput`, which is one reply chain dying inside a
     /// single `complete_json` call below the budget.
     FormatBudgetExhausted,
+    /// A live model envelope was rejected after its one
+    /// denial-with-hint re-prompt (ADR-085): an unknown field the
+    /// schema does not carry. The message names the offending
+    /// field and the sanctioned next move (re-emit with only
+    /// known fields). Recorded run JSON is never judged by this:
+    /// strictness applies to live envelopes only.
+    EnvelopeRejected,
     /// Anything else, and the default for records/summaries/events
     /// written before ADR-061.
     #[default]
@@ -129,6 +136,7 @@ impl StopReason {
             StopReason::ScopeDenied => "scope_denied",
             StopReason::UnparseableOutput => "unparseable_output",
             StopReason::FormatBudgetExhausted => "format_budget_exhausted",
+            StopReason::EnvelopeRejected => "envelope_rejected",
             StopReason::Other => "other",
         }
     }
@@ -263,7 +271,8 @@ impl NextAction {
             },
             StopReason::RefusalExhausted
             | StopReason::UnparseableOutput
-            | StopReason::FormatBudgetExhausted => NextAction::ResumeWithDifferentModel,
+            | StopReason::FormatBudgetExhausted
+            | StopReason::EnvelopeRejected => NextAction::ResumeWithDifferentModel,
             StopReason::ReviewRejected | StopReason::VerificationFailed => {
                 NextAction::FixTaskThenResume
             }
@@ -434,6 +443,12 @@ pub enum EngineError {
     /// the budget stops further calls, it does not refund past
     /// ones.
     FormatBudgetExhausted(String),
+    /// A live envelope carried an unknown field and the denial
+    /// re-prompt repeated it (ADR-085). The message names the
+    /// offending field, the known fields, and the sanctioned
+    /// next move; the variant is what lets the run layer report
+    /// `envelope_rejected` without reading it.
+    EnvelopeRejected(String),
     /// The step cap was reached before the planner reported Done
     /// (ADR-061). Distinct from the deadline errors, which name the
     /// wall clock; this one names the step budget.
@@ -519,6 +534,7 @@ impl std::fmt::Display for EngineError {
             EngineError::ReviewRejected(r) => write!(f, "aborted: {r}"),
             EngineError::UnparseableOutput(r) => write!(f, "aborted: {r}"),
             EngineError::FormatBudgetExhausted(r) => write!(f, "aborted: {r}"),
+            EngineError::EnvelopeRejected(r) => write!(f, "aborted: {r}"),
             EngineError::StepCapExceeded { max_steps } => write!(
                 f,
                 "aborted: step cap ({max_steps}) reached before the planner reported Done"
@@ -582,6 +598,7 @@ impl EngineError {
             EngineError::UpstreamUnavailable(_) => (StopReason::UpstreamUnavailable, None),
             EngineError::UnparseableOutput(_) => (StopReason::UnparseableOutput, None),
             EngineError::FormatBudgetExhausted(_) => (StopReason::FormatBudgetExhausted, None),
+            EngineError::EnvelopeRejected(_) => (StopReason::EnvelopeRejected, None),
             EngineError::StepCapExceeded { .. } => {
                 (StopReason::BudgetExhausted, Some(BudgetKind::Steps))
             }
@@ -623,6 +640,7 @@ impl EngineError {
             Some(StopReason::ReviewRejected) => EngineError::ReviewRejected(reason),
             Some(StopReason::UnparseableOutput) => EngineError::UnparseableOutput(reason),
             Some(StopReason::FormatBudgetExhausted) => EngineError::FormatBudgetExhausted(reason),
+            Some(StopReason::EnvelopeRejected) => EngineError::EnvelopeRejected(reason),
             _ => EngineError::Aborted(reason),
         }
     }

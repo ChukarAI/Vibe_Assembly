@@ -534,6 +534,11 @@ fn run_experience_lesson(stop_reason: StopReason, budget_kind: Option<BudgetKind
              plan smaller steps, one file per step, and prefer a model \
              that holds the JSON envelope."
         }
+        StopReason::EnvelopeRejected => {
+            "a model reply carried fields outside the envelope schema; \
+             plan smaller steps and prefer a model that holds the \
+             exact JSON shape."
+        }
         StopReason::Other => {
             "stopped for an unclassified reason; keep the plan small and \
              verifiable."
