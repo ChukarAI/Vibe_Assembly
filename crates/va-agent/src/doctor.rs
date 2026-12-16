@@ -826,6 +826,7 @@ mod tests {
             id: "healthy-model".to_string(),
             effort_levels: None,
             members: None,
+            price_micros: None,
         }]);
         let checks = run_doctor_checks_with(&root, &advertised);
         assert!(checks.iter().all(|c| c.status != "fail"), "{checks:?}");

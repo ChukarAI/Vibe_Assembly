@@ -18,7 +18,7 @@
 //! Offline synthesis exists only behind `offline_mock` (unit tests and the
 //! explicit `--offline-mock` flag). A normal live run never fabricates edits.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -98,6 +98,14 @@ pub struct LivePlannerConfig {
     /// absent means "no per-role cap". Enforced alongside the run-wide
     /// cap before every completion (ADR-024).
     pub role_cost_caps: BTreeMap<String, u64>,
+    /// Router-advertised per-model prices (model id -> micro-dollars,
+    /// ADR-064), used only to rank fallback candidates when the
+    /// budget downgrade fires. Empty means pricing is unknown —
+    /// the Router publishes no per-model pricing today, so the run
+    /// layer fills this only from a stated `price_micros`
+    /// annotation in `/v1/models`, never from a guess. A `:free`
+    /// model needs no entry: free-ness is known from the id.
+    pub model_pricing_micros: BTreeMap<String, u64>,
     /// Spend already incurred before this planner started (micro-dollars):
     /// a resumed run seeds it from the previous segment so the caps bound
     /// the whole logical run, not just the new segment.
@@ -173,6 +181,7 @@ impl LivePlannerConfig {
             role_effort: BTreeMap::new(),
             max_cost_micros: 0,
             role_cost_caps: BTreeMap::new(),
+            model_pricing_micros: BTreeMap::new(),
             initial_cost_micros: 0,
             initial_fallback_models: BTreeMap::new(),
             judge_model: None,
@@ -232,6 +241,11 @@ pub struct LiveRouterPlanner {
     /// once, and the role map must still win over the allocator for a
     /// role that never fell back.)
     fallback_models: BTreeMap<String, String>,
+    /// Roles already budget-downgraded in this segment (ADR-064):
+    /// the downgrade fires at most once per role per segment, even
+    /// if the downgraded model later transport-fails and the
+    /// fallback chain walks on from it.
+    budget_downgraded: BTreeSet<String>,
     /// Cumulative Router spend for this planner (micro-dollars), summed
     /// over every completion that reported cost telemetry.
     total_cost_micros: u64,
@@ -434,6 +448,7 @@ impl LiveRouterPlanner {
             last_backend: None,
             models: BTreeMap::new(),
             fallback_models: initial_fallbacks,
+            budget_downgraded: BTreeSet::new(),
             total_cost_micros: initial_cost,
             role_cost_spent: BTreeMap::new(),
             event_sink: None,
@@ -641,6 +656,13 @@ impl LiveRouterPlanner {
     /// the `FallbackUsed` event.
     pub fn fallback_models(&self) -> &BTreeMap<String, String> {
         &self.fallback_models
+    }
+
+    /// Roles budget-downgraded in this segment (ADR-064). The model
+    /// each role landed on is in `fallback_models` — a downgrade is
+    /// sticky through the same map a transport fallback uses.
+    pub fn budget_downgraded_roles(&self) -> &BTreeSet<String> {
+        &self.budget_downgraded
     }
 
     /// Whether the cumulative spend already reached the configured cap.
@@ -1051,6 +1073,136 @@ impl LiveRouterPlanner {
         Some(next)
     }
 
+    /// The known price of one model (ADR-064): the Router-advertised
+    /// pricing map when it names the model, else 0 for an id that is
+    /// free by construction (`:free` suffix, `free`, `daily-free` —
+    /// the same evidence `is_free_model` uses without a catalogue),
+    /// else `None`: unknown, never guessed.
+    fn known_price_micros(&self, model: &str) -> Option<u64> {
+        if let Some(price) = self.config.model_pricing_micros.get(model) {
+            return Some(*price);
+        }
+        if model.ends_with(":free") || model == "free" || model == "daily-free" {
+            return Some(0);
+        }
+        None
+    }
+
+    /// Choose the budget-downgrade target among the candidates after
+    /// the current model (ADR-064), or `None` to stay. The returned
+    /// basis is what the event records:
+    /// - `pricing`: the current model's price is known and at least
+    ///   one candidate's known price is strictly cheaper — the
+    ///   cheapest such candidate wins (earliest in the chain on a
+    ///   tie). Candidates with unknown prices are not chosen over a
+    ///   proven-cheaper one: unproven is not cheaper.
+    /// - `chain_order`: pricing is wholly unknown (current and every
+    ///   candidate) — the last candidate wins, on the stated
+    ///   assumption that the operator ordered the chain
+    ///   dear-to-cheap. Assumed, not proven; the event says so.
+    ///
+    /// Partial knowledge with no proven-cheaper candidate (current
+    /// known but nothing known-cheaper, or current unknown while
+    /// candidates are priced) stays: switching then would be a
+    /// guess dressed as a saving.
+    fn choose_budget_downgrade(
+        &self,
+        current: &str,
+        rest: &[String],
+    ) -> Option<(String, &'static str)> {
+        if rest.is_empty() {
+            return None;
+        }
+        let current_price = self.known_price_micros(current);
+        let priced: Vec<(&String, Option<u64>)> = rest
+            .iter()
+            .map(|m| (m, self.known_price_micros(m)))
+            .collect();
+        if let Some(current_price) = current_price {
+            let cheapest = priced
+                .iter()
+                .filter_map(|(model, price)| price.map(|p| (*model, p)))
+                .filter(|(_, price)| *price < current_price)
+                .min_by_key(|(_, price)| *price);
+            return cheapest.map(|(model, _)| (model.clone(), "pricing"));
+        }
+        if priced.iter().all(|(_, price)| price.is_none()) {
+            return rest.last().map(|model| (model.clone(), "chain_order"));
+        }
+        None
+    }
+
+    /// Budget downgrade (ADR-064), evaluated at the start of a
+    /// code/debug completion — lazily, per role, so a role the run
+    /// never calls again is never switched and a boss call that
+    /// crosses the threshold downgrades code/debug at their next
+    /// call, not mid-step. Fires only on measured spend: the total
+    /// accumulates solely from completion cost telemetry (plus the
+    /// measured spend seeded from a previous segment), so a run
+    /// whose calls report no cost — or report 0 — never reaches a
+    /// nonzero 80% and never downgrades; the caps then behave
+    /// exactly as before. The trigger is the run-wide cap only: a
+    /// per-role cap that trips first keeps its existing refusal
+    /// (checked here so no downgrade event precedes that refusal),
+    /// and spend already at/over the run-wide cap refuses in
+    /// `check_caps` as today instead of downgrading pointlessly.
+    /// Boss/judge/chat/agent are never downgraded — planning and
+    /// judgment quality is what the remaining budget is for. A
+    /// pinned `--model` and an external role have a single
+    /// candidate, so they cannot downgrade either. The switch is
+    /// sticky through `fallback_models`, the same map a transport
+    /// fallback uses: the downgraded model becomes the role's
+    /// candidate head, and if it then fails transport the existing
+    /// chain walks forward from its position (candidates after it,
+    /// possibly dearer, remain as cover; candidates before it —
+    /// including the expensive model just left — are never
+    /// retried). When the target is the last candidate there is no
+    /// cover left and a transport failure exhausts the chain, the
+    /// honest price of the cheapest seat. Once per role per
+    /// segment: a role with no cheaper candidate now is
+    /// re-evaluated at its next call (a transport fallback may
+    /// have moved it somewhere downgradeable), but a role that
+    /// downgraded never downgrades again this segment.
+    fn maybe_budget_downgrade(&mut self, role: &str, session: &Session) {
+        if !matches!(role, "code" | "debug") || self.budget_downgraded.contains(role) {
+            return;
+        }
+        let cap = self.config.max_cost_micros;
+        let spent = self.total_cost_micros;
+        // 80% of a nonzero cap, measured spend only, not yet at the
+        // cap itself. u128 so a huge cap cannot overflow the ratio.
+        if cap == 0 || spent == 0 || spent >= cap || (spent as u128) * 5 < (cap as u128) * 4 {
+            return;
+        }
+        if self.role_cap_exceeded(role) {
+            return;
+        }
+        let current = self.resolve_model(role);
+        let canonical = self.canonical_role_candidates(role, &current);
+        let Some(pos) = canonical.iter().position(|m| m == &current) else {
+            return;
+        };
+        let Some((target, basis)) = self.choose_budget_downgrade(&current, &canonical[pos + 1..])
+        else {
+            return;
+        };
+        self.emit(
+            AgentEventKind::BudgetDowngrade {
+                role: role.to_string(),
+                from_model: current,
+                to_model: target.clone(),
+                spent_micros: spent,
+                cap_micros: cap,
+                basis: basis.to_string(),
+            },
+            session,
+        );
+        self.fallback_models
+            .insert(role.to_string(), target.clone());
+        self.models.insert(role.to_string(), target);
+        self.budget_downgraded.insert(role.to_string());
+    }
+
     fn complete(
         &mut self,
         role: &str,
@@ -1090,6 +1242,12 @@ impl LiveRouterPlanner {
         // to `check_caps`, so a retry or fallback after a long first
         // call is gated as well.
         self.check_deadline_reserve()?;
+        // Budget downgrade (ADR-064): at 80% of the run-wide cap,
+        // code/debug switch to a cheaper configured fallback for
+        // the remaining steps. Evaluated before candidate
+        // selection so this very call already uses the downgraded
+        // model; a no-op for every other role and below threshold.
+        self.maybe_budget_downgrade(role, session);
         let messages = [
             ChatMessage::system(self.system_prompt(role)),
             ChatMessage::user(user_prompt),
@@ -4872,6 +5030,454 @@ mod tests {
             other => panic!("expected UpstreamUnavailable, got {other:?}"),
         }
         server.join().expect("fake Router thread");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Like `run_fake_router_capturing`, but each scripted response
+    /// may carry measured-cost telemetry
+    /// (`x-vibe-router-cost-micros`), the only spend the budget
+    /// downgrade is allowed to see (ADR-064).
+    fn run_fake_router_costly(
+        responses: Vec<(u16, String, Option<u64>)>,
+    ) -> (
+        u16,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        let handle = std::thread::spawn(move || {
+            for (status, body, cost) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head_text = String::from_utf8_lossy(&head).to_string();
+                let content_len = head_text
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body_buf = vec![0u8; content_len];
+                let _ = stream.read_exact(&mut body_buf);
+                recorded
+                    .lock()
+                    .expect("request recorder")
+                    .push(String::from_utf8_lossy(&body_buf).into_owned());
+                let reason = match status {
+                    200 => "OK",
+                    429 => "Too Many Requests",
+                    _ => "Error",
+                };
+                let cost_header = cost
+                    .map(|c| format!("x-vibe-router-cost-micros: {c}\r\n"))
+                    .unwrap_or_default();
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{cost_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (port, handle, bodies)
+    }
+
+    fn event_recorder() -> (
+        EventSink,
+        std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) {
+        let events: std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let capture = events.clone();
+        let sink: EventSink = Box::new(move |event, _session| {
+            capture.borrow_mut().push(event.kind.clone());
+        });
+        (sink, events)
+    }
+
+    /// `(role, from, to, spent, cap, basis)` for every downgrade.
+    fn budget_downgrade_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(String, String, String, u64, u64, String)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::BudgetDowngrade {
+                    role,
+                    from_model,
+                    to_model,
+                    spent_micros,
+                    cap_micros,
+                    basis,
+                } => Some((
+                    role.clone(),
+                    from_model.clone(),
+                    to_model.clone(),
+                    *spent_micros,
+                    *cap_micros,
+                    basis.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A planner against the fake Router with a 1000 µ$ run-wide
+    /// cap, for the ADR-064 downgrade tests.
+    fn budget_config(root: &Path, port: u16) -> LivePlannerConfig {
+        let mut config = LivePlannerConfig::default_for(root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config.max_cost_micros = 1_000;
+        config
+    }
+
+    #[test]
+    fn budget_downgrade_fires_at_80_percent_and_sticks_to_cheapest_priced_fallback() {
+        // ADR-064: the first code call measures 800 of a 1000 cap;
+        // the next code call already runs on the cheapest priced
+        // fallback (not the last in the chain), stays there, and
+        // debug downgrades at its own next call. Boss — priced,
+        // with a cheaper fallback available — is never downgraded.
+        let root = temp_root("budget-downgrade-priced");
+        let ok = chat_body("done");
+        let (port, server, bodies) = run_fake_router_costly(vec![
+            (200, ok.clone(), Some(800)),
+            (200, ok.clone(), Some(0)),
+            (200, ok.clone(), Some(10)),
+            (200, ok.clone(), Some(10)),
+            (200, ok, Some(10)),
+        ]);
+        let mut config = budget_config(&root, port);
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config.role_fallbacks.insert(
+            "code".to_string(),
+            vec![
+                "mid-model".to_string(),
+                "cheap-model".to_string(),
+                "last-model".to_string(),
+            ],
+        );
+        config
+            .role_models
+            .insert("debug".to_string(), "debug-model".to_string());
+        config
+            .role_fallbacks
+            .insert("debug".to_string(), vec!["debug-cheap".to_string()]);
+        config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        config
+            .role_fallbacks
+            .insert("boss".to_string(), vec!["boss-cheap".to_string()]);
+        for (model, price) in [
+            ("primary-model", 500),
+            ("mid-model", 300),
+            ("cheap-model", 100),
+            ("last-model", 200),
+            ("debug-model", 500),
+            ("debug-cheap", 50),
+            ("boss-model", 900),
+            ("boss-cheap", 10),
+        ] {
+            config.model_pricing_micros.insert(model.to_string(), price);
+        }
+        let (sink, events) = event_recorder();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(sink);
+        let session = Session::new();
+        for role in ["code", "boss", "code", "code", "debug"] {
+            planner.complete(role, "do the thing", &session).unwrap();
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec![
+                "primary-model",
+                "boss-model",
+                "cheap-model",
+                "cheap-model",
+                "debug-cheap"
+            ],
+            "code/debug downgrade and stick; boss unchanged: {bodies:?}"
+        );
+        assert_eq!(
+            budget_downgrade_events(&events),
+            vec![
+                (
+                    "code".to_string(),
+                    "primary-model".to_string(),
+                    "cheap-model".to_string(),
+                    800,
+                    1_000,
+                    "pricing".to_string()
+                ),
+                (
+                    "debug".to_string(),
+                    "debug-model".to_string(),
+                    "debug-cheap".to_string(),
+                    820,
+                    1_000,
+                    "pricing".to_string()
+                ),
+            ],
+            "one downgrade per code/debug role, none for boss"
+        );
+        assert_eq!(planner.active_model("code"), "cheap-model");
+        assert!(planner.budget_downgraded_roles().contains("code"));
+        assert!(planner.budget_downgraded_roles().contains("debug"));
+        assert!(!planner.budget_downgraded_roles().contains("boss"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn budget_downgrade_unknown_pricing_takes_last_fallback_by_chain_order() {
+        // ADR-064: spend seeded from a previous segment is measured
+        // spend, so the first code call of the segment already
+        // downgrades. With no pricing known anywhere, the last
+        // fallback is taken and the event basis says the cheaper
+        // claim is chain order, not proof.
+        let root = temp_root("budget-downgrade-chain-order");
+        let (port, server, bodies) =
+            run_fake_router_costly(vec![(200, chat_body("done"), Some(10))]);
+        let mut config = budget_config(&root, port);
+        config.initial_cost_micros = 800;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config.role_fallbacks.insert(
+            "code".to_string(),
+            vec!["first-fallback".to_string(), "last-fallback".to_string()],
+        );
+        let (sink, events) = event_recorder();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(sink);
+        let session = Session::new();
+        planner.complete("code", "do the thing", &session).unwrap();
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(models_of(&bodies), vec!["last-fallback"]);
+        assert_eq!(
+            budget_downgrade_events(&events),
+            vec![(
+                "code".to_string(),
+                "primary-model".to_string(),
+                "last-fallback".to_string(),
+                800,
+                1_000,
+                "chain_order".to_string()
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn budget_downgrade_never_fires_on_unmeasured_or_zero_spend() {
+        // ADR-064: calls that report no cost, then a measured 0,
+        // keep the primary even with pricing known and a cheaper
+        // fallback configured — the trigger is measured spend
+        // reaching 80%, nothing else. At 799/1000 it still does not
+        // fire; the call that measures the 800th µ$ is the last on
+        // the primary. Spend already at the cap refuses exactly as
+        // before, with no downgrade event.
+        let root = temp_root("budget-downgrade-unmeasured");
+        let ok = chat_body("done");
+        let (port, server, bodies) = run_fake_router_costly(vec![
+            (200, ok.clone(), None),
+            (200, ok.clone(), Some(0)),
+            (200, ok.clone(), Some(1)),
+            (200, ok, Some(10)),
+        ]);
+        let mut config = budget_config(&root, port);
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["cheap-model".to_string()]);
+        config
+            .model_pricing_micros
+            .insert("primary-model".to_string(), 500);
+        config
+            .model_pricing_micros
+            .insert("cheap-model".to_string(), 100);
+        let (sink, events) = event_recorder();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(sink);
+        let session = Session::new();
+        planner.complete("code", "one", &session).unwrap();
+        planner.complete("code", "two", &session).unwrap();
+        assert_eq!(planner.total_cost_micros(), 0);
+        planner.total_cost_micros = 799;
+        planner.complete("code", "three", &session).unwrap();
+        planner.complete("code", "four", &session).unwrap();
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec![
+                "primary-model",
+                "primary-model",
+                "primary-model",
+                "cheap-model"
+            ]
+        );
+        assert_eq!(budget_downgrade_events(&events).len(), 1);
+
+        // At the cap: today's refusal, no downgrade, no call placed
+        // (no Router is listening for this planner any more).
+        let mut config = budget_config(&root, port);
+        config.initial_cost_micros = 1_000;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["cheap-model".to_string()]);
+        let (sink, events) = event_recorder();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(sink);
+        match planner.complete("code", "do the thing", &session) {
+            Err(EngineError::CostCapExceeded { role, spent, cap }) => {
+                assert_eq!(role, None);
+                assert_eq!((spent, cap), (1_000, 1_000));
+            }
+            other => panic!("expected CostCapExceeded, got {other:?}"),
+        }
+        assert!(budget_downgrade_events(&events).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn budget_downgrade_without_cheaper_or_any_fallback_is_unchanged() {
+        // ADR-064: past the threshold, a role whose fallbacks are
+        // not proven cheaper (one dearer, one unpriced — partial
+        // knowledge) stays on its primary, and a role with no
+        // fallback chain at all is untouched. No event either way.
+        let root = temp_root("budget-downgrade-no-cheaper");
+        let ok = chat_body("done");
+        let (port, server, bodies) =
+            run_fake_router_costly(vec![(200, ok.clone(), Some(10)), (200, ok, Some(10))]);
+        let session = Session::new();
+
+        let mut config = budget_config(&root, port);
+        config.initial_cost_micros = 800;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config.role_fallbacks.insert(
+            "code".to_string(),
+            vec!["dearer-model".to_string(), "mystery-model".to_string()],
+        );
+        config
+            .model_pricing_micros
+            .insert("primary-model".to_string(), 100);
+        config
+            .model_pricing_micros
+            .insert("dearer-model".to_string(), 200);
+        let (sink, events) = event_recorder();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(sink);
+        planner.complete("code", "do the thing", &session).unwrap();
+        assert!(budget_downgrade_events(&events).is_empty());
+        assert_eq!(planner.active_model("code"), "primary-model");
+
+        let mut config = budget_config(&root, port);
+        config.initial_cost_micros = 800;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        let (sink, events) = event_recorder();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(sink);
+        planner.complete("code", "do the thing", &session).unwrap();
+        assert!(budget_downgrade_events(&events).is_empty());
+        assert_eq!(planner.active_model("code"), "primary-model");
+
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(models_of(&bodies), vec!["primary-model", "primary-model"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn downgraded_model_transport_failure_walks_forward_never_back() {
+        // ADR-064 sticky interaction: the downgraded model becomes
+        // the candidate head; when it transport-fails, the existing
+        // chain walks forward from its position (cover-model), never
+        // back to the expensive primary — and the role does not
+        // downgrade a second time this segment even though a
+        // cheaper-than-cover candidate remains after cover.
+        let root = temp_root("budget-downgrade-transport");
+        let (port, server, bodies) = run_fake_router_costly(vec![
+            (
+                429,
+                r#"{"error":{"message":"rate limited"}}"#.to_string(),
+                None,
+            ),
+            (200, chat_body("done"), Some(10)),
+            (200, chat_body("done"), Some(10)),
+        ]);
+        let mut config = budget_config(&root, port);
+        config.initial_cost_micros = 800;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config.role_fallbacks.insert(
+            "code".to_string(),
+            vec![
+                "cheap-model".to_string(),
+                "cover-model".to_string(),
+                "tiny-model".to_string(),
+            ],
+        );
+        for (model, price) in [
+            ("primary-model", 500),
+            ("cheap-model", 100),
+            ("cover-model", 300),
+            ("tiny-model", 150),
+        ] {
+            config.model_pricing_micros.insert(model.to_string(), price);
+        }
+        let (sink, events) = event_recorder();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(sink);
+        let session = Session::new();
+        planner.complete("code", "one", &session).unwrap();
+        planner.complete("code", "two", &session).unwrap();
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec!["cheap-model", "cover-model", "cover-model"]
+        );
+        assert_eq!(budget_downgrade_events(&events).len(), 1);
+        assert!(
+            events.borrow().iter().any(|k| matches!(
+                k,
+                AgentEventKind::FallbackUsed {
+                    role,
+                    failed_model,
+                    next_model,
+                    ..
+                } if role == "code" && failed_model == "cheap-model" && next_model == "cover-model"
+            )),
+            "transport fallback from the downgraded head: {:?}",
+            events.borrow()
+        );
+        assert_eq!(planner.active_model("code"), "cover-model");
         let _ = std::fs::remove_dir_all(&root);
     }
 

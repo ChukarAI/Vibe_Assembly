@@ -1308,6 +1308,12 @@ pub struct RunSummary {
     /// Boss completion reviews (ADR-050), counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub completion_reviews: u32,
+    /// Budget downgrades (ADR-064), counted from the event log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub budget_downgrades: u32,
+    /// Human detail for the budget downgrades (at most 3).
+    #[serde(default, skip_serializing_if = "is_empty_vec")]
+    pub budget_downgrade_detail: Vec<String>,
 }
 
 /// `skip_serializing_if` for the new summary counters: a zero count
@@ -1317,6 +1323,13 @@ pub struct RunSummary {
 /// lets old serialized summaries still parse.
 fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
     *n == T::default()
+}
+
+/// `skip_serializing_if` for additive detail lists: an empty list is
+/// omitted, so a summary with nothing to detail is byte-identical
+/// to before the field existed.
+fn is_empty_vec<T>(v: &[T]) -> bool {
+    v.is_empty()
 }
 
 /// Build the digest for a finished (or in-flight) run. The record is
@@ -1339,6 +1352,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut code_reads = 0u32;
     let mut deadline_warnings = 0u32;
     let mut completion_reviews = 0u32;
+    let mut budget_downgrades = 0u32;
+    let mut budget_downgrade_detail: Vec<String> = Vec::new();
     for event in &events {
         match &event.kind {
             AgentEventKind::FallbackUsed {
@@ -1361,6 +1376,21 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             AgentEventKind::CodeRead { .. } => code_reads += 1,
             AgentEventKind::DeadlineWarning { .. } => deadline_warnings += 1,
             AgentEventKind::CompletionReview { .. } => completion_reviews += 1,
+            AgentEventKind::BudgetDowngrade {
+                role,
+                from_model,
+                to_model,
+                spent_micros,
+                cap_micros,
+                basis,
+            } => {
+                budget_downgrades += 1;
+                if budget_downgrade_detail.len() < 3 {
+                    budget_downgrade_detail.push(format!(
+                        "{role}: {from_model} → {to_model} at {spent_micros}/{cap_micros} µ$ ({basis})"
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -1525,6 +1555,13 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if completion_reviews > 0 {
         lines.push(format!("completion reviews: {completion_reviews}"));
     }
+    if budget_downgrades > 0 {
+        lines.push(format!(
+            "budget downgrades: {} ({})",
+            budget_downgrades,
+            budget_downgrade_detail.join("; ")
+        ));
+    }
     if events.is_empty() {
         lines.push("events: no event log recorded for this run".to_string());
     } else if skipped > 0 {
@@ -1597,6 +1634,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         code_reads,
         deadline_warnings,
         completion_reviews,
+        budget_downgrades,
+        budget_downgrade_detail,
     })
 }
 
@@ -2045,7 +2084,29 @@ mod tests {
                 },
             ),
         );
+        append_event(
+            &root,
+            "run-counts",
+            &AgentEvent::new(
+                "run-counts",
+                1,
+                16,
+                AgentEventKind::BudgetDowngrade {
+                    role: "code".to_string(),
+                    from_model: "primary-model".to_string(),
+                    to_model: "cheap-model".to_string(),
+                    spent_micros: 800,
+                    cap_micros: 1_000,
+                    basis: "pricing".to_string(),
+                },
+            ),
+        );
         let summary = summarize_run(&root, "run-counts").unwrap();
+        assert_eq!(summary.budget_downgrades, 1);
+        assert_eq!(
+            summary.budget_downgrade_detail,
+            vec!["code: primary-model → cheap-model at 800/1000 µ$ (pricing)".to_string()]
+        );
         assert_eq!(summary.json_repairs, 1);
         assert_eq!(summary.empty_actions, 1);
         assert_eq!(summary.malformed_reads, 1);
@@ -2072,6 +2133,10 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("completion reviews: 1")));
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.contains("budget downgrades: 1")));
         assert!(summary
             .lines
             .iter()
@@ -2110,6 +2175,10 @@ mod tests {
         assert_eq!(parsed.malformed_reads, 0);
         assert_eq!(parsed.code_reads, 0);
         assert_eq!(parsed.deadline_warnings, 0);
+        // ADR-064: a summary serialized before budget downgrades
+        // existed parses with a zero counter and no detail.
+        assert_eq!(parsed.budget_downgrades, 0);
+        assert!(parsed.budget_downgrade_detail.is_empty());
         // ADR-061: a summary serialized before stop_reason existed
         // parses with the honest default, not an invented reason.
         assert_eq!(parsed.stop_reason, StopReason::Other);

@@ -102,6 +102,25 @@ pub enum AgentEventKind {
         reason: String,
         next_model: String,
     },
+    /// Measured spend reached 80% of the run-wide cost cap, so a
+    /// code/debug role was switched to a cheaper configured
+    /// fallback for the remaining steps (ADR-064). Distinct from
+    /// `FallbackUsed`: nothing failed — the budget fired. `basis`
+    /// says how "cheaper" was decided: `pricing` (Router-advertised
+    /// prices proved the target cheaper than the current model) or
+    /// `chain_order` (pricing unknown; the last fallback was taken
+    /// on the assumption the chain is ordered dear-to-cheap, which
+    /// is assumed, not proven). Sticky for the rest of the segment,
+    /// at most once per role per segment; boss/judge/chat/agent are
+    /// never downgraded.
+    BudgetDowngrade {
+        role: String,
+        from_model: String,
+        to_model: String,
+        spent_micros: u64,
+        cap_micros: u64,
+        basis: String,
+    },
     /// A role's JSON reply failed to parse, so the run re-prompted the
     /// same role once with the raw output and asked for the corrected
     /// JSON only. `attempt` is always 1 today: exactly one repair per

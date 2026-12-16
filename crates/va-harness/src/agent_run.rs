@@ -926,6 +926,20 @@ fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &S
                 let record = s.record.clone();
                 let _ = save_record(&s.root, &record);
             }
+            AgentEventKind::BudgetDowngrade { role, to_model, .. } => {
+                // Same persistence as a fallback (ADR-064): the
+                // downgraded model is the role's sticky head, so a
+                // resumed segment seeds it instead of returning to
+                // the expensive model the budget already left. The
+                // seeded spend is already past 80%, so the resumed
+                // segment may downgrade once more from there if a
+                // cheaper candidate remains after it.
+                s.record
+                    .fallback_models
+                    .insert(role.clone(), to_model.clone());
+                let record = s.record.clone();
+                let _ = save_record(&s.root, &record);
+            }
             _ => {}
         }
         if let AgentEventKind::StepFinished { action, .. } = &event.kind {
@@ -1621,6 +1635,15 @@ fn execute_run(
     // so the repair re-prompt and the debug rewrite get the same cap
     // as the call they follow.
     config.max_tokens = req.max_tokens;
+    // Router-advertised pricing for the budget downgrade (ADR-064):
+    // only models the Router stated a `price_micros` for — today it
+    // states none, so this stays empty and the downgrade ranks by
+    // chain order, labelled as such in its event.
+    for model in &advertised {
+        if let Some(price) = model.price_micros {
+            config.model_pricing_micros.insert(model.id.clone(), price);
+        }
+    }
     for (role, entry) in &roles.roles {
         config.role_models.insert(role.clone(), entry.model.clone());
         if !entry.fallbacks.is_empty() {
@@ -2213,6 +2236,7 @@ mod tests {
             id: "some-model:free".to_string(),
             effort_levels: None,
             members: None,
+            price_micros: None,
         };
         let req = AgentRunRequest {
             task: "x".to_string(),
@@ -2231,6 +2255,7 @@ mod tests {
             id: "some-model".to_string(),
             effort_levels: None,
             members: None,
+            price_micros: None,
         };
         let (estimate, basis) = estimate_cost(&req, &paid_roles, std::slice::from_ref(&paid));
         assert_eq!(estimate, None);
@@ -2800,6 +2825,7 @@ mod tests {
             id: "free-model:free".to_string(),
             effort_levels: None,
             members: None,
+            price_micros: None,
         }];
         let (estimate, _) = estimate_cost(&req, &mixed, &advertised);
         assert_eq!(estimate, None);

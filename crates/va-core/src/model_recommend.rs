@@ -7,9 +7,11 @@
 //! - CURATED ESTIMATE: the repo's knowledge table (`score_model` fitness,
 //!   context window by name evidence). Labelled as curated/estimate;
 //!   `context_tokens_curated` is `None` when the id carries no evidence.
-//! - UNKNOWN: price. The Router publishes no per-model pricing, so every
-//!   price field is `null` with a `price_source` that says so — never
-//!   invented.
+//! - UNKNOWN unless advertised: price. The Router publishes no
+//!   per-model pricing today, so the price field is `null` with a
+//!   `price_source` that says so — never invented. If the Router
+//!   states a `price_micros` annotation (ADR-064) it is reported
+//!   as-is and labelled Router-advertised.
 
 use serde::Serialize;
 
@@ -63,8 +65,9 @@ pub fn curated_context_tokens(id: &str) -> Option<usize> {
 }
 
 /// One model's metadata: live Router facts plus labelled curated
-/// estimates. `price_micros` is always `None` today — the Router
-/// publishes no per-model pricing, and this module never invents a price.
+/// estimates. `price_micros` is `None` unless the Router advertised
+/// one (ADR-064) — it publishes none today, and this module never
+/// invents a price.
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelMeta {
     pub id: String,
@@ -99,8 +102,12 @@ pub fn metadata_for(model: &GatewayModel, advertised: &[GatewayModel]) -> ModelM
         } else {
             "unknown"
         },
-        price_micros: None,
-        price_source: "unknown — the Router does not publish per-model pricing",
+        price_micros: model.price_micros,
+        price_source: if model.price_micros.is_some() {
+            "Router-advertised price_micros"
+        } else {
+            "unknown — the Router does not publish per-model pricing"
+        },
         curated: fitness.curated,
         class: fitness.class.clone(),
     }
@@ -168,6 +175,8 @@ pub fn recommend(
             let mut reasons: Vec<String> = Vec::new();
             if free {
                 reasons.push("free via the Router — this role costs nothing to run".to_string());
+            } else if let Some(price) = model.price_micros {
+                reasons.push(format!("paid model (Router-advertised price {price} µ$)"));
             } else {
                 reasons.push(
                     "paid model (price unknown — the Router publishes no pricing)".to_string(),
@@ -235,21 +244,25 @@ mod tests {
                     "high".to_string(),
                 ]),
                 members: None,
+                price_micros: None,
             },
             GatewayModel {
                 id: "deepseek-r1:free".to_string(),
                 effort_levels: None,
                 members: None,
+                price_micros: None,
             },
             GatewayModel {
                 id: "daily-free".to_string(),
                 effort_levels: None,
                 members: Some(vec!["deepseek-r1:free".to_string()]),
+                price_micros: None,
             },
             GatewayModel {
                 id: "mystery-model-xyz".to_string(),
                 effort_levels: None,
                 members: None,
+                price_micros: None,
             },
         ]
     }

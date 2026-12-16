@@ -1023,11 +1023,13 @@ mod tests {
                 id: "claude-sonnet-4.6".to_string(),
                 effort_levels: None,
                 members: None,
+                price_micros: None,
             },
             GatewayModel {
                 id: "qwen3-coder:free".to_string(),
                 effort_levels: None,
                 members: None,
+                price_micros: None,
             },
         ];
         let results = validate_against_router(&roles, &advertised);
@@ -1151,11 +1153,13 @@ mod tests {
                 id: "gpt-5.2".to_string(),
                 effort_levels: None,
                 members: None,
+                price_micros: None,
             },
             GatewayModel {
                 id: "claude-sonnet-4.6".to_string(),
                 effort_levels: None,
                 members: None,
+                price_micros: None,
             },
         ];
         let results = validate_against_router(&roles, &advertised);
@@ -1172,11 +1176,13 @@ mod tests {
                 id: "daily-free".to_string(),
                 effort_levels: None,
                 members: Some(vec!["some-model".to_string()]),
+                price_micros: None,
             },
             GatewayModel {
                 id: "other:free".to_string(),
                 effort_levels: None,
                 members: None,
+                price_micros: None,
             },
         ];
         assert!(is_free_model("other:free", &advertised));

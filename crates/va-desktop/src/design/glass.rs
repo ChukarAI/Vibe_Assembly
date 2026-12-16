@@ -2424,6 +2424,7 @@ fn catalog_from_ids(ids: Vec<String>) -> Vec<ModelChoice> {
                 id,
                 effort_levels: None,
                 members: None,
+                price_micros: None,
             })
             .collect(),
     )
@@ -13990,6 +13991,7 @@ mod tests {
             id: id.to_string(),
             effort_levels: None,
             members: None,
+            price_micros: None,
         }
     }
 
@@ -14666,6 +14668,7 @@ mod tests {
             effort_levels: effort_levels
                 .map(|levels| levels.into_iter().map(str::to_string).collect()),
             members: None,
+            price_micros: None,
         }
     }
 
@@ -14897,6 +14900,7 @@ mod tests {
                 id: "va_mix".to_string(),
                 effort_levels: None,
                 members: Some(vec!["model-a".to_string(), "model-b".to_string()]),
+                price_micros: None,
             },
             GatewayModel {
                 id: "model-a".to_string(),
@@ -14906,11 +14910,13 @@ mod tests {
                     "high".to_string(),
                 ]),
                 members: None,
+                price_micros: None,
             },
             GatewayModel {
                 id: "model-b".to_string(),
                 effort_levels: Some(vec!["low".to_string(), "high".to_string()]),
                 members: None,
+                price_micros: None,
             },
         ]);
         let combo = catalog.iter().find(|c| c.id == "va_mix").unwrap();
@@ -14923,16 +14929,19 @@ mod tests {
                 id: "va_mix".to_string(),
                 effort_levels: None,
                 members: Some(vec!["model-a".to_string(), "fast-one".to_string()]),
+                price_micros: None,
             },
             GatewayModel {
                 id: "model-a".to_string(),
                 effort_levels: Some(vec!["low".to_string()]),
                 members: None,
+                price_micros: None,
             },
             GatewayModel {
                 id: "fast-one".to_string(),
                 effort_levels: Some(vec![]),
                 members: None,
+                price_micros: None,
             },
         ]);
         let combo = catalog.iter().find(|c| c.id == "va_mix").unwrap();
@@ -14944,6 +14953,7 @@ mod tests {
             id: "va_mix".to_string(),
             effort_levels: None,
             members: Some(vec!["claude-haiku-4.5".to_string()]),
+            price_micros: None,
         }]);
         let combo = catalog.iter().find(|c| c.id == "va_mix").unwrap();
         assert!(ladder_for_choice(combo).is_empty());
@@ -14954,6 +14964,7 @@ mod tests {
             id: "va_mix".to_string(),
             effort_levels: None,
             members: Some(vec!["some-unknown-model".to_string()]),
+            price_micros: None,
         }]);
         let combo = catalog.iter().find(|c| c.id == "va_mix").unwrap();
         assert_eq!(ladder_for_choice(combo), vec![Fast, Balanced, Deep]);
@@ -14967,6 +14978,7 @@ mod tests {
             id: "va_mix".to_string(),
             effort_levels: Some(vec!["medium".to_string()]),
             members: Some(vec!["claude-haiku-4.5".to_string()]),
+            price_micros: None,
         }]);
         let combo = catalog.iter().find(|c| c.id == "va_mix").unwrap();
         assert_eq!(ladder_for_choice(combo), vec![Balanced]);

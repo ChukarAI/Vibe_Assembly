@@ -1056,12 +1056,19 @@ fn extract_telemetry(headers: &BTreeMap<String, String>) -> RouterTelemetry {
 /// optional capability annotations preserved. `effort_levels` is `None`
 /// when the Router omits the key (capability unknown) and `Some` with no
 /// entries when the Router states the model takes NO explicit effort;
-/// `members` carries a combo's member model ids when the Router lists them.
+/// `members` carries a combo's member model ids when the Router lists them;
+/// `price_micros` is the Router-advertised per-model price in
+/// micro-dollars (ADR-064) — `None` when the Router omits it, which is
+/// the case today: the Router publishes no per-model pricing, so a
+/// price is never invented here, only preserved when stated. The
+/// value is comparable across models (cheaper vs dearer); it is not
+/// a per-call cost prediction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayModel {
     pub id: String,
     pub effort_levels: Option<Vec<String>>,
     pub members: Option<Vec<String>>,
+    pub price_micros: Option<u64>,
 }
 
 fn gateway_model(item: &serde_json::Value, id: String) -> GatewayModel {
@@ -1079,11 +1086,16 @@ fn gateway_model(item: &serde_json::Value, id: String) -> GatewayModel {
         id,
         effort_levels: strings("effort_levels"),
         members: strings("models"),
+        // Only a non-negative integer annotation is a stated price;
+        // anything else (absent, string, float, negative) is unknown,
+        // never coerced into a number the Router did not state.
+        price_micros: item.get("price_micros").and_then(|v| v.as_u64()),
     }
 }
 
 /// Parse OpenAI-compatible /v1/models response body, keeping the Router's
-/// per-model capability annotations (`effort_levels`, combo `models`).
+/// per-model annotations (`effort_levels`, combo `models`, and the
+/// optional `price_micros` of ADR-064).
 pub fn parse_v1_models_detailed(body: &str) -> Result<Vec<GatewayModel>, String> {
     let raw = body.trim();
     if raw.is_empty() {
@@ -1106,6 +1118,7 @@ pub fn parse_v1_models_detailed(body: &str) -> Result<Vec<GatewayModel>, String>
                     id: id.to_string(),
                     effort_levels: None,
                     members: None,
+                    price_micros: None,
                 });
             } else if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
                 models.push(gateway_model(item, name.to_string()));
@@ -1989,11 +2002,12 @@ mod tests {
                 {"id": "gpt-5.5", "effort_levels": ["minimal", "low", "medium", "high", "xhigh"]},
                 {"id": "claude-haiku-4.5", "effort_levels": []},
                 {"id": "mystery-model"},
+                {"id": "priced-model", "price_micros": 250},
                 {"id": "va_auto-combo", "models": ["gpt-5.5", "claude-haiku-4.5"]}
             ]
         }"#;
         let models = parse_v1_models_detailed(body).unwrap();
-        assert_eq!(models.len(), 4);
+        assert_eq!(models.len(), 5);
         assert_eq!(
             models[0].effort_levels,
             Some(vec![
@@ -2009,8 +2023,12 @@ mod tests {
         // An omitted key stays unknown.
         assert_eq!(models[2].effort_levels, None);
         assert_eq!(models[2].members, None);
+        // ADR-064: a stated price is preserved; an omitted one stays
+        // unknown (the Router publishes none today).
+        assert_eq!(models[3].price_micros, Some(250));
+        assert_eq!(models[2].price_micros, None);
         assert_eq!(
-            models[3].members,
+            models[4].members,
             Some(vec!["gpt-5.5".to_string(), "claude-haiku-4.5".to_string()])
         );
         // The flat API still returns the same ids in the same order.
@@ -2020,6 +2038,7 @@ mod tests {
                 "gpt-5.5",
                 "claude-haiku-4.5",
                 "mystery-model",
+                "priced-model",
                 "va_auto-combo"
             ]
         );
@@ -2040,6 +2059,13 @@ mod tests {
         .unwrap();
         assert_eq!(models[0].effort_levels, None);
         assert_eq!(models[0].members, None);
+        // A non-integer price annotation is unknown, never coerced.
+        let models = parse_v1_models_detailed(
+            r#"{"data": [{"id": "x", "price_micros": "250"}, {"id": "y", "price_micros": -1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models[0].price_micros, None);
+        assert_eq!(models[1].price_micros, None);
         // Non-string entries inside an annotation array are dropped.
         let models = parse_v1_models_detailed(
             r#"{"data": [{"id": "x", "effort_levels": ["low", 3, "high"]}]}"#,
