@@ -17,7 +17,8 @@ use va_core::local_node::{discover_lan_workers, discovery_port, local_endpoint, 
 use va_core::lock::check_task_lock;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::parser::{parse_active_task, validate_contract, verified_steps};
-use va_core::router::{fetch_live_assignment, parse_env_router_endpoint};
+use va_core::router::fetch_live_assignment;
+use va_core::router_client::resolve_router_endpoint;
 use va_core::runtime::{detect_system_specs, AtomicStateSync};
 use va_core::state::Workspace;
 use va_harness::computer_use::{
@@ -804,12 +805,28 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
 }
 
 fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
-    // Prefer live router assignments; fall back to the local knowledge base.
-    let (router_host, router_port, router_path) = parse_env_router_endpoint();
+    // Prefer live router assignments; fall back to the local knowledge
+    // base. A malformed endpoint override (ADR-057) refuses instead
+    // of silently probing the default Router.
+    let endpoint = match resolve_router_endpoint() {
+        Ok(endpoint) => endpoint,
+        Err(e) => {
+            let err = va_core::agent_errors::invalid_router_endpoint(&e);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+                );
+            } else {
+                eprintln!("❌ {err}");
+            }
+            return ExitCode::from(1);
+        }
+    };
     if let Some(live) = fetch_live_assignment(
-        &router_host,
-        router_port,
-        &router_path,
+        &endpoint.host,
+        endpoint.port,
+        &endpoint.assignment_path,
         std::time::Duration::from_millis(200),
     ) {
         if json {
@@ -1049,24 +1066,34 @@ fn run_doctor(root: &Path, p: &Palette) -> ExitCode {
         )),
     }
 
-    // Router connectivity (informational)
-    let (router_host, router_port, router_path) = parse_env_router_endpoint();
-    let router_ok = fetch_live_assignment(
-        &router_host,
-        router_port,
-        &router_path,
-        std::time::Duration::from_millis(200),
-    )
-    .is_some();
-    checks.push((
-        true,
-        "Vibe Router connectivity".to_string(),
-        if router_ok {
-            "live".to_string()
-        } else {
-            "offline fallback ready (.ai/model_knowledge.json)".to_string()
-        },
-    ));
+    // Router connectivity (informational when merely offline; a
+    // malformed endpoint override is a configuration failure,
+    // ADR-057, and no probe is made to the default Router).
+    match resolve_router_endpoint() {
+        Ok(endpoint) => {
+            let router_ok = fetch_live_assignment(
+                &endpoint.host,
+                endpoint.port,
+                &endpoint.assignment_path,
+                std::time::Duration::from_millis(200),
+            )
+            .is_some();
+            checks.push((
+                true,
+                "Vibe Router connectivity".to_string(),
+                if router_ok {
+                    format!("live ({})", endpoint.authority())
+                } else {
+                    "offline fallback ready (.ai/model_knowledge.json)".to_string()
+                },
+            ));
+        }
+        Err(e) => checks.push((
+            false,
+            "Vibe Router connectivity".to_string(),
+            format!("invalid router endpoint: {e}"),
+        )),
+    }
 
     // Vibe Local inference node (informational)
     let (local_host, local_port) = local_endpoint();

@@ -14,7 +14,7 @@ use gpui::{div, px, Context, FocusHandle, KeyDownEvent, Render, Window, WindowCo
 use va_core::knowledge::context_window_tokens;
 use va_core::lock::{check_task_lock, LockStatus};
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
-use va_core::router_client::router_endpoint;
+use va_core::router_client::resolve_router_endpoint;
 use va_core::runtime::AtomicStateSync;
 use va_core::state::Workspace;
 use va_harness::components::HarnessLayers;
@@ -419,8 +419,14 @@ impl WorkbenchState {
         } else {
             model
         };
-        let (host, port, _) = router_endpoint();
-        let router_endpoint = format!("{host}:{port}");
+        // The one resolved Router endpoint (ADR-057). A malformed
+        // override keeps its reason as the endpoint string: the
+        // liveness probe fails on it, and `planner_config` surfaces
+        // the refusal instead of silently using the default Router.
+        let router_endpoint = match resolve_router_endpoint() {
+            Ok(endpoint) => endpoint.authority(),
+            Err(e) => format!("invalid router endpoint: {e}"),
+        };
         let router_live = workspace.router_assignment.is_live;
         let lock = check_task_lock(&root);
         let git_branch = read_git_branch(&root);
@@ -1115,6 +1121,10 @@ impl WorkbenchState {
                     config.wire_format = kind;
                     config.tls = tls;
                     config.offline_mock = false;
+                    // The direct provider replaces the Router
+                    // destination; a malformed VIBE_ROUTER_* override
+                    // no longer decides where completions go.
+                    config.endpoint_error = None;
                 }
                 _ => {
                     // Malformed — or https on a build without the WinHTTP
@@ -1137,7 +1147,15 @@ impl WorkbenchState {
                     api_key: None,
                 };
                 config.offline_mock = false;
+                config.endpoint_error = None;
             }
+        }
+        if config.endpoint_error.is_some() {
+            // Malformed VIBE_ROUTER_* override and no direct/local
+            // destination replaced it (ADR-057): do not fabricate an
+            // offline-mock answer — let the planner refuse with the
+            // reason before any call.
+            config.offline_mock = false;
         }
         config
     }

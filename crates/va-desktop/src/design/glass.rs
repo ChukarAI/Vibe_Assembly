@@ -8389,13 +8389,13 @@ fn model_menu_panel(
     cx: &mut Context<GlassPreview>,
 ) -> Stateful<Div> {
     let combo_count = models.iter().take_while(|choice| choice.combo).count();
-    let (host, port, _) = va_core::router_client::router_endpoint();
+    let authority = match va_core::router_client::resolve_router_endpoint() {
+        Ok(endpoint) => endpoint.authority(),
+        Err(_) => "invalid router endpoint".to_string(),
+    };
     let (status, status_color) = match catalog {
         ModelCatalog::Loading => ("Checking gateway".to_string(), ink_muted()),
-        ModelCatalog::Live => (
-            format!("{} models · {host}:{port}", models.len()),
-            success(),
-        ),
+        ModelCatalog::Live => (format!("{} models · {authority}", models.len()), success()),
         ModelCatalog::Builtin => ("Gateway offline · built-in list".to_string(), ink_muted()),
     };
     div()

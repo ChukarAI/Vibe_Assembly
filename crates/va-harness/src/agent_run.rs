@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use va_core::agent_errors::{unknown_role as unknown_role_error, AgentError};
+use va_core::agent_errors::{
+    invalid_router_endpoint, unknown_role as unknown_role_error, AgentError,
+};
 use va_core::agent_roles::{
     check_depth, is_free_model, load_agent_roles, validate_against_router, AgentRoles, RoleModel,
     AGENT_DEPTH_ENV,
@@ -35,7 +37,8 @@ use va_core::agent_roles::{
 use va_core::knowledge::context_window_tokens;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::router_client::{
-    fetch_v1_models_detailed_with_auth, validate_max_tokens, GatewayModel, RouterAuth,
+    fetch_v1_models_detailed_with_auth, resolve_router_endpoint, validate_max_tokens, GatewayModel,
+    RouterAuth, RouterEndpoint,
 };
 use va_core::runtime::AtomicStateSync;
 
@@ -1166,6 +1169,15 @@ pub fn preview_agent_run(
                 status: "external".to_string(),
             });
         }
+    } else if let Err(e) = resolve_router_endpoint() {
+        // Malformed endpoint override (ADR-057): the preview refuses
+        // with the same code the run would, before any call.
+        let err = invalid_router_endpoint(&e);
+        refusal = Some(PreviewRefusal {
+            code: err.code.to_string(),
+            message: err.message.clone(),
+            fix: err.fix.clone(),
+        });
     } else {
         match fetch_v1_models_detailed_with_auth(&auth, 900) {
             Ok(list) => {
@@ -1238,7 +1250,7 @@ pub fn preview_agent_run(
                 refusal = Some(PreviewRefusal {
                     code: "router_unreachable".to_string(),
                     message: format!("Vibe Router did not answer GET /v1/models: {e}"),
-                    fix: "start the Router (va-agent up) or set VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; use --offline-mock for a preview that must not touch the Router".to_string(),
+                    fix: "start the Router (va-agent up) or set VIBE_ROUTER_URL or VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; use --offline-mock for a preview that must not touch the Router".to_string(),
                 });
             }
         }
@@ -1357,6 +1369,44 @@ fn execute_run(
         );
     }
 
+    // The one resolved Router endpoint (ADR-057), resolved once so
+    // the pre-flight and the planner's completions provably target
+    // the same Router. A malformed `VIBE_ROUTER_*` override refuses
+    // the run before any call — never a silent fallback to the
+    // default Router. Skipped exactly when the pre-flight is
+    // (offline mock, or every used role external): those runs never
+    // call the Router, so a broken override must not refuse them.
+    let mut router_endpoint: Option<RouterEndpoint> = None;
+    if !req.offline_mock && !roles_all_external(&req, &roles) {
+        match resolve_router_endpoint() {
+            Ok(endpoint) => router_endpoint = Some(endpoint),
+            Err(e) => {
+                let err = invalid_router_endpoint(&e);
+                let result = AgentRunResult {
+                    status: "refused".to_string(),
+                    mode: mode.as_str().to_string(),
+                    run_id: run_id.clone(),
+                    models_used: BTreeMap::new(),
+                    steps: base.steps,
+                    patches: base.patches,
+                    verifications: base.verifications,
+                    judge_rejections: base.judge_rejections,
+                    cost_micros: base.cost_micros,
+                    duration_ms: base.duration_ms + started.elapsed().as_millis() as u64,
+                    files_touched: base.files_touched.clone(),
+                    answer: None,
+                    error: Some(err.to_string()),
+                    error_kind: Some(err.code.to_string()),
+                    estimated_cost_micros: None,
+                    cost_estimate_basis: None,
+                    escalate_tournament: false,
+                    auto_resume_attempts: 0,
+                };
+                return finalize_run(&state, &session, started, result);
+            }
+        }
+    }
+
     // Pre-flight + model validation against the live Router list.
     // Skipped when every role this run will use is external: the run
     // will never call the Router, so demanding it answer first would
@@ -1422,7 +1472,7 @@ fn execute_run(
                     files_touched: base.files_touched.clone(),
                     answer: None,
                     error: Some(format!(
-                        "Vibe Router did not answer GET /v1/models: {e} (is the Router running? set VIBE_ROUTER_HOST/VIBE_ROUTER_PORT, or run with offline_mock)"
+                        "Vibe Router did not answer GET /v1/models: {e} (is the Router running? set VIBE_ROUTER_URL or VIBE_ROUTER_HOST/VIBE_ROUTER_PORT, or run with offline_mock)"
                     )),
                     error_kind: Some("router_unreachable".to_string()),
                     estimated_cost_micros: None,
@@ -1456,6 +1506,16 @@ fn execute_run(
     // resolved auth as the pre-flight, so a per-call credential applies
     // to every Router call the run makes.
     let mut config = LivePlannerConfig::default_for(root);
+    // Pin the planner to the endpoint resolved above (ADR-057), so
+    // completions target the Router the pre-flight validated even
+    // though `default_for` re-reads the environment.
+    if let Some(endpoint) = &router_endpoint {
+        config.router_host = endpoint.host.clone();
+        config.router_port = endpoint.port;
+        config.router_path = endpoint.chat_path.clone();
+        config.router_assignment_path = endpoint.assignment_path.clone();
+        config.endpoint_error = None;
+    }
     config.auth = auth;
     config.mode = mode;
     config.language = LanguageLens::Auto;

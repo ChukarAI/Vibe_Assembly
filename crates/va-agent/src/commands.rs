@@ -10,7 +10,8 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 use va_core::agent_errors::{
-    router_unreachable as router_unreachable_error, unknown_role as unknown_role_error, AgentError,
+    invalid_router_endpoint, router_unreachable as router_unreachable_error,
+    unknown_role as unknown_role_error, AgentError,
 };
 use va_core::agent_roles::{
     load_agent_roles, parse_agent_roles, save_agent_roles, serialize_agent_roles,
@@ -24,8 +25,9 @@ use va_core::local_node::{
 };
 use va_core::model_recommend::{metadata_for, recommend};
 use va_core::modes::{ExecutionMode, ReasoningEffort};
-use va_core::router::parse_env_router_endpoint;
-use va_core::router_client::{fetch_v1_models_detailed_default, router_endpoint, RouterAuth};
+use va_core::router_client::{
+    fetch_v1_models_detailed_default, resolve_router_endpoint, RouterAuth, RouterEndpoint,
+};
 use va_harness::agent_events::{AgentEvent, EventSink};
 use va_harness::agent_plan::{
     cancel_plan, create_plan, load_plan, parse_plan_file, preview_plan_steps, run_plan,
@@ -167,6 +169,15 @@ pub fn agent_error_structured(err: &AgentError, json: bool) -> ExitCode {
         eprintln!("❌ {err}");
     }
     ExitCode::from(1)
+}
+
+/// The resolved Router endpoint (ADR-057), or the structured refusal
+/// for a malformed `VIBE_ROUTER_*` override. Commands that talk to
+/// the Router resolve first, so a typo refuses before any call
+/// instead of silently probing the default Router.
+fn resolved_router_endpoint(json: bool) -> Result<RouterEndpoint, ExitCode> {
+    resolve_router_endpoint()
+        .map_err(|e| agent_error_structured(&invalid_router_endpoint(&e), json))
 }
 
 /// Per-call Router credentials from CLI flags: `None` when neither flag
@@ -1459,6 +1470,9 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 }
                 return ExitCode::SUCCESS;
             };
+            if let Err(code) = resolved_router_endpoint(*json) {
+                return code;
+            }
             match fetch_v1_models_detailed_default(900) {
                 Ok(advertised) => {
                     let results = validate_against_router(&roles, &advertised);
@@ -1556,16 +1570,23 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             }
         }
         AgentCommand::Models { json, free_only } => {
+            let endpoint = match resolved_router_endpoint(*json) {
+                Ok(endpoint) => endpoint,
+                Err(code) => return code,
+            };
             let advertised = match fetch_v1_models_detailed_default(900) {
                 Ok(m) => m,
                 Err(e) => {
                     return agent_error(
-                        &format!("Vibe Router did not answer GET /v1/models: {e}"),
+                        &format!(
+                            "Vibe Router did not answer GET {}: {e}",
+                            endpoint.models_path
+                        ),
                         *json,
                     )
                 }
             };
-            let (host, port, _) = router_endpoint();
+            let (host, port) = (endpoint.host.clone(), endpoint.port);
             let mut entries: Vec<serde_json::Value> = Vec::new();
             for m in &advertised {
                 let meta = metadata_for(m, &advertised);
@@ -2187,6 +2208,9 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     return ExitCode::SUCCESS;
                 }
             }
+            if let Err(code) = resolved_router_endpoint(*json) {
+                return code;
+            }
             let advertised = match fetch_v1_models_detailed_default(900) {
                 Ok(m) => m,
                 Err(e) => {
@@ -2240,9 +2264,12 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
 
-    let (router_host, router_port, router_path) = parse_env_router_endpoint();
-    let addr_str = format!("{router_host}:{router_port}");
-    let endpoint = format!("http://{addr_str}{router_path}");
+    let router = match resolved_router_endpoint(json) {
+        Ok(router) => router,
+        Err(code) => return code,
+    };
+    let addr_str = router.authority();
+    let endpoint = format!("http://{addr_str}{}", router.assignment_path);
     let is_alive = addr_str
         .to_socket_addrs()
         .ok()

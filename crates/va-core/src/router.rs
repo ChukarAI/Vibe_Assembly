@@ -189,12 +189,30 @@ fn canonical_mode(mode: &str) -> String {
 /// Resolve role allocations, first querying Vibe Router, and gracefully falling
 /// back to .ai/model_knowledge.json and .ai/model_combo.txt on failure.
 pub fn resolve_assignment(root: &Path) -> RouterAssignment {
-    let (host, port, path) = parse_env_router_endpoint();
-
-    // Fast probe with 200ms timeout so offline workspaces don't lag
-    if let Some(live) = fetch_live_assignment(&host, port, &path, Duration::from_millis(200)) {
-        return live;
-    }
+    // The one resolved endpoint (ADR-057). A malformed override is
+    // never silently replaced by the default Router: no probe is
+    // made, and the offline source below names the error.
+    let endpoint_error = match crate::router_client::resolve_router_endpoint() {
+        Ok(endpoint) => {
+            // Fast probe with 200ms timeout so offline workspaces don't lag
+            if let Some(live) = fetch_live_assignment(
+                &endpoint.host,
+                endpoint.port,
+                &endpoint.assignment_path,
+                Duration::from_millis(200),
+            ) {
+                return live;
+            }
+            None
+        }
+        Err(e) => Some(e),
+    };
+    let offline_source = |base: &str| -> String {
+        match &endpoint_error {
+            Some(e) => format!("{base}; invalid router endpoint: {e}"),
+            None => base.to_string(),
+        }
+    };
 
     // Offline fallback using local knowledge base and combo
     let ai_dir = root.join(".ai");
@@ -268,7 +286,7 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
             if !roles.is_empty() {
                 return RouterAssignment {
                     is_live: false,
-                    source: "offline (.ai/model_knowledge.json)".to_string(),
+                    source: offline_source("offline (.ai/model_knowledge.json)"),
                     roles,
                     recommended_ticket_sizes: default_sizes,
                 };
@@ -304,9 +322,9 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
         .collect();
 
     let source = if roles.is_empty() {
-        "offline (default): no models known".to_string()
+        offline_source("offline (default): no models known")
     } else {
-        "offline (default)".to_string()
+        offline_source("offline (default)")
     };
 
     RouterAssignment {
@@ -315,46 +333,6 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
         roles,
         recommended_ticket_sizes: default_sizes,
     }
-}
-
-/// Resolve the router endpoint from the environment: `VIBE_ROUTER_HOST`,
-/// `VIBE_ROUTER_PORT`, `VIBE_ROUTER_PATH` first, then a full
-/// `VIBE_ROUTER_URL`, then the public-assignment defaults.
-pub fn parse_env_router_endpoint() -> (String, u16, String) {
-    let host = std::env::var("VIBE_ROUTER_HOST")
-        .ok()
-        .filter(|h| !h.trim().is_empty());
-    let port = std::env::var("VIBE_ROUTER_PORT")
-        .ok()
-        .and_then(|p| p.parse::<u16>().ok());
-    let path = std::env::var("VIBE_ROUTER_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty());
-    if host.is_some() || port.is_some() || path.is_some() {
-        return (
-            host.unwrap_or_else(|| DEFAULT_ROUTER_HOST.to_string()),
-            port.unwrap_or(DEFAULT_ROUTER_PORT),
-            path.unwrap_or_else(|| DEFAULT_ROUTER_PATH.to_string()),
-        );
-    }
-    if let Ok(url) = std::env::var("VIBE_ROUTER_URL") {
-        if let Some(after) = url.strip_prefix("http://") {
-            let (host_port, path) = after.split_once('/').unwrap_or((after, "v1/assignment"));
-            let path = format!("/{}", path);
-            if let Some((h, p)) = host_port.split_once(':') {
-                if let Ok(port) = p.parse::<u16>() {
-                    return (h.to_string(), port, path);
-                }
-            } else {
-                return (host_port.to_string(), 80, path);
-            }
-        }
-    }
-    (
-        DEFAULT_ROUTER_HOST.to_string(),
-        DEFAULT_ROUTER_PORT,
-        DEFAULT_ROUTER_PATH.to_string(),
-    )
 }
 
 #[cfg(test)]

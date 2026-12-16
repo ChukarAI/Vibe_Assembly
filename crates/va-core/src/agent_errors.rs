@@ -146,7 +146,20 @@ pub fn router_unreachable(detail: &str) -> AgentError {
     AgentError::new(
         "router_unreachable",
         format!("Vibe Router did not answer GET /v1/models: {detail}"),
-        "start the Router (va-agent up / vibe-assembly up) or check VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; run with --offline-mock for a dry run without the Router",
+        "start the Router (va-agent up / vibe-assembly up) or check VIBE_ROUTER_URL / VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; run with --offline-mock for a dry run without the Router",
+    )
+}
+
+/// A Router endpoint override (`VIBE_ROUTER_URL` / `VIBE_ROUTER_HOST`
+/// / `VIBE_ROUTER_PORT` / `VIBE_ROUTER_PATH` / `VIBE_ROUTER_CHAT_PATH`)
+/// is set but malformed (ADR-057). The run refuses before any call:
+/// silently falling back to the default Router would hide the typo
+/// and send completions somewhere the operator did not choose.
+pub fn invalid_router_endpoint(detail: &str) -> AgentError {
+    AgentError::new(
+        "invalid_router_endpoint",
+        detail.to_string(),
+        "fix or unset the named VIBE_ROUTER_* variable (default endpoint is http://127.0.0.1:20128); no Router call was made",
     )
 }
 

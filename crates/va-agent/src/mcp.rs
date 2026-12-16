@@ -44,7 +44,7 @@ use va_core::knowledge::{auto_combo, Role};
 use va_core::model_recommend::{metadata_for, recommend};
 use va_core::modes::{ExecutionMode, ReasoningEffort};
 use va_core::router_client::{
-    available_model_pool, fetch_v1_models_detailed_default, router_endpoint, RouterAuth,
+    available_model_pool, fetch_v1_models_detailed_default, resolve_router_endpoint, RouterAuth,
 };
 use va_core::runtime::AtomicStateSync;
 use va_harness::agent_events::AgentEvent;
@@ -937,6 +937,11 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                             "results": []
                         })));
                     };
+                    if let Err(e) = resolve_router_endpoint() {
+                        return Err(agent_error_json(
+                            &va_core::agent_errors::invalid_router_endpoint(&e),
+                        ));
+                    }
                     match fetch_v1_models_detailed_default(900) {
                         Ok(advertised) => {
                             let results: Vec<Value> =
@@ -1141,10 +1146,13 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 .get("free_only")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let advertised = fetch_v1_models_detailed_default(900).map_err(|e| {
-                json!({"code": -32000, "message": format!("Vibe Router did not answer GET /v1/models: {e}")})
+            let endpoint = resolve_router_endpoint().map_err(|e| {
+                agent_error_json(&va_core::agent_errors::invalid_router_endpoint(&e))
             })?;
-            let (host, port, _) = router_endpoint();
+            let advertised = fetch_v1_models_detailed_default(900).map_err(|e| {
+                json!({"code": -32000, "message": format!("Vibe Router did not answer GET {}: {e}", endpoint.models_path)})
+            })?;
+            let (host, port) = (endpoint.host.clone(), endpoint.port);
             let mut entries: Vec<Value> = Vec::new();
             for m in &advertised {
                 let meta = metadata_for(m, &advertised);
@@ -1571,6 +1579,9 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     }
                 }
             }
+            resolve_router_endpoint().map_err(|e| {
+                agent_error_json(&va_core::agent_errors::invalid_router_endpoint(&e))
+            })?;
             let advertised = fetch_v1_models_detailed_default(900).map_err(|e| {
                 json!({"code": -32000, "message": format!("Vibe Router did not answer GET /v1/models: {e}")})
             })?;

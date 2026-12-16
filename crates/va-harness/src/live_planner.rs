@@ -26,7 +26,8 @@ use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::parser::parse_active_task;
 use va_core::router_client::{
     anthropic_chat_completion, chat_completion, chat_completion_tls, fetch_assignment_with_context,
-    ChatMessage, RequestContext, RouterAuth, RouterStatus, WireFormat,
+    resolve_router_endpoint, ChatMessage, RequestContext, RouterAuth, RouterEndpoint, RouterStatus,
+    WireFormat,
 };
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
@@ -46,6 +47,17 @@ pub struct LivePlannerConfig {
     pub router_host: String,
     pub router_port: u16,
     pub router_path: String,
+    /// Assignment path on the same endpoint (`VIBE_ROUTER_PATH` /
+    /// `VIBE_ROUTER_URL` prefix, default `/v1/assignment`, ADR-057).
+    pub router_assignment_path: String,
+    /// Set when a `VIBE_ROUTER_*` endpoint override was present but
+    /// malformed (ADR-057). The host/port/path fields then hold the
+    /// defaults but are never used: `complete` refuses with this
+    /// error before any call, so a typo'd override cannot silently
+    /// send completions to the default Router. Cleared when the
+    /// destination is replaced explicitly (`with_router`, the
+    /// desktop's direct-provider / local-node routing).
+    pub endpoint_error: Option<String>,
     pub auth: RouterAuth,
     pub timeout_ms: u64,
     pub repomap_token_budget: usize,
@@ -131,11 +143,22 @@ pub struct LivePlannerConfig {
 
 impl LivePlannerConfig {
     pub fn default_for(repo_root: &Path) -> Self {
+        // The one resolved Router endpoint (ADR-057): completions go
+        // where the pre-flight and models fetch go. With no override
+        // set this is exactly the historical 127.0.0.1:20128 default;
+        // a malformed override is carried as `endpoint_error` and
+        // refused in `complete`, never silently defaulted.
+        let (endpoint, endpoint_error) = match resolve_router_endpoint() {
+            Ok(endpoint) => (endpoint, None),
+            Err(e) => (RouterEndpoint::default_endpoint(), Some(e)),
+        };
         Self {
             repo_root: repo_root.to_path_buf(),
-            router_host: "127.0.0.1".into(),
-            router_port: 20128,
-            router_path: "/v1/chat/completions".into(),
+            router_host: endpoint.host,
+            router_port: endpoint.port,
+            router_path: endpoint.chat_path,
+            router_assignment_path: endpoint.assignment_path,
+            endpoint_error,
             auth: RouterAuth::discover(Some(repo_root)),
             timeout_ms: 180_000,
             repomap_token_budget: 2048,
@@ -167,6 +190,10 @@ impl LivePlannerConfig {
     pub fn with_router(mut self, host: impl Into<String>, port: u16) -> Self {
         self.router_host = host.into();
         self.router_port = port;
+        // An explicit destination replaces the environment's: a
+        // malformed `VIBE_ROUTER_*` override no longer decides where
+        // completions go, so it no longer refuses them.
+        self.endpoint_error = None;
         self
     }
 
@@ -875,14 +902,24 @@ impl LiveRouterPlanner {
             is_retry: false,
             reasoning_effort: ReasoningEffort::Auto,
         };
-        let assignment = fetch_assignment_with_context(
-            &self.config.router_host,
-            self.config.router_port,
-            va_core::router_client::DEFAULT_PATH,
-            &self.config.auth,
-            &ctx,
-            self.config.timeout_ms.min(2_000),
-        );
+        // A malformed endpoint override (ADR-057) makes no call at
+        // all — not even to the default Router. `complete` refuses
+        // the run with the reason; model resolution for reporting
+        // falls through to the combo files below.
+        let assignment = if self.config.endpoint_error.is_some() {
+            va_core::router_client::RouterAssignment::offline(
+                "invalid router endpoint (see endpoint_error)",
+            )
+        } else {
+            fetch_assignment_with_context(
+                &self.config.router_host,
+                self.config.router_port,
+                &self.config.router_assignment_path,
+                &self.config.auth,
+                &ctx,
+                self.config.timeout_ms.min(2_000),
+            )
+        };
         if assignment.status == RouterStatus::Live {
             for r in &assignment.roles {
                 self.models.insert(r.mode.clone(), r.model.clone());
@@ -1031,6 +1068,17 @@ impl LiveRouterPlanner {
         {
             return Err(EngineError::Aborted(format!(
                 "role `{role}` is external: planning/execution for this role is done by the calling agent, not by a model call inside Assembly — set a model for `{role}` in .ai/agent_roles.json, or have the caller perform this step"
+            )));
+        }
+        // Malformed Router endpoint override (ADR-057): refuse before
+        // any network call — including the assignment fetch inside
+        // `resolve_model` — rather than silently completing against
+        // the default Router the operator did not choose. The wording
+        // matches no fallback-eligible class, so neither the fallback
+        // chain nor auto-resume retries it.
+        if let Some(e) = &self.config.endpoint_error {
+            return Err(EngineError::Aborted(format!(
+                "invalid router endpoint: {e} — fix or unset the named VIBE_ROUTER_* variable; no completion was sent"
             )));
         }
         // Deadline reserve (ADR-036): refuse to start a completion when

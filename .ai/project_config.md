@@ -18,7 +18,7 @@
 
 ## Environment
 
-- **Default router endpoint:** `127.0.0.1:20128` (override with `VIBE_ROUTER_HOST` / `VIBE_ROUTER_PORT`)
+- **Default router endpoint:** `127.0.0.1:20128` (override with `VIBE_ROUTER_URL`, or `VIBE_ROUTER_HOST` / `VIBE_ROUTER_PORT`; ADR-057)
 - **Auth:** `VIBE_ROUTER_TOKEN`, `VIBE_ROUTER_API_KEY`, or a local `.vibe_router_token`
 - **Workspace root:** discovered upward from the current directory; override with `--root`
 - **Source root:** `crates/`

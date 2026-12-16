@@ -1321,33 +1321,310 @@ pub fn fetch_assignment(
     )
 }
 
-/// Query using the defaults, reading credentials via auto-handshake.
-pub fn fetch_default() -> RouterAssignment {
-    let host = std::env::var("VIBE_ROUTER_HOST").unwrap_or_else(|_| DEFAULT_HOST.to_string());
-    let port = std::env::var("VIBE_ROUTER_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(DEFAULT_PORT);
-    let path = std::env::var("VIBE_ROUTER_PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string());
-    fetch_assignment(
-        &host,
+/// The one resolved Router endpoint every caller shares (ADR-057):
+/// assignment, models, and chat completions all derive from this, so
+/// pointing a run at another Router moves every call, not just the
+/// pre-flight. Before ADR-057 three partial resolutions disagreed —
+/// the planner hardcoded `127.0.0.1:20128` for completions, the
+/// models fetch read `VIBE_ROUTER_HOST`/`VIBE_ROUTER_PORT`, and only
+/// the legacy assignment client read `VIBE_ROUTER_URL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterEndpoint {
+    pub host: String,
+    pub port: u16,
+    /// Assignment path (`VIBE_ROUTER_PATH`, default `/v1/assignment`).
+    pub assignment_path: String,
+    /// Chat completions path (`VIBE_ROUTER_CHAT_PATH`, default
+    /// `/v1/chat/completions`).
+    pub chat_path: String,
+    /// Models path, derived from the `VIBE_ROUTER_URL` base prefix
+    /// (default `/v1/models`). No dedicated variable exists for it.
+    pub models_path: String,
+}
+
+impl RouterEndpoint {
+    /// The zero-config endpoint: `127.0.0.1:20128`, the historical
+    /// default every existing install already talks to.
+    pub fn default_endpoint() -> Self {
+        Self {
+            host: DEFAULT_HOST.to_string(),
+            port: DEFAULT_PORT,
+            assignment_path: DEFAULT_PATH.to_string(),
+            chat_path: DEFAULT_CHAT_PATH.to_string(),
+            models_path: "/v1/models".to_string(),
+        }
+    }
+
+    /// `host:port` for display and socket addressing. A bracketed
+    /// IPv6 host keeps its brackets, so this is directly usable as a
+    /// socket address string.
+    pub fn authority(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// Environment variables that shape the Router endpoint, in the order
+/// they are validated. Auth variables are separate (`RouterAuth`).
+const ROUTER_ENDPOINT_ENV: [&str; 5] = [
+    "VIBE_ROUTER_URL",
+    "VIBE_ROUTER_HOST",
+    "VIBE_ROUTER_PORT",
+    "VIBE_ROUTER_PATH",
+    "VIBE_ROUTER_CHAT_PATH",
+];
+
+/// Resolve the Router endpoint from the process environment.
+///
+/// Precedence: `VIBE_ROUTER_URL` supplies the base (host, port, and
+/// path prefix); `VIBE_ROUTER_HOST`, `VIBE_ROUTER_PORT`,
+/// `VIBE_ROUTER_PATH`, and `VIBE_ROUTER_CHAT_PATH` each override the
+/// one component they name; anything still unset falls back to the
+/// `127.0.0.1:20128` defaults, so an install with no variables set
+/// behaves exactly as before ADR-057.
+///
+/// Fail-closed: a set-but-malformed variable is an error naming the
+/// variable and the offending value, never a silent fallback to the
+/// default — a typo'd override that quietly sent completions to the
+/// default Router is the bug this resolution exists to kill. An
+/// empty or whitespace-only value counts as unset (the common
+/// `VAR=` script shape), which is the one deliberate exception.
+pub fn resolve_router_endpoint() -> Result<RouterEndpoint, String> {
+    let mut vars: Vec<(&str, Option<String>)> = Vec::new();
+    for name in ROUTER_ENDPOINT_ENV {
+        match std::env::var_os(name) {
+            None => vars.push((name, None)),
+            Some(value) => match value.into_string() {
+                Ok(text) => vars.push((name, Some(text))),
+                Err(_) => {
+                    return Err(format!(
+                        "invalid {name}: value is not valid UTF-8; unset it or set a plain-text value"
+                    ));
+                }
+            },
+        }
+    }
+    resolve_router_endpoint_from(&|name| {
+        vars.iter()
+            .find(|(n, _)| *n == name)
+            .and_then(|(_, v)| v.clone())
+    })
+}
+
+/// The pure core of [`resolve_router_endpoint`]: `get` reads one
+/// variable by name (`None` = unset). Split out so the precedence
+/// and validation rules are testable without mutating the process
+/// environment shared by parallel tests.
+pub fn resolve_router_endpoint_from(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<RouterEndpoint, String> {
+    // Empty / whitespace-only counts as unset, uniformly.
+    let var = |name: &str| -> Option<String> {
+        get(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+
+    let mut endpoint = RouterEndpoint::default_endpoint();
+
+    if let Some(url) = var("VIBE_ROUTER_URL") {
+        endpoint = parse_router_url(&url)?;
+    }
+    if let Some(host) = var("VIBE_ROUTER_HOST") {
+        endpoint.host = validate_router_host("VIBE_ROUTER_HOST", &host)?;
+    }
+    if let Some(port) = var("VIBE_ROUTER_PORT") {
+        endpoint.port = parse_router_port("VIBE_ROUTER_PORT", &port)?;
+    }
+    if let Some(path) = var("VIBE_ROUTER_PATH") {
+        endpoint.assignment_path = validate_router_path("VIBE_ROUTER_PATH", &path)?;
+    }
+    if let Some(path) = var("VIBE_ROUTER_CHAT_PATH") {
+        endpoint.chat_path = validate_router_path("VIBE_ROUTER_CHAT_PATH", &path)?;
+    }
+    Ok(endpoint)
+}
+
+/// Parse `VIBE_ROUTER_URL` into a full endpoint.
+///
+/// Accepted shapes (all `http://`; the Router client is raw HTTP, so
+/// `https://` fails closed with the reason instead of being silently
+/// ignored as before ADR-057):
+/// - `http://host:port` — the documented switch form; default paths.
+/// - `http://host` — port 80 (the legacy assignment client's rule).
+/// - `http://host:port/v1` — a base prefix: assignment, chat, and
+///   models paths hang under it.
+/// - `http://host:port/v1/assignment` — the legacy full-assignment
+///   form: the assignment path verbatim, chat/models as its siblings.
+///
+/// No userinfo, query, or fragment: credentials travel via
+/// `VIBE_ROUTER_TOKEN`/`VIBE_ROUTER_API_KEY`, never inside the URL.
+fn parse_router_url(url: &str) -> Result<RouterEndpoint, String> {
+    let invalid = |why: &str| -> String {
+        format!(
+            "invalid VIBE_ROUTER_URL `{url}`: {why}; expected http://host[:port][/base-prefix] \
+             (e.g. http://127.0.0.1:20130)"
+        )
+    };
+    if url.starts_with("https://") {
+        return Err(format!(
+            "invalid VIBE_ROUTER_URL `{url}`: https is not supported for the Router endpoint \
+             (the client speaks raw HTTP); point it at a local http gateway, or use \
+             VIBE_ROUTER_HOST/VIBE_ROUTER_PORT"
+        ));
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return Err(invalid("missing http:// scheme"));
+    };
+    if rest.contains('@') {
+        return Err(invalid(
+            "userinfo is not accepted; set VIBE_ROUTER_TOKEN or VIBE_ROUTER_API_KEY instead",
+        ));
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err(invalid("query and fragment are not accepted"));
+    }
+    let (authority, raw_path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    let (host, port) = parse_router_authority(authority).map_err(|why| invalid(&why))?;
+
+    // Path: empty or "/" = default prefix; a trailing "/assignment"
+    // is the legacy full-path form; anything else is a base prefix.
+    let path = raw_path.trim_end_matches('/');
+    let (assignment_path, prefix) = if path.is_empty() {
+        (DEFAULT_PATH.to_string(), "/v1".to_string())
+    } else if let Some(prefix) = path.strip_suffix("/assignment") {
+        (path.to_string(), prefix.to_string())
+    } else {
+        (format!("{path}/assignment"), path.to_string())
+    };
+    validate_router_path("VIBE_ROUTER_URL", &assignment_path)
+        .map_err(|_| invalid("path contains whitespace or control characters"))?;
+    Ok(RouterEndpoint {
+        host,
         port,
-        &path,
+        chat_path: format!("{prefix}/chat/completions"),
+        models_path: format!("{prefix}/models"),
+        assignment_path,
+    })
+}
+
+/// Split a URL authority into validated host + port (default 80).
+/// Bracketed IPv6 (`[::1]:20130`) is accepted; a bare `::1` is
+/// ambiguous with the port separator and rejected by host validation.
+fn parse_router_authority(authority: &str) -> Result<(String, u16), String> {
+    if authority.is_empty() {
+        return Err("missing host".to_string());
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return Err("unterminated [IPv6] host".to_string());
+        };
+        let port = match after.strip_prefix(':') {
+            Some(p) => parse_router_port("VIBE_ROUTER_URL", p)
+                .map_err(|_| format!("invalid port `{p}`"))?,
+            None if after.is_empty() => 80,
+            None => return Err(format!("unexpected `{after}` after [IPv6] host")),
+        };
+        (format!("[{inside}]"), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, p)) => (
+                host.to_string(),
+                parse_router_port("VIBE_ROUTER_URL", p)
+                    .map_err(|_| format!("invalid port `{p}`"))?,
+            ),
+            None => (authority.to_string(), 80),
+        }
+    };
+    let host = validate_router_host("VIBE_ROUTER_URL", &host)
+        .map_err(|_| format!("invalid host `{host}`"))?;
+    Ok((host, port))
+}
+
+/// Validate one host value. Rejects the shapes that are certainly
+/// typos: whitespace, a scheme or path (`/`), userinfo (`@`), and an
+/// unbracketed `host:port` in the host slot (the port has its own
+/// variable). Bracketed IPv6 must parse as an IPv6 address.
+fn validate_router_host(var_name: &str, host: &str) -> Result<String, String> {
+    let invalid = |why: &str| -> String { format!("invalid {var_name} `{host}`: {why}") };
+    if host.is_empty() {
+        return Err(invalid("host is empty"));
+    }
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid("host contains whitespace or control characters"));
+    }
+    if host.contains('/') || host.contains('@') {
+        return Err(invalid(
+            "expected a bare host name or IP, not a URL; use VIBE_ROUTER_URL for a full URL",
+        ));
+    }
+    if let Some(inside) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid("bracketed host is not a valid IPv6 address"));
+        }
+        return Ok(host.to_string());
+    }
+    if host.contains(':') {
+        return Err(invalid(
+            "host contains a port; set the port via VIBE_ROUTER_PORT (or bracket an IPv6 address)",
+        ));
+    }
+    Ok(host.to_string())
+}
+
+/// Parse one port value: decimal digits only, 1..=65535. Zero is a
+/// typo, not "any port" — nothing here binds, it connects.
+fn parse_router_port(var_name: &str, value: &str) -> Result<u16, String> {
+    let parsed = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        value.parse::<u32>().ok()
+    } else {
+        None
+    };
+    match parsed {
+        Some(p) if (1..=65_535).contains(&p) => Ok(p as u16),
+        _ => Err(format!(
+            "invalid {var_name} `{value}`: expected a port number 1..=65535"
+        )),
+    }
+}
+
+/// Validate one endpoint path: absolute, no whitespace/control, no
+/// query or fragment (the request line carries the path verbatim).
+fn validate_router_path(var_name: &str, path: &str) -> Result<String, String> {
+    if !path.starts_with('/') {
+        return Err(format!(
+            "invalid {var_name} `{path}`: path must start with `/`"
+        ));
+    }
+    if path
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+    {
+        return Err(format!(
+            "invalid {var_name} `{path}`: path must not contain whitespace, `?`, or `#`"
+        ));
+    }
+    Ok(path.to_string())
+}
+
+/// Query using the resolved endpoint, reading credentials via
+/// auto-handshake. A malformed endpoint override reports offline
+/// with the reason in `detail` and makes no call — it never falls
+/// back to probing the default Router (ADR-057).
+pub fn fetch_default() -> RouterAssignment {
+    let endpoint = match resolve_router_endpoint() {
+        Ok(endpoint) => endpoint,
+        Err(e) => return RouterAssignment::offline(format!("invalid router endpoint: {e}")),
+    };
+    fetch_assignment(
+        &endpoint.host,
+        endpoint.port,
+        &endpoint.assignment_path,
         &RouterAuth::discover(None),
         DEFAULT_TIMEOUT_MS,
     )
-}
-
-/// Resolve router connection settings from the environment.
-pub fn router_endpoint() -> (String, u16, String) {
-    let host = std::env::var("VIBE_ROUTER_HOST").unwrap_or_else(|_| DEFAULT_HOST.to_string());
-    let port = std::env::var("VIBE_ROUTER_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(DEFAULT_PORT);
-    let path =
-        std::env::var("VIBE_ROUTER_CHAT_PATH").unwrap_or_else(|_| DEFAULT_CHAT_PATH.to_string());
-    (host, port, path)
 }
 
 fn fetch_v1_models_body(timeout_ms: u64) -> Result<String, String> {
@@ -1359,18 +1636,21 @@ fn fetch_v1_models_body(timeout_ms: u64) -> Result<String, String> {
 /// auth for this one call instead of the environment-discovered one, so
 /// a run can use a token that is never written to disk or config.
 fn fetch_v1_models_body_with_auth(auth: &RouterAuth, timeout_ms: u64) -> Result<String, String> {
-    let (host, port, _) = router_endpoint();
+    // The same resolved endpoint completions use (ADR-057): a
+    // malformed override errors here, before any call, instead of
+    // silently probing the default Router.
+    let endpoint = resolve_router_endpoint()?;
     let timeout = Duration::from_millis(timeout_ms);
     let (status, _headers, body) = http_get(
-        &host,
-        port,
-        "/v1/models",
+        &endpoint.host,
+        endpoint.port,
+        &endpoint.models_path,
         auth,
         &RequestContext::default(),
         timeout,
     )?;
     if !(200..300).contains(&status) {
-        return Err(format!("/v1/models returned HTTP {status}"));
+        return Err(format!("{} returned HTTP {status}", endpoint.models_path));
     }
     Ok(body)
 }
@@ -1468,7 +1748,8 @@ pub fn fetch_provider_models(
     parse_v1_models_detailed(&body)
 }
 
-/// Chat completion against the configured default gateway.
+/// Chat completion against the resolved Router endpoint (ADR-057).
+/// A malformed override errors before any call.
 pub fn chat_completion_default(
     ctx: &RequestContext,
     model: &str,
@@ -1476,11 +1757,11 @@ pub fn chat_completion_default(
     temperature: f32,
     max_tokens: Option<u32>,
 ) -> Result<ChatCompletion, String> {
-    let (host, port, path) = router_endpoint();
+    let endpoint = resolve_router_endpoint()?;
     chat_completion(
-        &host,
-        port,
-        &path,
+        &endpoint.host,
+        endpoint.port,
+        &endpoint.chat_path,
         &RouterAuth::discover(None),
         ctx,
         model,
@@ -1948,6 +2229,158 @@ mod tests {
         assert!(models.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// Resolve from a fixed variable table — the pure core, so these
+    /// tests never mutate the process environment (ADR-057).
+    fn resolve_from(vars: &[(&str, &str)]) -> Result<RouterEndpoint, String> {
+        resolve_router_endpoint_from(&|name| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    #[test]
+    fn router_endpoint_defaults_are_the_historical_20128() {
+        let endpoint = resolve_from(&[]).unwrap();
+        assert_eq!(endpoint, RouterEndpoint::default_endpoint());
+        assert_eq!(endpoint.authority(), "127.0.0.1:20128");
+        assert_eq!(endpoint.assignment_path, "/v1/assignment");
+        assert_eq!(endpoint.chat_path, "/v1/chat/completions");
+        assert_eq!(endpoint.models_path, "/v1/models");
+        // Empty / whitespace-only counts as unset, uniformly.
+        let endpoint = resolve_from(&[
+            ("VIBE_ROUTER_URL", "  "),
+            ("VIBE_ROUTER_HOST", ""),
+            ("VIBE_ROUTER_PORT", " "),
+        ])
+        .unwrap();
+        assert_eq!(endpoint, RouterEndpoint::default_endpoint());
+    }
+
+    #[test]
+    fn router_endpoint_url_switches_every_path() {
+        // The install-documented switch form: origin only.
+        let endpoint = resolve_from(&[("VIBE_ROUTER_URL", "http://127.0.0.1:20130")]).unwrap();
+        assert_eq!(endpoint.authority(), "127.0.0.1:20130");
+        assert_eq!(endpoint.assignment_path, "/v1/assignment");
+        assert_eq!(endpoint.chat_path, "/v1/chat/completions");
+        assert_eq!(endpoint.models_path, "/v1/models");
+
+        // Base prefix form.
+        let endpoint =
+            resolve_from(&[("VIBE_ROUTER_URL", "http://localhost:9999/gw/v1/")]).unwrap();
+        assert_eq!(endpoint.authority(), "localhost:9999");
+        assert_eq!(endpoint.assignment_path, "/gw/v1/assignment");
+        assert_eq!(endpoint.chat_path, "/gw/v1/chat/completions");
+        assert_eq!(endpoint.models_path, "/gw/v1/models");
+
+        // Legacy full-assignment form: chat/models are its siblings.
+        let endpoint =
+            resolve_from(&[("VIBE_ROUTER_URL", "http://127.0.0.1:20130/v1/assignment")]).unwrap();
+        assert_eq!(endpoint.assignment_path, "/v1/assignment");
+        assert_eq!(endpoint.chat_path, "/v1/chat/completions");
+        assert_eq!(endpoint.models_path, "/v1/models");
+
+        // No port in the URL: 80, the legacy assignment client's rule.
+        let endpoint = resolve_from(&[("VIBE_ROUTER_URL", "http://router.lan")]).unwrap();
+        assert_eq!(endpoint.authority(), "router.lan:80");
+
+        // Bracketed IPv6, with and without a port.
+        let endpoint = resolve_from(&[("VIBE_ROUTER_URL", "http://[::1]:20130")]).unwrap();
+        assert_eq!(endpoint.authority(), "[::1]:20130");
+        let endpoint = resolve_from(&[("VIBE_ROUTER_HOST", "[::1]")]).unwrap();
+        assert_eq!(endpoint.authority(), "[::1]:20128");
+    }
+
+    #[test]
+    fn router_endpoint_components_override_the_url_base() {
+        let endpoint = resolve_from(&[
+            ("VIBE_ROUTER_URL", "http://127.0.0.1:20130"),
+            ("VIBE_ROUTER_PORT", "20131"),
+            ("VIBE_ROUTER_PATH", "/api/assignment"),
+            ("VIBE_ROUTER_CHAT_PATH", "/chat"),
+        ])
+        .unwrap();
+        assert_eq!(endpoint.authority(), "127.0.0.1:20131");
+        assert_eq!(endpoint.assignment_path, "/api/assignment");
+        assert_eq!(endpoint.chat_path, "/chat");
+        // Models still derive from the URL base; no variable names it.
+        assert_eq!(endpoint.models_path, "/v1/models");
+
+        // Host/port alone (the pre-ADR-057 pre-flight override) now
+        // also move completions, because there is one resolution.
+        let endpoint = resolve_from(&[
+            ("VIBE_ROUTER_HOST", "192.168.1.40"),
+            ("VIBE_ROUTER_PORT", "20130"),
+        ])
+        .unwrap();
+        assert_eq!(endpoint.authority(), "192.168.1.40:20130");
+        assert_eq!(endpoint.chat_path, "/v1/chat/completions");
+    }
+
+    #[test]
+    fn router_endpoint_malformed_overrides_fail_closed() {
+        // Every case names the offending variable; none falls back
+        // to the default endpoint.
+        let cases: &[(&[(&str, &str)], &str)] = &[
+            (&[("VIBE_ROUTER_PORT", "not-a-port")], "VIBE_ROUTER_PORT"),
+            (&[("VIBE_ROUTER_PORT", "0")], "VIBE_ROUTER_PORT"),
+            (&[("VIBE_ROUTER_PORT", "65536")], "VIBE_ROUTER_PORT"),
+            (&[("VIBE_ROUTER_PORT", "-1")], "VIBE_ROUTER_PORT"),
+            (
+                &[("VIBE_ROUTER_HOST", "127.0.0.1:20130")],
+                "VIBE_ROUTER_HOST",
+            ),
+            (
+                &[("VIBE_ROUTER_HOST", "http://127.0.0.1")],
+                "VIBE_ROUTER_HOST",
+            ),
+            (&[("VIBE_ROUTER_HOST", "two words")], "VIBE_ROUTER_HOST"),
+            (&[("VIBE_ROUTER_HOST", "[not-an-ip]")], "VIBE_ROUTER_HOST"),
+            (&[("VIBE_ROUTER_PATH", "v1/assignment")], "VIBE_ROUTER_PATH"),
+            (
+                &[("VIBE_ROUTER_CHAT_PATH", "/v1/chat?x=1")],
+                "VIBE_ROUTER_CHAT_PATH",
+            ),
+            (
+                &[("VIBE_ROUTER_URL", "https://127.0.0.1:20130")],
+                "VIBE_ROUTER_URL",
+            ),
+            (&[("VIBE_ROUTER_URL", "127.0.0.1:20130")], "VIBE_ROUTER_URL"),
+            (
+                &[("VIBE_ROUTER_URL", "http://user@127.0.0.1:20130")],
+                "VIBE_ROUTER_URL",
+            ),
+            (
+                &[("VIBE_ROUTER_URL", "http://127.0.0.1:20130/?x=1")],
+                "VIBE_ROUTER_URL",
+            ),
+            (
+                &[("VIBE_ROUTER_URL", "http://127.0.0.1:notaport")],
+                "VIBE_ROUTER_URL",
+            ),
+            (&[("VIBE_ROUTER_URL", "http://:20130")], "VIBE_ROUTER_URL"),
+            // A valid URL does not rescue a malformed component.
+            (
+                &[
+                    ("VIBE_ROUTER_URL", "http://127.0.0.1:20130"),
+                    ("VIBE_ROUTER_PORT", "abc"),
+                ],
+                "VIBE_ROUTER_PORT",
+            ),
+        ];
+        for (vars, named) in cases {
+            let err = resolve_from(vars).unwrap_err();
+            assert!(
+                err.contains(named),
+                "error must name {named} for {vars:?}, got: {err}"
+            );
+        }
+        // The https refusal explains itself rather than just failing.
+        let err = resolve_from(&[("VIBE_ROUTER_URL", "https://example.com")]).unwrap_err();
+        assert!(err.contains("https is not supported"), "{err}");
     }
 
     // The models fetch reads its endpoint from the environment, so the

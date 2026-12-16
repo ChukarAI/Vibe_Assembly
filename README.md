@@ -466,13 +466,22 @@ Common environment variables:
 
 | Variable | Purpose |
 |---|---|
-| `VIBE_ROUTER_HOST` / `VIBE_ROUTER_PORT` | Router address (default `127.0.0.1:20128`) |
+| `VIBE_ROUTER_URL` | Router base URL, e.g. `http://127.0.0.1:20130` (optional `/v1` base prefix; `http` only). Moves every Router call — assignment, models, and chat completions |
+| `VIBE_ROUTER_HOST` / `VIBE_ROUTER_PORT` | Router address (default `127.0.0.1:20128`); each overrides the matching part of `VIBE_ROUTER_URL` |
 | `VIBE_ROUTER_PATH` | Assignment endpoint path (default `/v1/assignment`, public; falls back to the admin-guarded `/api/assignment` and `/v1/models`) |
 | `VIBE_ROUTER_CHAT_PATH` | Chat completions path (default `/v1/chat/completions`) |
 | `VIBE_ROUTER_TOKEN` / `VIBE_ROUTER_BEARER` / `NINEROUTER_API_KEY` | Router bearer credentials (environment-first) |
 | `VIBE_ROUTER_API_KEY` / `VIBE_ROUTER_KEY` | Router API-key credentials (environment-first) |
 | `VIBE_MODE` / `VIBE_LANG` / `VIBE_MODEL` | Initial desktop selectors (CLI and TUI use flags) |
 | `VIBE_ASSEMBLY_PROFILE` | Force `auto`, `vps`, `portable`, or `workstation` |
+
+Router endpoint variables resolve as one endpoint (ADR-057):
+`VIBE_ROUTER_URL` is the base, the component variables override
+individual parts, and anything unset keeps the `127.0.0.1:20128`
+default. A set-but-malformed value (bad port, `https://` URL, a
+`host:port` in `VIBE_ROUTER_HOST`, …) refuses the run with
+`invalid_router_endpoint` before any call — it never silently falls
+back to the default Router. An empty value counts as unset.
 
 Model resolution order: pinned `--model`, per-mode override
 (`.ai/models/<mode>.txt` or `.ai/model_<mode>.txt`), live router assignment,
