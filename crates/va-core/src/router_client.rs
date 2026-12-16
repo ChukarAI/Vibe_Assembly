@@ -19,6 +19,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::model_profile::StrengthTier;
 use crate::modes::ReasoningEffort;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -196,7 +197,7 @@ pub enum RouterStatus {
     Offline,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RouterRole {
     pub mode: String,
     pub model: String,
@@ -212,6 +213,89 @@ pub struct RouterRole {
     /// `unavailable`), when the assignment states one.
     #[serde(default)]
     pub status: Option<String>,
+    /// ADR-094 model intelligence, when the assignment states it:
+    /// family, free flag, tool support, stated strength tier and
+    /// coding-strength permille. All absent = not advertised.
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub free: Option<bool>,
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
+    #[serde(default)]
+    pub stated_tier: Option<StrengthTier>,
+    #[serde(default)]
+    pub coding_strength_permille: Option<u32>,
+}
+
+/// Parse stated model intelligence (ADR-094) from one advertised
+/// object (a `/v1/models` entry or an assignment role). Tolerant
+/// by design: every field optional, unknown shapes ignored, never
+/// coerced. Accepted names — tier: `tier`|`strength_tier`|
+/// `quality_tier` (canonical weak|standard|strong only); coding
+/// strength: `coding_strength`|`coding_score`|`quality_score`|
+/// `benchmark_score`|`strength_score`, also nested under
+/// `intelligence`|`quality`|`benchmarks` (`coding`|`coding_strength`
+/// |`score`); a 0..=1 score scales ×1000, 1<score≤100 scales ×10,
+/// anything else is not a score. `family` string, `free` bool,
+/// `supports_tools` bool.
+pub(crate) type AdvertisedIntelligence = (
+    Option<String>,
+    Option<bool>,
+    Option<bool>,
+    Option<StrengthTier>,
+    Option<u32>,
+);
+
+pub(crate) fn parse_intelligence(item: &serde_json::Value) -> AdvertisedIntelligence {
+    let family = item
+        .get("family")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty());
+    let free = item.get("free").and_then(|v| v.as_bool());
+    let supports_tools = item.get("supports_tools").and_then(|v| v.as_bool());
+    let tier_of = |obj: &serde_json::Value| {
+        ["tier", "strength_tier", "quality_tier"]
+            .iter()
+            .find_map(|k| obj.get(k).and_then(|v| v.as_str()))
+            .and_then(|s| s.parse::<StrengthTier>().ok())
+    };
+    let score_of = |obj: &serde_json::Value, keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| obj.get(k).and_then(|v| v.as_f64()))
+            .and_then(|score| {
+                if (0.0..=1.0).contains(&score) {
+                    Some((score * 1000.0).round() as u32)
+                } else if score > 1.0 && score <= 100.0 {
+                    Some((score * 10.0).round() as u32)
+                } else {
+                    None
+                }
+            })
+    };
+    let mut stated_tier = tier_of(item);
+    let mut permille = score_of(
+        item,
+        &[
+            "coding_strength",
+            "coding_score",
+            "quality_score",
+            "benchmark_score",
+            "strength_score",
+        ],
+    );
+    for nest in ["intelligence", "quality", "benchmarks"] {
+        if let Some(obj) = item.get(nest).filter(|v| v.is_object()) {
+            if stated_tier.is_none() {
+                stated_tier = tier_of(obj);
+            }
+            if permille.is_none() {
+                permille = score_of(obj, &["coding", "coding_strength", "score"]);
+            }
+        }
+    }
+    (family, free, supports_tools, stated_tier, permille)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1110,8 +1194,15 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
             continue;
         }
 
-        let (model, class, context_window, status, role_size) = match value {
-            serde_json::Value::String(s) => (s.clone(), None, None, None, None),
+        let (model, class, context_window, status, role_size, intelligence) = match value {
+            serde_json::Value::String(s) => (
+                s.clone(),
+                None,
+                None,
+                None,
+                None,
+                (None, None, None, None, None),
+            ),
             serde_json::Value::Object(o) => {
                 let m = o
                     .get("model")
@@ -1135,7 +1226,8 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
                     .or_else(|| o.get("ticket_size"))
                     .and_then(|v| v.as_str())
                     .map(String::from);
-                (m, c, context_window, status, role_size)
+                let intelligence = parse_intelligence(&serde_json::Value::Object(o.clone()));
+                (m, c, context_window, status, role_size, intelligence)
             }
             _ => continue,
         };
@@ -1146,6 +1238,7 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
         if let Some(size) = &size {
             sizes.insert(norm_mode.clone(), size.clone());
         }
+        let (family, free, supports_tools, stated_tier, coding_strength_permille) = intelligence;
         roles.push(RouterRole {
             mode: norm_mode,
             model,
@@ -1153,6 +1246,11 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
             recommended_ticket_size: size,
             context_window,
             status,
+            family,
+            free,
+            supports_tools,
+            stated_tier,
+            coding_strength_permille,
         });
     }
 
@@ -1217,12 +1315,21 @@ fn extract_telemetry(headers: &BTreeMap<String, String>) -> RouterTelemetry {
 /// price is never invented here, only preserved when stated. The
 /// value is comparable across models (cheaper vs dearer); it is not
 /// a per-call cost prediction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GatewayModel {
     pub id: String,
     pub effort_levels: Option<Vec<String>>,
     pub members: Option<Vec<String>>,
     pub price_micros: Option<u64>,
+    /// ADR-094 advertised intelligence: `context_length` or
+    /// `context_window`, `family`, `free`, `supports_tools`,
+    /// stated tier, coding-strength permille. Absent = unknown.
+    pub context_window: Option<u64>,
+    pub family: Option<String>,
+    pub free: Option<bool>,
+    pub supports_tools: Option<bool>,
+    pub stated_tier: Option<StrengthTier>,
+    pub coding_strength_permille: Option<u32>,
 }
 
 fn gateway_model(item: &serde_json::Value, id: String) -> GatewayModel {
@@ -1236,6 +1343,8 @@ fn gateway_model(item: &serde_json::Value, id: String) -> GatewayModel {
                 .collect::<Vec<_>>()
         })
     };
+    let (family, free, supports_tools, stated_tier, coding_strength_permille) =
+        parse_intelligence(item);
     GatewayModel {
         id,
         effort_levels: strings("effort_levels"),
@@ -1244,6 +1353,16 @@ fn gateway_model(item: &serde_json::Value, id: String) -> GatewayModel {
         // anything else (absent, string, float, negative) is unknown,
         // never coerced into a number the Router did not state.
         price_micros: item.get("price_micros").and_then(|v| v.as_u64()),
+        context_window: item
+            .get("context_length")
+            .or_else(|| item.get("context_window"))
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0),
+        family,
+        free,
+        supports_tools,
+        stated_tier,
+        coding_strength_permille,
     }
 }
 
@@ -1270,9 +1389,7 @@ pub fn parse_v1_models_detailed(body: &str) -> Result<Vec<GatewayModel>, String>
             if let Some(id) = item.as_str() {
                 models.push(GatewayModel {
                     id: id.to_string(),
-                    effort_levels: None,
-                    members: None,
-                    price_micros: None,
+                    ..GatewayModel::default()
                 });
             } else if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
                 models.push(gateway_model(item, name.to_string()));
@@ -1310,6 +1427,7 @@ pub fn assignment_from_models(models: &[String], source: &str) -> RouterAssignme
             recommended_ticket_size: Some("M".to_string()),
             context_window: None,
             status: None,
+            ..RouterRole::default()
         });
         sizes.insert(mode, "M".to_string());
     }
@@ -2162,6 +2280,40 @@ mod tests {
         let chat = a.roles.iter().find(|r| r.mode == "chat").unwrap();
         assert_eq!(chat.context_window, None);
         assert_eq!(chat.status, None);
+    }
+
+    #[test]
+    fn parses_advertised_model_intelligence_tolerantly() {
+        // ADR-094: stated tier / coding strength / family / free /
+        // supports_tools / context_length parse from both payloads;
+        // absence and junk stay absent, never coerced.
+        let models = parse_v1_models_detailed(
+            r#"{"data":[
+                {"id":"deepseek/deepseek-v3:free","context_length":131072,"family":"deepseek","free":true,"supports_tools":true,"quality_tier":"strong","coding_strength":0.82},
+                {"id":"qwen/qwen3-1.7b","intelligence":{"coding":24}},
+                {"id":"mystery","tier":"huge","coding_strength":9000,"free":"yes"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(models[0].context_window, Some(131_072));
+        assert_eq!(models[0].family.as_deref(), Some("deepseek"));
+        assert_eq!(models[0].free, Some(true));
+        assert_eq!(models[0].supports_tools, Some(true));
+        assert_eq!(models[0].stated_tier, Some(StrengthTier::Strong));
+        assert_eq!(models[0].coding_strength_permille, Some(820));
+        assert_eq!(models[1].coding_strength_permille, Some(240));
+        assert_eq!(models[2].stated_tier, None);
+        assert_eq!(models[2].coding_strength_permille, None);
+        assert_eq!(models[2].free, None);
+
+        let a = parse_assignment(
+            r#"{"roles":{"code":{"model":"deepseek/deepseek-v3:free","family":"deepseek","free":true,"strength_tier":"weak","benchmark_score":61}}}"#,
+        )
+        .unwrap();
+        let code = &a.roles[0];
+        assert_eq!(code.family.as_deref(), Some("deepseek"));
+        assert_eq!(code.stated_tier, Some(StrengthTier::Weak));
+        assert_eq!(code.coding_strength_permille, Some(610));
     }
 
     #[test]

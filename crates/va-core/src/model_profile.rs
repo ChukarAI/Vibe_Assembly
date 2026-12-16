@@ -149,6 +149,24 @@ pub struct ModelSignals {
     /// `Some(vec![])` = advertised as none — a stated absence, scored
     /// differently from silence.
     pub effort_levels: Option<Vec<String>>,
+    /// Stated strength tier from Router/Radar model intelligence
+    /// (`tier` / `strength_tier` / `quality_tier`, ADR-094). When
+    /// present it beats every heuristic below: a measured/stated
+    /// quality is evidence, an id substring is a guess.
+    pub stated_tier: Option<StrengthTier>,
+    /// Stated coding strength, permille 0..=1000 (normalized from
+    /// a 0..=1 or 0..=100 score by the parser). Second only to
+    /// `stated_tier`.
+    pub coding_strength_permille: Option<u32>,
+    /// Model family (`family`), when advertised. Recorded for
+    /// placement/reporting; scores nothing by itself.
+    pub family: Option<String>,
+    /// Stated free/paid (`free`). A price, not a strength: scores
+    /// nothing (ADR-081), recorded so placement can see it.
+    pub free: Option<bool>,
+    /// Stated tool support (`supports_tools`). Scores nothing;
+    /// recorded for placement.
+    pub supports_tools: Option<bool>,
 }
 
 impl ModelSignals {
@@ -168,6 +186,21 @@ impl ModelSignals {
         }
         if self.effort_levels.is_none() {
             self.effort_levels = other.effort_levels;
+        }
+        if self.stated_tier.is_none() {
+            self.stated_tier = other.stated_tier;
+        }
+        if self.coding_strength_permille.is_none() {
+            self.coding_strength_permille = other.coding_strength_permille;
+        }
+        if self.family.is_none() {
+            self.family = other.family;
+        }
+        if self.free.is_none() {
+            self.free = other.free;
+        }
+        if self.supports_tools.is_none() {
+            self.supports_tools = other.supports_tools;
         }
     }
 
@@ -309,6 +342,8 @@ impl ModelSignals {
             || self.context_window.is_some()
             || self.ticket_size.is_some()
             || self.effort_levels.is_some()
+            || self.stated_tier.is_some()
+            || self.coding_strength_permille.is_some()
             || parse_param_billions(model_id).is_some()
     }
 
@@ -322,6 +357,22 @@ impl ModelSignals {
     /// Mixed evidence nets out in the score: the Router's code
     /// defaults (coder +1, ticket S −1) stay Standard.
     pub fn derive(&self, model_id: &str) -> Option<StrengthTier> {
+        // ADR-094: stated intelligence first. A Router/Radar tier
+        // or coding-strength score is measured evidence; the
+        // heuristic score below is only the fallback for models
+        // nobody has measured yet.
+        if let Some(tier) = self.stated_tier {
+            return Some(tier);
+        }
+        if let Some(permille) = self.coding_strength_permille {
+            return Some(if permille >= 700 {
+                StrengthTier::Strong
+            } else if permille <= 350 {
+                StrengthTier::Weak
+            } else {
+                StrengthTier::Standard
+            });
+        }
         if !self.has_source(model_id) {
             return None;
         }
@@ -458,6 +509,7 @@ mod tests {
             ticket_size: ticket_size.map(str::to_string),
             effort_levels: effort_levels
                 .map(|levels| levels.into_iter().map(str::to_string).collect()),
+            ..ModelSignals::default()
         }
     }
 
@@ -589,6 +641,33 @@ mod tests {
         for (signals, id, expected) in cases {
             assert_eq!(signals.derive(id), expected, "{id} with {signals:?}");
         }
+    }
+
+    #[test]
+    fn stated_intelligence_beats_heuristics() {
+        // ADR-094: a stated tier wins over a tiny id; a stated
+        // coding strength wins over class/context heuristics.
+        let mut s = signals(Some("fast"), Some(32_768), Some("S"), None);
+        s.stated_tier = Some(StrengthTier::Strong);
+        assert_eq!(s.derive("qwen3-1.7b"), Some(StrengthTier::Strong));
+        let mut s = signals(Some("flagship"), Some(262_144), None, None);
+        s.coding_strength_permille = Some(200);
+        assert_eq!(s.derive("big-model"), Some(StrengthTier::Weak));
+        let mut s = ModelSignals {
+            coding_strength_permille: Some(850),
+            ..ModelSignals::default()
+        };
+        assert_eq!(s.derive("mystery"), Some(StrengthTier::Strong));
+        s.coding_strength_permille = Some(500);
+        assert_eq!(s.derive("mystery"), Some(StrengthTier::Standard));
+        // family/free/supports_tools alone are not a source.
+        let s = ModelSignals {
+            family: Some("deepseek".into()),
+            free: Some(true),
+            supports_tools: Some(true),
+            ..ModelSignals::default()
+        };
+        assert_eq!(s.derive("mystery"), None);
     }
 
     #[test]

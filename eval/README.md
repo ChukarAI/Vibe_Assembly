@@ -62,3 +62,10 @@ without dropping pass rate.
    append-mostly: changing a fixture invalidates old baselines,
    so add new fixtures instead of editing existing ones where
    possible, and say so when you must.
+
+## Fixture change log
+
+- 2026-12-16 (ADR-094): `create-wordfreq-cli` example/check aligned
+  to the task's stated tie-break (count desc, then word asc):
+  `cat 2` before `the 2`. Baselines for this fixture from before
+  this date are not comparable.

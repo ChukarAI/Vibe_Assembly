@@ -1462,7 +1462,12 @@ impl LiveRouterPlanner {
                         class: r.class.clone(),
                         context_window: r.context_window,
                         ticket_size: r.recommended_ticket_size.clone(),
-                        effort_levels: None,
+                        stated_tier: r.stated_tier,
+                        coding_strength_permille: r.coding_strength_permille,
+                        family: r.family.clone(),
+                        free: r.free,
+                        supports_tools: r.supports_tools,
+                        ..ModelSignals::default()
                     });
             }
             if let Some(model) = self.models.get(role) {
@@ -13720,6 +13725,7 @@ mod tests {
                 context_window: Some(131_072),
                 ticket_size: None,
                 effort_levels: None,
+                ..ModelSignals::default()
             },
         );
         let mut planner = LiveRouterPlanner::with_config(config);

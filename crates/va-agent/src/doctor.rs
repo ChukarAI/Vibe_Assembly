@@ -838,6 +838,7 @@ mod tests {
             effort_levels: None,
             members: None,
             price_micros: None,
+            ..Default::default()
         }]);
         let checks = run_doctor_checks_with(&root, &advertised);
         assert!(checks.iter().all(|c| c.status != "fail"), "{checks:?}");

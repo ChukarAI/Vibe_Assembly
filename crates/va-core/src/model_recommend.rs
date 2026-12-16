@@ -245,24 +245,28 @@ mod tests {
                 ]),
                 members: None,
                 price_micros: None,
+                ..Default::default()
             },
             GatewayModel {
                 id: "deepseek-r1:free".to_string(),
                 effort_levels: None,
                 members: None,
                 price_micros: None,
+                ..Default::default()
             },
             GatewayModel {
                 id: "daily-free".to_string(),
                 effort_levels: None,
                 members: Some(vec!["deepseek-r1:free".to_string()]),
                 price_micros: None,
+                ..Default::default()
             },
             GatewayModel {
                 id: "mystery-model-xyz".to_string(),
                 effort_levels: None,
                 members: None,
                 price_micros: None,
+                ..Default::default()
             },
         ]
     }
