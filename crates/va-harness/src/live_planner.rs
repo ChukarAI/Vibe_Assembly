@@ -27,7 +27,7 @@ use va_core::parser::parse_active_task;
 use va_core::router_client::{
     anthropic_chat_completion, chat_completion, chat_completion_tls, fetch_assignment_with_context,
     resolve_router_endpoint, ChatMessage, RequestContext, RouterAuth, RouterEndpoint, RouterStatus,
-    WireFormat,
+    WireFormat, DEFAULT_CHAT_TIMEOUT_MS,
 };
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
@@ -60,6 +60,11 @@ pub struct LivePlannerConfig {
     /// desktop's direct-provider / local-node routing).
     pub endpoint_error: Option<String>,
     pub auth: RouterAuth,
+    /// Base per-call completion timeout in milliseconds: the default
+    /// layer of the ADR-065 resolution (180 s unless a caller sets this
+    /// directly, as the desktop/tests do). A role-map `call_timeout_ms`
+    /// wins over it for that role; the run-wide `call_timeout_ms`
+    /// override below wins over both.
     pub timeout_ms: u64,
     pub repomap_token_budget: usize,
     pub verification_command: Option<String>,
@@ -138,6 +143,20 @@ pub struct LivePlannerConfig {
     /// map was validated 1..=131072 when the role map was read, so the
     /// planner trusts it without re-checking.
     pub role_max_tokens: BTreeMap<String, u32>,
+    /// Per-call completion timeout (`call_timeout_ms`, ADR-065) for
+    /// every model call in this run: the highest-precedence override
+    /// (CLI `--call-timeout-ms`, MCP `call_timeout_ms`), run-wide — it
+    /// overrides every role. `None` means "no per-call override".
+    /// Values arriving through the agent surfaces were validated
+    /// 10000..=600000 before the run started; the planner trusts them.
+    pub call_timeout_ms: Option<u64>,
+    /// Per-role per-call completion timeouts from
+    /// `.ai/agent_roles.json` (role slug -> milliseconds). A role's
+    /// own value wins over the `timeout_ms` default above; the
+    /// per-call `call_timeout_ms` above wins over both. Every value
+    /// in this map was validated 10000..=600000 when the role map was
+    /// read, so the planner trusts it without re-checking.
+    pub role_call_timeout_ms: BTreeMap<String, u64>,
     pub context: ContextWindowConfig,
     /// Explicit task text from `vibe-assembly prompt/chat`.
     pub task_prompt: Option<String>,
@@ -169,7 +188,7 @@ impl LivePlannerConfig {
             router_assignment_path: endpoint.assignment_path,
             endpoint_error,
             auth: RouterAuth::discover(Some(repo_root)),
-            timeout_ms: 180_000,
+            timeout_ms: DEFAULT_CHAT_TIMEOUT_MS,
             repomap_token_budget: 2048,
             verification_command: None,
             mock_actions: None,
@@ -190,6 +209,8 @@ impl LivePlannerConfig {
             temperature: 0.2,
             max_tokens: None,
             role_max_tokens: BTreeMap::new(),
+            call_timeout_ms: None,
+            role_call_timeout_ms: BTreeMap::new(),
             context: ContextWindowConfig::default(),
             task_prompt: None,
             wire_format: WireFormat::OpenAi,
@@ -210,6 +231,36 @@ impl LivePlannerConfig {
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
         self
+    }
+}
+
+/// Finalization reserve held back from the run deadline when a
+/// completion attempt's timeout is clamped to the time left (ADR-065):
+/// 5 s to record the outcome, write the run record/checkpoint and emit
+/// the terminal event after the last attempt ends, instead of the
+/// attempt consuming the deadline to the millisecond and the run dying
+/// mid-finalization. It is deliberately small against the 180 s
+/// default call timeout — it bounds bookkeeping, not verification
+/// (a local verify command can take far longer and is not gated by
+/// the reserve; see ADR-036) — and it is not configurable: one stated
+/// number, like the ADR-036 reserve being exactly one call timeout.
+const DEADLINE_FINALIZATION_RESERVE_MS: u64 = 5_000;
+
+/// The effective timeout for one completion attempt (ADR-065): the
+/// configured per-call timeout, clamped so the attempt cannot run
+/// past the run deadline minus the finalization reserve. `None`
+/// remaining (no deadline set) means the configured timeout stands.
+/// `Some(remaining)` at or below the reserve returns `None`: the
+/// attempt must not start at all. With ample time left
+/// (`remaining >= configured + reserve`) the full configured timeout
+/// is returned unchanged.
+fn deadline_clamped_timeout_ms(configured_ms: u64, remaining_ms: Option<u64>) -> Option<u64> {
+    match remaining_ms {
+        None => Some(configured_ms),
+        Some(remaining) => remaining
+            .checked_sub(DEADLINE_FINALIZATION_RESERVE_MS)
+            .filter(|budget| *budget > 0)
+            .map(|budget| configured_ms.min(budget)),
     }
 }
 
@@ -262,8 +313,9 @@ pub struct LiveRouterPlanner {
     cancel_file: Option<std::path::PathBuf>,
     /// The run's wall-clock deadline, handed over by the engine via
     /// `Planner::set_deadline` (ADR-036). `None` means no deadline was
-    /// set — the historical behaviour, no reserve. The planner checks
-    /// the reserve against it before every completion.
+    /// set — the historical behaviour, no reserve and no clamping.
+    /// The planner checks the reserve against it before starting a
+    /// completion and clamps every attempt's timeout to it (ADR-065).
     deadline: Option<std::time::Instant>,
     /// The planner role that produced the last action, for the engine's
     /// per-role tool scoping (see `Planner::acting_role`).
@@ -551,28 +603,61 @@ impl LiveRouterPlanner {
     /// `role`: run-wide cap, then the role's cap, then cancellation.
     /// Emits a `cost_exceeded` event on a cap trip so the run log shows
     /// which budget fired, for which role, at what spend.
-    /// Deadline reserve (ADR-036): refuse to start a model completion
-    /// when less than one per-call completion timeout
-    /// (`config.timeout_ms`, 180 s by default) remains before the run
-    /// deadline. A call started with less time than its own timeout
-    /// can only overrun the deadline — the evidence is todo step 2f,
-    /// which started 1 s before the deadline and burned a full
-    /// model-call chain past it. No deadline means no reserve (the
-    /// historical behaviour). `steps` is best-effort here — the engine
-    /// overwrites it with the completed step count when the error
-    /// surfaces from `next_action`; outside a run (`ask`) it is 0.
-    fn check_deadline_reserve(&self) -> Result<(), EngineError> {
+    /// Deadline reserve (ADR-036): refuse to START a model completion
+    /// when less than one configured per-call completion timeout for
+    /// this role (ADR-065 resolution; 180 s by default) remains before
+    /// the run deadline. A call started with less time than its own
+    /// timeout can only overrun the deadline — the evidence is todo
+    /// step 2f, which started 1 s before the deadline and burned a
+    /// full model-call chain past it. No deadline means no reserve
+    /// (the historical behaviour). This gate runs once per
+    /// `complete()` — a new completion (a repair re-prompt, a read
+    /// round, the next step's call) is new model work and is gated;
+    /// the transport retry and fallback attempts *inside* one
+    /// completion are a continuation of work already started, so they
+    /// are not re-gated by the full reserve but clamped instead (see
+    /// `attempt_timeout_ms`, ADR-065). `steps` is best-effort here —
+    /// the engine overwrites it with the completed step count when
+    /// the error surfaces from `next_action`; outside a run (`ask`)
+    /// it is 0.
+    fn check_deadline_reserve(&self, role: &str) -> Result<(), EngineError> {
         let Some(deadline) = self.deadline else {
             return Ok(());
         };
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining < std::time::Duration::from_millis(self.config.timeout_ms) {
+        if remaining < std::time::Duration::from_millis(self.configured_call_timeout_ms(role)) {
             return Err(EngineError::DeadlineReserve {
                 steps: (self.step_index as u32).saturating_sub(1),
                 remaining_ms: remaining.as_millis() as u64,
             });
         }
         Ok(())
+    }
+
+    /// The timeout one completion attempt actually gets (ADR-065):
+    /// the role's configured timeout, clamped to the time left before
+    /// the run deadline minus the finalization reserve, so a hung
+    /// retry or fallback attempt cannot eat past the deadline. When
+    /// only the reserve (or less) remains, the attempt does not start
+    /// and the run ends with the deadline error naming the remaining
+    /// milliseconds — the same `DeadlineReserve` outcome (and
+    /// `deadline_exceeded` kind) as the start gate. The first attempt
+    /// of a completion that passed the start gate with ample time
+    /// gets its full configured timeout.
+    fn attempt_timeout_ms(&self, role: &str) -> Result<u64, EngineError> {
+        let configured = self.configured_call_timeout_ms(role);
+        let Some(deadline) = self.deadline else {
+            return Ok(configured);
+        };
+        let remaining_ms = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u64;
+        deadline_clamped_timeout_ms(configured, Some(remaining_ms)).ok_or(
+            EngineError::DeadlineReserve {
+                steps: (self.step_index as u32).saturating_sub(1),
+                remaining_ms,
+            },
+        )
     }
 
     fn check_caps(&mut self, role: &str, session: &Session) -> Result<(), EngineError> {
@@ -697,6 +782,20 @@ impl LiveRouterPlanner {
             .max_tokens
             .or_else(|| self.config.role_max_tokens.get(role).copied())
             .unwrap_or(va_core::router_client::DEFAULT_MAX_TOKENS)
+    }
+
+    /// The configured per-call completion timeout for one role,
+    /// resolved in precedence order (ADR-065): the run-wide per-call
+    /// override first, then the role's own map value, then the
+    /// `timeout_ms` default (180 s). This is the timeout before the
+    /// deadline clamp (`attempt_timeout_ms`); the JSON-repair
+    /// re-prompt and every retry/fallback attempt resolve it the same
+    /// way, by construction.
+    fn configured_call_timeout_ms(&self, role: &str) -> u64 {
+        self.config
+            .call_timeout_ms
+            .or_else(|| self.config.role_call_timeout_ms.get(role).copied())
+            .unwrap_or(self.config.timeout_ms)
     }
 
     /// Access the generated repository symbol map text.
@@ -1235,13 +1334,14 @@ impl LiveRouterPlanner {
             )));
         }
         // Deadline reserve (ADR-036): refuse to start a completion when
-        // less than one per-call timeout remains. This sits before
-        // `resolve_model` on purpose — the assignment fetch is a network
-        // call too, and a refused step must not touch the network at
-        // all. The same check runs again inside the attempt loop, next
-        // to `check_caps`, so a retry or fallback after a long first
-        // call is gated as well.
-        self.check_deadline_reserve()?;
+        // less than one configured per-call timeout for this role
+        // remains. This sits before `resolve_model` on purpose — the
+        // assignment fetch is a network call too, and a refused step
+        // must not touch the network at all. Inside the attempt loop
+        // the retry/fallback attempts are not re-gated by this full
+        // reserve; their timeouts are clamped to the deadline instead
+        // (ADR-065, `attempt_timeout_ms`).
+        self.check_deadline_reserve(role)?;
         // Budget downgrade (ADR-064): at 80% of the run-wide cap,
         // code/debug switch to a cheaper configured fallback for
         // the remaining steps. Evaluated before candidate
@@ -1273,10 +1373,18 @@ impl LiveRouterPlanner {
                 // overshoot its cap: its price is only known after it
                 // returns.
                 self.check_caps(role, session)?;
-                // Deadline reserve (ADR-036): same position, same
-                // reason — a retry or fallback started with less than
-                // one call timeout left can only overrun the deadline.
-                self.check_deadline_reserve()?;
+                // Deadline-aware attempt timeout (ADR-065): every
+                // attempt — first, transport retry, fallback — gets
+                // the configured timeout clamped to the time left
+                // before the deadline minus the finalization reserve,
+                // so a hung retry cannot eat past the deadline; when
+                // only the reserve remains the attempt does not start
+                // and the run ends on the deadline error. (The full
+                // ADR-036 reserve gated starting this completion, at
+                // entry above; re-gating a continuation attempt by a
+                // whole call timeout would throw away a fallback that
+                // could still answer inside the time left.)
+                let attempt_timeout_ms = self.attempt_timeout_ms(role)?;
                 let ctx = RequestContext {
                     role: Some(role.to_string()),
                     node_id: session.head(),
@@ -1311,7 +1419,7 @@ impl LiveRouterPlanner {
                             &messages,
                             self.config.temperature,
                             Some(self.effective_max_tokens(role)),
-                            self.config.timeout_ms,
+                            attempt_timeout_ms,
                         )
                     }
                     WireFormat::OpenAi if self.config.tls => chat_completion_tls(
@@ -1324,7 +1432,7 @@ impl LiveRouterPlanner {
                         &messages,
                         self.config.temperature,
                         Some(self.effective_max_tokens(role)),
-                        self.config.timeout_ms,
+                        attempt_timeout_ms,
                     ),
                     WireFormat::OpenAi => chat_completion(
                         &self.config.router_host,
@@ -1336,7 +1444,7 @@ impl LiveRouterPlanner {
                         &messages,
                         self.config.temperature,
                         Some(self.effective_max_tokens(role)),
-                        self.config.timeout_ms,
+                        attempt_timeout_ms,
                     ),
                 };
                 match completion {
@@ -4631,14 +4739,14 @@ mod tests {
         let root = temp_root("reserve-helper");
         // No deadline: no reserve, whatever the timeout.
         let plain = LiveRouterPlanner::new(&root);
-        assert!(plain.check_deadline_reserve().is_ok());
+        assert!(plain.check_deadline_reserve("code").is_ok());
 
         // Ample time: a 1 h deadline against the 180 s default timeout.
         let mut ample = LiveRouterPlanner::new(&root);
         ample.set_deadline(Some(
             std::time::Instant::now() + std::time::Duration::from_secs(3600),
         ));
-        assert!(ample.check_deadline_reserve().is_ok());
+        assert!(ample.check_deadline_reserve("code").is_ok());
 
         // Less than one call timeout: trips.
         let mut short = LiveRouterPlanner::new(&root);
@@ -4646,7 +4754,7 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(60),
         ));
         assert!(matches!(
-            short.check_deadline_reserve(),
+            short.check_deadline_reserve("code"),
             Err(EngineError::DeadlineReserve { .. })
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -5675,6 +5783,74 @@ mod tests {
         (port, handle, bodies)
     }
 
+    /// Like `run_fake_router_capturing`, but each scripted response is
+    /// delayed by the given milliseconds before it is sent, and each
+    /// connection is handled on its own thread — a client that times
+    /// out and retries must not queue behind the slow response it
+    /// abandoned (ADR-065 slow-server tests). Script order is accept
+    /// order.
+    fn run_fake_router_delayed(
+        responses: Vec<(u16, String, u64)>,
+    ) -> (
+        u16,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        let handle = std::thread::spawn(move || {
+            for (status, body, delay_ms) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let recorded = recorded.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while stream.read(&mut byte).unwrap_or(0) == 1 {
+                        head.push(byte[0]);
+                        if head.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head_text = String::from_utf8_lossy(&head).to_string();
+                    let content_len = head_text
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    let mut body_buf = vec![0u8; content_len];
+                    let _ = stream.read_exact(&mut body_buf);
+                    recorded
+                        .lock()
+                        .expect("request recorder")
+                        .push(String::from_utf8_lossy(&body_buf).into_owned());
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    let reason = match status {
+                        200 => "OK",
+                        429 => "Too Many Requests",
+                        _ => "Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        (port, handle, bodies)
+    }
+
     /// One fake chat-completion body carrying `content` as the model's
     /// message text.
     fn chat_body(content: &str) -> String {
@@ -5817,6 +5993,317 @@ mod tests {
         let planner = LiveRouterPlanner::with_config(config);
         assert_eq!(planner.effective_max_tokens("code"), 4096);
         assert_eq!(planner.effective_max_tokens("debug"), 4096);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn configured_call_timeout_ms_resolves_override_then_role_then_default() {
+        let root = temp_root("call-timeout-precedence");
+        // Nothing set: the unchanged 180 s default (ADR-065).
+        let config = LivePlannerConfig::default_for(&root);
+        assert_eq!(config.timeout_ms, 180_000);
+        assert_eq!(config.call_timeout_ms, None);
+        let planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(planner.configured_call_timeout_ms("code"), 180_000);
+        // A role's own map value wins over the default, for that role
+        // only; other roles still get the default.
+        let mut config = LivePlannerConfig::default_for(&root);
+        config
+            .role_call_timeout_ms
+            .insert("code".to_string(), 60_000);
+        let planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(planner.configured_call_timeout_ms("code"), 60_000);
+        assert_eq!(planner.configured_call_timeout_ms("debug"), 180_000);
+        // The run-wide per-call override wins over the role's value,
+        // for every role.
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.call_timeout_ms = Some(30_000);
+        config
+            .role_call_timeout_ms
+            .insert("code".to_string(), 60_000);
+        let planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(planner.configured_call_timeout_ms("code"), 30_000);
+        assert_eq!(planner.configured_call_timeout_ms("debug"), 30_000);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deadline_clamped_timeout_ms_computation() {
+        // No deadline: the configured timeout stands.
+        assert_eq!(deadline_clamped_timeout_ms(180_000, None), Some(180_000));
+        // Ample time: a first attempt gets its full configured timeout.
+        assert_eq!(
+            deadline_clamped_timeout_ms(180_000, Some(900_000)),
+            Some(180_000)
+        );
+        assert_eq!(
+            deadline_clamped_timeout_ms(60_000, Some(65_000)),
+            Some(60_000),
+            "remaining == configured + reserve is exactly ample"
+        );
+        // Tight: clamped to remaining minus the 5 s finalization reserve.
+        assert_eq!(
+            deadline_clamped_timeout_ms(60_000, Some(64_999)),
+            Some(59_999)
+        );
+        assert_eq!(
+            deadline_clamped_timeout_ms(60_000, Some(30_000)),
+            Some(25_000)
+        );
+        assert_eq!(deadline_clamped_timeout_ms(60_000, Some(5_001)), Some(1));
+        // Only the reserve (or less) left: the attempt must not start.
+        assert_eq!(deadline_clamped_timeout_ms(60_000, Some(5_000)), None);
+        assert_eq!(deadline_clamped_timeout_ms(60_000, Some(1)), None);
+        assert_eq!(deadline_clamped_timeout_ms(60_000, Some(0)), None);
+    }
+
+    #[test]
+    fn attempt_timeout_ms_clamps_to_the_deadline_and_refuses_inside_the_reserve() {
+        let root = temp_root("attempt-timeout");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config
+            .role_call_timeout_ms
+            .insert("code".to_string(), 60_000);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        // No deadline: full configured timeout.
+        assert_eq!(planner.attempt_timeout_ms("code").unwrap(), 60_000);
+        // Ample deadline: still the full configured timeout.
+        planner.set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        ));
+        assert_eq!(planner.attempt_timeout_ms("code").unwrap(), 60_000);
+        // 30 s left against a 60 s configured timeout: clamped to
+        // ~25 s (30 s minus the 5 s reserve). (Starting a *new*
+        // completion here would trip the ADR-036 reserve; this is the
+        // continuation-attempt computation inside one completion.)
+        planner.set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        ));
+        let clamped = planner.attempt_timeout_ms("code").unwrap();
+        assert!(
+            (24_000..=25_000).contains(&clamped),
+            "clamped attempt timeout: {clamped}"
+        );
+        // Inside the reserve: no attempt, deadline error naming the
+        // remaining milliseconds.
+        planner.set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(4),
+        ));
+        match planner.attempt_timeout_ms("code") {
+            Err(EngineError::DeadlineReserve { remaining_ms, .. }) => {
+                assert!(remaining_ms > 0 && remaining_ms <= 4_000, "{remaining_ms}");
+            }
+            other => panic!("expected DeadlineReserve, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deadline_reserve_uses_the_roles_configured_timeout() {
+        // ADR-036 gate, ADR-065 timeout: with 90 s left, a role
+        // configured for 60 s calls may start new work, while a role
+        // on the 180 s default may not.
+        let root = temp_root("reserve-per-role");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config
+            .role_call_timeout_ms
+            .insert("code".to_string(), 60_000);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner.set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(90),
+        ));
+        assert!(planner.check_deadline_reserve("code").is_ok());
+        assert!(matches!(
+            planner.check_deadline_reserve("debug"),
+            Err(EngineError::DeadlineReserve { .. })
+        ));
+        // The run-wide override re-gates every role.
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.call_timeout_ms = Some(120_000);
+        config
+            .role_call_timeout_ms
+            .insert("code".to_string(), 60_000);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner.set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(90),
+        ));
+        assert!(matches!(
+            planner.check_deadline_reserve("code"),
+            Err(EngineError::DeadlineReserve { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slow_primary_honours_the_configured_call_timeout_and_falls_back() {
+        // ADR-065: a short configured timeout aborts a hung primary
+        // (and its transport retry) in well under the 180 s default,
+        // and the fallback answers. Small values are set directly on
+        // the planner config, below the 10 s floor the agent surfaces
+        // validate — the planner trusts its config (see the field
+        // docs), which is what makes this testable in milliseconds.
+        // Both layers are exercised: the role-map value, and the
+        // run-wide override winning over a long role value.
+        for (role_timeout, override_timeout) in [(Some(250), None), (Some(60_000), Some(250))] {
+            let root = temp_root("call-timeout-slow");
+            let (port, server, bodies) = run_fake_router_delayed(vec![
+                (200, chat_body("too late"), 3_000),
+                (200, chat_body("too late"), 3_000),
+                (200, chat_body("fallback answer"), 0),
+            ]);
+            let mut config = LivePlannerConfig::default_for(&root);
+            config.router_host = "127.0.0.1".to_string();
+            config.router_port = port;
+            // The default layer stays 180 s: only the configured
+            // value can explain a sub-second abort.
+            assert_eq!(config.timeout_ms, 180_000);
+            config
+                .role_models
+                .insert("code".to_string(), "primary-model".to_string());
+            config
+                .role_fallbacks
+                .insert("code".to_string(), vec!["fallback-model".to_string()]);
+            if let Some(n) = role_timeout {
+                config.role_call_timeout_ms.insert("code".to_string(), n);
+            }
+            config.call_timeout_ms = override_timeout;
+            let mut planner = LiveRouterPlanner::with_config(config);
+            let session = Session::new();
+            let started = std::time::Instant::now();
+            let answer = planner
+                .complete("code", "do the thing", &session)
+                .expect("the fallback answers after the primary times out");
+            let elapsed = started.elapsed();
+            assert_eq!(answer, "fallback answer");
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "two 250 ms timeouts + a fast fallback, not the 180 s default: {elapsed:?}"
+            );
+            server.join().expect("fake Router thread");
+            let bodies = bodies.lock().expect("request recorder");
+            assert_eq!(
+                models_of(&bodies),
+                vec!["primary-model", "primary-model", "fallback-model"],
+                "primary, its transport retry, then the fallback: {bodies:?}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn deadline_clamp_lets_a_fallback_answer_inside_the_time_left() {
+        // ADR-065 salvage: configured timeout 6 s (set directly, as
+        // above), deadline 6.6 s out. The first attempt is clamped to
+        // ~1.6 s (6.6 - 5 reserve) and the primary answers 503 after
+        // 1.2 s; the retry and the fallback then start with ~5.4 s
+        // left — less than one configured timeout, where the old
+        // in-loop ADR-036 reserve refused them outright — clamped to
+        // ~0.4 s, inside which the fast fallback answers.
+        let root = temp_root("deadline-clamp-salvage");
+        let (port, server, bodies) = run_fake_router_delayed(vec![
+            (
+                503,
+                r#"{"error":{"message":"overloaded"}}"#.to_string(),
+                1_200,
+            ),
+            (503, r#"{"error":{"message":"overloaded"}}"#.to_string(), 0),
+            (200, chat_body("fallback answer"), 100),
+        ]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        config
+            .role_call_timeout_ms
+            .insert("code".to_string(), 6_000);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner.set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(6_600),
+        ));
+        let session = Session::new();
+        let started = std::time::Instant::now();
+        let answer = planner
+            .complete("code", "do the thing", &session)
+            .expect("the fallback answers inside the clamped budget");
+        let elapsed = started.elapsed();
+        assert_eq!(answer, "fallback answer");
+        assert!(
+            elapsed < std::time::Duration::from_millis(3_000),
+            "clamped attempts finish well before the 6.6 s deadline: {elapsed:?}"
+        );
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec!["primary-model", "primary-model", "fallback-model"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deadline_clamp_refuses_the_next_attempt_inside_the_reserve() {
+        // Same shape, but the retry hangs: its clamped ~0.4 s budget
+        // expires with only the 5 s finalization reserve left, so the
+        // fallback attempt must not start — the run ends on the
+        // deadline error naming the remaining ms, and no fallback
+        // request is ever sent.
+        let root = temp_root("deadline-clamp-refusal");
+        // Only two responses are scripted: if the fallback were asked
+        // anyway, its connect would be refused (the listener is gone
+        // after two accepts) and the error would not be the deadline
+        // refusal asserted below.
+        let (port, server, bodies) = run_fake_router_delayed(vec![
+            (
+                503,
+                r#"{"error":{"message":"overloaded"}}"#.to_string(),
+                1_200,
+            ),
+            (200, chat_body("too late"), 3_000),
+        ]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        config
+            .role_call_timeout_ms
+            .insert("code".to_string(), 6_000);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner.set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(6_600),
+        ));
+        let session = Session::new();
+        let started = std::time::Instant::now();
+        match planner.complete("code", "do the thing", &session) {
+            Err(EngineError::DeadlineReserve { remaining_ms, .. }) => {
+                assert!(
+                    remaining_ms <= DEADLINE_FINALIZATION_RESERVE_MS + 250,
+                    "only the reserve remained: {remaining_ms} ms"
+                );
+            }
+            other => panic!("expected DeadlineReserve, got {other:?}"),
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(3_000),
+            "the hung retry was cut by the clamp, not the 6 s configured timeout: {elapsed:?}"
+        );
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec!["primary-model", "primary-model"],
+            "the fallback was never asked: {bodies:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

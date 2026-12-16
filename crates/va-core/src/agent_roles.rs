@@ -9,7 +9,7 @@
 //!   "roles": {
 //!     "boss":  { "model": "external" },
 //!     "code":  { "model": "claude-sonnet-4.6", "fallbacks": ["qwen3-coder:free", "deepseek-chat"] },
-//!     "debug": { "model": "deepseek-r1:free", "max_cost_micros": 500000, "max_tokens": 8192, "tools": { "patch": false, "verify": false } }
+//!     "debug": { "model": "deepseek-r1:free", "max_cost_micros": 500000, "max_tokens": 8192, "call_timeout_ms": 60000, "tools": { "patch": false, "verify": false } }
 //!   },
 //!   "limits": {
 //!     "max_steps": 50,
@@ -47,7 +47,14 @@
 //! validated 1..=131072, it wins over the 16384 default for that role
 //! only, and a per-call `--max-tokens` / `max_tokens` override wins over
 //! it. Effort is untouched by this: effort says how much a model thinks,
-//! max_tokens caps how much it may output in total.
+//! max_tokens caps how much it may output in total. A role may likewise
+//! declare an optional `call_timeout_ms` per-call completion timeout
+//! (ADR-065): validated 10000..=600000, it wins over the 180000 ms
+//! default for that role only, and a per-call `--call-timeout-ms` /
+//! `call_timeout_ms` override wins over it for every role. It is an
+//! additive optional field inside schema version 3 (no version bump):
+//! maps written before it parse unchanged, and it is written only when
+//! set.
 //!
 //! `max_cost_micros: 0` in `limits` means "no cost cap" (the historical
 //! behaviour, still honoured when an operator sets it explicitly); the
@@ -61,7 +68,7 @@ use serde_json::Value;
 
 use crate::knowledge::Role;
 use crate::modes::ReasoningEffort;
-use crate::router_client::{validate_max_tokens, GatewayModel};
+use crate::router_client::{validate_call_timeout_ms, validate_max_tokens, GatewayModel};
 use crate::runtime::AtomicStateSync;
 
 /// File name (inside `.ai/`) holding the agent role map.
@@ -178,6 +185,14 @@ pub struct RoleModel {
     /// [`crate::router_client::DEFAULT_MAX_TOKENS`]); a per-call
     /// override wins over this value. Validated 1..=131072 on read.
     pub max_tokens: Option<u32>,
+    /// Per-role per-call completion timeout in milliseconds for this
+    /// role's model calls, when set (ADR-065). `None` means the run
+    /// default applies (see
+    /// [`crate::router_client::DEFAULT_CHAT_TIMEOUT_MS`], 180 s); a
+    /// per-call override wins over this value. Validated
+    /// 10000..=600000 on read. Inert on an external role (no model
+    /// call is placed), exactly like `max_tokens`.
+    pub call_timeout_ms: Option<u64>,
 }
 
 impl RoleModel {
@@ -189,6 +204,7 @@ impl RoleModel {
             tools: None,
             fallbacks: Vec::new(),
             max_tokens: None,
+            call_timeout_ms: None,
         }
     }
 
@@ -255,6 +271,12 @@ impl AgentRoles {
         self.model_for(role).and_then(|m| m.max_tokens)
     }
 
+    /// The per-role per-call completion timeout for a role, when the
+    /// map sets one (ADR-065).
+    pub fn role_call_timeout_ms(&self, role: &str) -> Option<u64> {
+        self.model_for(role).and_then(|m| m.call_timeout_ms)
+    }
+
     /// The effective tool scope for a role: the map's override when set,
     /// else the role's default. Unmapped roles get their default too —
     /// the scope only matters once the role acts.
@@ -270,8 +292,9 @@ impl AgentRoles {
     }
 
     /// Set a role's model and effort, preserving any per-role cap, tool
-    /// scope, output cap and fallback chain the entry already has (the
-    /// caller did not mention them). Setting the model to
+    /// scope, output cap, call timeout and fallback chain the entry
+    /// already has (the caller did not mention them). Setting the
+    /// model to
     /// [`EXTERNAL_MODEL`] clears the fallback chain: an external role
     /// makes no model calls, so there is nothing to fall back from.
     pub fn set_role(&mut self, role: Role, model: impl Into<String>, effort: ReasoningEffort) {
@@ -289,6 +312,7 @@ impl AgentRoles {
             tools: existing.and_then(|e| e.tools),
             fallbacks,
             max_tokens: existing.and_then(|e| e.max_tokens),
+            call_timeout_ms: existing.and_then(|e| e.call_timeout_ms),
         };
         self.roles.insert(role.as_str().to_string(), entry);
     }
@@ -348,7 +372,10 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                 format!("invalid {AGENT_ROLES_FILE}: role `{key}` must be an object")
             })?;
             for ekey in entry_obj.keys() {
-                let v3_only = matches!(ekey.as_str(), "fallbacks" | "max_tokens");
+                let v3_only = matches!(
+                    ekey.as_str(),
+                    "fallbacks" | "max_tokens" | "call_timeout_ms"
+                );
                 let known = matches!(
                     ekey.as_str(),
                     "model" | "effort" | "max_cost_micros" | "tools"
@@ -360,6 +387,8 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                             " (fallbacks need schema version 3)"
                         } else if ekey == "max_tokens" {
                             " (max_tokens needs schema version 3)"
+                        } else if ekey == "call_timeout_ms" {
+                            " (call_timeout_ms needs schema version 3)"
                         } else {
                             ""
                         }
@@ -431,6 +460,25 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                     })?;
                     Some(
                         validate_max_tokens(n)
+                            .map_err(|e| format!("invalid {AGENT_ROLES_FILE}: role `{key}` {e}"))?,
+                    )
+                }
+                None => None,
+            };
+            // Per-role per-call completion timeout (ADR-065): validated
+            // fail-closed against the same bounds as every other
+            // call_timeout_ms input. A non-integer (including a negative
+            // number, which JSON parses as signed) is a schema error,
+            // not a silent default; out-of-range is never clamped.
+            let call_timeout_ms = match entry_obj.get("call_timeout_ms") {
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| {
+                        format!(
+                            "invalid {AGENT_ROLES_FILE}: role `{key}` `call_timeout_ms` must be a non-negative integer"
+                        )
+                    })?;
+                    Some(
+                        validate_call_timeout_ms(n)
                             .map_err(|e| format!("invalid {AGENT_ROLES_FILE}: role `{key}` {e}"))?,
                     )
                 }
@@ -527,6 +575,7 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                     tools,
                     fallbacks,
                     max_tokens,
+                    call_timeout_ms,
                 },
             );
         }
@@ -587,8 +636,8 @@ pub fn to_json(roles: &AgentRoles) -> Value {
 /// Serialize the role map in canonical form (sorted roles, stable keys).
 /// The effort is always written, even when `auto`: an explicit value is
 /// easier for an operator (or an agent) to read and to diff than an
-/// absent one. Per-role caps, output caps and tool scopes are written
-/// only when set, so a plain map stays minimal.
+/// absent one. Per-role caps, output caps, call timeouts and tool
+/// scopes are written only when set, so a plain map stays minimal.
 pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
     let mut roles_json = serde_json::Map::new();
     for (role, entry) in &roles.roles {
@@ -603,6 +652,9 @@ pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
         }
         if let Some(n) = entry.max_tokens {
             e.insert("max_tokens".to_string(), Value::from(n));
+        }
+        if let Some(n) = entry.call_timeout_ms {
+            e.insert("call_timeout_ms".to_string(), Value::from(n));
         }
         if let Some(tools) = entry.tools {
             let mut t = serde_json::Map::new();
@@ -935,6 +987,97 @@ mod tests {
         roles.set_role(Role::Code, "b", ReasoningEffort::Auto);
         assert_eq!(roles.roles["code"].model, "b");
         assert_eq!(roles.roles["code"].max_tokens, Some(8192));
+    }
+
+    #[test]
+    fn version_three_adds_per_role_call_timeout_ms() {
+        // ADR-065: optional per-role per-call timeout inside schema v3.
+        let parsed = parse_agent_roles(
+            r#"{"version": 3, "roles": {
+                "boss": {"model": "gpt-5.2", "call_timeout_ms": 60000},
+                "code": {"model": "claude-sonnet-4.6"},
+                "debug": {"model": "deepseek-r1:free", "call_timeout_ms": 600000}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.roles["boss"].call_timeout_ms, Some(60_000));
+        assert_eq!(parsed.roles["code"].call_timeout_ms, None);
+        assert_eq!(parsed.roles["debug"].call_timeout_ms, Some(600_000));
+        assert_eq!(parsed.role_call_timeout_ms("boss"), Some(60_000));
+        assert_eq!(parsed.role_call_timeout_ms("code"), None);
+        assert_eq!(parsed.role_call_timeout_ms("missing"), None);
+        // Round-trip through the writer keeps the values.
+        let reparsed = parse_agent_roles(&serialize_agent_roles(&parsed)).unwrap();
+        assert_eq!(parsed, reparsed);
+        assert!(serialize_agent_roles(&parsed).contains("\"call_timeout_ms\": 60000"));
+        // A map without the key stays minimal: no call_timeout_ms
+        // written, and a pre-ADR-065 v3 map parses unchanged.
+        let plain = parse_agent_roles(
+            r#"{"version": 3, "roles": {"code": {"model": "claude-sonnet-4.6", "max_tokens": 8192}}}"#,
+        )
+        .unwrap();
+        assert_eq!(plain.roles["code"].call_timeout_ms, None);
+        assert!(!serialize_agent_roles(&plain).contains("call_timeout_ms"));
+        // set_role preserves it, like max_tokens.
+        let mut roles = parsed;
+        roles.set_role(Role::Boss, "other-model", ReasoningEffort::Auto);
+        assert_eq!(roles.roles["boss"].call_timeout_ms, Some(60_000));
+    }
+
+    #[test]
+    fn version_three_rejects_bad_call_timeout_ms() {
+        for (doc, needle) in [
+            // Zero is not "no timeout": an unset value means the default.
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "call_timeout_ms": 0}}}"#,
+                "call_timeout_ms must be 10000..=600000",
+            ),
+            // Seconds typed into a milliseconds field: refused, not
+            // reinterpreted or clamped up to the floor.
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "call_timeout_ms": 180}}}"#,
+                "call_timeout_ms must be 10000..=600000",
+            ),
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "call_timeout_ms": 9999}}}"#,
+                "call_timeout_ms must be 10000..=600000",
+            ),
+            // Above the bound is an error, never a silent clamp.
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "call_timeout_ms": 600001}}}"#,
+                "call_timeout_ms must be 10000..=600000",
+            ),
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "call_timeout_ms": -1}}}"#,
+                "must be a non-negative integer",
+            ),
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "x", "call_timeout_ms": "60000"}}}"#,
+                "must be a non-negative integer",
+            ),
+            // call_timeout_ms is a version 3 feature.
+            (
+                r#"{"version": 2, "roles": {"code": {"model": "x", "call_timeout_ms": 60000}}}"#,
+                "call_timeout_ms needs schema version 3",
+            ),
+            (
+                r#"{"version": 1, "roles": {"code": {"model": "x", "call_timeout_ms": 60000}}}"#,
+                "call_timeout_ms needs schema version 3",
+            ),
+        ] {
+            let err = parse_agent_roles(doc).unwrap_err();
+            assert!(err.contains(needle), "doc {doc} -> {err}");
+        }
+        // The boundary values parse.
+        for ok in [10_000, 600_000] {
+            let doc = format!(
+                r#"{{"version": 3, "roles": {{"code": {{"model": "x", "call_timeout_ms": {ok}}}}}}}"#
+            );
+            assert_eq!(
+                parse_agent_roles(&doc).unwrap().roles["code"].call_timeout_ms,
+                Some(ok)
+            );
+        }
     }
 
     #[test]

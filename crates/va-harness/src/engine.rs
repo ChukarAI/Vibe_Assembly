@@ -246,10 +246,13 @@ pub enum EngineError {
         steps: u32,
     },
     /// The run stopped cleanly *before* starting new model work: less
-    /// than one per-call completion timeout remained before the
-    /// deadline, so starting another completion could only overrun it
-    /// (ADR-036). `steps` is how many steps completed; `remaining_ms`
-    /// is how much time was left when the reserve tripped. Distinct
+    /// than one configured per-call completion timeout remained
+    /// before the deadline, so starting another completion could only
+    /// overrun it (ADR-036) — or, inside a completion, a retry /
+    /// fallback attempt was not started because only the 5 s
+    /// finalization reserve remained (ADR-065). `steps` is how many
+    /// steps completed; `remaining_ms` is how much time was left when
+    /// the reserve tripped. Distinct
     /// from `DeadlineExceeded`, which fires mid-step when the deadline
     /// itself passes — the reserve ends the run before new work starts,
     /// never mid-call. The agent-run layer maps this to the same

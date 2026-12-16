@@ -37,8 +37,8 @@ use va_core::agent_roles::{
 use va_core::knowledge::context_window_tokens;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::router_client::{
-    fetch_v1_models_detailed_with_auth, resolve_router_endpoint, validate_max_tokens, GatewayModel,
-    RouterAuth, RouterEndpoint,
+    fetch_v1_models_detailed_with_auth, resolve_router_endpoint, validate_call_timeout_ms,
+    validate_max_tokens, GatewayModel, RouterAuth, RouterEndpoint, DEFAULT_CHAT_TIMEOUT_MS,
 };
 use va_core::runtime::AtomicStateSync;
 
@@ -71,6 +71,14 @@ pub struct AgentRunRequest {
     /// `merge_roles` before any model call; out-of-range input is an
     /// `invalid_limit` refusal, never a silent clamp.
     pub max_tokens: Option<u32>,
+    /// Per-call completion timeout (`call_timeout_ms`) for every model
+    /// call in this run (ADR-065): the highest-precedence override,
+    /// run-wide — it wins over the role map's per-role value, which
+    /// wins over the 180000 ms default. `None` means "no per-call
+    /// override". Validated 10000..=600000 in `merge_roles` before any
+    /// model call; out-of-range input is an `invalid_limit` refusal,
+    /// never a silent clamp.
+    pub call_timeout_ms: Option<u64>,
     pub offline_mock: bool,
     /// Run-wide reasoning effort; a role map entry wins for its role.
     pub effort: ReasoningEffort,
@@ -99,6 +107,7 @@ impl Default for AgentRunRequest {
             run_timeout_ms: None,
             max_cost_micros: None,
             max_tokens: None,
+            call_timeout_ms: None,
             offline_mock: false,
             effort: ReasoningEffort::Auto,
             run_id: None,
@@ -119,6 +128,9 @@ pub struct ResumeRequest {
     /// Per-call output cap for the resumed segment (same handling as
     /// `AgentRunRequest::max_tokens`).
     pub max_tokens: Option<u32>,
+    /// Per-call completion timeout for the resumed segment (same
+    /// handling as `AgentRunRequest::call_timeout_ms`).
+    pub call_timeout_ms: Option<u64>,
     /// Per-call Router credentials for the resumed segment (ADR-026).
     pub router_auth: Option<RouterAuth>,
     /// How long to wait (ms) for the workspace run lock.
@@ -433,6 +445,15 @@ pub(crate) fn merge_roles(root: &Path, req: &AgentRunRequest) -> Result<AgentRol
             ));
         }
     }
+    if let Some(n) = req.call_timeout_ms {
+        if let Err(e) = validate_call_timeout_ms(n) {
+            return Err(AgentError::new(
+                "invalid_limit",
+                e,
+                "pass --call-timeout-ms within 10000..=600000, or set it per role in .ai/agent_roles.json",
+            ));
+        }
+    }
     Ok(roles)
 }
 
@@ -734,6 +755,21 @@ pub fn resume_agent_run(
             return r;
         }
     }
+    if let Some(n) = resume.call_timeout_ms {
+        if let Err(e) = validate_call_timeout_ms(n) {
+            let mut r = AgentRunResult::refused_err(
+                mode.as_str(),
+                run_id,
+                AgentError::new(
+                    "invalid_limit",
+                    e,
+                    "pass --call-timeout-ms within 10000..=600000",
+                ),
+            );
+            r.duration_ms = started.elapsed().as_millis() as u64;
+            return r;
+        }
+    }
     if record.steps >= roles.limits.max_steps {
         let mut r = AgentRunResult::refused_err(
             mode.as_str(),
@@ -831,6 +867,7 @@ pub fn resume_agent_run(
         run_timeout_ms: Some(roles.limits.run_timeout_ms),
         max_cost_micros: Some(roles.limits.max_cost_micros),
         max_tokens: resume.max_tokens,
+        call_timeout_ms: resume.call_timeout_ms,
         offline_mock: record.offline_mock,
         effort: ReasoningEffort::Auto,
         run_id: Some(run_id.to_string()),
@@ -1087,6 +1124,20 @@ pub struct PreviewRole {
     /// default (ADR-027). Always concrete — a preview that reports a
     /// cap must report the one the run would actually send.
     pub max_tokens: u32,
+    /// The per-call completion timeout (`call_timeout_ms`) this
+    /// role's model calls would carry, before the deadline clamp:
+    /// per-call override > the role's map value > the 180000 ms
+    /// default (ADR-065). Always concrete, like `max_tokens`.
+    /// `#[serde(default)]` (the 180 s default) so previews serialized
+    /// before ADR-065 still parse.
+    #[serde(default = "default_preview_call_timeout_ms")]
+    pub call_timeout_ms: u64,
+}
+
+/// Serde default for `PreviewRole::call_timeout_ms` on pre-ADR-065
+/// preview documents.
+fn default_preview_call_timeout_ms() -> u64 {
+    DEFAULT_CHAT_TIMEOUT_MS
 }
 
 /// A role's tool scope, as the preview reports it.
@@ -1222,6 +1273,13 @@ pub fn preview_agent_run(
             .max_tokens
             .or_else(|| roles.role_max_tokens(role))
             .unwrap_or(va_core::router_client::DEFAULT_MAX_TOKENS);
+        // The configured per-call timeout the run would use for this
+        // role (ADR-065), same precedence; the deadline clamp applies
+        // per attempt at run time and is not previewed.
+        let call_timeout_ms = req
+            .call_timeout_ms
+            .or_else(|| roles.role_call_timeout_ms(role))
+            .unwrap_or(DEFAULT_CHAT_TIMEOUT_MS);
         preview_roles.push(PreviewRole {
             role: role.to_string(),
             model,
@@ -1233,6 +1291,7 @@ pub fn preview_agent_run(
             },
             role_cap_micros: roles.role_cap(role),
             max_tokens,
+            call_timeout_ms,
         });
     }
     // Validation against the live Router list — skipped exactly when a
@@ -1635,6 +1694,12 @@ fn execute_run(
     // so the repair re-prompt and the debug rewrite get the same cap
     // as the call they follow.
     config.max_tokens = req.max_tokens;
+    // Per-call completion timeout (ADR-065): the run-wide override
+    // rides in `config.call_timeout_ms`; per-role values ride in
+    // `config.role_call_timeout_ms` below; the planner resolves the
+    // configured value per role at every call (override > role >
+    // 180 s default) and clamps each attempt to the run deadline.
+    config.call_timeout_ms = req.call_timeout_ms;
     // Router-advertised pricing for the budget downgrade (ADR-064):
     // only models the Router stated a `price_micros` for — today it
     // states none, so this stays empty and the downgrade ranks by
@@ -1659,6 +1724,9 @@ fn execute_run(
         }
         if let Some(n) = roles.role_max_tokens(role) {
             config.role_max_tokens.insert(role.clone(), n);
+        }
+        if let Some(n) = roles.role_call_timeout_ms(role) {
+            config.role_call_timeout_ms.insert(role.clone(), n);
         }
     }
     let mut planner = LiveRouterPlanner::with_config(config)
@@ -2456,6 +2524,165 @@ mod tests {
             // refusal — no record was ever written for it.
             assert!(!crate::agent_runs::record_path(&root, &result.run_id).exists());
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_rejects_out_of_range_call_timeout_ms() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("preview-bad-call-timeout");
+        for bad in [0, 180, 9_999, 600_001, u64::MAX] {
+            let req = AgentRunRequest {
+                task: "x".to_string(),
+                mode: ExecutionMode::Chat,
+                call_timeout_ms: Some(bad),
+                ..Default::default()
+            };
+            let err = preview_agent_run(&root, &req).unwrap_err();
+            assert_eq!(err.code, "invalid_limit", "call_timeout_ms {bad}: {err:?}");
+            assert!(
+                err.message.contains("10000..=600000"),
+                "message: {}",
+                err.message
+            );
+        }
+        // The boundary values are accepted (offline mock skips the
+        // Router validation a live preview would do).
+        for ok in [10_000, 600_000] {
+            let req = AgentRunRequest {
+                task: "x".to_string(),
+                mode: ExecutionMode::Chat,
+                offline_mock: true,
+                call_timeout_ms: Some(ok),
+                ..Default::default()
+            };
+            assert!(
+                preview_agent_run(&root, &req).is_ok(),
+                "call_timeout_ms {ok}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_reports_the_effective_call_timeout_ms_per_role() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("preview-call-timeout");
+        let roles = parse_agent_roles(
+            r#"{"version": 3, "roles": {
+                "boss": {"model": "boss-model"},
+                "code": {"model": "code-model", "call_timeout_ms": 60000},
+                "debug": {"model": "debug-model"}
+            }}"#,
+        )
+        .unwrap();
+        va_core::agent_roles::save_agent_roles(&root, &roles).unwrap();
+        // No per-call override: the code role reports its map value,
+        // the other roles report the unchanged 180 s default.
+        let req = AgentRunRequest {
+            task: "fix the bug".to_string(),
+            mode: ExecutionMode::Code,
+            offline_mock: true,
+            ..Default::default()
+        };
+        let preview = preview_agent_run(&root, &req).unwrap();
+        let by_role: std::collections::BTreeMap<&str, u64> = preview
+            .roles
+            .iter()
+            .map(|r| (r.role.as_str(), r.call_timeout_ms))
+            .collect();
+        assert_eq!(by_role["code"], 60_000);
+        assert_eq!(by_role["boss"], 180_000);
+        assert_eq!(by_role["debug"], 180_000);
+        // A per-call override wins over the map for every role.
+        let req = AgentRunRequest {
+            task: "fix the bug".to_string(),
+            mode: ExecutionMode::Code,
+            offline_mock: true,
+            call_timeout_ms: Some(30_000),
+            ..Default::default()
+        };
+        let preview = preview_agent_run(&root, &req).unwrap();
+        assert!(
+            preview.roles.iter().all(|r| r.call_timeout_ms == 30_000),
+            "roles: {:?}",
+            preview.roles
+        );
+        // A pre-ADR-065 preview role document (no call_timeout_ms)
+        // still parses, reading as the 180 s default.
+        let old: PreviewRole = serde_json::from_value(serde_json::json!({
+            "role": "code",
+            "model": "code-model",
+            "external": false,
+            "tools": {"patch": true, "verify": false},
+            "role_cap_micros": null,
+            "max_tokens": 16384
+        }))
+        .unwrap();
+        assert_eq!(old.call_timeout_ms, 180_000);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_and_resume_refuse_out_of_range_call_timeout_ms_before_any_call() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("run-bad-call-timeout");
+        for bad in [0, 180, 600_001] {
+            let result = run_agent_task(
+                &root,
+                AgentRunRequest {
+                    task: "x".to_string(),
+                    mode: ExecutionMode::Chat,
+                    offline_mock: true,
+                    call_timeout_ms: Some(bad),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                result.status, "refused",
+                "call_timeout_ms {bad}: {result:?}"
+            );
+            assert_eq!(result.error_kind.as_deref(), Some("invalid_limit"));
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("10000..=600000"),
+                "error: {:?}",
+                result.error
+            );
+            // Refused before any work: no record was ever written.
+            assert!(!crate::agent_runs::record_path(&root, &result.run_id).exists());
+        }
+        // Resume: a step-capped mock run, resumed with a bad timeout,
+        // refuses the same way and leaves the record untouched.
+        std::fs::write(root.join("README.md"), "# Title\n\nSome text.\n").unwrap();
+        let first = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "add nothing".to_string(),
+                mode: ExecutionMode::Code,
+                offline_mock: true,
+                max_steps: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(first.status, "error", "error: {:?}", first.error);
+        let resumed = resume_agent_run(
+            &root,
+            &first.run_id,
+            ResumeRequest {
+                max_steps: Some(5),
+                call_timeout_ms: Some(180),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(resumed.status, "refused", "resumed: {resumed:?}");
+        assert_eq!(resumed.error_kind.as_deref(), Some("invalid_limit"));
+        let record = crate::agent_runs::load_record(&root, &first.run_id).unwrap();
+        assert_eq!(record.resumes, 0, "a refused resume never started");
         let _ = std::fs::remove_dir_all(&root);
     }
 

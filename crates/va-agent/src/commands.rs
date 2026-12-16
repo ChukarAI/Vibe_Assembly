@@ -246,7 +246,7 @@ fn print_preview(preview: &va_harness::agent_run::AgentRunPreview, json: bool) -
                 .unwrap_or_default();
             let external = if role.external { " [external]" } else { "" };
             println!(
-                "   {}: {}{}{} · tools: {}{}{} · max_tokens {}",
+                "   {}: {}{}{} · tools: {}{}{} · max_tokens {} · call_timeout_ms {}",
                 role.role,
                 if role.model.is_empty() {
                     "(no model mapped)"
@@ -263,6 +263,7 @@ fn print_preview(preview: &va_harness::agent_run::AgentRunPreview, json: bool) -
                 if role.tools.verify { "+verify" } else { "" },
                 cap,
                 role.max_tokens,
+                role.call_timeout_ms,
             );
         }
         println!(
@@ -862,6 +863,11 @@ pub enum AgentCommand {
         /// (1..=131072; wins over the 16384 default for that role only)
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Per-role per-call completion timeout in milliseconds for
+        /// the --role being set (10000..=600000; wins over the
+        /// 180000 default for that role only)
+        #[arg(long)]
+        call_timeout_ms: Option<u64>,
         /// Per-role tool scope for the --role being set: comma list of
         /// `patch` and/or `verify` (`none` = read-only)
         #[arg(long)]
@@ -913,6 +919,14 @@ pub enum AgentCommand {
         /// spends nothing extra.
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Per-call completion timeout in milliseconds for every model
+        /// call in this run (10000..=600000): wins over the role map's
+        /// per-role value, which wins over the 180000 default. A hung
+        /// call is aborted at this bound and the fallback chain tried;
+        /// near the run deadline each attempt is clamped to the time
+        /// left minus a 5 s finalization reserve.
+        #[arg(long)]
+        call_timeout_ms: Option<u64>,
         /// Deterministic offline synthesis; never calls the Router
         #[arg(long)]
         offline_mock: bool,
@@ -992,6 +1006,11 @@ pub enum AgentCommand {
         /// (1..=131072; same precedence as `run --max-tokens`)
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Per-call completion timeout in milliseconds for each model
+        /// step preview (10000..=600000; same precedence as
+        /// `run --call-timeout-ms`)
+        #[arg(long)]
+        call_timeout_ms: Option<u64>,
         /// Deterministic offline synthesis for model step previews;
         /// never calls the Router
         #[arg(long)]
@@ -1040,6 +1059,11 @@ pub enum AgentCommand {
         /// (1..=131072; same precedence as `run --max-tokens`)
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Per-call completion timeout in milliseconds for each model
+        /// step (10000..=600000; same precedence as
+        /// `run --call-timeout-ms`)
+        #[arg(long)]
+        call_timeout_ms: Option<u64>,
         /// Deterministic offline synthesis for model steps; never calls
         /// the Router
         #[arg(long)]
@@ -1149,6 +1173,11 @@ pub enum AgentCommand {
         /// (1..=131072; same precedence as `run --max-tokens`)
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Per-call completion timeout in milliseconds for the resumed
+        /// segment (10000..=600000; same precedence as
+        /// `run --call-timeout-ms`)
+        #[arg(long)]
+        call_timeout_ms: Option<u64>,
         /// Stream run events as JSONL on stdout while the run executes
         #[arg(long)]
         stream_jsonl: bool,
@@ -1263,6 +1292,9 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 if let Some(n) = entry.max_tokens {
                     extras.push_str(&format!(" · max_tokens {n}"));
                 }
+                if let Some(n) = entry.call_timeout_ms {
+                    extras.push_str(&format!(" · call_timeout_ms {n}"));
+                }
                 if let Some(tools) = entry.tools {
                     extras.push_str(&format!(" · tools {}", scope_label(tools)));
                 }
@@ -1310,6 +1342,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             max_depth,
             role_cap_micros,
             max_tokens,
+            call_timeout_ms,
             tools,
             json,
         } => {
@@ -1435,6 +1468,28 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 // (1..=131072, fail-closed); storing it unchecked here
                 // keeps this block parallel to --role-cap-micros.
                 entry.max_tokens = Some(*n);
+                changed = true;
+            }
+            if let Some(n) = call_timeout_ms {
+                let Some(role_name) = role.as_deref() else {
+                    return agent_error(
+                        "--role is required together with --call-timeout-ms",
+                        *json,
+                    );
+                };
+                let Some(parsed) = Role::parse(role_name) else {
+                    return agent_error(&unknown_role_message(role_name), *json);
+                };
+                let Some(entry) = roles.roles.get_mut(parsed.as_str()) else {
+                    return agent_error(
+                        &format!("role `{role_name}` has no model yet — pass --model too"),
+                        *json,
+                    );
+                };
+                // The round-trip parse below validates the value
+                // (10000..=600000, fail-closed); storing it unchecked
+                // here keeps this block parallel to --max-tokens.
+                entry.call_timeout_ms = Some(*n);
                 changed = true;
             }
             if let Some(tools) = tools {
@@ -1678,6 +1733,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             run_timeout_ms,
             max_cost_micros,
             max_tokens,
+            call_timeout_ms,
             offline_mock,
             role_model,
             stream_jsonl,
@@ -1717,6 +1773,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 run_timeout_ms: *run_timeout_ms,
                 max_cost_micros: *max_cost_micros,
                 max_tokens: *max_tokens,
+                call_timeout_ms: *call_timeout_ms,
                 offline_mock: *offline_mock,
                 effort: ReasoningEffort::Auto,
                 run_id: run_id.clone(),
@@ -1750,6 +1807,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             run_timeout_ms,
             max_cost_micros,
             max_tokens,
+            call_timeout_ms,
             offline_mock,
             role_model,
             router_token,
@@ -1773,6 +1831,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 run_timeout_ms: *run_timeout_ms,
                 max_cost_micros: *max_cost_micros,
                 max_tokens: *max_tokens,
+                call_timeout_ms: *call_timeout_ms,
                 offline_mock: *offline_mock,
                 effort: ReasoningEffort::Auto,
                 run_id: None,
@@ -1844,6 +1903,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             run_timeout_ms,
             max_cost_micros,
             max_tokens,
+            call_timeout_ms,
             offline_mock,
             role_model,
             router_token,
@@ -1863,6 +1923,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 run_timeout_ms: *run_timeout_ms,
                 max_cost_micros: *max_cost_micros,
                 max_tokens: *max_tokens,
+                call_timeout_ms: *call_timeout_ms,
                 offline_mock: *offline_mock,
                 effort: ReasoningEffort::Auto,
                 run_id: None,
@@ -2116,6 +2177,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             run_timeout_ms,
             max_cost_micros,
             max_tokens,
+            call_timeout_ms,
             stream_jsonl,
             router_token,
             router_api_key,
@@ -2144,6 +2206,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     run_timeout_ms: *run_timeout_ms,
                     max_cost_micros: *max_cost_micros,
                     max_tokens: *max_tokens,
+                    call_timeout_ms: *call_timeout_ms,
                     router_auth: router_auth_from_flags(router_token, router_api_key),
                     wait_ms: wait_ms.unwrap_or(0),
                 },
@@ -2863,6 +2926,81 @@ mod tests {
     }
 
     #[test]
+    fn call_timeout_ms_flag_parses_on_every_run_surface() {
+        // ADR-065: --call-timeout-ms on run / plan-preview / plan-run /
+        // resume (run-wide override) and roles-set (per-role). The
+        // 10000..=600000 range is validated in the harness / role-map
+        // parser as a structured invalid_limit refusal, exactly like
+        // --max-tokens, so an out-of-range value still parses here.
+        let cli =
+            TestCli::try_parse_from(["va", "run", "--task", "x", "--call-timeout-ms", "30000"])
+                .unwrap();
+        match cli.cmd {
+            AgentCommand::Run {
+                call_timeout_ms, ..
+            } => assert_eq!(call_timeout_ms, Some(30_000)),
+            _ => panic!("expected a run subcommand"),
+        }
+        let cli = TestCli::try_parse_from([
+            "va",
+            "plan-preview",
+            "--steps",
+            "[]",
+            "--call-timeout-ms",
+            "30000",
+        ])
+        .unwrap();
+        match cli.cmd {
+            AgentCommand::PlanPreview {
+                call_timeout_ms, ..
+            } => assert_eq!(call_timeout_ms, Some(30_000)),
+            _ => panic!("expected a plan-preview subcommand"),
+        }
+        let cli =
+            TestCli::try_parse_from(["va", "plan-run", "plan-1", "--call-timeout-ms", "30000"])
+                .unwrap();
+        match cli.cmd {
+            AgentCommand::PlanRun {
+                call_timeout_ms, ..
+            } => assert_eq!(call_timeout_ms, Some(30_000)),
+            _ => panic!("expected a plan-run subcommand"),
+        }
+        let cli = TestCli::try_parse_from(["va", "resume", "run-1", "--call-timeout-ms", "30000"])
+            .unwrap();
+        match cli.cmd {
+            AgentCommand::Resume {
+                call_timeout_ms, ..
+            } => assert_eq!(call_timeout_ms, Some(30_000)),
+            _ => panic!("expected a resume subcommand"),
+        }
+        let cli = TestCli::try_parse_from([
+            "va",
+            "roles-set",
+            "--role",
+            "code",
+            "--model",
+            "m",
+            "--call-timeout-ms",
+            "60000",
+        ])
+        .unwrap();
+        match cli.cmd {
+            AgentCommand::RolesSet {
+                call_timeout_ms, ..
+            } => assert_eq!(call_timeout_ms, Some(60_000)),
+            _ => panic!("expected a roles-set subcommand"),
+        }
+        // No flag: no override, the role map / default decides.
+        let cli = TestCli::try_parse_from(["va", "run", "--task", "x"]).unwrap();
+        match cli.cmd {
+            AgentCommand::Run {
+                call_timeout_ms, ..
+            } => assert_eq!(call_timeout_ms, None),
+            _ => panic!("expected a run subcommand"),
+        }
+    }
+
+    #[test]
     fn doctor_probe_flags_parse_fail_closed() {
         // Plain doctor: no probe, no timeout — unchanged surface.
         let cli = TestCli::try_parse_from(["va", "doctor"]).unwrap();
@@ -2945,6 +3083,7 @@ mod tests {
                 run_timeout_ms: None,
                 max_cost_micros: None,
                 max_tokens: None,
+                call_timeout_ms: None,
                 stream_jsonl: false,
                 router_token: None,
                 router_api_key: None,

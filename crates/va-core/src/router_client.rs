@@ -32,7 +32,31 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 400;
 /// OpenAI-compatible chat endpoint used by live planners.
 pub const DEFAULT_CHAT_PATH: &str = "/v1/chat/completions";
 /// Chat completions are slow on free tiers; the assignment probe stays short.
+/// This is also the default per-call completion timeout (`call_timeout_ms`,
+/// ADR-065): a role-map value or a per-call override wins over it.
 pub const DEFAULT_CHAT_TIMEOUT_MS: u64 = 180_000;
+/// Bounds for an explicit per-call completion timeout (`call_timeout_ms`,
+/// ADR-065): 10 s..=600 s. Below 10 s a real model call cannot plausibly
+/// answer (a value that small is a typo, e.g. seconds typed into a
+/// milliseconds field); above 600 s one hung call would eat most of the
+/// default 15-minute run deadline. Out-of-range input is an error, never
+/// a silent clamp.
+pub const MIN_CALL_TIMEOUT_MS: u64 = 10_000;
+pub const MAX_CALL_TIMEOUT_MS: u64 = 600_000;
+
+/// Fail-closed validation for an explicit `call_timeout_ms`:
+/// MIN_CALL_TIMEOUT_MS..=MAX_CALL_TIMEOUT_MS. Zero is not "no timeout"
+/// (an unset value means the 180 s default); negative values cannot
+/// reach here (the type is unsigned) but a JSON/CLI caller that supplies
+/// one fails at its own parse layer.
+pub fn validate_call_timeout_ms(value: u64) -> Result<u64, String> {
+    if !(MIN_CALL_TIMEOUT_MS..=MAX_CALL_TIMEOUT_MS).contains(&value) {
+        return Err(format!(
+            "call_timeout_ms must be {MIN_CALL_TIMEOUT_MS}..={MAX_CALL_TIMEOUT_MS}"
+        ));
+    }
+    Ok(value)
+}
 /// Default per-call output cap (`max_tokens`) sent when the caller sets
 /// none: 16_384 tokens (ADR-027). The old default of 4096 was proven too
 /// small live: in the 2026-12-09 NVIDIA trial Nemotron 3 Lightning, a
@@ -1848,6 +1872,34 @@ mod tests {
         assert!(validate_max_tokens(0).is_err());
         assert!(validate_max_tokens(MAX_MAX_TOKENS + 1).is_err());
         assert!(validate_max_tokens(u32::MAX).is_err());
+    }
+
+    #[test]
+    fn validate_call_timeout_ms_bounds_are_fail_closed() {
+        // ADR-065: 10 s..=600 s, default 180 s inside the range.
+        assert_eq!(DEFAULT_CHAT_TIMEOUT_MS, 180_000);
+        assert_eq!(
+            validate_call_timeout_ms(MIN_CALL_TIMEOUT_MS),
+            Ok(MIN_CALL_TIMEOUT_MS)
+        );
+        assert_eq!(
+            validate_call_timeout_ms(DEFAULT_CHAT_TIMEOUT_MS),
+            Ok(DEFAULT_CHAT_TIMEOUT_MS)
+        );
+        assert_eq!(
+            validate_call_timeout_ms(MAX_CALL_TIMEOUT_MS),
+            Ok(MAX_CALL_TIMEOUT_MS)
+        );
+        for bad in [
+            0,
+            180,
+            MIN_CALL_TIMEOUT_MS - 1,
+            MAX_CALL_TIMEOUT_MS + 1,
+            u64::MAX,
+        ] {
+            let err = validate_call_timeout_ms(bad).unwrap_err();
+            assert!(err.contains("10000..=600000"), "value {bad}: {err}");
+        }
     }
 
     #[test]
