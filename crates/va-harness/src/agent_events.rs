@@ -187,6 +187,20 @@ pub enum AgentEventKind {
         succeeded: bool,
         detail: String,
     },
+    /// The consecutive format-failure budget fired (ADR-083): the
+    /// third format failure in one step — unparseable/truncated
+    /// replies, empty actions, malformed reads counted across the
+    /// repair/recovery one-shots — with no usable envelope in
+    /// between, so the run stopped instead of placing another
+    /// recovery call. `failures` is the streak that fired (the
+    /// cap); `detail` names the last failure. A distinct kind from
+    /// the one-shot events on purpose: those record a recovery
+    /// attempt, this records the budget refusing another one.
+    FormatBudgetExhausted {
+        role: String,
+        failures: u32,
+        detail: String,
+    },
     /// Dependency-edge source for Boss slicing (ADR-082): whether
     /// rust-analyzer resolved edges were used, served from the
     /// fingerprint cache, or text edges carried the plan because

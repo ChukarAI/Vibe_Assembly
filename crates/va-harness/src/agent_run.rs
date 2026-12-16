@@ -2068,6 +2068,7 @@ fn apply_terminal_error(r: &mut AgentRunResult, e: &EngineError) {
         EngineError::RefusalExhausted(_)
         | EngineError::UpstreamUnavailable(_)
         | EngineError::UnparseableOutput(_)
+        | EngineError::FormatBudgetExhausted(_)
         | EngineError::ReviewRejected(_)
         | EngineError::StepCapExceeded { .. }
         | EngineError::Verify { .. }

@@ -529,6 +529,11 @@ fn run_experience_lesson(stop_reason: StopReason, budget_kind: Option<BudgetKind
              smaller steps, one file per step, so replies stay short \
              enough to finish as valid JSON."
         }
+        StopReason::FormatBudgetExhausted => {
+            "three format failures in a row exhausted the step's budget; \
+             plan smaller steps, one file per step, and prefer a model \
+             that holds the JSON envelope."
+        }
         StopReason::Other => {
             "stopped for an unclassified reason; keep the plan small and \
              verifiable."

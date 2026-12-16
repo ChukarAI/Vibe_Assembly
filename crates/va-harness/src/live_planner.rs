@@ -469,6 +469,21 @@ pub struct LiveRouterPlanner {
     /// not reset it: a resumed segment builds a fresh planner, and
     /// an eval run reads it once after the engine stops.
     prompt_usage: BTreeMap<String, RolePromptUsage>,
+    /// Consecutive format failures in the current step (ADR-083):
+    /// unparseable/truncated replies counted in `complete_json`,
+    /// empty actions and malformed reads counted in
+    /// `interpret_code_value`, across every repair/recovery
+    /// one-shot of the step. A usable envelope resets it to zero;
+    /// a new step resets it lazily (see
+    /// `note_format_failure`). At `MAX_CONSECUTIVE_FORMAT_FAILURES`
+    /// the step stops with `format_budget_exhausted` instead of
+    /// placing another recovery call.
+    format_failure_streak: u32,
+    /// The `step_index` the streak above belongs to. Steps are
+    /// planner `next_action` rounds (Boss plan + code call share
+    /// one); a streak from an earlier step never taxes a later
+    /// one.
+    format_failure_step: usize,
     /// Eight harness surfaces, strictly reset to base at every task start.
     layers: HarnessLayers,
     /// Offline-mock: the no-op patch has been produced.
@@ -615,6 +630,8 @@ impl LiveRouterPlanner {
             experience,
             run_experience: None,
             prompt_usage: BTreeMap::new(),
+            format_failure_streak: 0,
+            format_failure_step: 0,
             layers: HarnessLayers::base(),
             offline_patched: false,
         }
@@ -680,6 +697,64 @@ impl LiveRouterPlanner {
 
     fn cancel_requested(&self) -> bool {
         self.cancel_file.as_ref().is_some_and(|p| p.exists())
+    }
+
+    /// Count one format failure in the current step (ADR-083) and
+    /// refuse further recovery once the budget is spent. A format
+    /// failure is a reply the harness cannot use as its role's
+    /// envelope: unparseable or truncated JSON (counted in
+    /// `complete_json` / `truncation_recovery`, truncation keeping
+    /// its distinct recovery branch), an empty action, or a
+    /// malformed read (counted in `interpret_code_value`). The
+    /// streak is per step and consecutive: `note_format_success`
+    /// (a usable envelope) resets it, and a streak left over from
+    /// an earlier step is dropped here before counting, so it
+    /// never taxes a later step. Below the cap this returns `Ok`
+    /// and the existing one-shot recovery proceeds exactly as
+    /// before; at the cap it emits one `FormatBudgetExhausted`
+    /// event and returns the typed error — no further completion
+    /// is placed for this step, and the cost/prompt bytes of the
+    /// calls already placed stay counted (they were counted in
+    /// `complete`, before parsing).
+    fn note_format_failure(
+        &mut self,
+        role: &str,
+        detail: &str,
+        session: &Session,
+    ) -> Result<(), EngineError> {
+        if self.format_failure_step != self.step_index {
+            self.format_failure_step = self.step_index;
+            self.format_failure_streak = 0;
+        }
+        self.format_failure_streak = self.format_failure_streak.saturating_add(1);
+        if self.format_failure_streak < MAX_CONSECUTIVE_FORMAT_FAILURES {
+            return Ok(());
+        }
+        let failures = self.format_failure_streak;
+        self.emit(
+            AgentEventKind::FormatBudgetExhausted {
+                role: role.to_string(),
+                failures,
+                detail: detail.to_string(),
+            },
+            session,
+        );
+        Err(EngineError::FormatBudgetExhausted(format!(
+            "format budget exhausted: {failures} consecutive format failures in one step \
+             (last: {detail}) — change the role's model or plan a smaller step, then resume"
+        )))
+    }
+
+    /// A reply parsed into a usable envelope for its role
+    /// (ADR-083): the consecutive format-failure streak resets.
+    /// Mere JSON parseability is not enough — an empty action
+    /// parses and still counts as a failure — so this is called
+    /// where the envelope is accepted: a Boss plan, a completion
+    /// review judgment, and the usable code outcomes (patches,
+    /// rewrite, read, done, explicit abort).
+    fn note_format_success(&mut self) {
+        self.format_failure_streak = 0;
+        self.format_failure_step = self.step_index;
     }
 
     /// Whether one role's cap already tripped.
@@ -935,6 +1010,8 @@ impl LiveRouterPlanner {
         self.offline_patched = false;
         self.last_failure_detail = None;
         self.action_role = None;
+        self.format_failure_streak = 0;
+        self.format_failure_step = 0;
         // A new task re-reads the run records (ADR-067): runs that
         // finished since the last task are history for this one.
         self.run_experience = None;
@@ -1875,14 +1952,30 @@ impl LiveRouterPlanner {
         if let Some(value) = extract_json(&response) {
             return Ok(value);
         }
+        // ADR-083: an unparseable reply is a format failure,
+        // counted before any recovery call is placed — at the cap
+        // no repair/recovery completion is spent on this step.
+        // Truncation-shaped failures count too; they keep their
+        // distinct recovery branch below (ADR-069).
+        let truncation = if is_patch_role(role) {
+            truncation_detail(&response)
+        } else {
+            None
+        };
+        let failure_detail = truncation
+            .clone()
+            .unwrap_or_else(|| parse_failure_kind(&response));
+        self.note_format_failure(
+            role,
+            &format!("{label} reply was not usable JSON ({failure_detail})"),
+            session,
+        )?;
         // ADR-069: a giant cut-off patch reply goes straight to
         // truncation recovery — repair would re-ask for the same
         // oversized output and truncate again. Patch roles only;
         // boss/review replies keep the repair path below.
-        if is_patch_role(role) {
-            if let Some(detail) = truncation_detail(&response) {
-                return self.truncation_recovery(role, prompt, schema, session, label, detail);
-            }
+        if let Some(detail) = truncation {
+            return self.truncation_recovery(role, prompt, schema, session, label, detail);
         }
         let detail = parse_failure_kind(&response);
         let (capped, cut) = if response.chars().count() > 4000 {
@@ -1930,10 +2023,18 @@ impl LiveRouterPlanner {
                         role: role.to_string(),
                         attempt: 1,
                         succeeded: false,
-                        detail,
+                        detail: detail.clone(),
                     },
                     session,
                 );
+                // ADR-083: the repair reply is the next consecutive
+                // format failure; at the cap the truncation
+                // recovery below is not spent either.
+                self.note_format_failure(
+                    role,
+                    &format!("{label} repair reply was not usable JSON ({detail})"),
+                    session,
+                )?;
                 // ADR-069: the first reply was small enough to
                 // repair, but the repair reply itself came back
                 // giant and cut off — the one recovery follows.
@@ -2012,10 +2113,18 @@ impl LiveRouterPlanner {
                         role: role.to_string(),
                         attempt: 1,
                         succeeded: false,
-                        detail,
+                        detail: detail.clone(),
                     },
                     session,
                 );
+                // ADR-083: the recovery reply counts like any
+                // other format failure; below the cap the abort
+                // shape is exactly the pre-budget one.
+                self.note_format_failure(
+                    role,
+                    &format!("{label} truncation-recovery reply was not usable JSON ({detail})"),
+                    session,
+                )?;
                 Err(EngineError::UnparseableOutput(format!(
                     "{label} returned no parseable JSON: {}",
                     first_line(&recovered)
@@ -2131,6 +2240,9 @@ impl LiveRouterPlanner {
         // — is unchanged and judges the repaired value exactly as
         // it judged a first-try one.
         let value = self.complete_json("boss", &prompt, BOSS_PLAN_SCHEMA, session, "boss")?;
+        // ADR-083: a parsed Boss plan is a usable envelope; the
+        // format-failure streak resets before the code call.
+        self.note_format_success();
         // The missing-items section reached the Boss and its reply
         // parsed: consume it (see the section's construction above).
         self.pending_completion_missing.clear();
@@ -2588,7 +2700,7 @@ impl LiveRouterPlanner {
         // content is context for free, inheriting spent rounds
         // was the starvation).
         let mut read_sections: Vec<String> = Vec::new();
-        let mut outcome = self.interpret_code_value(&value)?;
+        let mut outcome = self.interpret_code_value(&value, session)?;
         outcome = self.handle_read_rounds(
             role,
             session,
@@ -2672,7 +2784,7 @@ impl LiveRouterPlanner {
                 let reprompt = follow_up_prompt(&prompt, &follow_up);
                 value =
                     self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
-                outcome = self.interpret_code_value(&value)?;
+                outcome = self.interpret_code_value(&value, session)?;
                 // `succeeded` records what this re-prompt's own
                 // reply carried (ADR-051) — patches, a rewrite,
                 // done:true, or a well-formed read — judged before
@@ -2734,7 +2846,7 @@ impl LiveRouterPlanner {
                 let reprompt = follow_up_prompt(&prompt, &follow_up);
                 value =
                     self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
-                outcome = self.interpret_code_value(&value)?;
+                outcome = self.interpret_code_value(&value, session)?;
                 // A read request may also arrive on the re-prompt
                 // reply; it spends the answering model's own read
                 // budget (ADR-046), not a fresh one.
@@ -2812,7 +2924,7 @@ impl LiveRouterPlanner {
                             session,
                             "code",
                         )?;
-                        outcome = self.interpret_code_value(&value)?;
+                        outcome = self.interpret_code_value(&value, session)?;
                         // A read request from the new model spends
                         // its own read budget (ADR-046), not the
                         // refusing model's leftovers — but its
@@ -2884,7 +2996,7 @@ impl LiveRouterPlanner {
             ));
             let reprompt = follow_up_prompt(&prompt, &follow_up);
             value = self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
-            outcome = self.interpret_code_value(&value)?;
+            outcome = self.interpret_code_value(&value, session)?;
             // A read request may also arrive on the re-prompt reply;
             // it spends the answering model's own read budget
             // (ADR-046), not a fresh one. An empty reply loops back
@@ -2966,12 +3078,22 @@ impl LiveRouterPlanner {
     /// patch/rewrite actions it carries, or Empty when it carries
     /// nothing usable. Shared by the first reply and the one
     /// empty-action re-prompt, so both attempts parse identically.
-    fn interpret_code_value(&mut self, value: &Value) -> Result<CodeOutcome, EngineError> {
+    fn interpret_code_value(
+        &mut self,
+        value: &Value,
+        session: &Session,
+    ) -> Result<CodeOutcome, EngineError> {
+        // ADR-083: usable outcomes reset the format-failure
+        // streak; Empty and MalformedRead count toward it (and
+        // stop the step at the cap, before another one-shot
+        // re-prompt is spent).
         if value.get("done").and_then(Value::as_bool) == Some(true) {
+            self.note_format_success();
             return Ok(CodeOutcome::Done);
         }
         if let Some(reason) = value.get("abort").and_then(Value::as_str) {
             if !reason.trim().is_empty() {
+                self.note_format_success();
                 return Ok(CodeOutcome::Abort(reason.to_string()));
             }
         }
@@ -3019,11 +3141,39 @@ impl LiveRouterPlanner {
             // last, after done/abort/patches/rewrite.
             if let Some(read) = value.get("read") {
                 if !read.is_null() {
-                    return self.parse_read_request(read);
+                    let outcome = self.parse_read_request(read)?;
+                    let role = self
+                        .action_role
+                        .clone()
+                        .unwrap_or_else(|| "code".to_string());
+                    match outcome {
+                        CodeOutcome::MalformedRead => {
+                            self.note_format_failure(
+                                &role,
+                                &format!(
+                                    "malformed read request ({})",
+                                    malformed_read_detail(value)
+                                ),
+                                session,
+                            )?;
+                        }
+                        _ => self.note_format_success(),
+                    }
+                    return Ok(outcome);
                 }
             }
+            let role = self
+                .action_role
+                .clone()
+                .unwrap_or_else(|| "code".to_string());
+            self.note_format_failure(
+                &role,
+                &format!("empty action ({})", empty_action_detail(value)),
+                session,
+            )?;
             return Ok(CodeOutcome::Empty);
         }
+        self.note_format_success();
         Ok(CodeOutcome::Actions(patches))
     }
 
@@ -3455,7 +3605,7 @@ impl LiveRouterPlanner {
             );
             let value =
                 self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
-            outcome = self.interpret_code_value(&value)?;
+            outcome = self.interpret_code_value(&value, session)?;
         }
         Ok(outcome)
     }
@@ -3734,7 +3884,12 @@ impl LiveRouterPlanner {
             session,
             "completion review",
         ) {
-            Ok(value) => interpret_completion_review(&value),
+            Ok(value) => {
+                // ADR-083: a parsed review judgment is a usable
+                // envelope, accepting or rejecting.
+                self.note_format_success();
+                interpret_completion_review(&value)
+            }
             // `complete_json` signals a reply that stayed unparseable
             // after its one JSON repair with the typed
             // `UnparseableOutput` variant (ADR-070); every other
@@ -4418,6 +4573,28 @@ const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative
 /// context instead of patching. The counter resets on every new
 /// `code_action` call, so a later step gets its own four rounds.
 const MAX_READ_ROUNDS: u32 = 4;
+
+/// Consecutive format failures allowed in one step (ADR-083, the
+/// mini-swe-agent format-error budget): the third failure in a
+/// row — counted across the JSON repair, truncation recovery,
+/// empty-action and malformed-read one-shots, with no usable
+/// envelope in between — stops the step with
+/// `format_budget_exhausted` instead of placing another recovery
+/// call. Three is the smallest cap that keeps every existing
+/// single-chain recovery intact (initial + repair, initial +
+/// truncation recovery, empty + malformed compose) while cutting
+/// the composed tail: before this budget a step could spend
+/// empty → malformed → garbage → repair-giant → recovery-garbage
+/// (five format-failed replies) before dying; now the third
+/// consecutive failure is the last reply of the step. Usable
+/// replies (read rounds, explicit aborts, patches) reset the
+/// streak, so the usable-reply worst case is unchanged and still
+/// bounded by the candidate/read/one-shot budgets: at most
+/// candidates × (one abort re-prompt + ≤4 read rounds) + one
+/// empty + one malformed-read `complete_json` calls per
+/// `code_action`, each at most three raw completions
+/// (initial + repair + truncation recovery) and usually two.
+const MAX_CONSECUTIVE_FORMAT_FAILURES: u32 = 3;
 
 /// The Boss plan reply schema, shared by the plan prompt and its
 /// JSON-repair re-prompt (ADR-058) like the patch schema, so a
@@ -7314,6 +7491,131 @@ mod tests {
         let recoveries = truncation_recovery_events(&events);
         assert_eq!(recoveries.len(), 1, "events: {:?}", events.borrow());
         assert!(recoveries[0].2, "the recovery succeeded: {recoveries:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ADR-083: the format-budget events recorded so far.
+    fn format_budget_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(String, u32, String)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::FormatBudgetExhausted {
+                    role,
+                    failures,
+                    detail,
+                } => Some((role.clone(), *failures, detail.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn format_budget_caps_three_consecutive_failures_across_one_shots() {
+        // Empty action (1) → malformed read (2) → empty again (3):
+        // the third consecutive format failure stops the step with
+        // the structured budget error instead of another re-prompt.
+        let (root, _short, _valid) = patch_lib_root("format-budget-cap");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(r#"{"read":{}}"#)),
+            (200, chat_body(EMPTY_ACTION)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Err(e @ EngineError::FormatBudgetExhausted(_)) => {
+                assert_eq!(
+                    e.stop_reason(),
+                    (StopReason::FormatBudgetExhausted, None),
+                    "stop reason: {e}"
+                );
+                assert!(e.to_string().contains("3 consecutive"), "error: {e}");
+            }
+            other => panic!("expected FormatBudgetExhausted, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "no fourth call: {bodies:?}");
+        let budget = format_budget_events(&events);
+        assert_eq!(budget.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(budget[0].1, 3);
+        assert!(
+            budget[0].2.contains("empty action"),
+            "detail: {}",
+            budget[0].2
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_budget_resets_on_a_usable_envelope() {
+        // Empty (1) → malformed read (2) → well-formed read
+        // (usable: streak resets) → empty (1 again). Without the
+        // reset the last empty would be the third consecutive
+        // failure and fire the budget; with it the step ends on
+        // the ordinary empty-action abort (its one-shot was spent).
+        let (root, _short, _valid) = patch_lib_root("format-budget-reset");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(r#"{"read":{}}"#)),
+            (200, chat_body(r#"{"read":{"file":"src/lib.rs"}}"#)),
+            (200, chat_body(EMPTY_ACTION)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the reset keeps the budget from firing");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
+        assert!(
+            format_budget_events(&events).is_empty(),
+            "no budget event after a usable envelope: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Abort { reason, .. } => {
+                assert_eq!(reason, "code returned neither patches nor done:true")
+            }
+            other => panic!("expected the empty-action Abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_budget_counts_truncation_and_keeps_its_branch() {
+        // Small garbage (1) → repair reply giant and cut off (2,
+        // truncation branch) → recovery garbage (3): the budget
+        // fires, and both recovery events still record which
+        // branch ran. Cost and prompt bytes for all three calls
+        // stay counted.
+        let root = temp_root("format-budget-truncation");
+        let giant = giant_truncated_patch();
+        let (port, server, bodies) = run_fake_router_costly(vec![
+            (200, chat_body(MALFORMED_MISSING_BRACKET), Some(10)),
+            (200, chat_body(&giant), Some(10)),
+            (200, chat_body("still not json"), Some(10)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        let session = Session::new();
+        match planner.complete_json("code", "do the thing", CODE_PATCH_SCHEMA, &session, "code") {
+            Err(EngineError::FormatBudgetExhausted(msg)) => {
+                assert!(msg.contains("truncation-recovery"), "message: {msg}");
+            }
+            other => panic!("expected FormatBudgetExhausted, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        assert_eq!(json_repair_events(&events).len(), 1);
+        assert_eq!(truncation_recovery_events(&events).len(), 1);
+        assert_eq!(format_budget_events(&events).len(), 1);
+        assert_eq!(planner.total_cost_micros(), 30, "cost stays counted");
+        assert_eq!(planner.prompt_usage_total().calls, 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 
