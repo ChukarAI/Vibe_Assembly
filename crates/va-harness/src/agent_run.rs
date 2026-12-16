@@ -2848,6 +2848,11 @@ mod tests {
             "read: Resource temporarily unavailable (os error 11)",
             "connection reset by peer",
             "broken pipe",
+            // The capitalised spellings `std::io::Error` displays
+            // (ADR-066): a real reset/broken pipe is retryable here
+            // exactly as it is in the planner's chain walk.
+            "read: Connection reset by peer (os error 104)",
+            "write: Broken pipe (os error 32)",
             "chat completion contained no assistant content",
         ] {
             assert!(

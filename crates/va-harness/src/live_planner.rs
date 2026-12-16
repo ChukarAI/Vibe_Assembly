@@ -3817,7 +3817,13 @@ impl Planner for LiveRouterPlanner {
 /// `Resource temporarily unavailable (os error 11)` (ADR-029) — the
 /// plain-TCP read path normalizes the latter to the former, and the
 /// classifier accepts the raw spelling too, so the fallback chain walks
-/// even if the raw string ever surfaces from another read site.
+/// even if the raw string ever surfaces from another read site. A reset
+/// or broken pipe mid-request matches in both spellings too (ADR-066):
+/// the lowercase forms older wrapped text carries, and the capitalised
+/// forms `std::io::Error` actually displays (`read: Connection reset
+/// by peer (os error 104)`, `write: Broken pipe (os error 32)`) — the
+/// lowercase-only match silently classified a real reset as a plain
+/// abort, so neither the chain nor auto-resume retried it.
 /// Protocol-level null content also falls back (ADR-032): a model that
 /// emits nothing (`"content":null`, e.g. after burning its budget on
 /// reasoning) is a per-model failure, not a run-ending one — the next
@@ -3835,7 +3841,9 @@ pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
         || err.contains("timed out")
         || err.contains("Resource temporarily unavailable")
         || err.contains("connection reset")
+        || err.contains("Connection reset")
         || err.contains("broken pipe")
+        || err.contains("Broken pipe")
         || err.contains("no assistant content")
 }
 
@@ -4812,6 +4820,16 @@ mod tests {
         assert!(completion_failure_is_fallback_eligible(
             "connection reset by peer"
         ));
+        // The spellings `std::io::Error` actually displays on the
+        // read/write paths (ADR-066): capitalised, with the OS error
+        // number. The lowercase-only match classified a real reset
+        // mid-completion as a plain abort — no fallback, no resume.
+        assert!(completion_failure_is_fallback_eligible(
+            "read: Connection reset by peer (os error 104)"
+        ));
+        assert!(completion_failure_is_fallback_eligible(
+            "write: Broken pipe (os error 32)"
+        ));
         // Linux spells a read-timeout expiry as EAGAIN, not "timed
         // out" (ADR-029): the raw spelling must still fall back, using
         // the exact string the live runs died with.
@@ -4888,7 +4906,14 @@ mod tests {
     /// A minimal fake Router: answers each accepted connection with the
     /// next scripted `(status, body)` pair, then closes. The client sends
     /// one request per connection (`Connection: close`), so one accept
-    /// per completion attempt is enough.
+    /// per completion attempt is enough. The script must cover *every*
+    /// attempt `complete` will make, including its one transparent
+    /// same-model retry: a 5xx, null-content, or transport failure is
+    /// tried twice per candidate, while a 429 or other 4xx is tried
+    /// once (ADR-066). Under-scripting does not fail cleanly — the extra
+    /// attempt connects to the just-closed listener (refused, or reset
+    /// if it lands in the backlog before the drop) and the test's
+    /// outcome then depends on that timing instead of the script.
     fn run_fake_router(responses: Vec<(u16, &'static str)>) -> (u16, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5109,10 +5134,24 @@ mod tests {
 
     #[test]
     fn complete_fails_closed_when_the_chain_is_exhausted() {
+        // ADR-066: three attempts, three scripted responses. The
+        // primary's 429 is a 4xx, so it is tried once and the chain
+        // walks; the fallback's 503 earns the one transparent
+        // same-model retry, so it is tried twice. Scripting only the
+        // first two responses (the old shape) left the retry to
+        // connect to the fake Router's just-closed ephemeral port:
+        // refused when the listener had already dropped (fallback-
+        // eligible, so the test passed by accident), reset when the
+        // retry landed in the backlog first (then classified a plain
+        // abort, so the test flaked under full-suite load). The
+        // endpoint is the fake Router's ephemeral port and the role
+        // is mapped, so nothing here can reach a real Router on
+        // 20128 or fetch an assignment.
         let root = temp_root("fallback-exhausted");
-        let (port, server) = run_fake_router(vec![
-            (429, r#"{"error":{"message":"rate limited"}}"#),
-            (503, r#"{"error":{"message":"overloaded"}}"#),
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (429, r#"{"error":{"message":"rate limited"}}"#.to_string()),
+            (503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
+            (503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
         ]);
         let mut config = LivePlannerConfig::default_for(&root);
         config.router_host = "127.0.0.1".to_string();
@@ -5134,10 +5173,19 @@ mod tests {
                 let msg = e.to_string();
                 assert!(msg.contains("primary-model"), "message: {msg}");
                 assert!(msg.contains("fallback-model"), "message: {msg}");
+                assert!(msg.contains("HTTP 503"), "message: {msg}");
             }
             other => panic!("expected UpstreamUnavailable, got {other:?}"),
         }
         server.join().expect("fake Router thread");
+        // Exactly the scripted attempts reached the fake Router, in
+        // order — no attempt escaped to a closed or reused port.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec!["primary-model", "fallback-model", "fallback-model"],
+            "primary once (429), fallback plus its retry (503): {bodies:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
