@@ -572,6 +572,13 @@ fn format_run_story(record: &RunRecord, summary: &RunSummary) -> String {
         Some(kind) => format!("  stop reason: {} ({kind})", summary.stop_reason),
         None => format!("  stop reason: {}", summary.stop_reason),
     });
+    // ADR-072: the structured next action and its concrete
+    // command, the same derivation the summary JSON and the
+    // terminal event carry.
+    lines.push(format!(
+        "  next action: {} — {}",
+        summary.next_action, summary.next_action_detail
+    ));
     if summary.fallbacks_used > 0 {
         lines.push(format!(
             "  fallbacks: {} ({})",
@@ -3137,6 +3144,17 @@ mod tests {
         // record predates the stored field.
         assert!(
             story.contains("stop reason: budget_exhausted (cost)"),
+            "{story}"
+        );
+        // ADR-072: runs show renders the structured next action
+        // with its concrete command (cost-cap death + checkpoint
+        // = raise the cap, then resume this run id).
+        assert!(
+            story.contains("next action: raise_budget_then_resume — "),
+            "{story}"
+        );
+        assert!(
+            story.contains("vibe-assembly-agent resume run-show --max-cost-micros"),
             "{story}"
         );
         assert!(story.contains("resumable: yes"), "{story}");

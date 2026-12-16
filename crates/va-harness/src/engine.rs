@@ -163,6 +163,191 @@ impl std::fmt::Display for BudgetKind {
     }
 }
 
+/// What an outer agent should do next with a run, as a structured
+/// value it can switch on without parsing prose (ADR-072). Derived
+/// by [`NextAction::derive`] from the typed [`StopReason`] /
+/// [`BudgetKind`] plus whether the run can actually be resumed —
+/// never from the error text. The review state needs no separate
+/// input: a terminal judge / Boss completion-review rejection is
+/// already folded into [`StopReason::ReviewRejected`] (ADR-061),
+/// and the summary's counters distinguish the two for a human.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextAction {
+    /// The run completed; nothing is left to do with it.
+    NoneComplete,
+    /// Resume as-is: the stop was transient (upstream unavailable)
+    /// or a fresh segment gets a fresh deadline window.
+    Resume,
+    /// Change the model first, then resume: every candidate
+    /// refused, or the reply stayed unparseable — re-asking the
+    /// same model the same prompt repeats the death (ADR-070).
+    ResumeWithDifferentModel,
+    /// Fix the task (or the workspace it names) first, then resume:
+    /// a review rejected the work, or verification failed.
+    FixTaskThenResume,
+    /// Raise the budget that fired (cost cap or step cap), then
+    /// resume.
+    RaiseBudgetThenResume,
+    /// Look before acting: an unclassified stop, a scope denial, a
+    /// cancellation, a run still in flight, or any stop that
+    /// cannot be resumed. Also the default for summaries/events
+    /// written before ADR-072 — unknown reads as "inspect", never
+    /// as an invented resume or completion.
+    #[default]
+    Inspect,
+}
+
+impl NextAction {
+    /// The wire spelling (`none_complete`, `resume`, …).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NextAction::NoneComplete => "none_complete",
+            NextAction::Resume => "resume",
+            NextAction::ResumeWithDifferentModel => "resume_with_different_model",
+            NextAction::FixTaskThenResume => "fix_task_then_resume",
+            NextAction::RaiseBudgetThenResume => "raise_budget_then_resume",
+            NextAction::Inspect => "inspect",
+        }
+    }
+
+    /// Derive the next action from the typed stop state (ADR-072).
+    /// A pure typed match — no string parsing anywhere.
+    ///
+    /// Precedence, in order:
+    /// 1. A run that has not finished reads `inspect`, whatever a
+    ///    previous segment's stored reason says: resuming a live
+    ///    run would race it.
+    /// 2. `complete` reads `none_complete`, even if a stale
+    ///    resumable flag disagrees: the work is done.
+    /// 3. A finished run that cannot actually be resumed (no usable
+    ///    checkpoint, or a non-resumable status such as stagnation
+    ///    or refused) reads `inspect` for every other reason. A
+    ///    resume-flavoured action there would be a lie — `resume`
+    ///    would refuse — so the detail names the fix and a fresh
+    ///    run instead.
+    /// 4. Only then does the stop reason pick the resume flavour.
+    ///    `cancelled` / `scope_denied` / `other` stay `inspect`
+    ///    even when resumable: a human (or Boss) decision comes
+    ///    first, and the detail still names the resume command so
+    ///    the option is not hidden. A `budget_exhausted` with no
+    ///    recorded kind also stays `inspect` — fail-closed rather
+    ///    than telling the caller to raise a budget we cannot name.
+    pub fn derive(
+        stop_reason: StopReason,
+        budget_kind: Option<BudgetKind>,
+        resumable: bool,
+        finished: bool,
+    ) -> NextAction {
+        if !finished {
+            return NextAction::Inspect;
+        }
+        match stop_reason {
+            StopReason::Complete => NextAction::NoneComplete,
+            _ if !resumable => NextAction::Inspect,
+            StopReason::UpstreamUnavailable => NextAction::Resume,
+            StopReason::BudgetExhausted => match budget_kind {
+                Some(BudgetKind::Deadline) => NextAction::Resume,
+                Some(BudgetKind::Cost) | Some(BudgetKind::Steps) => {
+                    NextAction::RaiseBudgetThenResume
+                }
+                None => NextAction::Inspect,
+            },
+            StopReason::RefusalExhausted | StopReason::UnparseableOutput => {
+                NextAction::ResumeWithDifferentModel
+            }
+            StopReason::ReviewRejected | StopReason::VerificationFailed => {
+                NextAction::FixTaskThenResume
+            }
+            StopReason::Cancelled | StopReason::ScopeDenied | StopReason::Other => {
+                NextAction::Inspect
+            }
+        }
+    }
+
+    /// The one-line human detail for a derived action (ADR-072):
+    /// the concrete command where one exists, naming the run id.
+    /// Derived from the same typed inputs as [`NextAction::derive`]
+    /// so the two can never disagree about resumability.
+    pub fn detail(
+        &self,
+        stop_reason: StopReason,
+        budget_kind: Option<BudgetKind>,
+        resumable: bool,
+        finished: bool,
+        run_id: &str,
+    ) -> String {
+        let resume = format!("vibe-assembly-agent resume {run_id}");
+        let show = format!("vibe-assembly-agent runs show {run_id}");
+        match self {
+            NextAction::NoneComplete => {
+                "run complete — no next action; inspect the diff or start the next task"
+                    .to_string()
+            }
+            NextAction::Resume => match (stop_reason, budget_kind) {
+                (StopReason::BudgetExhausted, Some(BudgetKind::Deadline)) => format!(
+                    "deadline stopped the run; a resumed segment gets a fresh window — {resume} (add --run-timeout-ms <ms> for a longer one)"
+                ),
+                _ => format!(
+                    "upstream was unavailable; when the Router answers again — {resume}"
+                ),
+            },
+            NextAction::ResumeWithDifferentModel => format!(
+                "change the role's model first (vibe-assembly-agent roles-set), then {resume} — the same model repeats this stop"
+            ),
+            NextAction::FixTaskThenResume => match stop_reason {
+                StopReason::ReviewRejected => format!(
+                    "address the review's missing items in the task or workspace, then {resume}"
+                ),
+                _ => format!(
+                    "fix the failing verification (task or workspace), then {resume}"
+                ),
+            },
+            NextAction::RaiseBudgetThenResume => match budget_kind {
+                Some(BudgetKind::Steps) => {
+                    format!("raise the step cap, then resume — {resume} --max-steps <n>")
+                }
+                _ => format!(
+                    "raise the cost cap, then resume — {resume} --max-cost-micros <n>"
+                ),
+            },
+            NextAction::Inspect => {
+                if !finished {
+                    format!("run still in flight — {show} to inspect; do not resume a live run")
+                } else if stop_reason == StopReason::Complete {
+                    // Unreachable through `derive` (complete is
+                    // none_complete); kept honest for direct callers.
+                    format!("run complete — {show} to inspect the result")
+                } else if !resumable {
+                    format!(
+                        "this run cannot be resumed ({}); {show} to inspect, fix the cause, then start a fresh run",
+                        stop_reason.as_str()
+                    )
+                } else {
+                    match stop_reason {
+                        StopReason::ScopeDenied => format!(
+                            "fix the role scope in .ai/agent_roles.json, then {resume} — {show} first"
+                        ),
+                        StopReason::Cancelled => format!(
+                            "run was cancelled; {show} to inspect, then {resume} only if the work is still wanted"
+                        ),
+                        _ => format!(
+                            "{show} to inspect the stop ({}), then {resume} if the cause is fixed",
+                            stop_reason.as_str()
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for NextAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One unit of work the loop can perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -1436,6 +1621,196 @@ fn describe(action: &Action) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_stop_reason_maps_to_its_next_action() {
+        // ADR-072 table: a finished, resumable run for every stop
+        // reason (budget kinds spelled out), plus the precedence
+        // rows — complete wins over a resumable flag, a
+        // non-resumable finish degrades every resume flavour to
+        // inspect, and a run still in flight is inspect whatever
+        // a previous segment's reason says.
+        let cases: Vec<(StopReason, Option<BudgetKind>, bool, bool, NextAction)> = vec![
+            (
+                StopReason::Complete,
+                None,
+                false,
+                true,
+                NextAction::NoneComplete,
+            ),
+            (
+                StopReason::Complete,
+                None,
+                true,
+                true,
+                NextAction::NoneComplete,
+            ),
+            (
+                StopReason::UpstreamUnavailable,
+                None,
+                true,
+                true,
+                NextAction::Resume,
+            ),
+            (
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Deadline),
+                true,
+                true,
+                NextAction::Resume,
+            ),
+            (
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                true,
+                true,
+                NextAction::RaiseBudgetThenResume,
+            ),
+            (
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Steps),
+                true,
+                true,
+                NextAction::RaiseBudgetThenResume,
+            ),
+            // A budget death with no recorded kind: fail-closed
+            // inspect rather than naming a budget we do not know.
+            (
+                StopReason::BudgetExhausted,
+                None,
+                true,
+                true,
+                NextAction::Inspect,
+            ),
+            (
+                StopReason::RefusalExhausted,
+                None,
+                true,
+                true,
+                NextAction::ResumeWithDifferentModel,
+            ),
+            (
+                StopReason::UnparseableOutput,
+                None,
+                true,
+                true,
+                NextAction::ResumeWithDifferentModel,
+            ),
+            (
+                StopReason::ReviewRejected,
+                None,
+                true,
+                true,
+                NextAction::FixTaskThenResume,
+            ),
+            (
+                StopReason::VerificationFailed,
+                None,
+                true,
+                true,
+                NextAction::FixTaskThenResume,
+            ),
+            (StopReason::Cancelled, None, true, true, NextAction::Inspect),
+            (
+                StopReason::ScopeDenied,
+                None,
+                true,
+                true,
+                NextAction::Inspect,
+            ),
+            (StopReason::Other, None, true, true, NextAction::Inspect),
+            // Non-resumable precedence: no resume-flavoured lie.
+            (
+                StopReason::UpstreamUnavailable,
+                None,
+                false,
+                true,
+                NextAction::Inspect,
+            ),
+            (
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                false,
+                true,
+                NextAction::Inspect,
+            ),
+            (
+                StopReason::RefusalExhausted,
+                None,
+                false,
+                true,
+                NextAction::Inspect,
+            ),
+            (
+                StopReason::ReviewRejected,
+                None,
+                false,
+                true,
+                NextAction::Inspect,
+            ),
+            (
+                StopReason::VerificationFailed,
+                None,
+                false,
+                true,
+                NextAction::Inspect,
+            ),
+            // Still in flight: inspect, even with a stale reason.
+            (StopReason::Other, None, false, false, NextAction::Inspect),
+            (
+                StopReason::UpstreamUnavailable,
+                None,
+                true,
+                false,
+                NextAction::Inspect,
+            ),
+        ];
+        for (reason, kind, resumable, finished, expected) in cases {
+            assert_eq!(
+                NextAction::derive(reason, kind, resumable, finished),
+                expected,
+                "{reason} kind={kind:?} resumable={resumable} finished={finished}"
+            );
+            // The detail is one line and, whenever a resume is on
+            // the table, names the exact command with the run id.
+            let detail = expected.detail(reason, kind, resumable, finished, "run-abc123");
+            assert!(!detail.contains('\n'), "{detail}");
+            if resumable && finished && expected != NextAction::NoneComplete {
+                assert!(
+                    detail.contains("vibe-assembly-agent resume run-abc123"),
+                    "{reason}: {detail}"
+                );
+            }
+            if !resumable && finished && expected == NextAction::Inspect {
+                assert!(
+                    detail.contains("cannot be resumed")
+                        && detail.contains("vibe-assembly-agent runs show run-abc123"),
+                    "{reason}: {detail}"
+                );
+                assert!(
+                    !detail.contains("resume run-abc123"),
+                    "non-resumable detail must not offer resume: {detail}"
+                );
+            }
+        }
+        // Wire spellings are the contract an outer agent switches on.
+        assert_eq!(NextAction::NoneComplete.as_str(), "none_complete");
+        assert_eq!(NextAction::Resume.as_str(), "resume");
+        assert_eq!(
+            NextAction::ResumeWithDifferentModel.as_str(),
+            "resume_with_different_model"
+        );
+        assert_eq!(
+            NextAction::FixTaskThenResume.as_str(),
+            "fix_task_then_resume"
+        );
+        assert_eq!(
+            NextAction::RaiseBudgetThenResume.as_str(),
+            "raise_budget_then_resume"
+        );
+        assert_eq!(NextAction::Inspect.as_str(), "inspect");
+        assert_eq!(NextAction::default(), NextAction::Inspect);
+    }
 
     /// A planner that replays a fixed script - no network, fully deterministic.
     struct ScriptedPlanner {

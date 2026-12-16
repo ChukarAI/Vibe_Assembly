@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{BudgetKind, StopReason};
+use crate::engine::{BudgetKind, NextAction, StopReason};
 use crate::session::Session;
 
 /// One event in a run's stream.
@@ -289,6 +289,19 @@ pub enum AgentEventKind {
         /// absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         budget_kind: Option<BudgetKind>,
+        /// What to do next with this run, structured (ADR-072):
+        /// derived from the typed stop state and honest
+        /// resumability, so a consumer of the terminal event alone
+        /// need not parse `error` or the embedded summary.
+        /// `#[serde(default)]` so logs written before ADR-072
+        /// still parse, reading as `inspect`.
+        #[serde(default)]
+        next_action: NextAction,
+        /// One-line human detail for `next_action`, naming the
+        /// concrete command (with the run id) where one exists.
+        /// Empty in logs written before ADR-072.
+        #[serde(default)]
+        next_action_detail: String,
         /// The run's compact digest (ADR-026), derived from the record
         /// and the event log. `None` when the digest could not be built;
         /// a missing digest never fails the run. `#[serde(default)]` so
@@ -308,6 +321,18 @@ pub enum AgentEventKind {
         /// before ADR-061 — the event kind already said so.
         #[serde(default = "default_cancelled_stop_reason")]
         stop_reason: StopReason,
+        /// What to do next (ADR-072), carried on both terminal
+        /// shapes like `stop_reason`: a cancelled run reads
+        /// `inspect` (a decision comes before any resume), with
+        /// the detail naming the resume command when the run is
+        /// actually resumable. Defaults to `inspect` for logs
+        /// written before ADR-072, which is the same derivation.
+        #[serde(default)]
+        next_action: NextAction,
+        /// One-line human detail for `next_action`. Empty in logs
+        /// written before ADR-072.
+        #[serde(default)]
+        next_action_detail: String,
     },
     /// A plan started executing (`run_id` carries the plan id).
     PlanStarted {
@@ -408,10 +433,16 @@ mod tests {
             AgentEventKind::RunFinished {
                 stop_reason,
                 budget_kind,
+                next_action,
+                next_action_detail,
                 ..
             } => {
                 assert_eq!(stop_reason, StopReason::Other);
                 assert_eq!(budget_kind, None);
+                // ADR-072: pre-next_action logs read as inspect
+                // with an empty detail.
+                assert_eq!(next_action, NextAction::Inspect);
+                assert_eq!(next_action_detail, "");
             }
             other => panic!("expected run_finished, got {other:?}"),
         }
@@ -420,8 +451,15 @@ mod tests {
         )
         .unwrap();
         match cancelled.kind {
-            AgentEventKind::RunCancelled { stop_reason, .. } => {
+            AgentEventKind::RunCancelled {
+                stop_reason,
+                next_action,
+                next_action_detail,
+                ..
+            } => {
                 assert_eq!(stop_reason, StopReason::Cancelled);
+                assert_eq!(next_action, NextAction::Inspect);
+                assert_eq!(next_action_detail, "");
             }
             other => panic!("expected run_cancelled, got {other:?}"),
         }

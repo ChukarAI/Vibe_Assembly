@@ -26,7 +26,7 @@ use va_core::agent_errors::AgentError;
 use va_core::agent_roles::AgentLimits;
 
 use crate::agent_events::{AgentEvent, AgentEventKind};
-use crate::engine::{BudgetKind, StopReason};
+use crate::engine::{BudgetKind, NextAction, StopReason};
 use crate::session::Session;
 
 /// Directory (inside `.ai/`) holding run records.
@@ -1280,6 +1280,19 @@ pub struct RunSummary {
     /// run that died before its first checkpoint has a resumable
     /// status but nothing to resume from.
     pub resumable: bool,
+    /// What to do next with this run, structured (ADR-072) —
+    /// derived from `stop_reason` / `budget_kind` / `resumable` by
+    /// a typed match, so an outer agent switches on it instead of
+    /// parsing `open_items` prose. `#[serde(default)]` so
+    /// summaries serialized before ADR-072 still parse, reading as
+    /// `inspect` (never an invented resume or completion).
+    #[serde(default)]
+    pub next_action: NextAction,
+    /// One-line human detail for `next_action`, naming the
+    /// concrete command (with the run id) where one exists.
+    /// Empty in summaries serialized before ADR-072.
+    #[serde(default)]
+    pub next_action_detail: String,
     pub events_seen: usize,
     pub events_skipped: usize,
     /// Wall-clock run time from the record, in milliseconds.
@@ -1467,6 +1480,19 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         RunStatus::Running => open_items.push("run is still in flight".to_string()),
     }
     let (stop_reason, budget_kind) = record.terminal_stop_reason(now);
+    // ADR-072: the machine next action, derived from the typed
+    // stop state and the honest resumable claim above. A run still
+    // in flight is not finished, so it reads `inspect` whatever a
+    // previous segment's reason says.
+    let finished = status.is_terminal();
+    let next_action = NextAction::derive(stop_reason, budget_kind, resumable, finished);
+    let next_action_detail = next_action.detail(
+        stop_reason,
+        budget_kind,
+        resumable,
+        finished,
+        &record.run_id,
+    );
     let headline = format!(
         "run {} — {} ({}, {} steps, {} µ$, {} ms)",
         record.run_id,
@@ -1481,6 +1507,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         Some(kind) => format!("stop reason: {stop_reason} ({kind})"),
         None => format!("stop reason: {stop_reason}"),
     });
+    lines.push(format!("next action: {next_action} — {next_action_detail}"));
     lines.push(format!("cost: {} µ$ total", record.cost_micros));
     if !record.cost_by_role.is_empty() {
         let parts: Vec<String> = record
@@ -1633,6 +1660,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         budget_kind,
         open_items,
         resumable,
+        next_action,
+        next_action_detail,
         events_seen: events.len(),
         events_skipped: skipped,
         duration_ms: record.duration_ms,
@@ -1906,6 +1935,8 @@ mod tests {
         assert!(summary.lines.iter().any(|l| l.contains("m1 → m2")));
         assert!(summary.open_items.is_empty());
         assert!(!summary.resumable);
+        // ADR-072: a completed run needs no next action.
+        assert_eq!(summary.next_action, NextAction::NoneComplete);
         // A run with no event log says so instead of inventing one.
         let bare = RunRecord::new("run-bare", "nothing yet", "chat");
         save_record(&root, &bare).unwrap();
@@ -1935,6 +1966,21 @@ mod tests {
             .open_items
             .iter()
             .any(|i| i.contains("raise the cap")));
+        // ADR-072: cost-cap death + usable checkpoint is
+        // raise-budget-then-resume, and the detail names the exact
+        // resume command with the run id.
+        assert_eq!(summary.next_action, NextAction::RaiseBudgetThenResume);
+        assert!(
+            summary
+                .next_action_detail
+                .contains("vibe-assembly-agent resume run-fail --max-cost-micros"),
+            "{}",
+            summary.next_action_detail
+        );
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.starts_with("next action: raise_budget_then_resume — ")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1960,6 +2006,21 @@ mod tests {
             .iter()
             .any(|i| i.contains("start a fresh run")));
         assert!(!summary.open_items.iter().any(|i| i.contains("and resume")));
+        // ADR-072 precedence: the same cost-cap death without a
+        // checkpoint degrades to inspect — a resume-flavoured
+        // action would be a lie — and the detail offers no resume
+        // command.
+        assert_eq!(summary.next_action, NextAction::Inspect);
+        assert!(
+            summary.next_action_detail.contains("cannot be resumed"),
+            "{}",
+            summary.next_action_detail
+        );
+        assert!(
+            !summary.next_action_detail.contains("resume run-fail"),
+            "{}",
+            summary.next_action_detail
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2222,6 +2283,11 @@ mod tests {
         old_with_reason["stop_reason"] = serde_json::json!("scope_denied");
         let parsed: RunSummary = serde_json::from_value(old_with_reason).unwrap();
         assert_eq!(parsed.stop_reason, StopReason::ScopeDenied);
+        // ADR-072: a summary serialized before next_action existed
+        // parses as inspect with an empty detail — never an
+        // invented resume or completion.
+        assert_eq!(parsed.next_action, NextAction::Inspect);
+        assert_eq!(parsed.next_action_detail, "");
         let _ = std::fs::remove_dir_all(&root);
     }
 

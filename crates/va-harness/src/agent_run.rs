@@ -48,7 +48,9 @@ use crate::agent_runs::{
     save_checkpoint_session, save_record, summarize_run, touch_lock_file, FileLockGuard,
     RunCheckpoint, RunRecord, RunStatus, SnapshotStore,
 };
-use crate::engine::{BudgetKind, Engine, EngineError, SnapshotSink, StagnationPolicy, StopReason};
+use crate::engine::{
+    BudgetKind, Engine, EngineError, NextAction, SnapshotSink, StagnationPolicy, StopReason,
+};
 use crate::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use crate::session::{ContextWindowConfig, NodeKind, Session};
 
@@ -2073,12 +2075,39 @@ fn finalize_run(
         };
         summarize_run(&root, &run_id).ok().map(Box::new)
     };
+    // ADR-072: the terminal event carries the same next action as
+    // the embedded summary — taken from it when it was built, so
+    // the two surfaces cannot disagree. When the digest failed,
+    // derive fail-closed from the typed stop state and the same
+    // honest resumability predicate the summary uses (ADR-040).
+    let (next_action, next_action_detail) = match &summary {
+        Some(summary) => (summary.next_action, summary.next_action_detail.clone()),
+        None => {
+            let resumable = {
+                let s = state.borrow();
+                s.record.is_resumable(now_ms())
+                    && crate::agent_runs::has_usable_checkpoint(&s.root, &s.record.run_id)
+            };
+            let action =
+                NextAction::derive(result.stop_reason, result.budget_kind, resumable, true);
+            let detail = action.detail(
+                result.stop_reason,
+                result.budget_kind,
+                resumable,
+                true,
+                &result.run_id,
+            );
+            (action, detail)
+        }
+    };
     let kind = if result.status == "cancelled" {
         AgentEventKind::RunCancelled {
             steps: result.steps,
             cost_micros: result.cost_micros,
             duration_ms: result.duration_ms,
             stop_reason: result.stop_reason,
+            next_action,
+            next_action_detail,
         }
     } else {
         AgentEventKind::RunFinished {
@@ -2093,6 +2122,8 @@ fn finalize_run(
             error_kind: result.error_kind.clone(),
             stop_reason: result.stop_reason,
             budget_kind: result.budget_kind,
+            next_action,
+            next_action_detail,
             summary,
         }
     };
@@ -3276,6 +3307,20 @@ mod tests {
             let summary = summarize_run(&root, &run_id).unwrap();
             assert_eq!(summary.stop_reason, expected_reason, "{tag} summary");
             assert_eq!(summary.budget_kind, expected_budget, "{tag} summary budget");
+            // ADR-072: these matrix runs save no checkpoint, so
+            // every non-complete finish degrades to inspect (no
+            // resume-flavoured lie); the resumable mapping table
+            // itself is pinned in engine's next-action test.
+            let expected_action = if expected_reason == StopReason::Complete {
+                NextAction::NoneComplete
+            } else {
+                NextAction::Inspect
+            };
+            assert_eq!(summary.next_action, expected_action, "{tag} summary action");
+            assert!(
+                !summary.next_action_detail.contains('\n'),
+                "{tag} detail one line"
+            );
             assert!(
                 summary.lines.iter().any(|l| l.starts_with("stop reason: ")),
                 "{tag} summary lines: {:?}",
@@ -3288,17 +3333,35 @@ mod tests {
                 AgentEventKind::RunFinished {
                     stop_reason,
                     budget_kind,
+                    next_action,
+                    next_action_detail,
                     summary,
                     ..
                 } => {
                     assert_eq!(*stop_reason, expected_reason, "{tag} event");
                     assert_eq!(*budget_kind, expected_budget, "{tag} event budget");
+                    // ADR-072: the event, the embedded summary, and
+                    // a fresh summary all carry the same action.
+                    assert_eq!(*next_action, expected_action, "{tag} event action");
                     let embedded = summary.as_ref().expect("embedded summary");
                     assert_eq!(embedded.stop_reason, expected_reason, "{tag} embedded");
+                    assert_eq!(
+                        embedded.next_action, expected_action,
+                        "{tag} embedded action"
+                    );
+                    assert_eq!(
+                        *next_action_detail, embedded.next_action_detail,
+                        "{tag} event/embedded detail"
+                    );
                 }
-                AgentEventKind::RunCancelled { stop_reason, .. } => {
+                AgentEventKind::RunCancelled {
+                    stop_reason,
+                    next_action,
+                    ..
+                } => {
                     assert_eq!(expected_reason, StopReason::Cancelled, "{tag}");
                     assert_eq!(*stop_reason, StopReason::Cancelled, "{tag} event");
+                    assert_eq!(*next_action, NextAction::Inspect, "{tag} event action");
                 }
                 other => panic!("{tag}: expected a terminal event, got {other:?}"),
             }
