@@ -83,9 +83,11 @@ where
     let roles = Arc::new(Mutex::new(Vec::new()));
     let roles_out = Arc::clone(&roles);
     let handle = thread::spawn(move || {
-        for _ in 0..2 {
+        // Boss plan, Code patch, and the ADR-050 Boss completion
+        // review that now judges Done after the gate passes.
+        for _ in 0..3 {
             let (mut stream, _) = listener.accept().unwrap();
-            let (head, _body) = read_request(&mut stream);
+            let (head, body) = read_request(&mut stream);
             let role = head
                 .lines()
                 .find_map(|l| {
@@ -98,7 +100,14 @@ where
                 })
                 .unwrap_or_default();
             roles_out.lock().unwrap().push(role.clone());
-            let body = route(&role);
+            // Default-accept completion review (ADR-050): the
+            // review prompt is recognised by its heading and
+            // answered complete, so ok-path tests keep their shape.
+            let body = if body.contains("COMPLETION REVIEW") {
+                "{\"complete\":true,\"missing\":[]}".to_string()
+            } else {
+                route(&role)
+            };
             let wrapped = serde_json::json!({
                 "choices": [{"message": {"role": "assistant", "content": body}}]
             })
@@ -179,8 +188,8 @@ fn live_planner_boss_code_verify_against_real_http() {
     let roles = roles.lock().unwrap().clone();
     assert_eq!(
         roles,
-        vec!["boss".to_string(), "code".to_string()],
-        "expected Boss then Code call"
+        vec!["boss".to_string(), "code".to_string(), "boss".to_string()],
+        "expected Boss, Code, then the ADR-050 completion-review Boss call"
     );
     assert_eq!(planner.last_cost_micros, 321);
     assert_eq!(planner.last_latency_ms, 42);
@@ -291,9 +300,10 @@ fn live_planner_telemetry_accepts_vr_alias_headers() {
                 ),
             ),
         ]);
-        for _ in 0..2 {
+        // Boss, Code, ADR-050 completion review.
+        for _ in 0..3 {
             let (mut stream, _) = listener.accept().unwrap();
-            let (head, _) = read_request(&mut stream);
+            let (head, request_body) = read_request(&mut stream);
             counter.fetch_add(1, Ordering::SeqCst);
             let role = head
                 .lines()
@@ -306,7 +316,11 @@ fn live_planner_telemetry_accepts_vr_alias_headers() {
                     }
                 })
                 .unwrap_or_default();
-            let body = bodies.get(role.as_str()).cloned().unwrap_or_default();
+            let body = if request_body.contains("COMPLETION REVIEW") {
+                "{\"complete\":true,\"missing\":[]}".to_string()
+            } else {
+                bodies.get(role.as_str()).cloned().unwrap_or_default()
+            };
             let wrapped = serde_json::json!({
                 "choices": [{"message": {"role": "assistant", "content": body}}]
             })
@@ -338,7 +352,7 @@ fn live_planner_telemetry_accepts_vr_alias_headers() {
     let result = engine.run(&mut session, &mut planner);
     assert!(result.is_ok(), "{result:?}");
     handle.join().unwrap();
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(requests.load(Ordering::SeqCst), 3); // + ADR-050 review
     assert_eq!(planner.last_cost_micros, 99);
     assert_eq!(planner.last_latency_ms, 7);
     let updated = std::fs::read_to_string(repo.join("src").join("lib.rs")).unwrap();
@@ -430,10 +444,11 @@ fn live_planner_config_effort_reaches_every_router_call() {
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let bodies_out = Arc::clone(&bodies);
     let handle = thread::spawn(move || {
-        for _ in 0..2 {
+        // Boss, Code, ADR-050 completion review.
+        for _ in 0..3 {
             let (mut stream, _) = listener.accept().unwrap();
             let (head, body) = read_request(&mut stream);
-            bodies_out.lock().unwrap().push(body);
+            bodies_out.lock().unwrap().push(body.clone());
             let role = head
                 .lines()
                 .find_map(|l| {
@@ -445,7 +460,9 @@ fn live_planner_config_effort_reaches_every_router_call() {
                     }
                 })
                 .unwrap_or_default();
-            let content = if role == "boss" {
+            let content = if body.contains("COMPLETION REVIEW") {
+                "{\"complete\":true,\"missing\":[]}".to_string()
+            } else if role == "boss" {
                 format!(
                     "{{\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"cargo check --all-targets\"}}"
                 )
@@ -487,7 +504,11 @@ fn live_planner_config_effort_reaches_every_router_call() {
     handle.join().unwrap();
 
     let bodies = bodies.lock().unwrap();
-    assert_eq!(bodies.len(), 2, "boss and code calls must both be captured");
+    assert_eq!(
+        bodies.len(),
+        3,
+        "boss, code and review calls must all be captured"
+    );
     for body in bodies.iter() {
         let json: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(
@@ -509,9 +530,10 @@ fn vibe_local_telemetry_headers_reach_the_planner() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
-        for _ in 0..2 {
+        // Boss, Code, ADR-050 completion review.
+        for _ in 0..3 {
             let (mut stream, _) = listener.accept().unwrap();
-            let (head, _body) = read_request(&mut stream);
+            let (head, body) = read_request(&mut stream);
             let role = head
                 .lines()
                 .find_map(|l| {
@@ -523,7 +545,9 @@ fn vibe_local_telemetry_headers_reach_the_planner() {
                     }
                 })
                 .unwrap_or_default();
-            let content = if role == "boss" {
+            let content = if body.contains("COMPLETION REVIEW") {
+                "{\"complete\":true,\"missing\":[]}".to_string()
+            } else if role == "boss" {
                 format!(
                     "{{\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"cargo check --all-targets\"}}"
                 )

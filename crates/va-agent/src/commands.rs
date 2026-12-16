@@ -581,6 +581,12 @@ fn format_run_story(record: &RunRecord, summary: &RunSummary) -> String {
             summary.deadline_warnings
         ));
     }
+    if summary.completion_reviews > 0 {
+        lines.push(format!(
+            "  completion reviews: {}",
+            summary.completion_reviews
+        ));
+    }
     if summary.scope_denials > 0 {
         lines.push(format!("  scope denials: {}", summary.scope_denials));
     }

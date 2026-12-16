@@ -166,6 +166,24 @@ pub enum AgentEventKind {
         file: String,
         block_hash: Option<String>,
     },
+    /// The Boss completion review judged the run before `Done` was
+    /// accepted (ADR-050): after the canonical check/test gate
+    /// passed, the Boss was asked whether the TASK's stated
+    /// requirements are actually present in the workspace — the
+    /// gate proves compilation, not completion. `attempt` is the
+    /// 1-based review number within the run segment; `complete`
+    /// says whether the review accepted `Done`; `missing_count` is
+    /// how many missing items a rejecting review named (0 on an
+    /// accept, and on a review call that failed outright); `detail`
+    /// carries the missing items joined, or the failure, capped.
+    /// A distinct kind from the recovery re-prompts on purpose: this
+    /// is a judgment on the whole task, not a repair of one reply.
+    CompletionReview {
+        attempt: u32,
+        complete: bool,
+        missing_count: u32,
+        detail: String,
+    },
     CostExceeded {
         role: Option<String>,
         spent_micros: u64,

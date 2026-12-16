@@ -729,6 +729,9 @@ pub struct RunSummary {
     /// Deadline-reserve trips, counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub deadline_warnings: u32,
+    /// Boss completion reviews (ADR-050), counted from the event log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub completion_reviews: u32,
 }
 
 /// `skip_serializing_if` for the new summary counters: a zero count
@@ -758,6 +761,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut empty_actions = 0u32;
     let mut code_reads = 0u32;
     let mut deadline_warnings = 0u32;
+    let mut completion_reviews = 0u32;
     for event in &events {
         match &event.kind {
             AgentEventKind::FallbackUsed {
@@ -778,6 +782,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             AgentEventKind::EmptyAction { .. } => empty_actions += 1,
             AgentEventKind::CodeRead { .. } => code_reads += 1,
             AgentEventKind::DeadlineWarning { .. } => deadline_warnings += 1,
+            AgentEventKind::CompletionReview { .. } => completion_reviews += 1,
             _ => {}
         }
     }
@@ -924,6 +929,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if deadline_warnings > 0 {
         lines.push(format!("deadline warnings: {deadline_warnings}"));
     }
+    if completion_reviews > 0 {
+        lines.push(format!("completion reviews: {completion_reviews}"));
+    }
     if events.is_empty() {
         lines.push("events: no event log recorded for this run".to_string());
     } else if skipped > 0 {
@@ -992,6 +1000,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         empty_actions,
         code_reads,
         deadline_warnings,
+        completion_reviews,
     })
 }
 
@@ -1410,11 +1419,27 @@ mod tests {
                 AgentEventKind::DeadlineWarning { remaining_ms: 1000 },
             ),
         );
+        append_event(
+            &root,
+            "run-counts",
+            &AgentEvent::new(
+                "run-counts",
+                1,
+                14,
+                AgentEventKind::CompletionReview {
+                    attempt: 1,
+                    complete: true,
+                    missing_count: 0,
+                    detail: "task judged complete".to_string(),
+                },
+            ),
+        );
         let summary = summarize_run(&root, "run-counts").unwrap();
         assert_eq!(summary.json_repairs, 1);
         assert_eq!(summary.empty_actions, 1);
         assert_eq!(summary.code_reads, 1);
         assert_eq!(summary.deadline_warnings, 1);
+        assert_eq!(summary.completion_reviews, 1);
         assert_eq!(summary.duration_ms, 1234);
         assert_eq!(summary.resumes, 2);
         assert!(summary.lines.iter().any(|l| l.contains("json repairs: 1")));
@@ -1427,6 +1452,10 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("deadline warnings: 1")));
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.contains("completion reviews: 1")));
         assert!(summary
             .lines
             .iter()

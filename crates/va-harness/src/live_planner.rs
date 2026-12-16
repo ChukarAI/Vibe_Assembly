@@ -249,6 +249,23 @@ pub struct LiveRouterPlanner {
     /// wherever the check flags are reset. A lens with no test
     /// command never sets this; the check alone stands.
     canonical_test_emitted: bool,
+    /// Boss completion reviews run in this segment (ADR-050): the
+    /// `attempt` number on the `CompletionReview` event. Reset by
+    /// `begin_task`; a resumed segment starts a fresh count, like
+    /// the rejection bound below.
+    completion_reviews: u32,
+    /// Completion reviews that rejected `Done` in this segment
+    /// (ADR-050). At most `MAX_COMPLETION_REVIEW_REJECTIONS` may
+    /// reject and send the run back to planning; the next rejection
+    /// aborts honestly naming the still-missing items, so a Boss
+    /// that keeps rejecting cannot loop the run forever.
+    completion_review_rejections: u32,
+    /// Missing items from the latest rejecting completion review,
+    /// waiting to be handed to the next `boss_plan` as planner-only
+    /// context (ADR-050). Consumed by that planning round; never
+    /// appended to the task text itself, so the code prompt's TASK
+    /// section and `task_inlined()` are untouched.
+    pending_completion_missing: Vec<String>,
     /// Patch actions produced by one Code response.
     pending_actions: VecDeque<Action>,
     /// The last block we patched, as `(file, signature)`. The signature lets
@@ -392,6 +409,9 @@ impl LiveRouterPlanner {
             verification_emitted: false,
             canonical_verification_emitted: false,
             canonical_test_emitted: false,
+            completion_reviews: 0,
+            completion_review_rejections: 0,
+            pending_completion_missing: Vec::new(),
             pending_actions: VecDeque::new(),
             last_patch: None,
             failed_verifications: BTreeMap::new(),
@@ -638,6 +658,9 @@ impl LiveRouterPlanner {
         self.verification_emitted = false;
         self.canonical_verification_emitted = false;
         self.canonical_test_emitted = false;
+        self.completion_reviews = 0;
+        self.completion_review_rejections = 0;
+        self.pending_completion_missing.clear();
         self.pending_actions.clear();
         self.last_diagnostics.clear();
         self.last_patch = None;
@@ -1276,8 +1299,33 @@ impl LiveRouterPlanner {
             .context_surface_with_budget(&self.config.context)
             .map_err(|e| EngineError::Aborted(format!("context surface: {e}")))?;
         let working_set = self.working_set(session);
+        // A rejecting completion review (ADR-050) hands its missing
+        // items to this planning round as a clearly delimited,
+        // planner-only section after the TASK. The task text itself
+        // is never mutated: the code prompt renders the same TASK
+        // section as before, and `task_inlined()` (the ADR-041
+        // precondition) cannot be corrupted by review output. The
+        // section is consumed once the Boss reply parses (below), so
+        // a later planning round is not re-fed a stale list — if the
+        // work is still missing, the next review says so again.
+        let completion_missing_section = if self.pending_completion_missing.is_empty() {
+            String::new()
+        } else {
+            let items = self
+                .pending_completion_missing
+                .iter()
+                .map(|item| format!("- {item}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "COMPLETION REVIEW — still missing:\n{items}\n\
+                 A completion review judged the TASK incomplete for the items above. \
+                 Plan the next step to implement exactly those missing items; do not \
+                 reply done:true while any of them is still missing.\n\n"
+            )
+        };
         let prompt = format!(
-            "TASK\n{}\n\nREPOSITORY MAP (symbols bound to block hashes)\n{}\n\n\
+            "TASK\n{}\n\n{}REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n\
              SESSION CONTEXT\n{}\n\n\
              Your job: identify the files and exact blocks needed for the next step of the task.\n\
              Reply with JSON only, no prose, using this schema:\n\
@@ -1289,6 +1337,7 @@ impl LiveRouterPlanner {
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
+            completion_missing_section,
             self.repomap_rendered.as_deref().unwrap_or(""),
             surface.render_with_working_set(&working_set),
         );
@@ -1300,6 +1349,9 @@ impl LiveRouterPlanner {
                 first_line(&response)
             ))
         })?;
+        // The missing-items section reached the Boss and its reply
+        // parsed: consume it (see the section's construction above).
+        self.pending_completion_missing.clear();
 
         if value.get("done").and_then(Value::as_bool) == Some(true) {
             self.boss_done = true;
@@ -1831,7 +1883,7 @@ impl LiveRouterPlanner {
             CodeOutcome::Done => {
                 self.plan_targets.clear();
                 self.plan_remainder_files.clear();
-                self.next_terminal_action()
+                self.next_terminal_action(session)
             }
             CodeOutcome::Abort(reason) => Ok(Action::Abort { reason }),
             CodeOutcome::Actions(patches) => {
@@ -2426,7 +2478,19 @@ impl LiveRouterPlanner {
         self.language().test_command(&self.config.repo_root)
     }
 
-    fn next_terminal_action(&mut self) -> Result<Action, EngineError> {
+    /// The ADR-028/039 terminal gate alone: the next verification
+    /// that must still run before `Done` may be considered, or
+    /// `None` when the gate has passed on the current file state
+    /// (every emitted verification passed, or `on_failure` would
+    /// have reset the flags and re-targeted Debug instead of the
+    /// engine asking for the next action). Split from
+    /// `next_terminal_action` by ADR-050: the gate proves the code
+    /// compiles and its tests pass, never that the TASK is
+    /// complete, so passing it now leads to the Boss completion
+    /// review, not straight to `Done`. Production callers must go
+    /// through `next_terminal_action`; this seam exists so the gate
+    /// sequence itself stays unit-testable without a model call.
+    fn next_gate_action(&mut self) -> Result<Option<Action>, EngineError> {
         // The terminal verification is Debug's job; Done uses no tool.
         self.action_role = Some("debug".to_string());
         let canonical = self.canonical_verification_command();
@@ -2455,9 +2519,9 @@ impl LiveRouterPlanner {
         if let Some(cmd) = &planned {
             if cmd != &canonical && !self.verification_emitted {
                 self.verification_emitted = true;
-                return Ok(Action::Verify {
+                return Ok(Some(Action::Verify {
                     command: cmd.clone(),
-                });
+                }));
             }
         }
         // The gate (ADR-028, extended by ADR-039): the canonical
@@ -2471,9 +2535,9 @@ impl LiveRouterPlanner {
         // gate never aborts a recoverable run.
         if !self.canonical_verification_emitted {
             self.canonical_verification_emitted = true;
-            return Ok(Action::Verify {
+            return Ok(Some(Action::Verify {
                 command: canonical.clone(),
-            });
+            }));
         }
         // The second half of the ADR-039 gate: the canonical test
         // command runs after the check, on the same final file
@@ -2491,10 +2555,346 @@ impl LiveRouterPlanner {
                 || (self.verification_emitted && planned.as_deref() == Some(test.as_str()));
             if !self.canonical_test_emitted && !already_run {
                 self.canonical_test_emitted = true;
-                return Ok(Action::Verify { command: test });
+                return Ok(Some(Action::Verify { command: test }));
             }
         }
-        Ok(Action::Done)
+        Ok(None)
+    }
+
+    /// Whether the Boss completion review (ADR-050) runs before
+    /// `Done` is accepted. Deliberate skips: chat mode (read-only,
+    /// nothing to complete — and it returns `Done` before ever
+    /// reaching the terminal seam), offline/mock paths without a
+    /// live Boss, and an external Boss role (the calling agent
+    /// judges completion itself — that is the external-Boss
+    /// contract, so Assembly must not place the call it was told
+    /// not to place). Every write mode (code, web, debug) reviews:
+    /// the false-positive family is not code-mode-specific. That
+    /// the Boss just planned `done:true` is NOT a skip — the
+    /// planner and reviewer prompts differ, and the incident this
+    /// fixes is exactly a planner declaring done over stub files.
+    fn completion_review_applies(&self) -> bool {
+        self.is_live()
+            && self.config.mode.allows_writes()
+            && self.config.role_models.get("boss").map(String::as_str)
+                != Some(va_core::agent_roles::EXTERNAL_MODEL)
+    }
+
+    /// The terminal sequence: the ADR-028/039 gate first (planned
+    /// check, canonical check, canonical test), then — once the
+    /// gate has passed on the final file state — the Boss
+    /// completion review (ADR-050) before `Done` is accepted. The
+    /// gate proves compilation and passing tests; it cannot read
+    /// the TASK, so a run that built two of five demanded files
+    /// used to finish `ok` over 1-line stubs (expense-cli
+    /// `run-01f861d9ca5fb7df`). The review is one Boss completion
+    /// through `complete_json`, so JSON repair, caps, cancel, the
+    /// deadline reserve and the fallback chain all apply.
+    ///
+    /// A rejecting review sends the run back to planning with the
+    /// missing items (see `boss_plan`'s planner-only section) and
+    /// this call returns whatever that round produces — patches,
+    /// a verify, or, when the Boss plans nothing, the terminal
+    /// sequence again. Post-review patches reset the gate flags in
+    /// `code_action`'s Actions arm exactly as any patches do, so
+    /// the gate must pass again on the new file state before the
+    /// next review. At most `MAX_COMPLETION_REVIEW_REJECTIONS`
+    /// rejections may send the run back per segment; the next one
+    /// aborts honestly naming the still-missing items. A review
+    /// reply that does not parse (after JSON repair) or does not
+    /// match the schema counts as a rejection, never a silent
+    /// accept; a review call that fails outright (transport /
+    /// fallback exhaustion) aborts naming the review failure —
+    /// `Done` is never accepted on a review that did not happen.
+    fn next_terminal_action(&mut self, session: &Session) -> Result<Action, EngineError> {
+        if let Some(action) = self.next_gate_action()? {
+            return Ok(action);
+        }
+        if !self.completion_review_applies() {
+            return Ok(Action::Done);
+        }
+        self.completion_reviews += 1;
+        let attempt = self.completion_reviews;
+        let prompt = self.completion_review_prompt(session);
+        let (complete, missing) = match self.complete_json(
+            "boss",
+            &prompt,
+            COMPLETION_REVIEW_SCHEMA,
+            session,
+            "completion review",
+        ) {
+            Ok(value) => interpret_completion_review(&value),
+            // `complete_json` signals a reply that stayed unparseable
+            // after its one JSON repair with this exact error shape
+            // (label + "returned no parseable JSON"); every other
+            // error is the call itself failing. The distinction is
+            // the design: unparseable is a rejecting review (the
+            // Boss answered, just not in schema), a failed call is
+            // an honest abort (no judgment was obtained).
+            Err(EngineError::Aborted(msg))
+                if msg.starts_with("completion review returned no parseable JSON:") =>
+            {
+                (
+                    false,
+                    vec!["completion review reply was not parseable".to_string()],
+                )
+            }
+            Err(e) => {
+                let detail = truncate_chars(&format!("completion review call failed: {e}"), 300);
+                self.emit(
+                    AgentEventKind::CompletionReview {
+                        attempt,
+                        complete: false,
+                        missing_count: 0,
+                        detail,
+                    },
+                    session,
+                );
+                // Typed errors (cost cap, cancel, deadline reserve)
+                // keep their variant so their error kinds and
+                // resumability survive; a plain abort is wrapped so
+                // the record names the review failure. The original
+                // text stays embedded, so the auto-resume classifier
+                // (ADR-038) still sees a transport failure as one.
+                return Err(match e {
+                    EngineError::Aborted(msg) => EngineError::Aborted(format!(
+                        "completion review failed — refusing to finish ok without it: {msg}"
+                    )),
+                    other => other,
+                });
+            }
+        };
+        let detail = if complete {
+            "task judged complete".to_string()
+        } else {
+            truncate_chars(&missing.join("; "), 300)
+        };
+        self.emit(
+            AgentEventKind::CompletionReview {
+                attempt,
+                complete,
+                missing_count: missing.len() as u32,
+                detail,
+            },
+            session,
+        );
+        if complete {
+            return Ok(Action::Done);
+        }
+        self.completion_review_rejections += 1;
+        if self.completion_review_rejections > MAX_COMPLETION_REVIEW_REJECTIONS {
+            return Err(EngineError::Aborted(format!(
+                "completion review still incomplete after {} rejections in this run segment — still missing: {}; refusing to finish ok (resume to continue)",
+                self.completion_review_rejections,
+                truncate_chars(&missing.join("; "), 600)
+            )));
+        }
+        // Keep working: the missing items go to the next planning
+        // round, and this call returns that round's first action.
+        // The planned-verification flag resets so the new plan's own
+        // check runs; the canonical check/test flags stand until
+        // patches land, at which point `code_action` resets all
+        // three and the whole gate re-runs before the next review.
+        self.pending_completion_missing = missing;
+        self.boss_done = false;
+        self.plan_targets.clear();
+        self.plan_remainder_files.clear();
+        self.verification_emitted = false;
+        self.boss_plan(session)?;
+        if self.plan_targets.is_empty() {
+            // The Boss planned nothing (done:true again, or an empty
+            // plan): the terminal sequence decides — gate, then a
+            // fresh review, which counts toward the same bound.
+            return self.next_terminal_action(session);
+        }
+        self.code_action(session)
+    }
+
+    /// The completion-review prompt (ADR-050): the TASK, a bounded
+    /// workspace inventory (paths with byte/line counts, never
+    /// contents), and the verification results the gate just
+    /// produced. The instruction is narrow on purpose: judge only
+    /// whether the TASK's stated requirements are present; a
+    /// stub/placeholder file the TASK names means incomplete; do
+    /// not demand quality beyond the TASK.
+    fn completion_review_prompt(&self, session: &Session) -> String {
+        format!(
+            "COMPLETION REVIEW — judge whether the TASK below is complete in the workspace as it stands now.\n\n\
+             TASK\n{}\n\n\
+             WORKSPACE INVENTORY (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
+             VERIFICATION RESULTS\n{}\n\n\
+             Rules:\n\
+             - Judge only whether the TASK's stated requirements are present in the workspace. The verification results prove the code compiles and its tests pass; they do not prove the TASK is complete.\n\
+             - A stub or placeholder file named by the TASK (for example a 1-line `fn main() {{}}` where the TASK demands a CLI, or a placeholder comment where it demands a module) means the task is incomplete. Byte/line counts are evidence: a file the TASK demands real behaviour from cannot be a few bytes.\n\
+             - Do not demand quality, features, or tests beyond what the TASK states. A small file is complete when the TASK only asks for something small.\n\
+             - Reply with JSON only, no prose, using exactly this schema:\n\
+             {}\n\
+             - If every requirement in the TASK is present, reply {{\"complete\":true,\"missing\":[]}}.\n\
+             - Otherwise reply {{\"complete\":false,\"missing\":[\"each concrete requirement still missing, naming the file or behaviour\"]}}.",
+            self.task_text(),
+            self.workspace_inventory(session),
+            self.verification_summary(),
+            COMPLETION_REVIEW_SCHEMA,
+        )
+    }
+
+    /// The verification outcomes the review is told about: the
+    /// planned check, the canonical check, and the canonical test,
+    /// as they stand when the gate has passed. "Passed" is exact at
+    /// this seam: the gate only reaches the review after every
+    /// emitted verification passed (a failure resets the flags in
+    /// `on_failure` and re-targets Debug instead).
+    fn verification_summary(&self) -> String {
+        let canonical = self.canonical_verification_command();
+        let planned = self
+            .config
+            .verification_command
+            .as_ref()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        let mut lines = Vec::new();
+        match &planned {
+            None => lines.push("- planned verification: none planned".to_string()),
+            Some(cmd) if self.verification_emitted => {
+                lines.push(format!("- planned verification `{cmd}`: passed"));
+            }
+            Some(cmd) => lines.push(format!(
+                "- planned verification `{cmd}`: same as the canonical check, ran once as the gate"
+            )),
+        }
+        lines.push(format!("- canonical check `{canonical}`: passed"));
+        match self.canonical_test_command() {
+            None => lines.push(
+                "- canonical test: none for this language lens; the check alone stands"
+                    .to_string(),
+            ),
+            Some(test) if self.canonical_test_emitted => {
+                lines.push(format!("- canonical test `{test}`: passed"));
+            }
+            Some(test) => lines.push(format!(
+                "- canonical test `{test}`: passed (already run as the planned or canonical command)"
+            )),
+        }
+        lines.join("\n")
+    }
+
+    /// A deterministic, bounded inventory of the workspace's source
+    /// files for the completion review (ADR-050): relative paths
+    /// with byte counts, plus line counts for files small enough to
+    /// count cheaply. Contents are never included. Files the run
+    /// touched and files the TASK names come first (they are what
+    /// completeness is judged on), then the rest in path order; the
+    /// listing caps at `MAX_INVENTORY_FILES` and says so.
+    /// `target/`, `.ai/`, `.git/` and `node_modules/` are excluded,
+    /// secret-looking paths (the ADR-042 denylist) are excluded,
+    /// and symlinks are not followed.
+    fn workspace_inventory(&self, session: &Session) -> String {
+        let root = self.config.repo_root.clone();
+        // Files this run patched, from the session trajectory.
+        let mut touched: Vec<PathBuf> = Vec::new();
+        if let Ok(path) = session.current_path() {
+            for id in path {
+                if let Some(node) = session.get(id) {
+                    if let NodeKind::Patch { path: rel, .. } = &node.kind {
+                        let rel = PathBuf::from(rel);
+                        if !touched.contains(&rel) {
+                            touched.push(rel);
+                        }
+                    }
+                }
+            }
+        }
+        touched.sort();
+        let task_named = task_named_files(&self.task_text(), &root);
+        // Bounded recursive walk for the remaining source files.
+        let mut walked: Vec<PathBuf> = Vec::new();
+        let mut visited = 0usize;
+        let mut walk_truncated = false;
+        let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(root.join(&dir)) else {
+                continue;
+            };
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                visited += 1;
+                if visited > MAX_INVENTORY_ENTRIES_VISITED {
+                    walk_truncated = true;
+                    break;
+                }
+                let rel = dir.join(entry.file_name());
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !matches!(name.as_str(), "target" | ".ai" | ".git" | "node_modules")
+                        && !is_secret_read_path(&rel)
+                    {
+                        stack.push(rel);
+                    }
+                } else if file_type.is_file()
+                    && !is_secret_read_path(&rel)
+                    && is_source_like_path(&rel)
+                {
+                    walked.push(rel);
+                }
+            }
+            if walk_truncated {
+                break;
+            }
+        }
+        walked.sort();
+        // Tiers in order, de-duplicated: touched, task-named, rest.
+        let mut ordered: Vec<PathBuf> = Vec::new();
+        for rel in touched.into_iter().chain(task_named).chain(walked) {
+            if inventory_path_allowed(&rel) && !ordered.contains(&rel) {
+                ordered.push(rel);
+            }
+        }
+        if ordered.is_empty() {
+            return "(no source files found in the workspace)".to_string();
+        }
+        let total = ordered.len();
+        let mut lines: Vec<String> = Vec::new();
+        for rel in ordered.iter().take(MAX_INVENTORY_FILES) {
+            let full = root.join(rel);
+            let Ok(metadata) = std::fs::symlink_metadata(&full) else {
+                lines.push(format!("- {} — missing", rel.display()));
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let bytes = metadata.len();
+            if bytes <= INVENTORY_LINE_COUNT_MAX_BYTES {
+                match std::fs::read(&full) {
+                    Ok(content) => {
+                        let mut count = content.iter().filter(|b| **b == b'\n').count();
+                        if !content.is_empty() && !content.ends_with(b"\n") {
+                            count += 1;
+                        }
+                        lines.push(format!(
+                            "- {} — {bytes} bytes, {count} lines",
+                            rel.display()
+                        ));
+                    }
+                    Err(_) => lines.push(format!("- {} — {bytes} bytes", rel.display())),
+                }
+            } else {
+                lines.push(format!("- {} — {bytes} bytes", rel.display()));
+            }
+        }
+        if total > MAX_INVENTORY_FILES {
+            lines.push(format!(
+                "[inventory truncated: showing {} of {total} source files]",
+                MAX_INVENTORY_FILES
+            ));
+        } else if walk_truncated {
+            lines.push("[inventory truncated: workspace too large to list fully]".to_string());
+        }
+        lines.join("\n")
     }
 
     /// Deterministic offline synthesis, used only by unit tests and
@@ -2681,12 +3081,12 @@ impl Planner for LiveRouterPlanner {
         if !self.boss_done {
             self.boss_plan(session)?;
             if self.plan_targets.is_empty() {
-                return self.next_terminal_action();
+                return self.next_terminal_action(session);
             }
         }
 
         if self.plan_targets.is_empty() {
-            return self.next_terminal_action();
+            return self.next_terminal_action(session);
         }
 
         if !self.is_live() {
@@ -2849,6 +3249,37 @@ const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative
 /// `code_action` call, so a later step gets its own four rounds.
 const MAX_READ_ROUNDS: u32 = 4;
 
+/// The Boss completion-review reply schema (ADR-050), shared by the
+/// review prompt and its JSON-repair re-prompt like the patch schema.
+const COMPLETION_REVIEW_SCHEMA: &str =
+    "{\"complete\":true,\"missing\":[\"concrete missing requirement\"]}";
+
+/// Rejecting completion reviews allowed per run segment before the
+/// run aborts honestly (ADR-050): two rejections send the run back
+/// to planning with the missing items; a third rejection aborts
+/// naming what is still missing (resumable — the checkpoint
+/// exists), so a Boss that keeps rejecting, or work that keeps not
+/// landing, cannot loop the run forever. An accepting review ends
+/// the run `ok` whenever it comes.
+const MAX_COMPLETION_REVIEW_REJECTIONS: u32 = 2;
+
+/// Caps for one completion review (ADR-050): at most this many
+/// missing items are carried into the next planning round (each
+/// already truncated), and the workspace inventory lists at most
+/// this many files, saying so when it truncates. The inventory is
+/// paths with byte/line counts only — never file contents — so the
+/// caps bound prompt size, not exposure.
+const MAX_COMPLETION_MISSING_ITEMS: usize = 20;
+const MAX_INVENTORY_FILES: usize = 200;
+/// Walk bound for the inventory: directory entries visited before
+/// the listing is declared truncated, so a huge workspace cannot
+/// make the review itself unbounded work.
+const MAX_INVENTORY_ENTRIES_VISITED: usize = 5000;
+/// Files larger than this get a byte count only in the inventory:
+/// counting lines means reading the file, and a stub check never
+/// needs the line count of a huge file.
+const INVENTORY_LINE_COUNT_MAX_BYTES: u64 = 256 * 1024;
+
 /// Maximum targets (file + block) and distinct files one Boss-planned
 /// step may carry (2026-12-11, ADR-035). The successful todo step 2
 /// used 2 files, and 6 blocks fit a coherent small change: a function,
@@ -2971,6 +3402,181 @@ fn is_secret_read_path(relative: &Path) -> bool {
             .iter()
             .any(|suffix| name.ends_with(suffix))
     })
+}
+
+/// Interpret one completion-review reply (ADR-050) as
+/// `(complete, missing)`, fail-closed: a reply without a boolean
+/// `complete`, or with a non-array `missing`, is not a judgment the
+/// run may accept — it counts as a rejecting review naming the
+/// unparseable reply. `complete:true` alongside a non-empty
+/// `missing` list is contradictory and also rejects (the missing
+/// list wins). `complete:false` with nothing named still rejects,
+/// with a generic item so the next planning round has something
+/// concrete to work from. Missing items are trimmed, capped in
+/// count, and truncated per item.
+fn interpret_completion_review(value: &Value) -> (bool, Vec<String>) {
+    let unparseable = || {
+        (
+            false,
+            vec!["completion review reply was not parseable".to_string()],
+        )
+    };
+    let Some(complete) = value.get("complete").and_then(Value::as_bool) else {
+        return unparseable();
+    };
+    let mut missing: Vec<String> = Vec::new();
+    match value.get("missing") {
+        None => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    let text = text.trim();
+                    if !text.is_empty() && missing.len() < MAX_COMPLETION_MISSING_ITEMS {
+                        missing.push(truncate_chars(text, 300));
+                    }
+                }
+            }
+        }
+        Some(_) => return unparseable(),
+    }
+    if complete && missing.is_empty() {
+        (true, Vec::new())
+    } else if missing.is_empty() {
+        (
+            false,
+            vec![
+                "completion review reported the task incomplete without naming missing items"
+                    .to_string(),
+            ],
+        )
+    } else {
+        (false, missing)
+    }
+}
+
+/// Whether an inventory path may be listed at all (ADR-050): inside
+/// the workspace, outside the excluded trees, and not
+/// secret-looking (the ADR-042 denylist). Applied to every tier,
+/// so a touched or task-named secret file is still never listed.
+fn inventory_path_allowed(relative: &Path) -> bool {
+    !relative.as_os_str().is_empty()
+        && !relative.is_absolute()
+        && !relative.components().any(|component| {
+            matches!(
+                component.as_os_str().to_string_lossy().as_ref(),
+                "target" | ".ai" | ".git" | "node_modules" | ".."
+            )
+        })
+        && !is_secret_read_path(relative)
+}
+
+/// Whether a path looks like a source file worth inventorying
+/// (ADR-050): a known source/config extension, or a well-known
+/// extensionless build/readme name. Touched and task-named files
+/// are listed regardless — this filter only bounds the walk.
+fn is_source_like_path(relative: &Path) -> bool {
+    if let Some(name) = relative.file_name().and_then(|n| n.to_str()) {
+        if matches!(name, "Makefile" | "Dockerfile" | "README" | "LICENSE") {
+            return true;
+        }
+    }
+    let Some(extension) = relative.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        extension.to_lowercase().as_str(),
+        "rs" | "toml"
+            | "md"
+            | "txt"
+            | "py"
+            | "js"
+            | "mjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "c"
+            | "h"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "java"
+            | "kt"
+            | "kts"
+            | "go"
+            | "rb"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "sql"
+            | "vue"
+            | "svelte"
+            | "php"
+            | "swift"
+            | "scala"
+            | "hs"
+            | "ml"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "clj"
+            | "lua"
+            | "pl"
+            | "r"
+            | "jl"
+            | "dart"
+            | "gradle"
+            | "properties"
+            | "cfg"
+            | "ini"
+            | "xml"
+            | "svg"
+    )
+}
+
+/// Files the TASK text names that exist in the workspace (ADR-050):
+/// path-shaped tokens (containing `/`, or carrying a source
+/// extension) that resolve to a regular file under the root,
+/// sorted and de-duplicated. Cheap and deterministic — no attempt
+/// to parse the task's prose beyond token shape — and fail-closed:
+/// absolute paths, `..` escapes, symlinks, excluded trees and
+/// secret-looking names never qualify.
+fn task_named_files(task: &str, root: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for token in task.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+    }) {
+        let token = token.trim_matches(|c| matches!(c, '.' | ',' | ';' | ':'));
+        let token = token.strip_prefix("./").unwrap_or(token);
+        if token.is_empty() || token.starts_with('/') || token.contains("..") {
+            continue;
+        }
+        let rel = PathBuf::from(token);
+        if !(token.contains('/') || is_source_like_path(&rel)) {
+            continue;
+        }
+        if !inventory_path_allowed(&rel) || found.contains(&rel) {
+            continue;
+        }
+        let is_file = std::fs::symlink_metadata(root.join(&rel))
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if is_file {
+            found.push(rel);
+        }
+    }
+    found.sort();
+    found
 }
 
 /// Verification stderr shown to the Debug role, capped in chars
@@ -7317,10 +7923,14 @@ mod tests {
         LiveRouterPlanner::with_config(config)
     }
 
-    /// The next terminal action must be this Verify command.
+    /// The next gate action must be this Verify command. These
+    /// tests pin the ADR-028/039 gate sequence at its own seam
+    /// (ADR-050): `None` from `next_gate_action` means the gate
+    /// passed and the completion review decides `Done` — the
+    /// review itself is pinned by the ADR-050 tests below.
     fn expect_terminal_verify(planner: &mut LiveRouterPlanner, command: &str) {
-        match planner.next_terminal_action() {
-            Ok(Action::Verify { command: got }) => {
+        match planner.next_gate_action() {
+            Ok(Some(Action::Verify { command: got })) => {
                 assert_eq!(got, command, "terminal verify command");
             }
             other => panic!("expected Verify({command}), got {other:?}"),
@@ -7338,8 +7948,8 @@ mod tests {
         expect_terminal_verify(&mut planner, "cargo check --all-targets");
         expect_terminal_verify(&mut planner, "cargo test");
         assert!(
-            matches!(planner.next_terminal_action(), Ok(Action::Done)),
-            "Done only after the canonical gate"
+            matches!(planner.next_gate_action(), Ok(None)),
+            "gate passes only after the canonical check and test"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -7353,7 +7963,7 @@ mod tests {
         let mut planner = terminal_planner(&root, Some("cargo check --all-targets"));
         expect_terminal_verify(&mut planner, "cargo check --all-targets");
         expect_terminal_verify(&mut planner, "cargo test");
-        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        assert!(matches!(planner.next_gate_action(), Ok(None)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7363,7 +7973,7 @@ mod tests {
         let mut planner = terminal_planner(&root, None);
         expect_terminal_verify(&mut planner, "cargo check --all-targets");
         expect_terminal_verify(&mut planner, "cargo test");
-        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        assert!(matches!(planner.next_gate_action(), Ok(None)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7376,7 +7986,7 @@ mod tests {
         let mut planner = terminal_planner(&root, Some("cargo test"));
         expect_terminal_verify(&mut planner, "cargo test");
         expect_terminal_verify(&mut planner, "cargo check --all-targets");
-        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        assert!(matches!(planner.next_gate_action(), Ok(None)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7393,7 +8003,7 @@ mod tests {
         let mut planner = LiveRouterPlanner::with_config(config);
         expect_terminal_verify(&mut planner, "cat foo.c");
         expect_terminal_verify(&mut planner, "make");
-        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        assert!(matches!(planner.next_gate_action(), Ok(None)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7421,7 +8031,7 @@ mod tests {
         expect_terminal_verify(&mut planner, "cat src/lib.rs");
         expect_terminal_verify(&mut planner, "cargo check --all-targets");
         expect_terminal_verify(&mut planner, "cargo test");
-        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        assert!(matches!(planner.next_gate_action(), Ok(None)));
         let session = Session::new();
         match planner.code_action(&session) {
             Ok(Action::Patch { .. }) => {}
@@ -7431,7 +8041,7 @@ mod tests {
         expect_terminal_verify(&mut planner, "cat src/lib.rs");
         expect_terminal_verify(&mut planner, "cargo check --all-targets");
         expect_terminal_verify(&mut planner, "cargo test");
-        assert!(matches!(planner.next_terminal_action(), Ok(Action::Done)));
+        assert!(matches!(planner.next_gate_action(), Ok(None)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7450,6 +8060,11 @@ mod tests {
         std::fs::write(root.join(".ai/active_task.md"), "Add a greet function.").unwrap();
         root
     }
+
+    /// The default-accept completion-review reply (ADR-050) every
+    /// ok-path mock now scripts after the gate: the review accepts,
+    /// so the run finishes `ok` exactly as before, one call later.
+    const REVIEW_ACCEPT: &str = r#"{"complete":true,"missing":[]}"#;
 
     /// A planner for the gate tests: boss/code/debug all mapped so no
     /// assignment fetch is attempted, pointed at the fake Router.
@@ -7496,6 +8111,8 @@ mod tests {
             (200, chat_body(boss)),
             (200, chat_body(&code)),
             (200, chat_body(&debug)),
+            // ADR-050: the accepting completion review after the gate.
+            (200, chat_body(REVIEW_ACCEPT)),
         ]);
         let mut planner = gate_planner(&root, port);
         let mut engine = crate::engine::Engine::new(&root);
@@ -7504,9 +8121,10 @@ mod tests {
             .run(&mut session, &mut planner)
             .expect("the run recovers and finishes ok");
         server.join().expect("fake Router thread");
-        // Exactly three model calls: Boss, Code, Debug-rewrite.
+        // Exactly four model calls: Boss, Code, Debug-rewrite, and
+        // the ADR-050 completion review that accepts Done.
         let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
         // Debug got the compiler's stderr, like any other
         // verification failure: the gate failure is resumable.
         assert!(
@@ -7569,8 +8187,11 @@ mod tests {
             s1 = short(&blocks[2]),
             r1 = serde_json::to_string(tests_both_tail).unwrap(),
         );
-        let (port, server, bodies) =
-            run_fake_router_capturing(vec![(200, chat_body(boss)), (200, chat_body(&code))]);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(boss)),
+            (200, chat_body(&code)),
+            (200, chat_body(REVIEW_ACCEPT)),
+        ]); // + ADR-050 review
         let mut planner = gate_planner(&root, port);
         let mut engine = crate::engine::Engine::new(&root);
         let mut session = Session::new();
@@ -7579,7 +8200,7 @@ mod tests {
             .expect("the canonical plan finishes ok");
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}"); // Boss, Code, ADR-050 review
         let steps: Vec<(String, bool)> = records
             .iter()
             .map(|r| (r.action.clone(), r.verified))
@@ -7637,6 +8258,8 @@ mod tests {
             (200, chat_body(boss)),
             (200, chat_body(&code)),
             (200, chat_body(&debug)),
+            // ADR-050: the accepting completion review after the gate.
+            (200, chat_body(REVIEW_ACCEPT)),
         ]);
         let mut planner = gate_planner(&root, port);
         let mut engine = crate::engine::Engine::new(&root);
@@ -7645,9 +8268,10 @@ mod tests {
             .run(&mut session, &mut planner)
             .expect("the run recovers and finishes ok");
         server.join().expect("fake Router thread");
-        // Exactly three model calls: Boss, Code, Debug-rewrite.
+        // Exactly four model calls: Boss, Code, Debug-rewrite, and
+        // the ADR-050 completion review that accepts Done.
         let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
         // Debug got the test failure, like any other verification
         // failure: the gate failure is resumable, and the evidence
         // is the test runner's output — `cargo test` reports on
@@ -7925,6 +8549,8 @@ mod tests {
             (200, chat_body(code_done)),
             (200, chat_body(&remainder)),
             (200, chat_body(code_done)),
+            // ADR-050: the accepting completion review before Done.
+            (200, chat_body(REVIEW_ACCEPT)),
         ]);
         let mut planner = gate_planner(&root, port);
         let session = Session::new();
@@ -7947,7 +8573,7 @@ mod tests {
         );
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
+        assert_eq!(bodies.len(), 5, "bodies: {bodies:?}");
         assert_eq!(
             bodies
                 .iter()
@@ -7955,6 +8581,568 @@ mod tests {
                 .count(),
             2,
             "the Boss must be asked twice: {bodies:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A planner for the completion-review tests (ADR-050):
+    /// boss/code/debug all mapped so no assignment fetch is
+    /// attempted, pointed at the fake Router, events recorded.
+    fn review_planner(
+        root: &Path,
+        port: u16,
+    ) -> (
+        LiveRouterPlanner,
+        std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) {
+        let (mut planner, events) = repair_planner(root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        (planner, events)
+    }
+
+    fn completion_review_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(u32, bool, u32, String)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::CompletionReview {
+                    attempt,
+                    complete,
+                    missing_count,
+                    detail,
+                } => Some((*attempt, *complete, *missing_count, detail.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn completion_review_rejects_stub_task_and_run_finishes_the_remainder() {
+        // The expense-cli incident (run-01f861d9ca5fb7df,
+        // 2026-12-16), replayed: the TASK demands a CLI in five
+        // files, model/store are built, main.rs is still the 1-line
+        // stub and report.rs a stub fn, the code role says done,
+        // and the gate (check + test) passes — before ADR-050 this
+        // finished `ok`. Now the Boss completion review must reject
+        // naming the stubs, the missing items must reach the next
+        // boss_plan, the remainder must be patched, the gate must
+        // re-run on the new file state, and only an accepting
+        // review may finish the run.
+        let root = temp_root("review-expense");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"expense\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod model;\npub mod report;\npub mod store;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/model.rs"),
+            "pub struct Expense {\n    pub category: String,\n    pub cents: i64,\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/store.rs"),
+            "pub fn load() -> Vec<String> {\n    Vec::new()\n}\n",
+        )
+        .unwrap();
+        let main_stub = "fn main() {}\n";
+        let report_stub = "pub fn report() {}\n";
+        std::fs::write(root.join("src/main.rs"), main_stub).unwrap();
+        std::fs::write(root.join("src/report.rs"), report_stub).unwrap();
+        std::fs::write(
+            root.join(".ai/active_task.md"),
+            "Build the expense CLI with add, list, total and remove commands and \
+             per-category totals. Files: src/main.rs, src/model.rs, src/store.rs, \
+             src/report.rs, src/lib.rs. Verify with cargo test.",
+        )
+        .unwrap();
+        let short = |content: &str| {
+            let block = segment_blocks(content).first().cloned().unwrap();
+            format!("{:04X}", (block.hash >> 48) as u16)
+        };
+        let main_replacement = "fn main() {\n    let args: Vec<String> = std::env::args().collect();\n    match args.get(1).map(String::as_str) {\n        Some(\"add\") | Some(\"list\") | Some(\"total\") | Some(\"remove\") => println!(\"ok\"),\n        _ => println!(\"usage: add|list|total|remove\"),\n    }\n}";
+        let report_replacement =
+            "pub fn category_totals() -> Vec<(String, i64)> {\n    Vec::new()\n}";
+        let code_remainder = format!(
+            "{{\"patches\":[{{\"file\":\"src/main.rs\",\"target_hash\":\"{}\",\"replacement\":{}}},{{\"file\":\"src/report.rs\",\"target_hash\":\"{}\",\"replacement\":{}}}],\"done\":false,\"abort\":null}}",
+            short(main_stub),
+            serde_json::to_string(main_replacement).unwrap(),
+            short(report_stub),
+            serde_json::to_string(report_replacement).unwrap(),
+        );
+        let boss_first = r#"{"files":["src/model.rs","src/store.rs"],"verify":"cargo check --all-targets","done":false}"#;
+        let code_done = r#"{"done":true}"#;
+        let review_reject = r#"{"complete":false,"missing":["src/main.rs is still the 1-line stub: no add/list/total/remove CLI","src/report.rs is still a stub: no per-category totals"]}"#;
+        let boss_second = r#"{"files":["src/main.rs","src/report.rs"],"verify":"cargo check --all-targets","done":false}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(boss_first)),
+            (200, chat_body(code_done)),
+            (200, chat_body(review_reject)),
+            (200, chat_body(boss_second)),
+            (200, chat_body(&code_remainder)),
+            (200, chat_body(REVIEW_ACCEPT)),
+        ]);
+        let (mut planner, events) = review_planner(&root, port);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        let records = engine
+            .run(&mut session, &mut planner)
+            .expect("the run finishes the remainder and ends ok");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 6, "bodies: {bodies:?}");
+        // The review saw the TASK, the stub sizes, and the gate
+        // results — and was told the gate does not prove completion.
+        let review_prompt = user_prompt_of(&bodies[2]);
+        assert!(
+            review_prompt.contains("COMPLETION REVIEW"),
+            "review prompt: {review_prompt}"
+        );
+        assert!(
+            review_prompt.contains("per-category totals"),
+            "review prompt must carry the TASK: {review_prompt}"
+        );
+        assert!(
+            review_prompt.contains("src/main.rs — 13 bytes, 1 lines"),
+            "inventory must expose the main stub: {review_prompt}"
+        );
+        assert!(
+            review_prompt.contains("src/report.rs — 19 bytes, 1 lines"),
+            "inventory must expose the report stub: {review_prompt}"
+        );
+        assert!(
+            review_prompt.contains("canonical check `cargo check --all-targets`: passed"),
+            "review prompt must carry verification results: {review_prompt}"
+        );
+        assert!(
+            review_prompt.contains("canonical test `cargo test`: passed"),
+            "review prompt must carry verification results: {review_prompt}"
+        );
+        // The missing items reached the next planning round...
+        let replan_prompt = user_prompt_of(&bodies[3]);
+        assert!(
+            replan_prompt.contains("COMPLETION REVIEW — still missing:"),
+            "replan prompt: {replan_prompt}"
+        );
+        assert!(
+            replan_prompt.contains("no add/list/total/remove CLI"),
+            "replan prompt must name the missing CLI: {replan_prompt}"
+        );
+        assert!(
+            replan_prompt.contains("no per-category totals"),
+            "replan prompt must name the missing totals: {replan_prompt}"
+        );
+        // ...but not the code prompt: the TASK section the code role
+        // renders is unmutated by review output.
+        let code_prompt = user_prompt_of(&bodies[4]);
+        assert!(
+            !code_prompt.contains("still missing"),
+            "code prompt must not carry the review section: {code_prompt}"
+        );
+        // The step sequence pins the post-review gate re-run: check
+        // and test pass, the review rejects, patches land, and
+        // check and test must pass again before Done.
+        let steps: Vec<(String, bool)> = records
+            .iter()
+            .map(|r| (r.action.clone(), r.verified))
+            .collect();
+        assert_eq!(
+            steps,
+            vec![
+                ("verify `cargo check --all-targets`".to_string(), true),
+                ("verify `cargo test`".to_string(), true),
+                ("patch src/main.rs".to_string(), true),
+                ("patch src/report.rs".to_string(), true),
+                ("verify `cargo check --all-targets`".to_string(), true),
+                ("verify `cargo test`".to_string(), true),
+                ("done".to_string(), true),
+            ],
+            "steps: {steps:?}"
+        );
+        let reviews = completion_review_events(&events);
+        assert_eq!(reviews.len(), 2, "events: {:?}", events.borrow());
+        assert_eq!((reviews[0].0, reviews[0].1, reviews[0].2), (1, false, 2));
+        assert!(
+            reviews[0].3.contains("src/main.rs"),
+            "detail: {}",
+            reviews[0].3
+        );
+        assert_eq!((reviews[1].0, reviews[1].1, reviews[1].2), (2, true, 0));
+        assert!(
+            std::fs::read_to_string(root.join("src/main.rs"))
+                .unwrap()
+                .contains("remove"),
+            "main.rs must carry the CLI after the remainder round"
+        );
+        assert!(
+            std::fs::read_to_string(root.join("src/report.rs"))
+                .unwrap()
+                .contains("category_totals"),
+            "report.rs must carry the totals after the remainder round"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completion_review_accepts_first_time_with_exactly_one_review_call() {
+        // The ordinary ok path pays exactly one extra Boss call:
+        // plan, done, gate, one accepting review, Done.
+        let root = cargo_project_root("review-accept", ADD_ONLY_LIB);
+        let boss = r#"{"files":["src/lib.rs"],"verify":"cargo check --all-targets","done":false}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(boss)),
+            (200, chat_body(r#"{"done":true}"#)),
+            (200, chat_body(REVIEW_ACCEPT)),
+        ]);
+        let (mut planner, events) = review_planner(&root, port);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        let records = engine
+            .run(&mut session, &mut planner)
+            .expect("the accepting review finishes ok");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|b| user_prompt_of(b).contains("COMPLETION REVIEW — judge"))
+                .count(),
+            1,
+            "exactly one review call: {bodies:?}"
+        );
+        let reviews = completion_review_events(&events);
+        assert_eq!(reviews.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!((reviews[0].0, reviews[0].1, reviews[0].2), (1, true, 0));
+        assert!(
+            records.iter().any(|r| r.action == "done" && r.verified),
+            "records: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completion_review_third_rejection_aborts_naming_still_missing() {
+        // The bound: two rejections send the run back to planning;
+        // the third aborts honestly naming the still-missing items
+        // instead of looping (resumable — the checkpoint exists).
+        let root = cargo_project_root("review-bound", ADD_ONLY_LIB);
+        let boss = r#"{"files":["src/lib.rs"],"verify":"cargo check --all-targets","done":false}"#;
+        let code_done = r#"{"done":true}"#;
+        let reject = r#"{"complete":false,"missing":["the greet function is still missing"]}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(boss)),
+            (200, chat_body(code_done)),
+            (200, chat_body(reject)),
+            (200, chat_body(boss)),
+            (200, chat_body(code_done)),
+            (200, chat_body(reject)),
+            (200, chat_body(boss)),
+            (200, chat_body(code_done)),
+            (200, chat_body(reject)),
+        ]);
+        let (mut planner, events) = review_planner(&root, port);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(
+                    msg.contains("completion review still incomplete after 3 rejections"),
+                    "message: {msg}"
+                );
+                assert!(
+                    msg.contains("the greet function is still missing"),
+                    "the abort must name what is still missing: {msg}"
+                );
+                assert!(msg.contains("resume to continue"), "message: {msg}");
+            }
+            other => panic!("expected the bounded abort, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 9, "bodies: {bodies:?}");
+        let reviews = completion_review_events(&events);
+        assert_eq!(reviews.len(), 3, "events: {:?}", events.borrow());
+        assert!(
+            reviews
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r.0 == (i as u32) + 1 && !r.1 && r.2 == 1),
+            "reviews: {reviews:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completion_review_skips_external_boss_chat_and_offline() {
+        // External Boss: the calling agent judges completion, so no
+        // review call is placed — the gate still runs, then Done.
+        // The fake Router scripts zero responses: any call at all
+        // would fail the run instead of finishing it.
+        let root = temp_root("review-skip-external");
+        let (port, server, bodies) = run_fake_router_capturing(vec![]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "external".to_string());
+        planner.boss_done = true;
+        let session = Session::new();
+        assert!(matches!(
+            planner.next_terminal_action(&session),
+            Ok(Action::Verify { .. })
+        ));
+        assert!(matches!(
+            planner.next_terminal_action(&session),
+            Ok(Action::Verify { .. })
+        ));
+        assert!(matches!(
+            planner.next_terminal_action(&session),
+            Ok(Action::Done)
+        ));
+        server.join().expect("fake Router thread");
+        assert_eq!(bodies.lock().expect("request recorder").len(), 0);
+        assert!(completion_review_events(&events).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Offline mock: no live Boss, no review, Done after the gate.
+        let root = temp_root("review-skip-offline");
+        let (port, server, bodies) = run_fake_router_capturing(vec![]);
+        let (mut planner, events) = review_planner(&root, port);
+        planner.config.offline_mock = true;
+        planner.boss_done = true;
+        let session = Session::new();
+        assert!(matches!(
+            planner.next_terminal_action(&session),
+            Ok(Action::Verify { .. })
+        ));
+        assert!(matches!(
+            planner.next_terminal_action(&session),
+            Ok(Action::Verify { .. })
+        ));
+        assert!(matches!(
+            planner.next_terminal_action(&session),
+            Ok(Action::Done)
+        ));
+        server.join().expect("fake Router thread");
+        assert_eq!(bodies.lock().expect("request recorder").len(), 0);
+        assert!(completion_review_events(&events).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Chat mode: read-only, one chat answer, Done, no review.
+        let root = temp_root("review-skip-chat");
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body("Here is the plan."))]);
+        let (mut planner, events) = review_planner(&root, port);
+        planner.config.mode = ExecutionMode::Chat;
+        planner
+            .config
+            .role_models
+            .insert("chat".to_string(), "chat-model".to_string());
+        planner.config.task_prompt = Some("How should this be structured?".to_string());
+        let session = Session::new();
+        assert!(matches!(planner.next_action(&session), Ok(Action::Done)));
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert!(
+            !user_prompt_of(&bodies[0]).contains("COMPLETION REVIEW"),
+            "chat must not be reviewed: {}",
+            bodies[0]
+        );
+        assert!(completion_review_events(&events).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completion_review_unparseable_reply_counts_as_rejection() {
+        // A review reply that stays unparseable after JSON repair
+        // is a rejecting review, never a silent accept: the run
+        // goes back to planning with the unparseable item, and a
+        // later accepting review finishes it.
+        let root = cargo_project_root("review-unparseable", ADD_ONLY_LIB);
+        let boss = r#"{"files":["src/lib.rs"],"verify":"cargo check --all-targets","done":false}"#;
+        let code_done = r#"{"done":true}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(boss)),
+            (200, chat_body(code_done)),
+            (200, chat_body("I think it looks done")),
+            (200, chat_body("still not json")),
+            (200, chat_body(boss)),
+            (200, chat_body(code_done)),
+            (200, chat_body(REVIEW_ACCEPT)),
+        ]);
+        let (mut planner, events) = review_planner(&root, port);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        engine
+            .run(&mut session, &mut planner)
+            .expect("the later accepting review finishes ok");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 7, "bodies: {bodies:?}");
+        // The repair re-prompt is the fourth call; the replan after
+        // the rejecting review carries the unparseable item.
+        assert!(
+            user_prompt_of(&bodies[3]).contains("corrected"),
+            "fourth call is the JSON repair: {}",
+            bodies[3]
+        );
+        assert!(
+            user_prompt_of(&bodies[4]).contains("completion review reply was not parseable"),
+            "replan must carry the unparseable item: {}",
+            bodies[4]
+        );
+        let reviews = completion_review_events(&events);
+        assert_eq!(reviews.len(), 2, "events: {:?}", events.borrow());
+        assert_eq!((reviews[0].0, reviews[0].1, reviews[0].2), (1, false, 1));
+        assert!(
+            reviews[0].3.contains("not parseable"),
+            "detail: {}",
+            reviews[0].3
+        );
+        assert_eq!((reviews[1].0, reviews[1].1, reviews[1].2), (2, true, 0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completion_review_call_failure_aborts_naming_the_review() {
+        // The review call itself failing (here: HTTP 500 on the
+        // call and its one transparent retry, no fallback chain)
+        // must not silently accept Done: the run aborts naming the
+        // review failure, resumable like any transport failure.
+        let root = cargo_project_root("review-transport", ADD_ONLY_LIB);
+        let boss = r#"{"files":["src/lib.rs"],"verify":"cargo check --all-targets","done":false}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(boss)),
+            (200, chat_body(r#"{"done":true}"#)),
+            (
+                500,
+                r#"{"error":{"message":"upstream exploded"}}"#.to_string(),
+            ),
+            (
+                500,
+                r#"{"error":{"message":"upstream exploded"}}"#.to_string(),
+            ),
+        ]);
+        let (mut planner, events) = review_planner(&root, port);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::Aborted(msg)) => {
+                assert!(
+                    msg.contains("completion review failed"),
+                    "the abort must name the review failure: {msg}"
+                );
+                assert!(msg.contains("HTTP 500"), "message: {msg}");
+            }
+            other => panic!("expected the review-failure abort, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        assert_eq!(bodies.lock().expect("request recorder").len(), 4);
+        let reviews = completion_review_events(&events);
+        assert_eq!(reviews.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!((reviews[0].0, reviews[0].1, reviews[0].2), (1, false, 0));
+        assert!(reviews[0].3.contains("failed"), "detail: {}", reviews[0].3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interpret_completion_review_is_fail_closed() {
+        let parse = |text: &str| interpret_completion_review(&extract_json(text).unwrap());
+        assert_eq!(parse(r#"{"complete":true,"missing":[]}"#), (true, vec![]));
+        assert_eq!(parse(r#"{"complete":true}"#), (true, vec![]));
+        // Contradictory: the missing list wins over complete:true.
+        assert_eq!(
+            parse(r#"{"complete":true,"missing":["x is missing"]}"#),
+            (false, vec!["x is missing".to_string()])
+        );
+        // Incomplete with nothing named still rejects, generically.
+        let (complete, missing) = parse(r#"{"complete":false,"missing":[]}"#);
+        assert!(!complete && missing.len() == 1, "missing: {missing:?}");
+        // Wrong shapes are unparseable, never an accept.
+        for text in [
+            r#"{"done":true}"#,
+            r#"{"complete":"yes","missing":[]}"#,
+            r#"{"complete":false,"missing":"everything"}"#,
+        ] {
+            let (complete, missing) = parse(text);
+            assert!(!complete, "{text} must not accept");
+            assert_eq!(
+                missing,
+                vec!["completion review reply was not parseable".to_string()],
+                "{text}"
+            );
+        }
+        // The caps are the design; a silent change must fail here.
+        assert_eq!(MAX_COMPLETION_REVIEW_REJECTIONS, 2);
+        assert_eq!(MAX_COMPLETION_MISSING_ITEMS, 20);
+        assert_eq!(MAX_INVENTORY_FILES, 200);
+    }
+
+    #[test]
+    fn workspace_inventory_lists_sizes_and_excludes_secrets_and_trees() {
+        // The inventory is paths with byte/line counts only:
+        // touched files first, task-named files included, and
+        // secret-looking paths plus target/.ai/node_modules never
+        // listed — no file content ever reaches the review prompt.
+        let root = temp_root("review-inventory");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub mod store;\n").unwrap();
+        std::fs::write(root.join("src/store.rs"), "pub fn load() {}\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=hunter2\n").unwrap();
+        std::fs::write(root.join("credentials.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join("target/debug/build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "secret task\n").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), "x\n").unwrap();
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.task_prompt = Some("Build the CLI in src/main.rs".to_string());
+        let planner = LiveRouterPlanner::with_config(config);
+        let mut session = Session::new();
+        session.push(NodeKind::Patch {
+            path: "src/store.rs".to_string(),
+            summary: "patched".to_string(),
+        });
+        session.commit().unwrap();
+        let inventory = planner.workspace_inventory(&session);
+        assert!(
+            inventory.lines().next().unwrap().contains("src/store.rs"),
+            "touched files list first: {inventory}"
+        );
+        assert!(
+            inventory.contains("src/main.rs — 13 bytes, 1 lines"),
+            "inventory: {inventory}"
+        );
+        assert!(inventory.contains("src/lib.rs"), "inventory: {inventory}");
+        for banned in [
+            ".env",
+            "credentials",
+            "target/",
+            ".ai/",
+            "node_modules",
+            "hunter2",
+        ] {
+            assert!(
+                !inventory.contains(banned),
+                "inventory must not contain {banned}: {inventory}"
+            );
+        }
+        assert_eq!(
+            task_named_files("Build the CLI in src/main.rs and .env", &root),
+            vec![PathBuf::from("src/main.rs")]
         );
         let _ = std::fs::remove_dir_all(&root);
     }
