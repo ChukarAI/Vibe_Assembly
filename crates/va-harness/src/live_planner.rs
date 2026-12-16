@@ -34,7 +34,7 @@ use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::components::HarnessLayers;
 use crate::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use crate::display_rel_path;
-use crate::engine::{Action, EngineError, Planner};
+use crate::engine::{Action, EngineError, Planner, StopReason};
 use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate, StepFailure};
 use crate::patcher::{hash_file, segment_blocks, PatchOp};
 use crate::repomap::RepoMap;
@@ -1252,9 +1252,20 @@ impl LiveRouterPlanner {
                         continue;
                     }
                     let tried_list = tried.join(", ");
-                    return Err(EngineError::Aborted(format!(
-                        "Vibe Router chat completion failed (tried {tried_list}): {e}"
-                    )));
+                    let message =
+                        format!("Vibe Router chat completion failed (tried {tried_list}): {e}");
+                    // ADR-061: a fallback-eligible failure that
+                    // exhausted every candidate is the upstream
+                    // being unavailable; a non-eligible one (auth,
+                    // other 4xx) means the upstream answered and
+                    // refused, which stays a plain abort. The
+                    // eligibility classifier is the planner's own
+                    // (ADR-032/038), reused — not a second list.
+                    return Err(if completion_failure_is_fallback_eligible(&e) {
+                        EngineError::UpstreamUnavailable(message)
+                    } else {
+                        EngineError::Aborted(message)
+                    });
                 }
             }
         }
@@ -1819,6 +1830,11 @@ impl LiveRouterPlanner {
         let mut malformed_read_reprompt_used = false;
         let mut abort_reprompt_spent_for: Vec<String> = Vec::new();
         let mut refused_models: Vec<String> = Vec::new();
+        // ADR-061: set when the terminal abort is the last
+        // candidate repeating its missing-context refusal, so the
+        // engine surfaces `refusal_exhausted` while the abort text
+        // and session record stay exactly as before.
+        let mut abort_stop_reason: Option<StopReason> = None;
         loop {
             if matches!(outcome, CodeOutcome::MalformedRead) && !malformed_read_reprompt_used {
                 // The reply asked to read a file but named none —
@@ -2024,7 +2040,7 @@ impl LiveRouterPlanner {
                             // the same eligibility function) mistake
                             // a refusal for a transport failure and
                             // resume into the same loop.
-                            return Err(EngineError::Aborted(format!(
+                            return Err(EngineError::RefusalExhausted(format!(
                                 "code completion refused on every candidate (tried {}): missing-context abort after re-prompt",
                                 refused_models.join(", ")
                             )));
@@ -2034,7 +2050,11 @@ impl LiveRouterPlanner {
                         // pinned model, or the role already sat on
                         // the last candidate): exactly today's
                         // behaviour — the abort is respected
-                        // verbatim by the match below.
+                        // verbatim by the match below. It is still
+                        // a refusal that exhausted its candidates
+                        // (ADR-061): the one candidate there was
+                        // repeated the claim after its re-prompt.
+                        abort_stop_reason = Some(StopReason::RefusalExhausted);
                         break;
                     }
                 }
@@ -2099,7 +2119,10 @@ impl LiveRouterPlanner {
                 self.plan_remainder_files.clear();
                 self.next_terminal_action(session)
             }
-            CodeOutcome::Abort(reason) => Ok(Action::Abort { reason }),
+            CodeOutcome::Abort(reason) => Ok(Action::Abort {
+                reason,
+                stop_reason: abort_stop_reason,
+            }),
             CodeOutcome::Actions(patches) => {
                 self.plan_targets.clear();
                 self.plan_remainder_files.clear();
@@ -2113,6 +2136,7 @@ impl LiveRouterPlanner {
             }
             CodeOutcome::Empty => Ok(Action::Abort {
                 reason: "code returned neither patches nor done:true".to_string(),
+                stop_reason: None,
             }),
             // A second malformed read in the same call: the one
             // corrective re-prompt (ADR-051) was already spent and
@@ -2131,6 +2155,7 @@ impl LiveRouterPlanner {
                     "unresolved read request for {} reached the action match",
                     display_rel_path(&file)
                 ),
+                stop_reason: None,
             }),
         }
     }
@@ -2942,6 +2967,14 @@ impl LiveRouterPlanner {
                     EngineError::Aborted(msg) => EngineError::Aborted(format!(
                         "completion review failed — refusing to finish ok without it: {msg}"
                     )),
+                    // ADR-061: an upstream failure during the
+                    // review keeps its typed variant (and stop
+                    // reason) under the review wording.
+                    EngineError::UpstreamUnavailable(msg) => {
+                        EngineError::UpstreamUnavailable(format!(
+                            "completion review failed — refusing to finish ok without it: {msg}"
+                        ))
+                    }
                     other => other,
                 });
             }
@@ -2965,7 +2998,7 @@ impl LiveRouterPlanner {
         }
         self.completion_review_rejections += 1;
         if self.completion_review_rejections > MAX_COMPLETION_REVIEW_REJECTIONS {
-            return Err(EngineError::Aborted(format!(
+            return Err(EngineError::ReviewRejected(format!(
                 "completion review still incomplete after {} rejections in this run segment — still missing: {}; refusing to finish ok (resume to continue)",
                 self.completion_review_rejections,
                 truncate_chars(&missing.join("; "), 600)
@@ -4876,11 +4909,15 @@ mod tests {
         let mut planner = LiveRouterPlanner::with_config(config);
         let session = Session::new();
         match planner.complete("code", "do the thing", &session) {
-            Err(EngineError::Aborted(msg)) => {
+            Err(e @ EngineError::UpstreamUnavailable(_)) => {
+                // ADR-061: 429/503 across the whole chain is the
+                // upstream being unavailable, typed.
+                assert_eq!(e.stop_reason(), (StopReason::UpstreamUnavailable, None));
+                let msg = e.to_string();
                 assert!(msg.contains("primary-model"), "message: {msg}");
                 assert!(msg.contains("fallback-model"), "message: {msg}");
             }
-            other => panic!("expected Aborted, got {other:?}"),
+            other => panic!("expected UpstreamUnavailable, got {other:?}"),
         }
         server.join().expect("fake Router thread");
         let _ = std::fs::remove_dir_all(&root);
@@ -4972,12 +5009,17 @@ mod tests {
         let mut planner = LiveRouterPlanner::with_config(config);
         let session = Session::new();
         match planner.complete("code", "do the thing", &session) {
-            Err(EngineError::Aborted(msg)) => {
+            Err(e @ EngineError::UpstreamUnavailable(_)) => {
+                // ADR-061: null content on every candidate is the
+                // upstream being unavailable, typed — the message
+                // shape is unchanged.
+                assert_eq!(e.stop_reason(), (StopReason::UpstreamUnavailable, None));
+                let msg = e.to_string();
                 assert!(msg.contains("primary-model"), "message: {msg}");
                 assert!(msg.contains("fallback-model"), "message: {msg}");
                 assert!(msg.contains("no assistant content"), "message: {msg}");
             }
-            other => panic!("expected Aborted, got {other:?}"),
+            other => panic!("expected UpstreamUnavailable, got {other:?}"),
         }
         server.join().expect("fake Router thread");
         let _ = std::fs::remove_dir_all(&root);
@@ -5563,7 +5605,7 @@ mod tests {
         assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
         assert!(!empties[0].2, "the second empty reply must not succeed");
         match action {
-            Action::Abort { reason } => assert_eq!(
+            Action::Abort { reason, .. } => assert_eq!(
                 reason, "code returned neither patches nor done:true",
                 "the abort error is unchanged"
             ),
@@ -5594,7 +5636,7 @@ mod tests {
             events.borrow()
         );
         match action {
-            Action::Abort { reason } => {
+            Action::Abort { reason, .. } => {
                 assert!(reason.contains("does not exist"), "abort reason: {reason}")
             }
             other => panic!("expected the explicit Abort, got {other:?}"),
@@ -5917,11 +5959,20 @@ mod tests {
         assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
         assert!(!reprompts[0].2, "the second abort must not succeed");
         match action {
-            Action::Abort { reason } => assert_eq!(
+            Action::Abort {
                 reason,
-                "No active ticket or task specification was included in the prompt. The supplied src/lib.rs block alone does not define the required change, so any patch would be a guess.",
-                "the second abort is respected with the same error shape"
-            ),
+                stop_reason,
+            } => {
+                assert_eq!(
+                    reason,
+                    "No active ticket or task specification was included in the prompt. The supplied src/lib.rs block alone does not define the required change, so any patch would be a guess.",
+                    "the second abort is respected with the same error shape"
+                );
+                // ADR-061: the one candidate there was exhausted
+                // its refusal, so the abort carries the structured
+                // classification for the engine to surface.
+                assert_eq!(stop_reason, Some(StopReason::RefusalExhausted));
+            }
             other => panic!("expected the respected Abort, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -5960,7 +6011,7 @@ mod tests {
         );
         assert_eq!(planner.active_model("code"), "code-model");
         match action {
-            Action::Abort { reason } => {
+            Action::Abort { reason, .. } => {
                 assert!(reason.contains("read-only"), "abort reason: {reason}")
             }
             other => panic!("expected the legitimate Abort, got {other:?}"),
@@ -6005,7 +6056,7 @@ mod tests {
         );
         assert_eq!(planner.active_model("code"), "code-model");
         match action {
-            Action::Abort { reason } => assert!(
+            Action::Abort { reason, .. } => assert!(
                 reason.contains("No active ticket/TASK section"),
                 "abort reason: {reason}"
             ),
@@ -6078,7 +6129,7 @@ mod tests {
         assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
         assert!(!empties[0].2, "the second empty is not a success");
         match action {
-            Action::Abort { reason } => assert_eq!(
+            Action::Abort { reason, .. } => assert_eq!(
                 reason, "code returned neither patches nor done:true",
                 "the empty error is unchanged"
             ),
@@ -6183,7 +6234,7 @@ mod tests {
         assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
         assert!(!reprompts[0].2, "an empty reply is not a success");
         match action {
-            Action::Abort { reason } => assert_eq!(
+            Action::Abort { reason, .. } => assert_eq!(
                 reason, "code returned neither patches nor done:true",
                 "the empty error is unchanged"
             ),
@@ -6735,7 +6786,13 @@ mod tests {
         );
         let session = Session::new();
         match planner.code_action(&session) {
-            Err(EngineError::Aborted(msg)) => {
+            Err(e @ EngineError::RefusalExhausted(_)) => {
+                // ADR-061: typed refusal exhaustion, same message.
+                assert_eq!(e.stop_reason(), (StopReason::RefusalExhausted, None));
+                let msg = match &e {
+                    EngineError::RefusalExhausted(msg) => msg.clone(),
+                    _ => unreachable!(),
+                };
                 assert!(
                     msg.contains("(tried code-model, fallback-model, third-model)"),
                     "message names every tried model: {msg}"
@@ -6754,7 +6811,7 @@ mod tests {
                     "the exhausted-refusal error is not auto-resume eligible: {msg}"
                 );
             }
-            other => panic!("expected Aborted, got {other:?}"),
+            other => panic!("expected RefusalExhausted, got {other:?}"),
         }
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
@@ -6819,7 +6876,7 @@ mod tests {
         );
         assert_eq!(planner.active_model("code"), "code-model");
         match action {
-            Action::Abort { reason } => assert_eq!(
+            Action::Abort { reason, .. } => assert_eq!(
                 reason, "the task is impossible because the file is read-only",
                 "the legitimate abort is respected verbatim"
             ),
@@ -6858,7 +6915,7 @@ mod tests {
             events.borrow()
         );
         match action {
-            Action::Abort { reason } => assert!(
+            Action::Abort { reason, .. } => assert!(
                 reason.starts_with("No TASK section/ticket is present"),
                 "the pinned abort is respected verbatim: {reason}"
             ),
@@ -7135,7 +7192,7 @@ mod tests {
             events.borrow()
         );
         match action {
-            Action::Abort { reason } => assert_eq!(
+            Action::Abort { reason, .. } => assert_eq!(
                 reason, "code returned neither patches nor done:true",
                 "the empty error is unchanged"
             ),
@@ -10547,7 +10604,13 @@ mod tests {
         let mut engine = crate::engine::Engine::new(&root);
         let mut session = Session::new();
         match engine.run(&mut session, &mut planner) {
-            Err(EngineError::Aborted(msg)) => {
+            Err(e @ EngineError::ReviewRejected(_)) => {
+                // ADR-061: typed review rejection, same message.
+                assert_eq!(e.stop_reason(), (StopReason::ReviewRejected, None));
+                let msg = match &e {
+                    EngineError::ReviewRejected(msg) => msg.clone(),
+                    _ => unreachable!(),
+                };
                 assert!(
                     msg.contains("completion review still incomplete after 3 rejections"),
                     "message: {msg}"
@@ -10558,7 +10621,7 @@ mod tests {
                 );
                 assert!(msg.contains("resume to continue"), "message: {msg}");
             }
-            other => panic!("expected the bounded abort, got {other:?}"),
+            other => panic!("expected the bounded review rejection, got {other:?}"),
         }
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
@@ -10731,14 +10794,19 @@ mod tests {
         let mut engine = crate::engine::Engine::new(&root);
         let mut session = Session::new();
         match engine.run(&mut session, &mut planner) {
-            Err(EngineError::Aborted(msg)) => {
+            Err(e @ EngineError::UpstreamUnavailable(_)) => {
+                // ADR-061: the review wording rides on the typed
+                // upstream variant, so the stop reason stays
+                // `upstream_unavailable` (and auto-resume-eligible).
+                assert_eq!(e.stop_reason(), (StopReason::UpstreamUnavailable, None));
+                let msg = e.to_string();
                 assert!(
                     msg.contains("completion review failed"),
                     "the abort must name the review failure: {msg}"
                 );
                 assert!(msg.contains("HTTP 500"), "message: {msg}");
             }
-            other => panic!("expected the review-failure abort, got {other:?}"),
+            other => panic!("expected the review-failure upstream error, got {other:?}"),
         }
         server.join().expect("fake Router thread");
         assert_eq!(bodies.lock().expect("request recorder").len(), 4);

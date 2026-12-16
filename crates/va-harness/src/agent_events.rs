@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::{BudgetKind, StopReason};
 use crate::session::Session;
 
 /// One event in a run's stream.
@@ -236,6 +237,17 @@ pub enum AgentEventKind {
         files_touched: Vec<String>,
         error: Option<String>,
         error_kind: Option<String>,
+        /// Why the run stopped, structured (ADR-061): an outer
+        /// agent switches on this instead of parsing `error`.
+        /// `#[serde(default)]` so logs written before ADR-061
+        /// still parse, reading as `other`.
+        #[serde(default)]
+        stop_reason: StopReason,
+        /// Which budget fired when `stop_reason` is
+        /// `budget_exhausted` (`cost` / `deadline` / `steps`);
+        /// absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget_kind: Option<BudgetKind>,
         /// The run's compact digest (ADR-026), derived from the record
         /// and the event log. `None` when the digest could not be built;
         /// a missing digest never fails the run. `#[serde(default)]` so
@@ -249,6 +261,12 @@ pub enum AgentEventKind {
         steps: u32,
         cost_micros: u64,
         duration_ms: u64,
+        /// Always `cancelled` (ADR-061), carried so a consumer
+        /// reading only terminal events sees the same field on
+        /// both shapes. Defaults to `cancelled` for logs written
+        /// before ADR-061 — the event kind already said so.
+        #[serde(default = "default_cancelled_stop_reason")]
+        stop_reason: StopReason,
     },
     /// A plan started executing (`run_id` carries the plan id).
     PlanStarted {
@@ -295,6 +313,13 @@ pub enum AgentEventKind {
     },
 }
 
+/// Serde default for [`AgentEventKind::RunCancelled`]'s stop
+/// reason: a pre-ADR-061 cancelled event meant `cancelled` by
+/// construction.
+fn default_cancelled_stop_reason() -> StopReason {
+    StopReason::Cancelled
+}
+
 /// A run-event sink: called with each event and the session as it stands,
 /// so the sink can persist a checkpoint from the live trajectory. The run
 /// layer's sink persists checkpoints and forwards to the caller's sink
@@ -326,5 +351,38 @@ mod tests {
         assert_eq!(v["type"], "step_finished");
         assert_eq!(v["action"], "patch lib.rs");
         assert_eq!(v["verified"], true);
+    }
+
+    #[test]
+    fn old_terminal_events_without_stop_reason_still_parse() {
+        // ADR-061 additive fields: a run_finished line written
+        // before stop_reason existed reads as `other`; a
+        // run_cancelled line reads as `cancelled`, which its kind
+        // already said.
+        let finished: AgentEvent = serde_json::from_str(
+            r#"{"run_id":"run-old","step":3,"at_ms":9,"type":"run_finished","status":"error","steps":3,"patches":1,"verifications":1,"cost_micros":0,"duration_ms":9,"files_touched":[],"error":"aborted: x","error_kind":"error"}"#,
+        )
+        .unwrap();
+        match finished.kind {
+            AgentEventKind::RunFinished {
+                stop_reason,
+                budget_kind,
+                ..
+            } => {
+                assert_eq!(stop_reason, StopReason::Other);
+                assert_eq!(budget_kind, None);
+            }
+            other => panic!("expected run_finished, got {other:?}"),
+        }
+        let cancelled: AgentEvent = serde_json::from_str(
+            r#"{"run_id":"run-old","step":2,"at_ms":9,"type":"run_cancelled","steps":2,"cost_micros":0,"duration_ms":9}"#,
+        )
+        .unwrap();
+        match cancelled.kind {
+            AgentEventKind::RunCancelled { stop_reason, .. } => {
+                assert_eq!(stop_reason, StopReason::Cancelled);
+            }
+            other => panic!("expected run_cancelled, got {other:?}"),
+        }
     }
 }

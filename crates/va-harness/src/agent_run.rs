@@ -48,7 +48,7 @@ use crate::agent_runs::{
     save_checkpoint_session, save_record, summarize_run, touch_lock_file, FileLockGuard,
     RunCheckpoint, RunRecord, RunStatus,
 };
-use crate::engine::{Engine, EngineError, StagnationPolicy};
+use crate::engine::{BudgetKind, Engine, EngineError, StagnationPolicy, StopReason};
 use crate::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use crate::session::{ContextWindowConfig, NodeKind, Session};
 
@@ -161,6 +161,22 @@ pub struct AgentRunResult {
     /// `cancelled` | the `AgentError` code for pre-start refusals.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<String>,
+    /// Why the run stopped, structured (ADR-061): `complete` |
+    /// `refusal_exhausted` | `upstream_unavailable` |
+    /// `budget_exhausted` | `verification_failed` |
+    /// `review_rejected` | `cancelled` | `scope_denied` | `other`.
+    /// Derived from the typed terminal error where the run ends,
+    /// never from the error text — this is the field an outer
+    /// agent switches on to decide resume-vs-stop.
+    /// `#[serde(default)]` so results serialized before ADR-061
+    /// still parse, reading as `other`.
+    #[serde(default)]
+    pub stop_reason: StopReason,
+    /// Which budget fired when `stop_reason` is
+    /// `budget_exhausted`: `cost` | `deadline` | `steps`.
+    /// Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_kind: Option<BudgetKind>,
     /// Pre-run cost estimate in micro-dollars, when it could be computed
     /// (0 when every model the run uses is free, or the run is an
     /// offline mock). `None` means unknown — the Router publishes no
@@ -209,19 +225,43 @@ fn is_zero(n: &u32) -> bool {
 /// explicit model abort (`CodeOutcome::Abort`) surfaces as
 /// `"aborted: <the model's own reason>"` — no retryable substring,
 /// so it is not retried. But the planner also wraps a failed
-/// completion chain as `EngineError::Aborted`
+/// completion chain as a typed upstream error
 /// (`"aborted: Vibe Router chat completion failed (tried …): …"`),
 /// and when the inner failure is a transport/timeout/5xx/null-content
 /// one that text DOES match the classifier, so it is retried: the
 /// inner failure class decides, never the prefix.
 pub fn should_auto_resume(error: Option<&str>, error_kind: Option<&str>) -> bool {
+    should_auto_resume_with_stop_reason(error, error_kind, StopReason::Other)
+}
+
+/// [`should_auto_resume`] with the structured stop reason
+/// (ADR-061) deciding first: `upstream_unavailable` is exactly
+/// the retryable class, and every other classified reason —
+/// refusal exhausted, review rejected, verification failed, a
+/// budget, cancellation, scope — is never retried, whatever
+/// retryable-looking substring its message carries (a completion
+/// review's missing item can legitimately mention an HTTP 500).
+/// Only `other` (an unclassified abort, or a record from before
+/// ADR-061) falls through to the ADR-038 text classifier. The
+/// error-kind gate still applies on top, so a pre-flight
+/// `router_unreachable` — upstream-flavoured but not resumable —
+/// is never retried either.
+pub fn should_auto_resume_with_stop_reason(
+    error: Option<&str>,
+    error_kind: Option<&str>,
+    stop_reason: StopReason,
+) -> bool {
     match error_kind {
         Some(kind) if kind != "error" => return false,
         _ => {}
     }
-    match error {
-        Some(text) => crate::live_planner::completion_failure_is_fallback_eligible(text),
-        None => false,
+    match stop_reason {
+        StopReason::UpstreamUnavailable => true,
+        StopReason::Other => match error {
+            Some(text) => crate::live_planner::completion_failure_is_fallback_eligible(text),
+            None => false,
+        },
+        _ => false,
     }
 }
 
@@ -234,7 +274,9 @@ pub fn should_auto_resume(error: Option<&str>, error_kind: Option<&str>) -> bool
 /// to retry. Chat answers are not carried: chat runs cannot resume,
 /// so a resumed record never has one to report.
 pub fn result_from_record(record: &RunRecord) -> AgentRunResult {
-    let status = record.effective_status(now_ms());
+    let now = now_ms();
+    let status = record.effective_status(now);
+    let (stop_reason, budget_kind) = record.terminal_stop_reason(now);
     AgentRunResult {
         status: status.as_str().to_string(),
         mode: record.mode.clone(),
@@ -250,6 +292,8 @@ pub fn result_from_record(record: &RunRecord) -> AgentRunResult {
         answer: None,
         error: record.error.clone(),
         error_kind: record.error_kind.clone(),
+        stop_reason,
+        budget_kind,
         estimated_cost_micros: record.estimated_cost_micros,
         cost_estimate_basis: record.cost_estimate_basis.clone(),
         escalate_tournament: false,
@@ -274,6 +318,8 @@ impl AgentRunResult {
             answer: None,
             error: Some(error.into()),
             error_kind: None,
+            stop_reason: StopReason::Other,
+            budget_kind: None,
             estimated_cost_micros: None,
             cost_estimate_basis: None,
             escalate_tournament: false,
@@ -750,6 +796,10 @@ pub fn resume_agent_run(
     record.finished_at_ms = None;
     record.error = None;
     record.error_kind = None;
+    // The previous segment's stop reason described why *it*
+    // stopped; the resumed segment has not stopped yet (ADR-061).
+    record.stop_reason = None;
+    record.budget_kind = None;
     if let Err(e) = save_record(root, &record) {
         let mut r = AgentRunResult::refused_err(
             mode.as_str(),
@@ -1397,6 +1447,8 @@ fn execute_run(
                     answer: None,
                     error: Some(err.to_string()),
                     error_kind: Some(err.code.to_string()),
+                    stop_reason: StopReason::Other,
+                    budget_kind: None,
                     estimated_cost_micros: None,
                     cost_estimate_basis: None,
                     escalate_tournament: false,
@@ -1449,6 +1501,8 @@ fn execute_run(
                         answer: None,
                         error: Some(bad.join("; ")),
                         error_kind: Some("unknown_model".to_string()),
+                        stop_reason: StopReason::Other,
+                        budget_kind: None,
                         estimated_cost_micros: None,
                         cost_estimate_basis: None,
                         escalate_tournament: false,
@@ -1475,6 +1529,8 @@ fn execute_run(
                         "Vibe Router did not answer GET /v1/models: {e} (is the Router running? set VIBE_ROUTER_URL or VIBE_ROUTER_HOST/VIBE_ROUTER_PORT, or run with offline_mock)"
                     )),
                     error_kind: Some("router_unreachable".to_string()),
+                    stop_reason: StopReason::UpstreamUnavailable,
+                    budget_kind: None,
                     estimated_cost_micros: None,
                     cost_estimate_basis: None,
                     escalate_tournament: false,
@@ -1601,6 +1657,7 @@ fn execute_run(
                 r.cost_micros = planner.total_cost_micros();
                 r.duration_ms = base.duration_ms + started.elapsed().as_millis() as u64;
                 r.answer = Some(va_core::router_client::strip_think_blocks(&answer));
+                r.stop_reason = StopReason::Complete;
                 r
             }
             Err(e) => {
@@ -1611,6 +1668,9 @@ fn execute_run(
                 r.duration_ms = base.duration_ms + started.elapsed().as_millis() as u64;
                 r.error = Some(e.to_string());
                 r.error_kind = Some(error_kind_for(&e));
+                let (stop_reason, budget_kind) = e.stop_reason();
+                r.stop_reason = stop_reason;
+                r.budget_kind = budget_kind;
                 r
             }
         };
@@ -1656,71 +1716,101 @@ fn execute_run(
     let r = match result {
         Ok(_) => {
             r.status = "ok".to_string();
+            r.stop_reason = StopReason::Complete;
             r
         }
-        Err(EngineError::StagnationDetected {
+        Err(e) => {
+            apply_terminal_error(&mut r, &e);
+            r
+        }
+    };
+    finalize_run(&state, &session, started, r)
+}
+
+/// Fill a result's terminal fields from the typed engine error
+/// (ADR-061): status, message, and error kind keep their
+/// pre-ADR-061 shapes exactly — `error_kind` in particular stays
+/// the generic `"error"` for the newly typed variants, because
+/// the auto-resume kind gate (ADR-038) reads it — while
+/// `stop_reason`/`budget_kind` come from the variant itself via
+/// [`EngineError::stop_reason`], never from the message text.
+fn apply_terminal_error(r: &mut AgentRunResult, e: &EngineError) {
+    let (stop_reason, budget_kind) = e.stop_reason();
+    r.stop_reason = stop_reason;
+    r.budget_kind = budget_kind;
+    match e {
+        EngineError::StagnationDetected {
             signature,
             attempts,
             escalate_tournament,
-        }) => {
+            ..
+        } => {
             r.status = "stagnation".to_string();
             r.error = Some(format!(
                 "stagnation detected after {attempts} identical failures ({signature})"
             ));
-            r.escalate_tournament = escalate_tournament;
-            r
+            r.escalate_tournament = *escalate_tournament;
         }
-        Err(EngineError::Cancelled { .. }) => {
+        EngineError::Cancelled { .. } => {
             r.status = "cancelled".to_string();
             r.error = Some("run cancelled".to_string());
             r.error_kind = Some("cancelled".to_string());
-            r
         }
-        Err(EngineError::CostCapExceeded { role, spent, cap }) => {
+        EngineError::CostCapExceeded { role, spent, cap } => {
             r.status = "error".to_string();
-            r.error = Some(match &role {
+            r.error = Some(match role {
                 Some(role) => format!(
                     "cost cap exceeded for role `{role}`: spent {spent} µ$ of {cap} µ$ budget"
                 ),
                 None => format!("cost cap exceeded: spent {spent} µ$ of {cap} µ$ budget"),
             });
             r.error_kind = Some("cost_cap_exceeded".to_string());
-            r
         }
-        Err(EngineError::ScopeDenied { role, tool, reason }) => {
+        EngineError::ScopeDenied { role, tool, reason } => {
             r.status = "error".to_string();
             r.error = Some(format!("role `{role}` may not use tool `{tool}`: {reason}"));
             r.error_kind = Some("scope_denied".to_string());
-            r
         }
-        Err(EngineError::DeadlineExceeded { .. }) => {
+        EngineError::DeadlineExceeded { .. } => {
             r.status = "error".to_string();
             r.error = Some("run deadline exceeded".to_string());
             r.error_kind = Some("deadline_exceeded".to_string());
-            r
         }
-        Err(EngineError::DeadlineReserve {
+        EngineError::DeadlineReserve {
             steps,
             remaining_ms,
-        }) => {
-            // ADR-036: the reserve ends the run before new work starts
-            // rather than mid-step, but it is the same failure kind —
-            // the run ran out of time — so it keeps `deadline_exceeded`.
+        } => {
+            // ADR-036: the reserve ends the run before new work
+            // starts rather than mid-step, but it is the same
+            // failure kind — the run ran out of time — so it
+            // keeps `deadline_exceeded`.
             r.status = "error".to_string();
             r.error = Some(format!(
                 "run stopped before starting new work with {remaining_ms} ms left after {steps} step(s)"
             ));
             r.error_kind = Some("deadline_exceeded".to_string());
-            r
         }
-        Err(e) => {
+        // The ADR-061 typed variants keep the generic shape —
+        // message verbatim, kind `"error"` — set explicitly, not
+        // via the text mapping: an upstream body or a verification
+        // stderr that happens to contain "cancelled" must not
+        // reclassify the kind (or trip the auto-resume gate).
+        EngineError::RefusalExhausted(_)
+        | EngineError::UpstreamUnavailable(_)
+        | EngineError::ReviewRejected(_)
+        | EngineError::StepCapExceeded { .. }
+        | EngineError::Verify { .. }
+        | EngineError::Rejected(_) => {
             r.status = "error".to_string();
             r.error = Some(e.to_string());
-            r.error_kind = Some(error_kind_for(&e));
-            r
+            r.error_kind = Some("error".to_string());
         }
-    };
-    finalize_run(&state, &session, started, r)
+        _ => {
+            r.status = "error".to_string();
+            r.error = Some(e.to_string());
+            r.error_kind = Some(error_kind_for(e));
+        }
+    }
 }
 
 /// The error kind for an engine error that has no dedicated mapping:
@@ -1769,6 +1859,8 @@ fn empty_result(
         answer: None,
         error: None,
         error_kind: None,
+        stop_reason: StopReason::Other,
+        budget_kind: None,
         estimated_cost_micros: estimate,
         cost_estimate_basis: basis,
         escalate_tournament: false,
@@ -1807,6 +1899,11 @@ fn finalize_run(
         s.record.files_touched = result.files_touched.clone();
         s.record.error = result.error.clone();
         s.record.error_kind = result.error_kind.clone();
+        // ADR-061: persist the structured stop reason before the
+        // summary is built below, so the digest embedded in the
+        // terminal event already carries it.
+        s.record.stop_reason = Some(result.stop_reason);
+        s.record.budget_kind = result.budget_kind;
         let record = s.record.clone();
         let _ = save_record(&s.root, &record);
         persist_session(&s.root, session);
@@ -1826,6 +1923,7 @@ fn finalize_run(
             steps: result.steps,
             cost_micros: result.cost_micros,
             duration_ms: result.duration_ms,
+            stop_reason: result.stop_reason,
         }
     } else {
         AgentEventKind::RunFinished {
@@ -1838,6 +1936,8 @@ fn finalize_run(
             files_touched: result.files_touched.clone(),
             error: result.error.clone(),
             error_kind: result.error_kind.clone(),
+            stop_reason: result.stop_reason,
+            budget_kind: result.budget_kind,
             summary,
         }
     };
@@ -1952,6 +2052,7 @@ mod tests {
         assert_eq!(result.status, "ok");
         assert!(result.answer.is_some());
         assert_eq!(result.cost_micros, 0);
+        assert_eq!(result.stop_reason, StopReason::Complete);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2357,6 +2458,10 @@ mod tests {
         );
         assert_eq!(first.status, "error", "error: {:?}", first.error);
         assert_eq!(first.steps, 1);
+        // ADR-061: the step cap is a budget stop, distinguished
+        // from cost and deadline without reading the error text.
+        assert_eq!(first.stop_reason, StopReason::BudgetExhausted);
+        assert_eq!(first.budget_kind, Some(BudgetKind::Steps));
         let run_id = first.run_id.clone();
         let resumed = resume_agent_run(
             &root,
@@ -2368,6 +2473,8 @@ mod tests {
             None,
         );
         assert_eq!(resumed.status, "ok", "error: {:?}", resumed.error);
+        assert_eq!(resumed.stop_reason, StopReason::Complete);
+        assert_eq!(resumed.budget_kind, None);
         assert_eq!(resumed.run_id, run_id, "resume keeps the run id");
         assert!(
             resumed.steps > 1,
@@ -2689,5 +2796,247 @@ mod tests {
         assert_eq!(unknown.status, "refused");
         assert_eq!(unknown.error_kind.as_deref(), Some("unknown_run"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_stop_reason_lands_in_result_record_summary_and_event() {
+        // ADR-061: each reachable stop reason, produced from its
+        // typed terminal error (or a clean finish), asserted on
+        // every surface an outer agent reads — the result, the
+        // persisted record, the summary digest, and the terminal
+        // event. The budget kinds distinguish cost / deadline /
+        // steps under the one `budget_exhausted` reason.
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let cases: Vec<(&str, Option<EngineError>, StopReason, Option<BudgetKind>)> = vec![
+            ("stop-complete", None, StopReason::Complete, None),
+            (
+                "stop-refusal",
+                Some(EngineError::RefusalExhausted(
+                    "code completion refused on every candidate (tried a, b): missing-context abort after re-prompt".to_string(),
+                )),
+                StopReason::RefusalExhausted,
+                None,
+            ),
+            (
+                "stop-upstream",
+                Some(EngineError::UpstreamUnavailable(
+                    "Vibe Router chat completion failed (tried a): chat completion failed with HTTP 503: overloaded".to_string(),
+                )),
+                StopReason::UpstreamUnavailable,
+                None,
+            ),
+            (
+                "stop-budget-cost",
+                Some(EngineError::CostCapExceeded {
+                    role: None,
+                    spent: 1_000_001,
+                    cap: 1_000_000,
+                }),
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Cost),
+            ),
+            (
+                "stop-budget-deadline",
+                Some(EngineError::DeadlineReserve {
+                    steps: 3,
+                    remaining_ms: 12_000,
+                }),
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Deadline),
+            ),
+            (
+                "stop-budget-steps",
+                Some(EngineError::StepCapExceeded { max_steps: 1 }),
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Steps),
+            ),
+            (
+                "stop-verification",
+                Some(EngineError::Verify {
+                    command: "cargo test".to_string(),
+                    code: 101,
+                    stderr: "one test failed".to_string(),
+                }),
+                StopReason::VerificationFailed,
+                None,
+            ),
+            (
+                "stop-verification-stagnation",
+                Some(EngineError::StagnationDetected {
+                    signature: "src/lib.rs|-|cargo test|boom".to_string(),
+                    attempts: 3,
+                    escalate_tournament: true,
+                    verification_failure: true,
+                }),
+                StopReason::VerificationFailed,
+                None,
+            ),
+            (
+                "stop-review",
+                Some(EngineError::ReviewRejected(
+                    "completion review still incomplete after 3 rejections in this run segment — still missing: greet".to_string(),
+                )),
+                StopReason::ReviewRejected,
+                None,
+            ),
+            (
+                "stop-cancelled",
+                Some(EngineError::Cancelled { steps: 2 }),
+                StopReason::Cancelled,
+                None,
+            ),
+            (
+                "stop-scope",
+                Some(EngineError::ScopeDenied {
+                    role: "code".to_string(),
+                    tool: "patch".to_string(),
+                    reason: "read-only scope".to_string(),
+                }),
+                StopReason::ScopeDenied,
+                None,
+            ),
+            (
+                "stop-other",
+                Some(EngineError::Aborted(
+                    "the ticket needs a file that does not exist".to_string(),
+                )),
+                StopReason::Other,
+                None,
+            ),
+        ];
+        for (tag, error, expected_reason, expected_budget) in cases {
+            let root = temp_root(tag);
+            let run_id = format!("run-{tag}");
+            let record = RunRecord::new(&run_id, "do a thing", "code");
+            save_record(&root, &record).unwrap();
+            let state = Rc::new(RefCell::new(SinkState {
+                root: root.clone(),
+                record,
+                step_offset: 0,
+                last_engine_step: 0,
+                last_cost_micros: 0,
+                last_cost_by_role: BTreeMap::new(),
+                caller_sink: None,
+                lock_path: None,
+            }));
+            let session = Session::new();
+            let mut result = empty_result("code", &run_id, Some(0), None);
+            match &error {
+                None => {
+                    result.status = "ok".to_string();
+                    result.stop_reason = StopReason::Complete;
+                }
+                Some(e) => apply_terminal_error(&mut result, e),
+            }
+            let result = finalize_run(&state, &session, Instant::now(), result);
+            assert_eq!(result.stop_reason, expected_reason, "{tag} result");
+            assert_eq!(result.budget_kind, expected_budget, "{tag} result budget");
+            // The JSON an outer agent parses carries the wire
+            // spelling, and the budget kind only when it fired.
+            let json = serde_json::to_value(&result).unwrap();
+            assert_eq!(json["stop_reason"], expected_reason.as_str(), "{tag} json");
+            match expected_budget {
+                Some(kind) => assert_eq!(json["budget_kind"], kind.as_str(), "{tag} json"),
+                None => assert!(json.get("budget_kind").is_none(), "{tag} json: {json}"),
+            }
+            let record = load_record(&root, &run_id).unwrap();
+            assert_eq!(record.stop_reason, Some(expected_reason), "{tag} record");
+            assert_eq!(record.budget_kind, expected_budget, "{tag} record budget");
+            let summary = summarize_run(&root, &run_id).unwrap();
+            assert_eq!(summary.stop_reason, expected_reason, "{tag} summary");
+            assert_eq!(summary.budget_kind, expected_budget, "{tag} summary budget");
+            assert!(
+                summary.lines.iter().any(|l| l.starts_with("stop reason: ")),
+                "{tag} summary lines: {:?}",
+                summary.lines
+            );
+            let (events, skipped) = crate::agent_runs::read_events(&root, &run_id).unwrap();
+            assert_eq!(skipped, 0, "{tag} events");
+            let terminal = events.last().expect("terminal event");
+            match &terminal.kind {
+                AgentEventKind::RunFinished {
+                    stop_reason,
+                    budget_kind,
+                    summary,
+                    ..
+                } => {
+                    assert_eq!(*stop_reason, expected_reason, "{tag} event");
+                    assert_eq!(*budget_kind, expected_budget, "{tag} event budget");
+                    let embedded = summary.as_ref().expect("embedded summary");
+                    assert_eq!(embedded.stop_reason, expected_reason, "{tag} embedded");
+                }
+                AgentEventKind::RunCancelled { stop_reason, .. } => {
+                    assert_eq!(expected_reason, StopReason::Cancelled, "{tag}");
+                    assert_eq!(*stop_reason, StopReason::Cancelled, "{tag} event");
+                }
+                other => panic!("{tag}: expected a terminal event, got {other:?}"),
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn stop_reason_decides_auto_resume_before_the_text() {
+        // ADR-061: the typed reason outranks retryable-looking
+        // text — a review rejection naming an HTTP 500 is not a
+        // transport failure, and an upstream exhaustion retries
+        // even when its wording matches nothing.
+        assert!(should_auto_resume_with_stop_reason(
+            Some("aborted: Vibe Router chat completion failed (tried a): connect: refused"),
+            Some("error"),
+            StopReason::UpstreamUnavailable,
+        ));
+        assert!(!should_auto_resume_with_stop_reason(
+            Some(
+                "completion review still incomplete — still missing: handle HTTP 500 from the API"
+            ),
+            Some("error"),
+            StopReason::ReviewRejected,
+        ));
+        assert!(!should_auto_resume_with_stop_reason(
+            Some("code completion refused on every candidate (tried a, b)"),
+            Some("error"),
+            StopReason::RefusalExhausted,
+        ));
+        // The kind gate still wins: a pre-flight router failure
+        // is upstream-flavoured but not resumable.
+        assert!(!should_auto_resume_with_stop_reason(
+            Some("Vibe Router did not answer GET /v1/models"),
+            Some("router_unreachable"),
+            StopReason::UpstreamUnavailable,
+        ));
+        // `other` keeps the ADR-038 text behaviour for old
+        // records and unclassified aborts.
+        assert!(should_auto_resume_with_stop_reason(
+            Some("read: timed out"),
+            Some("error"),
+            StopReason::Other,
+        ));
+    }
+
+    #[test]
+    fn old_result_json_without_stop_reason_parses_as_other() {
+        // ADR-061 additive field: a result serialized before it
+        // existed still parses, reading as `other` with no
+        // budget kind — never an invented classification.
+        let old = serde_json::json!({
+            "status": "error",
+            "mode": "code",
+            "run_id": "run-old",
+            "models_used": {},
+            "steps": 1,
+            "patches": 0,
+            "verifications": 0,
+            "judge_rejections": 0,
+            "cost_micros": 0,
+            "duration_ms": 5,
+            "files_touched": [],
+            "error": "aborted: something",
+            "error_kind": "error",
+            "escalate_tournament": false
+        });
+        let parsed: AgentRunResult = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.stop_reason, StopReason::Other);
+        assert_eq!(parsed.budget_kind, None);
     }
 }

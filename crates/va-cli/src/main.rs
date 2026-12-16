@@ -1614,6 +1614,7 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
                 signature,
                 attempts,
                 escalate_tournament,
+                ..
             }) => {
                 eprintln!(
                     " {}WARN Stagnation detected after {} attempts: {}{}",
@@ -1901,6 +1902,7 @@ fn run_prompt(
             signature,
             attempts,
             escalate_tournament,
+            ..
         }) => {
             if json {
                 println!(

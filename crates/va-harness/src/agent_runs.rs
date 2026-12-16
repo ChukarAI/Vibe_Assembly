@@ -26,6 +26,7 @@ use va_core::agent_errors::AgentError;
 use va_core::agent_roles::AgentLimits;
 
 use crate::agent_events::{AgentEvent, AgentEventKind};
+use crate::engine::{BudgetKind, StopReason};
 use crate::session::Session;
 
 /// Directory (inside `.ai/`) holding run records.
@@ -124,6 +125,17 @@ pub struct RunRecord {
     pub current_action: Option<String>,
     pub error: Option<String>,
     pub error_kind: Option<String>,
+    /// Why the run stopped, structured (ADR-061), written at the
+    /// terminal record write from the typed terminal error.
+    /// `None` while running and in records written before
+    /// ADR-061; readers fall back to the stored status/error-kind
+    /// (see [`RunRecord::terminal_stop_reason`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<StopReason>,
+    /// Which budget fired when `stop_reason` is
+    /// `budget_exhausted`; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_kind: Option<BudgetKind>,
     pub estimated_cost_micros: Option<u64>,
     pub cost_estimate_basis: Option<String>,
     pub checkpoints: Vec<RunCheckpoint>,
@@ -168,6 +180,8 @@ impl RunRecord {
             current_action: None,
             error: None,
             error_kind: None,
+            stop_reason: None,
+            budget_kind: None,
             estimated_cost_micros: None,
             cost_estimate_basis: None,
             checkpoints: Vec::new(),
@@ -194,6 +208,42 @@ impl RunRecord {
 
     pub fn is_resumable(&self, now: u64) -> bool {
         self.effective_status(now).is_resumable()
+    }
+
+    /// The structured stop reason a reader should report
+    /// (ADR-061): the stored value when the terminal write
+    /// recorded one; otherwise — a record from before ADR-061 —
+    /// derived from the stored status and error kind, which are
+    /// themselves structured fields. The error *text* is never
+    /// read. A running or interrupted run has not stopped for a
+    /// classifiable reason and reads as `other`, even when a
+    /// previous segment's reason is still on the record.
+    pub fn terminal_stop_reason(&self, now: u64) -> (StopReason, Option<BudgetKind>) {
+        match self.effective_status(now) {
+            RunStatus::Running | RunStatus::Interrupted => (StopReason::Other, None),
+            status => {
+                if let Some(reason) = self.stop_reason {
+                    return (reason, self.budget_kind);
+                }
+                match status {
+                    RunStatus::Ok => (StopReason::Complete, None),
+                    RunStatus::Cancelled => (StopReason::Cancelled, None),
+                    RunStatus::RouterUnreachable => (StopReason::UpstreamUnavailable, None),
+                    RunStatus::Error => match self.error_kind.as_deref() {
+                        Some("cost_cap_exceeded") => {
+                            (StopReason::BudgetExhausted, Some(BudgetKind::Cost))
+                        }
+                        Some("deadline_exceeded") => {
+                            (StopReason::BudgetExhausted, Some(BudgetKind::Deadline))
+                        }
+                        Some("scope_denied") => (StopReason::ScopeDenied, None),
+                        Some("cancelled") => (StopReason::Cancelled, None),
+                        _ => (StopReason::Other, None),
+                    },
+                    _ => (StopReason::Other, None),
+                }
+            }
+        }
     }
 }
 
@@ -701,6 +751,17 @@ pub struct RunSummary {
     pub cost_exceeded_events: u32,
     pub error: Option<String>,
     pub error_kind: Option<String>,
+    /// Why the run stopped, structured (ADR-061) — the field an
+    /// outer agent switches on to decide resume-vs-stop.
+    /// `#[serde(default)]` so summaries serialized before
+    /// ADR-061 still parse, reading as `other`.
+    #[serde(default)]
+    pub stop_reason: StopReason,
+    /// Which budget fired when `stop_reason` is
+    /// `budget_exhausted` (`cost` / `deadline` / `steps`);
+    /// absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_kind: Option<BudgetKind>,
     /// What is left open, as actionable items (empty means finished).
     pub open_items: Vec<String>,
     /// True only when the run can actually be resumed: a resumable
@@ -858,6 +919,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         }
         RunStatus::Running => open_items.push("run is still in flight".to_string()),
     }
+    let (stop_reason, budget_kind) = record.terminal_stop_reason(now);
     let headline = format!(
         "run {} — {} ({}, {} steps, {} µ$, {} ms)",
         record.run_id,
@@ -868,6 +930,10 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         record.duration_ms
     );
     let mut lines: Vec<String> = vec![headline.clone()];
+    lines.push(match budget_kind {
+        Some(kind) => format!("stop reason: {stop_reason} ({kind})"),
+        None => format!("stop reason: {stop_reason}"),
+    });
     lines.push(format!("cost: {} µ$ total", record.cost_micros));
     if !record.cost_by_role.is_empty() {
         let parts: Vec<String> = record
@@ -1006,6 +1072,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         cost_exceeded_events,
         error: record.error.clone(),
         error_kind: record.error_kind.clone(),
+        stop_reason,
+        budget_kind,
         open_items,
         resumable,
         events_seen: events.len(),
@@ -1531,6 +1599,10 @@ mod tests {
         assert_eq!(parsed.malformed_reads, 0);
         assert_eq!(parsed.code_reads, 0);
         assert_eq!(parsed.deadline_warnings, 0);
+        // ADR-061: a summary serialized before stop_reason existed
+        // parses with the honest default, not an invented reason.
+        assert_eq!(parsed.stop_reason, StopReason::Other);
+        assert_eq!(parsed.budget_kind, None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

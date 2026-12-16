@@ -61,6 +61,97 @@ pub trait Planner {
     fn set_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 }
 
+/// Why a run stopped, as a structured value an outer agent can switch
+/// on without parsing the error text (ADR-061). Derived where the run
+/// ends, from the typed [`EngineError`] variant or the planner state
+/// that produced the terminal action — never by classifying the
+/// rendered error string.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The planner reported Done and every gate passed (or a chat
+    /// ask answered).
+    Complete,
+    /// Every candidate model repeated the provably-false
+    /// missing-context abort after its re-prompt (ADR-044).
+    RefusalExhausted,
+    /// The completion chain failed on a fallback-eligible transport /
+    /// timeout / 5xx / null-content failure on every candidate, or
+    /// the Router did not answer the pre-flight.
+    UpstreamUnavailable,
+    /// A run budget fired; [`BudgetKind`] says which one.
+    BudgetExhausted,
+    /// A verification command failed and no recovery remained
+    /// (including identical verification failures that stagnated).
+    VerificationFailed,
+    /// A review rejected the work terminally: the deterministic
+    /// judge, or the Boss completion review after its rejections.
+    ReviewRejected,
+    /// The cancel marker stopped the run.
+    Cancelled,
+    /// A role tried to use a tool outside its scope, or a write was
+    /// attempted in a read-only mode.
+    ScopeDenied,
+    /// Anything else, and the default for records/summaries/events
+    /// written before ADR-061.
+    #[default]
+    Other,
+}
+
+impl StopReason {
+    /// The wire spelling (`complete`, `refusal_exhausted`, …).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StopReason::Complete => "complete",
+            StopReason::RefusalExhausted => "refusal_exhausted",
+            StopReason::UpstreamUnavailable => "upstream_unavailable",
+            StopReason::BudgetExhausted => "budget_exhausted",
+            StopReason::VerificationFailed => "verification_failed",
+            StopReason::ReviewRejected => "review_rejected",
+            StopReason::Cancelled => "cancelled",
+            StopReason::ScopeDenied => "scope_denied",
+            StopReason::Other => "other",
+        }
+    }
+}
+
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Which budget fired when [`StopReason::BudgetExhausted`] stopped a
+/// run (ADR-061): the distinction an outer agent needs to decide what
+/// to raise before resuming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetKind {
+    /// The run-wide or per-role cost cap.
+    Cost,
+    /// The wall-clock deadline, or the ADR-036 reserve before it.
+    Deadline,
+    /// The step cap, reached before the planner reported Done.
+    Steps,
+}
+
+impl BudgetKind {
+    /// The wire spelling (`cost` / `deadline` / `steps`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BudgetKind::Cost => "cost",
+            BudgetKind::Deadline => "deadline",
+            BudgetKind::Steps => "steps",
+        }
+    }
+}
+
+impl std::fmt::Display for BudgetKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One unit of work the loop can perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -85,8 +176,15 @@ pub enum Action {
     Verify { command: String },
     /// Finish successfully.
     Done,
-    /// Stop with a reason.
-    Abort { reason: String },
+    /// Stop with a reason. `stop_reason` carries the planner's
+    /// structured classification when it knows one (ADR-061) — e.g.
+    /// the last candidate repeating a missing-context refusal —
+    /// so the engine can surface the typed terminal error instead
+    /// of a plain abort; `None` is an ordinary model abort.
+    Abort {
+        reason: String,
+        stop_reason: Option<StopReason>,
+    },
 }
 
 #[derive(Debug)]
@@ -101,6 +199,25 @@ pub enum EngineError {
     },
     Rejected(String),
     Aborted(String),
+    /// Every candidate repeated the provably-false missing-context
+    /// abort after its re-prompt (ADR-044/061). The message is the
+    /// same text the plain abort carried; the variant is what lets
+    /// the run layer report `refusal_exhausted` without reading it.
+    RefusalExhausted(String),
+    /// The completion chain failed on a fallback-eligible failure
+    /// (transport / timeout / 5xx / null content) on every
+    /// candidate (ADR-061). Non-eligible failures (auth, other 4xx)
+    /// stay plain aborts: the upstream answered, it just refused.
+    UpstreamUnavailable(String),
+    /// The Boss completion review rejected the work terminally
+    /// (ADR-050/061): still incomplete after its rejections.
+    ReviewRejected(String),
+    /// The step cap was reached before the planner reported Done
+    /// (ADR-061). Distinct from the deadline errors, which name the
+    /// wall clock; this one names the step budget.
+    StepCapExceeded {
+        max_steps: u32,
+    },
     /// A write was attempted in a read-only mode (Chat / Architect).
     ReadOnlyMode {
         mode: String,
@@ -110,6 +227,11 @@ pub enum EngineError {
         signature: String,
         attempts: u32,
         escalate_tournament: bool,
+        /// Whether the repeated failure was a verification command
+        /// (as opposed to a patch/rewrite write failure), so the
+        /// stop reason can say `verification_failed` honestly
+        /// (ADR-061) instead of guessing from the signature text.
+        verification_failure: bool,
     },
     /// The run-level wall-clock deadline fired. `steps` is how many steps
     /// completed before the deadline; the trajectory DAG keeps them all, so
@@ -167,6 +289,13 @@ impl std::fmt::Display for EngineError {
                 write!(f, "judge rejected the change:\n{feedback}")
             }
             EngineError::Aborted(r) => write!(f, "aborted: {r}"),
+            EngineError::RefusalExhausted(r) => write!(f, "aborted: {r}"),
+            EngineError::UpstreamUnavailable(r) => write!(f, "aborted: {r}"),
+            EngineError::ReviewRejected(r) => write!(f, "aborted: {r}"),
+            EngineError::StepCapExceeded { max_steps } => write!(
+                f,
+                "aborted: step cap ({max_steps}) reached before the planner reported Done"
+            ),
             EngineError::DeadlineExceeded { steps } => write!(
                 f,
                 "run deadline exceeded after {steps} step(s); the step cap was not reached"
@@ -201,10 +330,69 @@ impl std::fmt::Display for EngineError {
                 signature,
                 attempts,
                 escalate_tournament,
+                ..
             } => write!(
                 f,
                 "stagnation detected after {attempts} identical failures ({signature}); escalate_tournament={escalate_tournament}"
             ),
+        }
+    }
+}
+
+impl EngineError {
+    /// The structured stop reason for a run ending on this error
+    /// (ADR-061), plus which budget fired when the reason is
+    /// [`StopReason::BudgetExhausted`]. A pure match on the typed
+    /// variant — the rendered message is never read, so rewording
+    /// an error cannot silently reclassify a run.
+    pub fn stop_reason(&self) -> (StopReason, Option<BudgetKind>) {
+        match self {
+            EngineError::Verify { .. } => (StopReason::VerificationFailed, None),
+            EngineError::Rejected(_) | EngineError::ReviewRejected(_) => {
+                (StopReason::ReviewRejected, None)
+            }
+            EngineError::RefusalExhausted(_) => (StopReason::RefusalExhausted, None),
+            EngineError::UpstreamUnavailable(_) => (StopReason::UpstreamUnavailable, None),
+            EngineError::StepCapExceeded { .. } => {
+                (StopReason::BudgetExhausted, Some(BudgetKind::Steps))
+            }
+            EngineError::DeadlineExceeded { .. } | EngineError::DeadlineReserve { .. } => {
+                (StopReason::BudgetExhausted, Some(BudgetKind::Deadline))
+            }
+            EngineError::CostCapExceeded { .. } => {
+                (StopReason::BudgetExhausted, Some(BudgetKind::Cost))
+            }
+            EngineError::Cancelled { .. } => (StopReason::Cancelled, None),
+            EngineError::ScopeDenied { .. } | EngineError::ReadOnlyMode { .. } => {
+                (StopReason::ScopeDenied, None)
+            }
+            EngineError::StagnationDetected {
+                verification_failure,
+                ..
+            } => {
+                if *verification_failure {
+                    (StopReason::VerificationFailed, None)
+                } else {
+                    (StopReason::Other, None)
+                }
+            }
+            EngineError::Io(_)
+            | EngineError::Patch(_)
+            | EngineError::Review(_)
+            | EngineError::Aborted(_) => (StopReason::Other, None),
+        }
+    }
+
+    /// The terminal error for a planner abort that carried a
+    /// structured classification (ADR-061). Reasons with a typed
+    /// variant keep it; anything else stays a plain abort, so the
+    /// message text is always the planner's own.
+    pub fn from_abort(reason: String, stop_reason: Option<StopReason>) -> Self {
+        match stop_reason {
+            Some(StopReason::RefusalExhausted) => EngineError::RefusalExhausted(reason),
+            Some(StopReason::UpstreamUnavailable) => EngineError::UpstreamUnavailable(reason),
+            Some(StopReason::ReviewRejected) => EngineError::ReviewRejected(reason),
+            _ => EngineError::Aborted(reason),
         }
     }
 }
@@ -231,7 +419,7 @@ impl From<ReviewError> for EngineError {
 
 impl From<crate::session::SessionError> for EngineError {
     fn from(e: crate::session::SessionError) -> Self {
-        EngineError::Rejected(format!("session trajectory error: {e}"))
+        EngineError::Aborted(format!("session trajectory error: {e}"))
     }
 }
 
@@ -716,7 +904,10 @@ impl Engine {
                     );
                     return Ok(records);
                 }
-                Action::Abort { reason } => {
+                Action::Abort {
+                    reason,
+                    stop_reason,
+                } => {
                     session.push(NodeKind::Thought {
                         text: format!("abort: {reason}"),
                     });
@@ -730,7 +921,7 @@ impl Engine {
                         self.stats.steps,
                         session,
                     );
-                    return Err(EngineError::Aborted(reason));
+                    return Err(EngineError::from_abort(reason, stop_reason));
                 }
                 Action::Patch { path, op } => {
                     self.check_write(&path, session)?;
@@ -917,10 +1108,9 @@ impl Engine {
 
         // Exhausting the step cap is not success: the planner never reported
         // Done, so callers must not present the run as completed.
-        Err(EngineError::Aborted(format!(
-            "step cap ({}) reached before the planner reported Done",
-            self.max_steps
-        )))
+        Err(EngineError::StepCapExceeded {
+            max_steps: self.max_steps,
+        })
     }
 
     /// Guards shared by every file-writing action (patch / rewrite):
@@ -1151,6 +1341,7 @@ impl Engine {
                 signature: key,
                 attempts,
                 escalate_tournament: self.stagnation_policy == StagnationPolicy::EscalateTournament,
+                verification_failure: !matches!(failure.command.as_str(), "patch" | "rewrite"),
             });
         }
         Ok(planner.on_failure(failure))
@@ -1187,7 +1378,7 @@ fn describe(action: &Action) -> String {
         Action::Rewrite { path, .. } => format!("rewrite {}", display_rel_path(path)),
         Action::Verify { command } => format!("verify `{command}`"),
         Action::Done => "done".to_string(),
-        Action::Abort { reason } => format!("abort: {reason}"),
+        Action::Abort { reason, .. } => format!("abort: {reason}"),
     }
 }
 
@@ -1281,6 +1472,7 @@ mod tests {
         let mut planner = ScriptedPlanner {
             script: vec![Action::Abort {
                 reason: "planner gave up".to_string(),
+                stop_reason: None,
             }],
             index: 0,
         };
@@ -1517,10 +1709,15 @@ mod tests {
         };
         // Hitting the cap is an honest failure, never a silent "completed".
         match engine.run(&mut session, &mut planner) {
-            Err(EngineError::Aborted(reason)) => {
-                assert!(reason.contains("step cap"), "got: {reason}");
+            Err(e @ EngineError::StepCapExceeded { max_steps: 3 }) => {
+                // ADR-061: typed step budget, same message shape.
+                assert_eq!(
+                    e.stop_reason(),
+                    (StopReason::BudgetExhausted, Some(BudgetKind::Steps))
+                );
+                assert!(e.to_string().contains("step cap (3)"), "got: {e}");
             }
-            other => panic!("expected step-cap abort, got {other:?}"),
+            other => panic!("expected step-cap error, got {other:?}"),
         }
         assert_eq!(engine.stats().steps, 3, "must stop at the cap");
         assert_eq!(engine.stats().verifications_run, 3);

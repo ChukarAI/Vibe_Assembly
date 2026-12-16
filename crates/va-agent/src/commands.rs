@@ -35,7 +35,7 @@ use va_harness::agent_plan::{
 };
 use va_harness::agent_run::{
     preview_agent_run, result_from_record, resume_agent_run, run_agent_task_with_sink,
-    should_auto_resume, AgentRunRequest, AgentRunResult, ResumeRequest,
+    should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
     list_run_ids, load_record, now_ms, read_events, read_run_lock, request_cancel, summarize_run,
@@ -567,6 +567,10 @@ fn format_run_story(record: &RunRecord, summary: &RunSummary) -> String {
         ));
     }
     lines.push(format!("  duration: {} ms", summary.duration_ms));
+    lines.push(match summary.budget_kind {
+        Some(kind) => format!("  stop reason: {} ({kind})", summary.stop_reason),
+        None => format!("  stop reason: {}", summary.stop_reason),
+    });
     if summary.fallbacks_used > 0 {
         lines.push(format!(
             "  fallbacks: {} ({})",
@@ -686,7 +690,11 @@ where
 {
     let mut attempts = 0u32;
     while attempts < u32::from(max_auto_resumes)
-        && should_auto_resume(result.error.as_deref(), result.error_kind.as_deref())
+        && should_auto_resume_with_stop_reason(
+            result.error.as_deref(),
+            result.error_kind.as_deref(),
+            result.stop_reason,
+        )
     {
         match retry() {
             Some(next) => {
@@ -2595,6 +2603,8 @@ mod tests {
             answer: None,
             error: error.map(str::to_string),
             error_kind: error_kind.map(str::to_string),
+            stop_reason: va_harness::engine::StopReason::Other,
+            budget_kind: None,
             estimated_cost_micros: None,
             cost_estimate_basis: None,
             escalate_tournament: false,
@@ -2807,6 +2817,13 @@ mod tests {
             "{story}"
         );
         assert!(story.contains("duration: 1234 ms"), "{story}");
+        // ADR-061: runs show names the structured stop reason —
+        // here derived from the stored error kind, since this
+        // record predates the stored field.
+        assert!(
+            story.contains("stop reason: budget_exhausted (cost)"),
+            "{story}"
+        );
         assert!(story.contains("resumable: yes"), "{story}");
         let _ = std::fs::remove_dir_all(&root);
     }
