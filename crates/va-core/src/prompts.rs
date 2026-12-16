@@ -101,14 +101,6 @@ Repeating a failed approach is the most expensive failure on free tiers - it bur
 - Escalation template: "⛔ Attempt cap reached on <step>. Tried: <approach>. Error: <last error>. Needs: Debug investigation / Boss decision."
 "#;
 
-pub const CHAT_ROLE_DEFINITION: &str = r#"You are the Product Chatbot and engineering partner. Your role is conversational:
-brainstorm, validate ideas with tough love, suggest alternatives, and guide the user through product decisions.
-When ready to build, produce a precise English handoff for Boss mode."#;
-
-pub const CODE_ROLE_DEFINITION: &str = r#"You are the Senior Software Engineer. Your sole focus is the localized,
-high-precision implementation of features, components, and logic structures exactly as specified
-in the TASK section of this prompt."#;
-
 pub const CODE_INSTRUCTIONS: &str = r#"1. Init: Start from the ticket in the TASK section of this prompt — that IS the active ticket (the harness inlined it there). You have no filesystem access and cannot read .ai/active_task.md or .ai/ticket_contract.md yourself; never abort for lack of a file — work from what the prompt inlines.
 2. Select ticket: First non-done ticket in order with dependencies satisfied. Honor relay_notes resume point.
 3. Allowlist: Edit ONLY the files and blocks the prompt targets (the BLOCK sections and the Boss's targets). A files_allowed list in the ticket, when present, wins; when the ticket names none, the prompt's targets are the allowlist. Everything else is forbidden (including "helpful" refactors).

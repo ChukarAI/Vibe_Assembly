@@ -986,7 +986,7 @@ impl LiveRouterPlanner {
     fn system_prompt(&self, role: &str) -> String {
         let language = self.language();
         let mut out = String::new();
-        out.push_str("# Vibe Assembly execution contract\n\n");
+        out.push_str("# Vibe Assembly\n");
         // The contract is scoped to the role being called, not only
         // to the configured mode (ADR-047): a Boss planning call
         // inside Code mode must not be told to implement the ticket,
@@ -1011,9 +1011,8 @@ impl LiveRouterPlanner {
         out.push_str(contract);
         out.push_str("\n\n");
         out.push_str(&format!(
-            "Language lens: {} ({})\nVerification: {}\n\n",
+            "Language: {}. Verification: {}\n",
             language.label(),
-            language.as_str(),
             language.verification_command(&self.config.repo_root)
         ));
         // Patch guardrails and the judge note are writer/reviewer
@@ -1027,9 +1026,13 @@ impl LiveRouterPlanner {
             for (token, message) in self.config.mode.mode_guardrails() {
                 out.push_str(&format!("- `{token}` - {message}\n"));
             }
-            out.push_str("\nJudge note: ");
-            out.push_str(language.judge_note());
-            out.push('\n');
+            // ADR-078: the judge note restates the guardrails for
+            // writers; only the judge role receives it.
+            if role == "judge" {
+                out.push_str("\nJudge note: ");
+                out.push_str(language.judge_note());
+                out.push('\n');
+            }
         }
         if role == "chat" || !self.config.mode.allows_writes() {
             out.push_str(
@@ -10978,6 +10981,50 @@ mod tests {
                 !prompt.contains(banned),
                 "code prompt must not re-show the recorded refusal ({banned}): {prompt}"
             );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_prompt_sizes_stay_within_diet_budgets() {
+        // ADR-078: per-role system-prompt byte budgets so the diet
+        // cannot silently regress. Measured at the diet commit:
+        // boss 1085, chat 1153, code 1741, debug 1999, judge 1581,
+        // agent 930 (pre-diet code 3416, debug 4036, boss 1567).
+        // Budgets carry ~15% headroom for wording fixes; raising
+        // one is a deliberate ADR, not a drive-by.
+        let root = temp_root("prompt-budgets");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.language = LanguageLens::Rust;
+        let planner = LiveRouterPlanner::with_config(config);
+        for (role, budget) in [
+            ("boss", 1250),
+            ("chat", 1350),
+            ("code", 2000),
+            ("debug", 2300),
+            ("judge", 1850),
+            ("agent", 1100),
+        ] {
+            let prompt = planner.system_prompt(role);
+            assert!(
+                prompt.len() <= budget,
+                "{role} system prompt {} bytes exceeds diet budget {budget}",
+                prompt.len()
+            );
+        }
+        // Load-bearing rules survive the diet verbatim in spirit.
+        let code = planner.system_prompt("code");
+        for kept in [
+            "TASK section is the complete ticket",
+            "no filesystem access",
+            "never abort for lack of a file",
+            "files_allowed",
+            "never placeholders",
+            "never self-approve",
+            "No third blind retry",
+            "block hash, never by line number",
+        ] {
+            assert!(code.contains(kept), "code prompt lost `{kept}`: {code}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
