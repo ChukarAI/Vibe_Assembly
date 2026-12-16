@@ -326,6 +326,16 @@ enum CodeOutcome {
         file: PathBuf,
         block_hash: Option<String>,
     },
+    /// A read request that named no file: the `read` object's
+    /// `file` was missing, empty, or whitespace only (ADR-051).
+    /// The harness cannot inline nothing, but the reply is
+    /// well-formed JSON carrying an attempted action, so — like
+    /// the empty action (ADR-030) — it gets exactly one corrective
+    /// re-prompt per `code_action` call instead of killing the
+    /// run; a second malformed read in the same call aborts with
+    /// the pre-ADR-051 error. No read round is spent: nothing was
+    /// read.
+    MalformedRead,
 }
 
 /// What one read round resolved to: the workspace-relative label the
@@ -1650,7 +1660,7 @@ impl LiveRouterPlanner {
              - `replacement` must be the complete new block text, preserving indentation.\n\
              - A FULL FILE section marked \"for reference\" shows the whole target file so the patch can reuse its structs, methods, and dispatch code; it is not a rewrite offer — patch the EXACT BLOCKS above.\n\
              - Author real code. Never emit placeholders such as `todo!()`.\n\
-             - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. At most {MAX_READ_ROUNDS} read rounds per step; any file inside the workspace may be read, but secret-looking files are refused.\n\
+             - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. The \"file\" field must be a non-empty path. At most {MAX_READ_ROUNDS} read rounds per step; any file inside the workspace may be read, but secret-looking files are refused.\n\
              - If no change is needed, reply {{\"done\":true}}.\n{}",
             self.task_text(),
             self.step_scope_line(),
@@ -1686,35 +1696,90 @@ impl LiveRouterPlanner {
         let mut read_rounds: Vec<(String, u32)> = Vec::new();
         let mut outcome = self.interpret_code_value(&value)?;
         outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
-        // The two one-shot re-prompts — empty-action (ADR-030) and
-        // missing-context abort (ADR-041) — compose in either order
-        // (ADR-043). The loop spends whichever budget the current
-        // outcome calls for and re-checks: an empty reply to the
-        // abort re-prompt still gets the empty-action re-prompt when
-        // that budget is unspent (the expense-cli live shape — read,
+        // The three one-shot re-prompts — empty-action (ADR-030),
+        // missing-context abort (ADR-041), and malformed read
+        // (ADR-051) — compose in any order (ADR-043). The loop
+        // spends whichever budget the current outcome calls for and
+        // re-checks: an empty reply to the abort re-prompt still
+        // gets the empty-action re-prompt when that budget is
+        // unspent (the expense-cli live shape — read,
         // missing-context abort, empty reply — which killed two runs
-        // in a row at step 1), and a missing-context abort answering
+        // in a row at step 1), a missing-context abort answering
         // the empty-action re-prompt still gets the abort re-prompt
-        // (the todo resume2 shape). The empty-action budget is one
-        // per `code_action` call, shared across candidates; the
-        // abort budget is one per candidate model (ADR-044): each
-        // model gets its own re-prompt before it is declared stuck,
-        // and a model that repeats the provably-false claim after
-        // its re-prompt walks the role's fallback chain instead of
-        // killing the step. The read-round budget is per candidate
-        // too (ADR-046): the fallback starts blind — it never saw
-        // the read content the refusing model asked for — so
-        // inheriting that model's spent rounds starved it before
-        // it had the context (expense-cli run 7). The bound is
-        // therefore candidates × (one abort re-prompt + ≤4 read
-        // rounds) plus one empty re-prompt, and one JSON repair
-        // per completion. `value` tracks the reply
+        // (the todo resume2 shape), and a malformed read answering
+        // any re-prompt — or arriving as a read round's reply —
+        // still gets its own corrective re-prompt. The empty-action
+        // and malformed-read budgets are one per `code_action`
+        // call, shared across candidates; the abort budget is one
+        // per candidate model (ADR-044): each model gets its own
+        // re-prompt before it is declared stuck, and a model that
+        // repeats the provably-false claim after its re-prompt
+        // walks the role's fallback chain instead of killing the
+        // step. The read-round budget is per candidate too
+        // (ADR-046): the fallback starts blind — it never saw the
+        // read content the refusing model asked for — so inheriting
+        // that model's spent rounds starved it before it had the
+        // context (expense-cli run 7). The bound is therefore
+        // candidates × (one abort re-prompt + ≤4 read rounds) plus
+        // one empty re-prompt and one malformed-read re-prompt, and
+        // one JSON repair per completion. `value` tracks the reply
         // the current outcome was interpreted from, so the
-        // empty-action detail names what that reply contained.
+        // empty-action and malformed-read details name what that
+        // reply contained.
         let mut empty_reprompt_used = false;
+        let mut malformed_read_reprompt_used = false;
         let mut abort_reprompt_spent_for: Vec<String> = Vec::new();
         let mut refused_models: Vec<String> = Vec::new();
         loop {
+            if matches!(outcome, CodeOutcome::MalformedRead) && !malformed_read_reprompt_used {
+                // The reply asked to read a file but named none —
+                // the `read` object's `file` was missing, empty, or
+                // whitespace only. Re-prompt the same role exactly
+                // once (ADR-051), through `complete_json` so caps,
+                // cancel, the fallback chain and max_tokens apply:
+                // a well-formed reply whose only fault is an
+                // unnamed file gets one second chance to name it,
+                // patch, say it is done, or abort with a reason,
+                // instead of killing the run (three live segments
+                // died on this shape). No read round is spent —
+                // nothing was read.
+                malformed_read_reprompt_used = true;
+                let detail = malformed_read_detail(&value);
+                let reprompt = format!(
+                    "Your previous reply asked to read a file but named none ({detail}), so nothing can be inlined. A read request must carry a non-empty \"file\" naming a path inside the workspace. Reply with ONLY JSON using exactly this schema:\n\
+                     {}\n\
+                     Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request naming a non-empty \"file\", or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
+                    self.patch_schema(),
+                );
+                value =
+                    self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
+                outcome = self.interpret_code_value(&value)?;
+                // `succeeded` records what this re-prompt's own
+                // reply carried (ADR-051) — patches, a rewrite,
+                // done:true, or a well-formed read — judged before
+                // any read round resolves, so a well-formed read
+                // whose follow-up reply then fails does not
+                // retroactively make this re-prompt a failure; the
+                // later events tell that part of the story.
+                let succeeded = matches!(
+                    outcome,
+                    CodeOutcome::Done | CodeOutcome::Actions(_) | CodeOutcome::Read { .. }
+                );
+                // A well-formed read on the re-prompt reply spends
+                // the answering model's own read budget (ADR-046),
+                // not a fresh one.
+                outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
+                self.emit(
+                    AgentEventKind::MalformedRead {
+                        role: role.to_string(),
+                        attempt: 1,
+                        succeeded,
+                        detail,
+                    },
+                    session,
+                );
+                continue;
+            }
             if matches!(outcome, CodeOutcome::Empty) && !empty_reprompt_used {
                 // The reply parsed but carried no action — no patches,
                 // no rewrite, done was not true, no abort string.
@@ -1900,6 +1965,13 @@ impl LiveRouterPlanner {
             CodeOutcome::Empty => Ok(Action::Abort {
                 reason: "code returned neither patches nor done:true".to_string(),
             }),
+            // A second malformed read in the same call: the one
+            // corrective re-prompt (ADR-051) was already spent and
+            // the reply still names no file, so the run aborts with
+            // the pre-ADR-051 error shape, exactly as before.
+            CodeOutcome::MalformedRead => Err(EngineError::Aborted(
+                "code asked to read a file but named none — a read request must carry a non-empty \"file\"".to_string(),
+            )),
             // Unreachable: `handle_read_rounds` resolves every read
             // request before this match, returning either a terminal
             // outcome or an error. The arm exists so the match stays
@@ -1980,15 +2052,19 @@ impl LiveRouterPlanner {
     }
 
     /// Parse a top-level `read` object (`{"file": ..., "block_hash":
-    /// ...}`) into a `CodeOutcome::Read`. Fail-closed on a missing
-    /// or empty `file`: the harness cannot inline nothing, and
-    /// silently treating it as an empty action would spend the one
-    /// empty-action re-prompt on a request that names no file. The
-    /// block hash is optional and carried as the raw text the model
-    /// sent — resolution, workspace confinement, and the secret-file
-    /// denylist happen in the read round (`read_inline`), so a read
-    /// combined with patches can be decided by precedence first
-    /// (see `interpret_code_value`).
+    /// ...}`) into a `CodeOutcome::Read`. A missing, empty, or
+    /// whitespace-only `file` is a `CodeOutcome::MalformedRead`
+    /// (ADR-051): the harness cannot inline nothing, and silently
+    /// treating it as an empty action would spend the one
+    /// empty-action re-prompt on a request that names no file —
+    /// but aborting on the spot killed three live segments for a
+    /// well-formed reply whose only fault was an unnamed file, so
+    /// the `code_action` loop gives it one corrective re-prompt of
+    /// its own. The block hash is optional and carried as the raw
+    /// text the model sent — resolution, workspace confinement,
+    /// and the secret-file denylist happen in the read round
+    /// (`read_inline`), so a read combined with patches can be
+    /// decided by precedence first (see `interpret_code_value`).
     fn parse_read_request(&self, item: &Value) -> Result<CodeOutcome, EngineError> {
         let file = item
             .get("file")
@@ -1999,9 +2075,7 @@ impl LiveRouterPlanner {
             .filter(|f| !f.is_empty())
             .map(PathBuf::from);
         let Some(file) = file else {
-            return Err(EngineError::Aborted(
-                "code asked to read a file but named none — a read request must carry a non-empty \"file\"".to_string(),
-            ));
+            return Ok(CodeOutcome::MalformedRead);
         };
         let block_hash = item
             .get("block_hash")
@@ -3635,6 +3709,29 @@ fn empty_action_detail(value: &Value) -> String {
     }
 }
 
+/// A short, honest classification of how a malformed read request
+/// failed to name a file, for the re-prompt and the `MalformedRead`
+/// event (ADR-051). It names the shape, never more than the value
+/// shows: no `file` field at all (the aliases `path`/`filename`
+/// count, mirroring `parse_read_request`), a `file` that is not a
+/// string, or a string that is empty or whitespace only.
+fn malformed_read_detail(value: &Value) -> String {
+    let read = value.get("read");
+    let file = read.and_then(|item| {
+        item.get("file")
+            .or_else(|| item.get("path"))
+            .or_else(|| item.get("filename"))
+    });
+    match file {
+        None => "the read request carried no \"file\" field".to_string(),
+        Some(field) => match field.as_str() {
+            None => "the read request's \"file\" was not a string".to_string(),
+            Some("") => "the read request's \"file\" was an empty string".to_string(),
+            Some(_) => "the read request's \"file\" was whitespace only".to_string(),
+        },
+    }
+}
+
 /// Truncate to at most `max` chars, with an ellipsis when cut —
 /// char-counted, so a multi-byte character is never split. Used
 /// for the abort claim recorded on the `AbortReprompt` event and
@@ -4903,6 +5000,24 @@ mod tests {
             .iter()
             .filter_map(|k| match k {
                 AgentEventKind::EmptyAction {
+                    role,
+                    attempt,
+                    succeeded,
+                    detail,
+                } => Some((role.clone(), *attempt, *succeeded, detail.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn malformed_read_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(String, u32, bool, String)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::MalformedRead {
                     role,
                     attempt,
                     succeeded,
@@ -7041,10 +7156,15 @@ mod tests {
 
     #[test]
     fn read_with_a_missing_file_name_aborts_honestly() {
+        // ADR-051 deliberate update: the first malformed read now
+        // gets one corrective re-prompt instead of aborting on the
+        // spot, so the abort needs a second malformed reply — and
+        // then keeps the pre-ADR-051 error shape exactly.
         let (root, _short, _valid) = patch_lib_root("read-no-file");
         let read = read_reply("", None);
-        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&read))]);
-        let (mut planner, _events) = patch_lib_planner(&root, port);
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&read))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
         let session = Session::new();
         match planner.code_action(&session) {
             Err(EngineError::Aborted(msg)) => {
@@ -7054,7 +7174,201 @@ mod tests {
         }
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let malformed = malformed_read_events(&events);
+        assert_eq!(malformed.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(malformed[0].0, "code");
+        assert_eq!(malformed[0].1, 1);
+        assert!(!malformed[0].2, "second malformed read is no success");
+        assert!(
+            malformed[0].3.contains("empty string"),
+            "detail: {}",
+            malformed[0].3
+        );
+        assert!(
+            code_read_events(&events).is_empty(),
+            "a malformed read spends no read round: {:?}",
+            events.borrow()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_read_then_real_patch_on_reprompt() {
+        // ADR-051: the live shape — a read request naming no file
+        // (here whitespace only) — gets one corrective re-prompt,
+        // and the patch on the re-prompt reply applies.
+        let (root, _short, valid) = patch_lib_root("malformed-read-then-patch");
+        let read = read_reply("  ", None);
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the re-prompt patch yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        // The second request is the malformed-read re-prompt: it
+        // names the unnamed file and offers the ways out.
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(
+            prompt.contains("asked to read a file but named none"),
+            "re-prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains("non-empty \"file\""),
+            "re-prompt must state the rule: {prompt}"
+        );
+        assert!(
+            prompt.contains("abort"),
+            "re-prompt must offer the abort way out: {prompt}"
+        );
+        let malformed = malformed_read_events(&events);
+        assert_eq!(malformed.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(malformed[0].0, "code");
+        assert_eq!(malformed[0].1, 1);
+        assert!(malformed[0].2);
+        assert!(
+            malformed[0].3.contains("whitespace only"),
+            "detail: {}",
+            malformed[0].3
+        );
+        assert!(
+            code_read_events(&events).is_empty(),
+            "a malformed read spends no read round: {:?}",
+            events.borrow()
+        );
+        match action {
+            Action::Patch { path, op } => {
+                assert_eq!(path, PathBuf::from("src/lib.rs"));
+                let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+                let after = crate::patcher::apply_patch(&lib, &op).expect("the patch applies");
+                assert!(after.contains("pub fn greet"), "patched file: {after}");
+            }
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_read_then_well_formed_read_then_patch() {
+        // ADR-051: the corrective re-prompt may be answered with a
+        // well-formed read — that counts as the re-prompt
+        // succeeding, the content is inlined as read round 1 (the
+        // malformed ask spent no round), and the patch applies.
+        let (root, _short, valid) = patch_lib_root("malformed-read-then-read");
+        let malformed = r#"{"patches":[],"read":{},"done":false,"abort":null}"#;
+        let read = read_reply("src/lib.rs", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(malformed)),
+            (200, chat_body(&read)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after the read yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[2]);
+        assert!(
+            prompt.contains("READ FILE src/lib.rs"),
+            "the well-formed read inlines the file: {prompt}"
+        );
+        let malformed_events = malformed_read_events(&events);
+        assert_eq!(malformed_events.len(), 1, "events: {:?}", events.borrow());
+        assert!(malformed_events[0].2, "a well-formed read succeeds");
+        assert!(
+            malformed_events[0].3.contains("no \"file\" field"),
+            "detail: {}",
+            malformed_events[0].3
+        );
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 1, "events: {:?}", events.borrow());
+        assert_eq!(reads[0].1, 1, "the malformed ask spent no round");
+        assert_eq!(reads[0].2, "src/lib.rs");
+        match action {
+            Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_read_and_empty_action_compose_in_one_call() {
+        // ADR-051 composition (ADR-043): a malformed read answered
+        // with an empty action still gets the empty-action
+        // re-prompt, and each one-shot fires exactly once.
+        let (root, _short, valid) = patch_lib_root("malformed-read-then-empty");
+        let read = read_reply("", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read)),
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after both re-prompts yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        let malformed = malformed_read_events(&events);
+        assert_eq!(malformed.len(), 1, "events: {:?}", events.borrow());
+        assert!(
+            !malformed[0].2,
+            "an empty reply does not make the malformed-read re-prompt a success"
+        );
+        let empties = empty_action_events(&events);
+        assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
+        assert!(empties[0].2);
+        match action {
+            Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_action_then_malformed_read_compose_in_one_call() {
+        // ADR-051 composition, the other order: an empty action
+        // answered with a malformed read still gets the
+        // malformed-read re-prompt, and each one-shot fires once.
+        let (root, _short, valid) = patch_lib_root("empty-then-malformed-read");
+        let read = read_reply("", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(&read)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the patch after both re-prompts yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        let empties = empty_action_events(&events);
+        assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
+        assert!(
+            empties[0].2,
+            "the empty-action re-prompt's own reply was not empty — \
+             it carried an attempted action (the malformed read), \
+             whose own re-prompt event tells the rest"
+        );
+        let malformed = malformed_read_events(&events);
+        assert_eq!(malformed.len(), 1, "events: {:?}", events.borrow());
+        assert!(malformed[0].2);
+        match action {
+            Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
+            other => panic!("expected a Patch action, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7152,6 +7466,10 @@ mod tests {
         assert!(
             prompt.contains("At most 4 read rounds per step"),
             "prompt must state the read bound: {prompt}"
+        );
+        assert!(
+            prompt.contains("The \"file\" field must be a non-empty path"),
+            "prompt must state a read names a non-empty file (ADR-051): {prompt}"
         );
         assert!(
             prompt.contains("any file inside the workspace may be read"),

@@ -572,6 +572,12 @@ fn format_run_story(record: &RunRecord, summary: &RunSummary) -> String {
             summary.empty_actions
         ));
     }
+    if summary.malformed_reads > 0 {
+        lines.push(format!(
+            "  malformed-read re-prompts: {}",
+            summary.malformed_reads
+        ));
+    }
     if summary.code_reads > 0 {
         lines.push(format!("  code reads: {}", summary.code_reads));
     }
@@ -2820,6 +2826,21 @@ mod tests {
                 "run-show2",
                 1,
                 12,
+                AgentEventKind::MalformedRead {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: true,
+                    detail: "the read request carried no \"file\" field".to_string(),
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-show2",
+            &AgentEvent::new(
+                "run-show2",
+                1,
+                13,
                 AgentEventKind::CodeRead {
                     role: "code".to_string(),
                     round: 1,
@@ -2832,6 +2853,7 @@ mod tests {
         let story = format_run_story(&record, &summary);
         assert!(story.contains("json repairs: 1"), "{story}");
         assert!(story.contains("empty-action re-prompts: 1"), "{story}");
+        assert!(story.contains("malformed-read re-prompts: 1"), "{story}");
         assert!(story.contains("code reads: 1"), "{story}");
         let _ = std::fs::remove_dir_all(&root);
     }

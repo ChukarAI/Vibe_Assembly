@@ -149,6 +149,25 @@ pub enum AgentEventKind {
         succeeded: bool,
         detail: String,
     },
+    /// A code/debug reply asked to read a file but named none — the
+    /// `read` object's `file` was missing, empty, or whitespace
+    /// only — so the run re-prompted the same role once, stating a
+    /// read must name a non-empty file (ADR-051). `attempt` is
+    /// always 1 today: exactly one re-prompt per step, then a
+    /// second malformed read aborts as before. `succeeded` says
+    /// whether the re-prompt reply itself carried patches, a
+    /// rewrite, done:true, or a well-formed read; `detail` names
+    /// what the malformed reply carried (see
+    /// `malformed_read_detail` in `live_planner`). A distinct kind
+    /// from `EmptyAction`/`CodeRead` on purpose: the JSON was fine
+    /// and an action was attempted — a read — but it named no
+    /// file, no read round was spent, and the log should say so.
+    MalformedRead {
+        role: String,
+        attempt: u32,
+        succeeded: bool,
+        detail: String,
+    },
     /// A code/debug reply asked to read a file (or one block of it)
     /// instead of patching (ADR-037): the harness inlined the
     /// requested content and re-prompted the same role. `round` is

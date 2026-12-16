@@ -723,6 +723,10 @@ pub struct RunSummary {
     /// Empty-action re-prompts, counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub empty_actions: u32,
+    /// Malformed-read re-prompts (ADR-051), counted from the event
+    /// log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub malformed_reads: u32,
     /// Code-read rounds, counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub code_reads: u32,
@@ -759,6 +763,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut cost_exceeded_events = 0u32;
     let mut json_repairs = 0u32;
     let mut empty_actions = 0u32;
+    let mut malformed_reads = 0u32;
     let mut code_reads = 0u32;
     let mut deadline_warnings = 0u32;
     let mut completion_reviews = 0u32;
@@ -780,6 +785,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             AgentEventKind::CostExceeded { .. } => cost_exceeded_events += 1,
             AgentEventKind::JsonRepair { .. } => json_repairs += 1,
             AgentEventKind::EmptyAction { .. } => empty_actions += 1,
+            AgentEventKind::MalformedRead { .. } => malformed_reads += 1,
             AgentEventKind::CodeRead { .. } => code_reads += 1,
             AgentEventKind::DeadlineWarning { .. } => deadline_warnings += 1,
             AgentEventKind::CompletionReview { .. } => completion_reviews += 1,
@@ -923,6 +929,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if empty_actions > 0 {
         lines.push(format!("empty-action re-prompts: {empty_actions}"));
     }
+    if malformed_reads > 0 {
+        lines.push(format!("malformed-read re-prompts: {malformed_reads}"));
+    }
     if code_reads > 0 {
         lines.push(format!("code reads: {code_reads}"));
     }
@@ -998,6 +1007,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         resumes: record.resumes,
         json_repairs,
         empty_actions,
+        malformed_reads,
         code_reads,
         deadline_warnings,
         completion_reviews,
@@ -1401,6 +1411,21 @@ mod tests {
                 "run-counts",
                 1,
                 12,
+                AgentEventKind::MalformedRead {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: true,
+                    detail: "the read request carried no \"file\" field".to_string(),
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-counts",
+            &AgentEvent::new(
+                "run-counts",
+                1,
+                13,
                 AgentEventKind::CodeRead {
                     role: "code".to_string(),
                     round: 1,
@@ -1415,7 +1440,7 @@ mod tests {
             &AgentEvent::new(
                 "run-counts",
                 1,
-                13,
+                14,
                 AgentEventKind::DeadlineWarning { remaining_ms: 1000 },
             ),
         );
@@ -1425,7 +1450,7 @@ mod tests {
             &AgentEvent::new(
                 "run-counts",
                 1,
-                14,
+                15,
                 AgentEventKind::CompletionReview {
                     attempt: 1,
                     complete: true,
@@ -1437,6 +1462,7 @@ mod tests {
         let summary = summarize_run(&root, "run-counts").unwrap();
         assert_eq!(summary.json_repairs, 1);
         assert_eq!(summary.empty_actions, 1);
+        assert_eq!(summary.malformed_reads, 1);
         assert_eq!(summary.code_reads, 1);
         assert_eq!(summary.deadline_warnings, 1);
         assert_eq!(summary.completion_reviews, 1);
@@ -1447,6 +1473,10 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("empty-action re-prompts: 1")));
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.contains("malformed-read re-prompts: 1")));
         assert!(summary.lines.iter().any(|l| l.contains("code reads: 1")));
         assert!(summary
             .lines
@@ -1491,6 +1521,7 @@ mod tests {
         assert_eq!(parsed.resumes, 0);
         assert_eq!(parsed.json_repairs, 0);
         assert_eq!(parsed.empty_actions, 0);
+        assert_eq!(parsed.malformed_reads, 0);
         assert_eq!(parsed.code_reads, 0);
         assert_eq!(parsed.deadline_warnings, 0);
         let _ = std::fs::remove_dir_all(&root);
