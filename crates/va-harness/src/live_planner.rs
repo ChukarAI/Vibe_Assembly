@@ -1560,7 +1560,7 @@ impl LiveRouterPlanner {
              - `replacement` must be the complete new block text, preserving indentation.\n\
              - A FULL FILE section marked \"for reference\" shows the whole target file so the patch can reuse its structs, methods, and dispatch code; it is not a rewrite offer — patch the EXACT BLOCKS above.\n\
              - Author real code. Never emit placeholders such as `todo!()`.\n\
-             - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. At most 2 read rounds per step; any file inside the workspace may be read, but secret-looking files are refused.\n\
+             - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. At most {MAX_READ_ROUNDS} read rounds per step; any file inside the workspace may be read, but secret-looking files are refused.\n\
              - If no change is needed, reply {{\"done\":true}}.\n{}",
             self.task_text(),
             self.step_scope_line(),
@@ -1616,7 +1616,7 @@ impl LiveRouterPlanner {
         // the read content the refusing model asked for — so
         // inheriting that model's spent rounds starved it before
         // it had the context (expense-cli run 7). The bound is
-        // therefore candidates × (one abort re-prompt + ≤2 read
+        // therefore candidates × (one abort re-prompt + ≤4 read
         // rounds) plus one empty re-prompt, and one JSON repair
         // per completion. `value` tracks the reply
         // the current outcome was interpreted from, so the
@@ -2194,7 +2194,7 @@ impl LiveRouterPlanner {
     /// refusal advance or a completion fallback inside a read
     /// round's own re-prompt. The bound per call is therefore
     /// candidates × `MAX_READ_ROUNDS` rounds (chain ≤5 fallbacks,
-    /// so ≤12), each round one completion through `complete_json`,
+    /// so ≤24), each round one completion through `complete_json`,
     /// so a malformed re-prompt reply still gets its one JSON
     /// repair, and cost caps, cancel, the fallback chain, the
     /// deadline reserve (checked inside `complete`, ADR-036) and
@@ -2207,8 +2207,8 @@ impl LiveRouterPlanner {
     /// budget that would refuse the next ask. A refused read
     /// (confinement escape, secret-looking file, over-cap whole
     /// file, unknown hash on a large file) emits no event: the
-    /// refusal is the error itself. A model's third read request
-    /// in the step aborts naming the limit.
+    /// refusal is the error itself. A model's read request beyond
+    /// its budget in the step aborts naming the limit (ADR-048).
     fn handle_read_rounds(
         &mut self,
         role: &str,
@@ -2230,7 +2230,7 @@ impl LiveRouterPlanner {
             };
             if round > MAX_READ_ROUNDS {
                 return Err(EngineError::Aborted(format!(
-                    "code asked for a third read in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per model in one step; patch with what has been shown, reply done:true, or abort with a reason"
+                    "code asked for read round {round} in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per model in one step; patch with what has been shown, reply done:true, or abort with a reason"
                 )));
             }
             let inline = self.read_inline(&file, block_hash.as_deref())?;
@@ -2799,14 +2799,17 @@ pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
 const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"done\":false,\"abort\":null}";
 const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"replacement\":\"complete replacement text for the block\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"done\":false,\"abort\":null}";
 
-/// Maximum model-driven read rounds per `code_action` call
-/// (2026-12-11, ADR-037). Two is enough for the live evidence —
-/// Minimax aborted because it could not see one file's API — and
-/// bounds the re-prompt chain: each round is a full completion, so
-/// an unbounded read loop would burn the cost cap asking for more
+/// Maximum model-driven read rounds per model per `code_action`
+/// call (2026-12-11, ADR-037; per candidate since ADR-046; raised
+/// 2 → 4 by ADR-048). Four covers reading every non-target file
+/// of a five-file task in a two-file step — the expense-cli live
+/// shape where a context-gathering fallback spent both rounds on
+/// one file and died asking for a third — while still bounding
+/// the re-prompt chain: each round is a full completion, so an
+/// unbounded read loop would burn the cost cap asking for more
 /// context instead of patching. The counter resets on every new
-/// `code_action` call, so a later step gets its own two rounds.
-const MAX_READ_ROUNDS: u32 = 2;
+/// `code_action` call, so a later step gets its own four rounds.
+const MAX_READ_ROUNDS: u32 = 4;
 
 /// Maximum targets (file + block) and distinct files one Boss-planned
 /// step may carry (2026-12-11, ADR-035). The successful todo step 2
@@ -5277,7 +5280,7 @@ mod tests {
     #[test]
     fn refusal_fallback_gets_a_fresh_read_round_budget() {
         // Per-candidate read budget (ADR-046, flipping ADR-044's
-        // shared budget): the primary spends both its read rounds,
+        // shared budget): the primary spends two read rounds,
         // then refuses twice; the fallback starts blind — it never
         // saw the content the primary read — so its read request
         // is its own round 1, not the step's third, and the patch
@@ -5407,18 +5410,20 @@ mod tests {
     }
 
     #[test]
-    fn fallback_third_read_still_aborts_naming_the_limit() {
-        // The per-candidate bound still binds (ADR-046): the
-        // primary reads once and refuses twice, the fallback reads
-        // twice on its own budget, and its third read in the same
-        // step aborts naming the limit — a fresh budget is two
-        // rounds, not an open one.
-        let (root, _short, _valid) = patch_lib_root("fallback-third-read");
+    fn fallback_fifth_read_still_aborts_naming_the_limit() {
+        // The per-candidate bound still binds (ADR-046, raised to
+        // four by ADR-048): the primary reads once and refuses
+        // twice, the fallback reads four times on its own budget,
+        // and its fifth read in the same step aborts naming the
+        // limit — a fresh budget is four rounds, not an open one.
+        let (root, _short, _valid) = patch_lib_root("fallback-fifth-read");
         let read = read_reply("src/lib.rs", None);
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(&read)),
             (200, chat_body(MISSING_CONTEXT_ABORT_6)),
             (200, chat_body(MISSING_CONTEXT_ABORT_6)),
+            (200, chat_body(&read)),
+            (200, chat_body(&read)),
             (200, chat_body(&read)),
             (200, chat_body(&read)),
             (200, chat_body(&read)),
@@ -5431,14 +5436,14 @@ mod tests {
         let session = Session::new();
         match planner.code_action(&session) {
             Err(EngineError::Aborted(msg)) => {
-                assert!(msg.contains("third read"), "message: {msg}");
-                assert!(msg.contains("at most 2 read rounds"), "message: {msg}");
+                assert!(msg.contains("read round 5"), "message: {msg}");
+                assert!(msg.contains("at most 4 read rounds"), "message: {msg}");
             }
             other => panic!("expected the read-limit Aborted, got {other:?}"),
         }
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 6, "bodies: {bodies:?}");
+        assert_eq!(bodies.len(), 8, "bodies: {bodies:?}");
         assert_eq!(
             models_of(&bodies),
             vec![
@@ -5447,14 +5452,16 @@ mod tests {
                 "code-model",
                 "fallback-model",
                 "fallback-model",
+                "fallback-model",
+                "fallback-model",
                 "fallback-model"
             ]
         );
         let reads = code_read_events(&events);
-        assert_eq!(reads.len(), 3, "events: {:?}", events.borrow());
+        assert_eq!(reads.len(), 5, "events: {:?}", events.borrow());
         assert_eq!(
             reads.iter().map(|r| r.1).collect::<Vec<_>>(),
-            vec![1, 1, 2],
+            vec![1, 1, 2, 3, 4],
             "rounds restart per candidate, then bind: {reads:?}"
         );
         assert_eq!(
@@ -6160,16 +6167,56 @@ mod tests {
     }
 
     #[test]
-    fn third_read_round_aborts_naming_the_limit() {
-        // Two workspace reads succeed (each re-prompted with the
-        // inlined file — ADR-042 scope, neither is a plan target
-        // beyond lib.rs); the third read request aborts instead of
-        // inlining. The bound did not move with the scope.
-        let (root, _short, _valid) = patch_lib_root("read-third-round");
+    fn four_read_rounds_then_patch() {
+        // ADR-048: a context-gathering model may read every
+        // non-target file of a five-file task inside one two-file
+        // step — four rounds — and then patch. Under the old
+        // two-round cap the third ask killed the expense-cli run.
+        let (root, _short, valid) = patch_lib_root("read-four-then-patch");
         std::fs::write(root.join("src/model.rs"), "pub struct Expense;\n").unwrap();
+        std::fs::write(root.join("src/store.rs"), "pub struct Store;\n").unwrap();
+        std::fs::write(root.join("src/report.rs"), "pub fn total() {}\n").unwrap();
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"expense\"\n").unwrap();
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(&read_reply("src/model.rs", None))),
+            (200, chat_body(&read_reply("src/store.rs", None))),
+            (200, chat_body(&read_reply("src/report.rs", None))),
+            (200, chat_body(&read_reply("Cargo.toml", None))),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("four reads then a patch yields the patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 5, "bodies: {bodies:?}");
+        let reads = code_read_events(&events);
+        assert_eq!(reads.len(), 4, "events: {:?}", events.borrow());
+        assert_eq!(
+            reads.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4],
+            "rounds count up within the budget: {reads:?}"
+        );
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fifth_read_round_aborts_naming_the_limit() {
+        // Four workspace reads succeed (ADR-042 scope, ADR-048
+        // budget); the fifth read request aborts instead of
+        // inlining. The bound moved from two to four, not away.
+        let (root, _short, _valid) = patch_lib_root("read-fifth-round");
+        std::fs::write(root.join("src/model.rs"), "pub struct Expense;\n").unwrap();
+        std::fs::write(root.join("src/store.rs"), "pub struct Store;\n").unwrap();
+        std::fs::write(root.join("src/report.rs"), "pub fn total() {}\n").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"expense\"\n").unwrap();
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read_reply("src/model.rs", None))),
+            (200, chat_body(&read_reply("src/store.rs", None))),
+            (200, chat_body(&read_reply("src/report.rs", None))),
             (200, chat_body(&read_reply("Cargo.toml", None))),
             (200, chat_body(&read_reply("src/lib.rs", None))),
         ]);
@@ -6177,20 +6224,20 @@ mod tests {
         let session = Session::new();
         match planner.code_action(&session) {
             Err(EngineError::Aborted(msg)) => {
-                assert!(msg.contains("third read"), "message: {msg}");
-                assert!(msg.contains("at most 2 read rounds"), "message: {msg}");
+                assert!(msg.contains("read round 5"), "message: {msg}");
+                assert!(msg.contains("at most 4 read rounds"), "message: {msg}");
             }
             other => panic!("expected Aborted(read limit), got {other:?}"),
         }
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
+        assert_eq!(bodies.len(), 5, "bodies: {bodies:?}");
         let reads = code_read_events(&events);
-        assert_eq!(reads.len(), 2, "events: {:?}", events.borrow());
+        assert_eq!(reads.len(), 4, "events: {:?}", events.borrow());
         assert_eq!(reads[0].1, 1);
         assert_eq!(reads[0].2, "src/model.rs");
-        assert_eq!(reads[1].1, 2);
-        assert_eq!(reads[1].2, "Cargo.toml");
+        assert_eq!(reads[3].1, 4);
+        assert_eq!(reads[3].2, "Cargo.toml");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6343,7 +6390,7 @@ mod tests {
             "prompt must advertise the read request: {prompt}"
         );
         assert!(
-            prompt.contains("At most 2 read rounds per step"),
+            prompt.contains("At most 4 read rounds per step"),
             "prompt must state the read bound: {prompt}"
         );
         assert!(

@@ -153,7 +153,7 @@ pub enum AgentEventKind {
     /// instead of patching (ADR-037): the harness inlined the
     /// requested content and re-prompted the same role. `round` is
     /// the 1-based read round for the answering model within the
-    /// step (at most 2 per model, ADR-046 — it restarts when a
+    /// step (at most 4 per model, ADR-046/048 — it restarts when a
     /// fallback model takes over); `block_hash` is the requested
     /// short hash when the model asked for one block, `None` for a
     /// whole-file read. A distinct kind
