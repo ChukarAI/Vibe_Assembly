@@ -96,6 +96,10 @@ impl BgraBuffer {
         &self.pixels
     }
 
+    // Sole caller is the Windows backend (`win32.rs`, layered-window update);
+    // no unit test calls it, so non-Windows test builds would report it dead.
+    // Keep it compiled there for type-checking instead of cfg-ing it out.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn copy_bgra_to(&self, output: &mut [u8]) -> Result<(), String> {
         let expected = self
             .pixels
