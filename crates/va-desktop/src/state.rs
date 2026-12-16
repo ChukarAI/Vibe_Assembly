@@ -24,7 +24,7 @@ use va_harness::experience::ExperienceStore;
 use va_harness::judge::{DiffLine as JudgeDiffLine, Judge, Verdict};
 use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use va_harness::patcher::{apply_patch, find_blocks_by_hash, segment_blocks, Block, PatchOp};
-use va_harness::repomap::RepoMap;
+use va_harness::repomap::{GraphData, RepoMap};
 use va_harness::sandbox::{SandboxConfig, SandboxExecutor};
 use va_harness::session::{ContextWindowConfig, NodeId, NodeKind, Session};
 
@@ -321,6 +321,10 @@ pub struct WorkbenchState {
     pub tree: Vec<FileNode>,
     pub expanded_dirs: HashSet<PathBuf>,
     pub repo_map: RepoMap,
+    /// ADR-082: file-level dependency graph derived from the
+    /// RepoMap (nodes grouped by crate/module, import/call edges).
+    /// Data surface for the graph view; refreshed with the map.
+    pub graph: GraphData,
     pub open_buffers: Vec<OpenBuffer>,
     pub active_tab: Option<usize>,
     pub active_block: Option<usize>,
@@ -410,6 +414,9 @@ impl WorkbenchState {
         }
 
         let repo_map = RepoMap::scan(&root);
+        // ADR-082: graph data from the same scan; text edges only
+        // here (resolved edges are a planner/CLI concern, cached).
+        let graph = repo_map.graph(&[]);
         let session = load_session(&root);
         let experience = ExperienceStore::load(&root);
         let harness = HarnessLayers::base();
@@ -440,6 +447,7 @@ impl WorkbenchState {
             tree,
             expanded_dirs,
             repo_map,
+            graph,
             open_buffers: Vec::new(),
             active_tab: None,
             active_block: None,
@@ -1523,6 +1531,7 @@ impl WorkbenchState {
     pub fn refresh(&mut self) {
         self.tree = scan_project_tree(&self.root);
         self.repo_map = RepoMap::scan(&self.root);
+        self.graph = self.repo_map.graph(&[]);
         self.lock = check_task_lock(&self.root);
         self.git_branch = read_git_branch(&self.root);
         self.status_message = format!(

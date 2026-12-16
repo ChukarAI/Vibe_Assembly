@@ -8,7 +8,7 @@
 
 ## Status Snapshot
 - **current_ticket:** none
-- **completed_tickets:** ADR-072, ADR-073, ADR-074, ADR-075, ADR-076, ADR-077, ADR-078, ADR-079, ADR-080, ADR-081
+- **completed_tickets:** ADR-072, ADR-073, ADR-074, ADR-075, ADR-076, ADR-077, ADR-078, ADR-079, ADR-080, ADR-081, ADR-082
 - **remaining_tickets:** none scoped yet — the next ticket is the owner's call
 - **resume_rule:** Read `.ai/current_state.md` and the latest entries in `.ai/decisions.md` / `.ai/changelog.md`, then continue at the first scoped ticket without successful verification evidence. If no ticket is scoped, ask the owner rather than inventing work.
 

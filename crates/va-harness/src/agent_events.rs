@@ -187,6 +187,14 @@ pub enum AgentEventKind {
         succeeded: bool,
         detail: String,
     },
+    /// Dependency-edge source for Boss slicing (ADR-082): whether
+    /// rust-analyzer resolved edges were used, served from the
+    /// fingerprint cache, or text edges carried the plan because
+    /// rust-analyzer was absent/failed/timed out. `note` states why.
+    GraphSource {
+        source: String,
+        note: String,
+    },
     /// A code/debug reply asked to read a file but named none — the
     /// `read` object's `file` was missing, empty, or whitespace
     /// only — so the run re-prompted the same role once, stating a

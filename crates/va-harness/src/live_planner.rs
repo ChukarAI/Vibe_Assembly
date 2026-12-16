@@ -39,7 +39,7 @@ use crate::engine::{Action, EngineError, Planner, StopReason};
 use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate, StepFailure};
 use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
-use crate::repomap::RepoMap;
+use crate::repomap::{load_graph_cache, rust_analyzer_edges, store_graph_cache, RepoEdge, RepoMap};
 use crate::session::{hash_str, ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
 
 /// Configuration for `LiveRouterPlanner`.
@@ -338,6 +338,16 @@ pub struct LiveRouterPlanner {
     /// after one) since the map was rendered, so the cached map may
     /// name stale hashes/symbols. `ensure_repomap` rescans.
     repomap_dirty: bool,
+    /// ADR-082: the scanned map itself, for dependency edges near
+    /// the task in the Boss prompt. Kept beside the rendered text;
+    /// rescanned together with it.
+    repomap_map: Option<RepoMap>,
+    /// ADR-082: rust-analyzer resolved edges for the current map
+    /// fingerprint; empty when text edges carry the plan.
+    resolved_edges: Vec<RepoEdge>,
+    /// ADR-082: resolved-edge attempt is once per fingerprint; a
+    /// patch changes the fingerprint and re-arms it.
+    graph_attempted_fingerprint: Option<u64>,
     last_diagnostics: Vec<PinnedDiagnostic>,
     pub last_cost_micros: u64,
     pub last_latency_ms: u64,
@@ -569,6 +579,9 @@ impl LiveRouterPlanner {
             step_index: 0,
             repomap_rendered: None,
             repomap_dirty: false,
+            repomap_map: None,
+            resolved_edges: Vec::new(),
+            graph_attempted_fingerprint: None,
             last_diagnostics: Vec::new(),
             last_cost_micros: 0,
             last_latency_ms: 0,
@@ -928,6 +941,9 @@ impl LiveRouterPlanner {
         // A new task never plans on the previous task's map.
         self.repomap_rendered = None;
         self.repomap_dirty = false;
+        self.repomap_map = None;
+        self.resolved_edges.clear();
+        self.graph_attempted_fingerprint = None;
     }
 
     /// The EXPERIENCE section for the Boss plan prompt (ADR-067):
@@ -957,7 +973,92 @@ impl LiveRouterPlanner {
             let map = RepoMap::scan(&self.config.repo_root);
             self.repomap_rendered =
                 Some(map.render_within_budget(self.config.repomap_token_budget, &[]));
+            self.repomap_map = Some(map);
             self.repomap_dirty = false;
+        }
+    }
+
+    /// ADR-082: dependency edges near the task for the Boss prompt,
+    /// byte-budgeted. Resolved (rust-analyzer) edges replace text
+    /// edges where they exist; the attempt is once per workspace
+    /// fingerprint, cache-first, time-boxed, and any failure falls
+    /// back to text edges with a `GraphSource` note in the run log.
+    /// `VIBE_RUST_ANALYZER_TIMEOUT_MS=0` disables the attempt.
+    /// Empty string when nothing is near the task: the Boss prompt
+    /// then carries no edge section at all.
+    fn boss_edge_section(&mut self, session: &Session) -> String {
+        self.ensure_repomap();
+        let Some(map) = &self.repomap_map else {
+            return String::new();
+        };
+        let fingerprint = map.fingerprint();
+        if self.graph_attempted_fingerprint != Some(fingerprint) {
+            self.graph_attempted_fingerprint = Some(fingerprint);
+            self.resolved_edges.clear();
+            let timeout_ms: u64 = std::env::var("VIBE_RUST_ANALYZER_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(15_000);
+            if timeout_ms == 0 {
+                self.emit(
+                    AgentEventKind::GraphSource {
+                        source: "text".to_string(),
+                        note: "rust-analyzer disabled by VIBE_RUST_ANALYZER_TIMEOUT_MS=0"
+                            .to_string(),
+                    },
+                    session,
+                );
+            } else if let Some(cached) = load_graph_cache(&self.config.repo_root, fingerprint) {
+                let count = cached.len();
+                self.resolved_edges = cached;
+                self.emit(
+                    AgentEventKind::GraphSource {
+                        source: "rust-analyzer-cache".to_string(),
+                        note: format!("{count} resolved edges from fingerprint cache"),
+                    },
+                    session,
+                );
+            } else {
+                match rust_analyzer_edges(
+                    &self.config.repo_root,
+                    map,
+                    std::time::Duration::from_millis(timeout_ms),
+                ) {
+                    Ok(edges) => {
+                        store_graph_cache(&self.config.repo_root, fingerprint, &edges);
+                        let count = edges.len();
+                        self.resolved_edges = edges;
+                        self.emit(
+                            AgentEventKind::GraphSource {
+                                source: "rust-analyzer".to_string(),
+                                note: format!("{count} resolved edges via SCIP"),
+                            },
+                            session,
+                        );
+                    }
+                    Err(reason) => {
+                        self.emit(
+                            AgentEventKind::GraphSource {
+                                source: "text".to_string(),
+                                note: format!("{reason}; text edges carry the plan"),
+                            },
+                            session,
+                        );
+                    }
+                }
+            }
+        }
+        let Some(map) = &self.repomap_map else {
+            return String::new();
+        };
+        let task = self.task_text();
+        let rendered = map.render_edges_near(&task, &[], 1024, &self.resolved_edges);
+        if rendered.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "DEPENDENCY EDGES NEAR THE TASK (exact/resolved = known target; ambiguous = several same-name definitions, target not claimed)\n{rendered}\n"
+            )
         }
     }
 
@@ -1983,9 +2084,12 @@ impl LiveRouterPlanner {
         // numbers, so prompt and validation cannot disagree.
         let code_tier = self.role_tier("code");
         let (max_targets, max_files) = code_tier.step_caps();
+        // ADR-082: dependency edges near the task (<=1 KiB, empty
+        // when nothing is near) so related files land in one step.
+        let edge_section = self.boss_edge_section(session);
         let prompt = format!(
             "TASK\n{}\n\n{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
-             REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n\
+             REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n{}\
              SESSION CONTEXT\n{}\n\n\
              Your job: identify the files and exact blocks needed for the next step of the task.\n\
              Reply with JSON only, no prose, using this schema:\n\
@@ -1996,6 +2100,7 @@ impl LiveRouterPlanner {
              - Plan steps only for work the WORKSPACE FILES inventory shows is missing or stub-sized. Do not plan steps for a file that already looks complete unless the TASK demands changing it.\n\
              - If a still-missing section is present above, the plan must target exactly those items.\n\
              - Step size: at most {max_targets} targets across at most {max_files} file(s) in one step (coder tier: {code_tier}). Plan finer steps than that when the work allows; targets past the cap are deferred to later steps, not executed now.\n\
+             - When DEPENDENCY EDGES are present, keep edge-adjacent files in the same step when the cap allows; an ambiguous edge names no target file, so do not guess one.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
@@ -2004,6 +2109,7 @@ impl LiveRouterPlanner {
             // Lean inventory, no file heads (ADR-059).
             self.workspace_inventory(session, false),
             self.repomap_rendered.as_deref().unwrap_or(""),
+            edge_section,
             // ADR-053: write prompts omit recorded abort thoughts.
             surface.render_for_write_prompt(&working_set),
             BOSS_PLAN_SCHEMA,
@@ -11132,6 +11238,33 @@ mod tests {
     }
 
     #[test]
+    fn boss_edge_section_names_adjacent_files_bounded() {
+        // ADR-082: edges near the task reach the Boss prompt,
+        // byte-budgeted; rust-analyzer absence falls back to text
+        // edges (this machine may or may not have it — either way
+        // the section renders and the attempt is once per
+        // fingerprint).
+        let root = temp_root("boss-edges");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod alpha;\npub fn run() { alpha::parse(); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/alpha.rs"), "pub fn parse() {}\n").unwrap();
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "fix parse").unwrap();
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        let session = Session::new();
+        let section = planner.boss_edge_section(&session);
+        assert!(section.contains("DEPENDENCY EDGES"), "{section}");
+        assert!(section.contains("parse"), "{section}");
+        assert!(section.len() <= 1024 + 256, "{}", section.len());
+        assert!(planner.graph_attempted_fingerprint.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn system_prompt_sizes_stay_within_diet_budgets() {
         // ADR-078: per-role system-prompt byte budgets so the diet
         // cannot silently regress. Measured at the diet commit:
@@ -13331,16 +13464,14 @@ mod tests {
             "review prompt must carry the head rule: {review_prompt}"
         );
         // The plan prompt is lean: sizes, but no head content and
-        // no head prefix lines.
+        // no head prefix lines. (The struct's *name* may appear in
+        // the repository map — ADR-082 made boss_plan ensure the
+        // map itself; a name is not head content.)
         assert!(
             plan_prompt.contains("src/main.rs —"),
             "plan prompt must keep the lean inventory: {plan_prompt}"
         );
-        for head_only in [
-            "TODO: placeholder",
-            "HeadEvidenceExpense",
-            INVENTORY_HEAD_PREFIX,
-        ] {
+        for head_only in ["TODO: placeholder", INVENTORY_HEAD_PREFIX] {
             assert!(
                 !plan_prompt.contains(head_only),
                 "plan prompt must not carry heads ({head_only}): {plan_prompt}"

@@ -106,6 +106,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Output the dependency graph (import/call edges, ADR-082)
+    Graph {
+        /// Emit machine-readable JSON (nodes, edges, groups)
+        #[arg(long)]
+        json: bool,
+        /// Try rust-analyzer SCIP for type-resolved edges first
+        /// (time-boxed; falls back to text edges with the reason)
+        #[arg(long)]
+        resolved: bool,
+    },
     /// Run compiler checks and pinpoint errors to exact code block hashes
     Diagnose {
         /// Compiler check command (defaults to `cargo check --message-format=json`)
@@ -406,6 +416,10 @@ fn real_main() -> ExitCode {
         }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
             return run_repomap(&root, *max_tokens, priority, *json);
+        }
+        Some(Command::Graph { json, resolved }) => {
+            let root = Workspace::discover(&start).unwrap_or(start);
+            return run_graph(&root, *json, *resolved);
         }
         Some(Command::Diagnose { command, json }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
@@ -2085,6 +2099,54 @@ fn run_repomap(root: &Path, max_tokens: usize, priority: &[PathBuf], json: bool)
             repomap.total_blocks(),
             p.reset
         );
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_graph(root: &Path, json: bool, resolved: bool) -> ExitCode {
+    use va_harness::repomap::{
+        load_graph_cache, render_graph_text, rust_analyzer_edges, store_graph_cache, RepoMap,
+    };
+    let repomap = RepoMap::scan(root);
+    let fingerprint = repomap.fingerprint();
+    let mut resolved_edges = Vec::new();
+    if resolved {
+        if let Some(cached) = load_graph_cache(root, fingerprint) {
+            eprintln!(
+                "graph: {} resolved edges from fingerprint cache",
+                cached.len()
+            );
+            resolved_edges = cached;
+        } else {
+            match rust_analyzer_edges(root, &repomap, std::time::Duration::from_secs(30)) {
+                Ok(edges) => {
+                    eprintln!(
+                        "graph: {} resolved edges via rust-analyzer SCIP",
+                        edges.len()
+                    );
+                    store_graph_cache(root, fingerprint, &edges);
+                    resolved_edges = edges;
+                }
+                Err(reason) => {
+                    eprintln!("graph: {reason}; text edges shown");
+                }
+            }
+        }
+    }
+    let graph = repomap.graph(&resolved_edges);
+    if json {
+        match serde_json::to_string_pretty(&graph) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("❌ Serialization error: {e}");
+                ExitCode::from(1)
+            }
+        }
+    } else {
+        print!("{}", render_graph_text(&graph));
         ExitCode::SUCCESS
     }
 }

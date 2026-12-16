@@ -62,6 +62,24 @@ pub struct SymbolEntry {
     pub block_range: (usize, usize),
 }
 
+/// One `use` import observed in a file (ADR-082). Raw observation;
+/// resolution against the workspace happens in `RepoMap::edges`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportRef {
+    /// Normalized path, e.g. `crate::patcher::segment_blocks`.
+    pub path: String,
+    pub line: usize,
+}
+
+/// One call-shaped reference observed in a file (ADR-082).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallRef {
+    pub name: String,
+    pub line: usize,
+    /// Enclosing symbol by block range, when one contains the line.
+    pub caller: Option<String>,
+}
+
 /// File-level structural metadata in the repository map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileMapEntry {
@@ -70,6 +88,13 @@ pub struct FileMapEntry {
     pub file_short_hash: String,
     pub blocks: Vec<Block>,
     pub symbols: Vec<SymbolEntry>,
+    /// Raw import/call observations for edge extraction. Not
+    /// serialized: `repomap --json` stays the symbol map it was;
+    /// the graph surface is `RepoMap::graph` / CLI `graph`.
+    #[serde(skip)]
+    pub imports: Vec<ImportRef>,
+    #[serde(skip)]
+    pub calls: Vec<CallRef>,
 }
 
 /// The hash-anchored repository map.
@@ -123,6 +148,7 @@ impl RepoMap {
         let file_short_hash = short_hash(file_hash);
         let blocks = segment_blocks(content);
         let symbols = extract_symbols(rel_path, content, &blocks);
+        let (imports, calls) = extract_references(rel_path, content, &symbols);
 
         self.files.insert(
             rel_path.to_path_buf(),
@@ -132,6 +158,8 @@ impl RepoMap {
                 file_short_hash,
                 blocks,
                 symbols,
+                imports,
+                calls,
             },
         );
     }
@@ -532,4 +560,1275 @@ fn clean_sig(line: &str) -> String {
         .unwrap_or(trimmed)
         .trim()
         .to_string()
+}
+
+// ----------------------------------------------------------------------
+// Dependency edges (ADR-082)
+//
+// The symbol map said what exists; edges say what connects to what, so
+// the Boss can slice related code into one step and the desktop can
+// draw the project. Extraction is deterministic text analysis
+// (zero-dependency): Rust `use` paths and call-shaped references
+// matched against workspace symbols. Confidence is honest: a name
+// with exactly one workspace definition is `Exact`; a name with
+// several is `Ambiguous` and carries no target file — name matching
+// never claims resolution (the graphify failure mode: two `parse()`
+// methods, edges to the wrong one). `Resolved` is reserved for
+// rust-analyzer, which type-resolves; see `rust_analyzer_edges`.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Import,
+    Call,
+}
+
+impl EdgeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EdgeKind::Import => "import",
+            EdgeKind::Call => "call",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeConfidence {
+    /// Unique workspace definition (or a module path that lands on
+    /// exactly one file).
+    Exact,
+    /// Several same-name definitions; `to_file` is `None` on purpose.
+    Ambiguous,
+    /// Type-resolved by rust-analyzer (SCIP).
+    Resolved,
+}
+
+impl EdgeConfidence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EdgeConfidence::Exact => "exact",
+            EdgeConfidence::Ambiguous => "ambiguous",
+            EdgeConfidence::Resolved => "resolved",
+        }
+    }
+}
+
+/// One dependency edge between symbols/files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoEdge {
+    pub from_file: PathBuf,
+    pub from_symbol: Option<String>,
+    /// `None` exactly when confidence is `Ambiguous`.
+    pub to_file: Option<PathBuf>,
+    pub to_symbol: String,
+    pub kind: EdgeKind,
+    pub confidence: EdgeConfidence,
+    /// Same-name definitions seen; 1 for Exact/Resolved.
+    pub candidates: usize,
+}
+
+/// File-level graph for the desktop view and CLI `graph` (ADR-082).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphData {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    /// Ambiguous symbol edges have no target file and cannot be
+    /// drawn; they are counted, not hidden.
+    pub ambiguous_edges: usize,
+    pub fingerprint: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphNode {
+    /// Workspace-relative path, forward slashes.
+    pub id: String,
+    /// Community-ish grouping: crate (`crates/<name>`) or the first
+    /// two path components.
+    pub group: String,
+    pub symbols: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub kind: EdgeKind,
+    pub confidence: EdgeConfidence,
+    pub count: usize,
+}
+
+impl RepoMap {
+    /// Workspace fingerprint: FNV-1a over sorted path + file hash.
+    /// Keys the rust-analyzer cache; any patch changes it.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for b in bytes {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        for (path, entry) in &self.files {
+            mix(crate::display_rel_path(path).as_bytes());
+            mix(&entry.file_hash.to_le_bytes());
+        }
+        hash
+    }
+
+    /// All dependency edges, deterministically ordered, deduplicated.
+    pub fn edges(&self) -> Vec<RepoEdge> {
+        // Symbol index: name -> defining (file, kind) pairs.
+        let mut index: BTreeMap<&str, Vec<(&PathBuf, SymbolKind)>> = BTreeMap::new();
+        for (path, entry) in &self.files {
+            for sym in &entry.symbols {
+                index
+                    .entry(sym.name.as_str())
+                    .or_default()
+                    .push((path, sym.kind));
+            }
+        }
+
+        let mut edges: Vec<RepoEdge> = Vec::new();
+        let mut seen: HashSet<(String, Option<String>, String, &'static str)> = HashSet::new();
+        let mut push = |edge: RepoEdge, edges: &mut Vec<RepoEdge>| {
+            let key = (
+                crate::display_rel_path(&edge.from_file),
+                edge.from_symbol.clone(),
+                edge.to_symbol.clone(),
+                edge.kind.as_str(),
+            );
+            if seen.insert(key) {
+                edges.push(edge);
+            }
+        };
+
+        for (path, entry) in &self.files {
+            for import in &entry.imports {
+                if let Some(edge) = self.resolve_import(path, &import.path, &index) {
+                    push(edge, &mut edges);
+                }
+            }
+            for call in &entry.calls {
+                let defs: Vec<&PathBuf> = index
+                    .get(call.name.as_str())
+                    .map(|v| {
+                        v.iter()
+                            .filter(|(_, kind)| {
+                                matches!(
+                                    kind,
+                                    SymbolKind::Function | SymbolKind::Method | SymbolKind::Struct
+                                )
+                            })
+                            .map(|(f, _)| *f)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if defs.is_empty() {
+                    continue; // external / stdlib: no workspace edge
+                }
+                // A lone recursive call is not a dependency signal.
+                if defs.len() == 1
+                    && defs[0] == path
+                    && call.caller.as_deref() == Some(call.name.as_str())
+                {
+                    continue;
+                }
+                let edge = if defs.len() == 1 {
+                    RepoEdge {
+                        from_file: path.clone(),
+                        from_symbol: call.caller.clone(),
+                        to_file: Some(defs[0].clone()),
+                        to_symbol: call.name.clone(),
+                        kind: EdgeKind::Call,
+                        confidence: EdgeConfidence::Exact,
+                        candidates: 1,
+                    }
+                } else {
+                    RepoEdge {
+                        from_file: path.clone(),
+                        from_symbol: call.caller.clone(),
+                        to_file: None,
+                        to_symbol: call.name.clone(),
+                        kind: EdgeKind::Call,
+                        confidence: EdgeConfidence::Ambiguous,
+                        candidates: defs.len(),
+                    }
+                };
+                push(edge, &mut edges);
+            }
+        }
+
+        edges.sort_by(|a, b| {
+            crate::display_rel_path(&a.from_file)
+                .cmp(&crate::display_rel_path(&b.from_file))
+                .then(a.from_symbol.cmp(&b.from_symbol))
+                .then(a.to_symbol.cmp(&b.to_symbol))
+                .then(a.kind.as_str().cmp(b.kind.as_str()))
+        });
+        edges
+    }
+
+    fn resolve_import(
+        &self,
+        from_file: &Path,
+        import_path: &str,
+        index: &BTreeMap<&str, Vec<(&PathBuf, SymbolKind)>>,
+    ) -> Option<RepoEdge> {
+        let segments: Vec<&str> = import_path.split("::").filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            return None;
+        }
+        let last = *segments.last()?;
+        if last == "*" {
+            // Glob import: edge to the module file when it resolves.
+            let module = &segments[..segments.len() - 1];
+            let file = self.module_file(from_file, module)?;
+            return Some(RepoEdge {
+                from_file: from_file.to_path_buf(),
+                from_symbol: None,
+                to_file: Some(file),
+                to_symbol: "*".to_string(),
+                kind: EdgeKind::Import,
+                confidence: EdgeConfidence::Exact,
+                candidates: 1,
+            });
+        }
+        // `use a::b::Thing` where a::b is a module file: exact.
+        if segments.len() > 1 {
+            if let Some(file) = self.module_file(from_file, &segments[..segments.len() - 1]) {
+                if file != from_file {
+                    return Some(RepoEdge {
+                        from_file: from_file.to_path_buf(),
+                        from_symbol: None,
+                        to_file: Some(file),
+                        to_symbol: last.to_string(),
+                        kind: EdgeKind::Import,
+                        confidence: EdgeConfidence::Exact,
+                        candidates: 1,
+                    });
+                }
+            }
+            // Whole path is a module (`use crate::patcher;`).
+            if let Some(file) = self.module_file(from_file, &segments) {
+                if file != from_file {
+                    return Some(RepoEdge {
+                        from_file: from_file.to_path_buf(),
+                        from_symbol: None,
+                        to_file: Some(file),
+                        to_symbol: last.to_string(),
+                        kind: EdgeKind::Import,
+                        confidence: EdgeConfidence::Exact,
+                        candidates: 1,
+                    });
+                }
+            }
+        }
+        // Fall back to symbol-name resolution with honest confidence.
+        let defs = index.get(last)?;
+        if defs.len() == 1 {
+            if defs[0].0 == from_file {
+                return None;
+            }
+            Some(RepoEdge {
+                from_file: from_file.to_path_buf(),
+                from_symbol: None,
+                to_file: Some(defs[0].0.clone()),
+                to_symbol: last.to_string(),
+                kind: EdgeKind::Import,
+                confidence: EdgeConfidence::Exact,
+                candidates: 1,
+            })
+        } else {
+            Some(RepoEdge {
+                from_file: from_file.to_path_buf(),
+                from_symbol: None,
+                to_file: None,
+                to_symbol: last.to_string(),
+                kind: EdgeKind::Import,
+                confidence: EdgeConfidence::Ambiguous,
+                candidates: defs.len(),
+            })
+        }
+    }
+
+    /// Resolve module path segments to a workspace file:
+    /// `a::b` -> `.../a/b.rs` or `.../a/b/mod.rs`, suffix-matched so
+    /// `crate::patcher` finds `crates/x/src/patcher.rs`. `super::` /
+    /// `self::` resolve against the importing file's directory.
+    fn module_file(&self, from_file: &Path, segments: &[&str]) -> Option<PathBuf> {
+        let mut segs: Vec<&str> = segments.to_vec();
+        let mut base: Vec<String> = Vec::new();
+        match segs.first().copied() {
+            Some("crate") => {
+                segs.remove(0);
+            }
+            Some("self") => {
+                segs.remove(0);
+                base = parent_components(from_file);
+            }
+            Some("super") => {
+                while segs.first().copied() == Some("super") {
+                    segs.remove(0);
+                    base = parent_components(from_file);
+                    base.pop();
+                }
+            }
+            _ => {}
+        }
+        if segs.is_empty() {
+            return None;
+        }
+        let mut wanted = base;
+        wanted.extend(segs.iter().map(|s| s.to_string()));
+        let mut matches: Vec<PathBuf> = Vec::new();
+        for path in self.files.keys() {
+            let comps: Vec<String> = path
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect();
+            if comps.is_empty() {
+                continue;
+            }
+            let stem = comps[comps.len() - 1]
+                .rsplit_once('.')
+                .map(|(s, _)| s.to_string())
+                .unwrap_or_else(|| comps[comps.len() - 1].clone());
+            let mut module_comps = comps[..comps.len() - 1].to_vec();
+            if stem != "mod" && stem != "lib" && stem != "main" {
+                module_comps.push(stem);
+            }
+            if module_comps.len() >= wanted.len()
+                && module_comps[module_comps.len() - wanted.len()..] == wanted[..]
+            {
+                matches.push(path.clone());
+            }
+        }
+        if matches.len() == 1 {
+            matches.into_iter().next()
+        } else {
+            None // zero or several: never guess a module file
+        }
+    }
+
+    /// Compact edge lines near the task, byte-budgeted (ADR-082).
+    /// Seeds: symbol names mentioned in `task`, plus `priority_files`.
+    /// Only edges touching a seed are rendered — the Boss gets the
+    /// local dependency shape, not the whole graph. Empty when
+    /// nothing is near; the caller omits the section entirely.
+    pub fn render_edges_near(
+        &self,
+        task: &str,
+        priority_files: &[PathBuf],
+        max_bytes: usize,
+        resolved: &[RepoEdge],
+    ) -> String {
+        let mut seed_symbols: HashSet<String> = HashSet::new();
+        for entry in self.files.values() {
+            for sym in &entry.symbols {
+                if sym.name.len() >= 3 && contains_word(task, &sym.name) {
+                    seed_symbols.insert(sym.name.clone());
+                }
+            }
+        }
+        let mut seed_files: HashSet<PathBuf> = priority_files
+            .iter()
+            .map(|p| normalize_rel_path(p))
+            .collect();
+        for (path, entry) in &self.files {
+            if entry.symbols.iter().any(|s| seed_symbols.contains(&s.name)) {
+                seed_files.insert(path.clone());
+            }
+        }
+        if seed_files.is_empty() && seed_symbols.is_empty() {
+            return String::new();
+        }
+
+        // Resolved edges replace text edges for the same
+        // (from_file, to_symbol) pair; text fills the rest.
+        let mut edges = self.edges();
+        if !resolved.is_empty() {
+            let resolved_keys: HashSet<(String, String)> = resolved
+                .iter()
+                .map(|e| (crate::display_rel_path(&e.from_file), e.to_symbol.clone()))
+                .collect();
+            edges.retain(|e| {
+                !resolved_keys
+                    .contains(&(crate::display_rel_path(&e.from_file), e.to_symbol.clone()))
+            });
+            edges.extend(resolved.iter().cloned());
+        }
+
+        let mut near: Vec<&RepoEdge> = edges
+            .iter()
+            .filter(|e| {
+                seed_files.contains(&e.from_file)
+                    || e.to_file.as_ref().is_some_and(|f| seed_files.contains(f))
+                    || seed_symbols.contains(&e.to_symbol)
+                    || e.from_symbol
+                        .as_ref()
+                        .is_some_and(|s| seed_symbols.contains(s))
+            })
+            .collect();
+        // Exact/resolved first: they are the slicing signal.
+        near.sort_by_key(|e| match e.confidence {
+            EdgeConfidence::Resolved => 0,
+            EdgeConfidence::Exact => 1,
+            EdgeConfidence::Ambiguous => 2,
+        });
+
+        let mut out = String::new();
+        let mut shown = 0usize;
+        for edge in &near {
+            let from = match &edge.from_symbol {
+                Some(sym) => format!("{}:{sym}", crate::display_rel_path(&edge.from_file)),
+                None => crate::display_rel_path(&edge.from_file),
+            };
+            let line = match (&edge.to_file, edge.confidence) {
+                (Some(to), _) => format!(
+                    "{from} -> {}:{} ({}, {})\n",
+                    crate::display_rel_path(to),
+                    edge.to_symbol,
+                    edge.kind.as_str(),
+                    edge.confidence.as_str()
+                ),
+                (None, _) => format!(
+                    "{from} -> {}? ({}, ambiguous x{})\n",
+                    edge.to_symbol,
+                    edge.kind.as_str(),
+                    edge.candidates
+                ),
+            };
+            if out.len() + line.len() > max_bytes {
+                break;
+            }
+            out.push_str(&line);
+            shown += 1;
+        }
+        if shown < near.len() && !out.is_empty() {
+            out.push_str(&format!(
+                "[... {} more edges near the task omitted ...]\n",
+                near.len() - shown
+            ));
+        }
+        out
+    }
+
+    /// File-level graph data for desktop/CLI (ADR-082).
+    pub fn graph(&self, resolved: &[RepoEdge]) -> GraphData {
+        let nodes: Vec<GraphNode> = self
+            .files
+            .iter()
+            .map(|(path, entry)| GraphNode {
+                id: crate::display_rel_path(path),
+                group: graph_group(path),
+                symbols: entry.symbols.len(),
+            })
+            .collect();
+
+        let mut edges = self.edges();
+        if !resolved.is_empty() {
+            let resolved_keys: HashSet<(String, String)> = resolved
+                .iter()
+                .map(|e| (crate::display_rel_path(&e.from_file), e.to_symbol.clone()))
+                .collect();
+            edges.retain(|e| {
+                !resolved_keys
+                    .contains(&(crate::display_rel_path(&e.from_file), e.to_symbol.clone()))
+            });
+            edges.extend(resolved.iter().cloned());
+        }
+
+        let mut ambiguous_edges = 0usize;
+        let mut aggregated: BTreeMap<(String, String, &'static str, &'static str), GraphEdge> =
+            BTreeMap::new();
+        for edge in &edges {
+            let Some(to) = &edge.to_file else {
+                ambiguous_edges += 1;
+                continue;
+            };
+            if to == &edge.from_file {
+                continue;
+            }
+            let key = (
+                crate::display_rel_path(&edge.from_file),
+                crate::display_rel_path(to),
+                edge.kind.as_str(),
+                edge.confidence.as_str(),
+            );
+            aggregated
+                .entry(key.clone())
+                .or_insert(GraphEdge {
+                    from: key.0.clone(),
+                    to: key.1.clone(),
+                    kind: edge.kind,
+                    confidence: edge.confidence,
+                    count: 0,
+                })
+                .count += 1;
+        }
+
+        GraphData {
+            nodes,
+            edges: aggregated.into_values().collect(),
+            ambiguous_edges,
+            fingerprint: self.fingerprint(),
+        }
+    }
+}
+
+fn parent_components(path: &Path) -> Vec<String> {
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    comps[..comps.len().saturating_sub(1)].to_vec()
+}
+
+fn graph_group(path: &Path) -> String {
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    if comps.len() >= 3 && comps[0] == "crates" {
+        format!("crates/{}", comps[1])
+    } else if comps.len() >= 3 && !comps[1].contains('.') {
+        format!("{}/{}", comps[0], comps[1])
+    } else if comps.len() >= 2 {
+        comps[0].clone()
+    } else {
+        ".".to_string()
+    }
+}
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let w = word.as_bytes();
+    if w.is_empty() || bytes.len() < w.len() {
+        return false;
+    }
+    bytes.windows(w.len()).enumerate().any(|(i, win)| {
+        win == w
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && (i + w.len() == bytes.len()
+                || !(bytes[i + w.len()].is_ascii_alphanumeric() || bytes[i + w.len()] == b'_'))
+    })
+}
+
+/// Render graph data as compact text (CLI `graph`).
+pub fn render_graph_text(graph: &GraphData) -> String {
+    let mut out = format!(
+        "graph: {} files, {} file edges, {} ambiguous symbol edges (no target claimed)\n",
+        graph.nodes.len(),
+        graph.edges.len(),
+        graph.ambiguous_edges
+    );
+    let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
+    for node in &graph.nodes {
+        *groups.entry(node.group.as_str()).or_default() += 1;
+    }
+    for (group, count) in groups {
+        out.push_str(&format!("  {group}: {count} files\n"));
+    }
+    for edge in &graph.edges {
+        out.push_str(&format!(
+            "{} -> {} ({}, {}, x{})\n",
+            edge.from,
+            edge.to,
+            edge.kind.as_str(),
+            edge.confidence.as_str(),
+            edge.count
+        ));
+    }
+    out
+}
+
+/// Extract import/call observations from one file. Rust only for now:
+/// the harness's own workspaces are Rust-first, and a wrong edge is
+/// worse than a missing one. Other languages keep the symbol map.
+fn extract_references(
+    file_path: &Path,
+    content: &str,
+    symbols: &[SymbolEntry],
+) -> (Vec<ImportRef>, Vec<CallRef>) {
+    if file_path.extension().and_then(|s| s.to_str()) != Some("rs") {
+        return (Vec::new(), Vec::new());
+    }
+    let mut imports = Vec::new();
+    let mut calls = Vec::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_num = idx + 1;
+        let line = strip_line_noise(raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("pub use ")
+            .or_else(|| trimmed.strip_prefix("use "))
+            .or_else(|| trimmed.strip_prefix("pub(crate) use "))
+        {
+            for path in expand_use_paths(rest.trim_end_matches(';').trim()) {
+                let head = path.split("::").next().unwrap_or("");
+                if matches!(head, "std" | "core" | "alloc" | "proc_macro") {
+                    continue;
+                }
+                imports.push(ImportRef {
+                    path,
+                    line: line_num,
+                });
+            }
+            continue;
+        }
+        for name in call_names_in_line(trimmed) {
+            let caller = symbols
+                .iter()
+                .filter(|s| {
+                    matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                        && s.block_range.0 <= line_num
+                        && line_num <= s.block_range.1
+                        && s.line != line_num
+                })
+                .min_by_key(|s| s.block_range.1 - s.block_range.0)
+                .map(|s| s.name.clone());
+            calls.push(CallRef {
+                name,
+                line: line_num,
+                caller,
+            });
+        }
+    }
+    (imports, calls)
+}
+
+/// Remove `//` comments and string/char literal contents so call
+/// scanning does not match prose. Crude by design: it only needs to
+/// not invent edges.
+fn strip_line_noise(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'/') => break,
+            '"' => {
+                out.push('"');
+                while let Some(inner) = chars.next() {
+                    if inner == '\\' {
+                        chars.next();
+                    } else if inner == '"' {
+                        break;
+                    }
+                }
+                out.push('"');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Expand `a::{b, c::{d, e}}` into full paths; `x as y` keeps `x`.
+fn expand_use_paths(s: &str) -> Vec<String> {
+    let s = s.trim();
+    if let Some(open) = s.find("::{") {
+        if s.ends_with('}') {
+            let prefix = &s[..open];
+            let inner = &s[open + 3..s.len() - 1];
+            let mut out = Vec::new();
+            for part in split_top_level_commas(inner) {
+                for expanded in expand_use_paths(part.trim()) {
+                    out.push(format!("{prefix}::{expanded}"));
+                }
+            }
+            return out;
+        }
+    }
+    let path = s.split(" as ").next().unwrap_or(s).trim();
+    if path.is_empty() {
+        Vec::new()
+    } else {
+        vec![path.to_string()]
+    }
+}
+
+fn split_top_level_commas(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut current = String::new();
+    for c in s.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    if !current.trim().is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+const CALL_KEYWORDS: &[&str] = &[
+    "if", "for", "while", "match", "return", "sizeof", "fn", "let", "in", "move", "unsafe",
+    "async", "await", "loop", "else", "where", "impl", "trait", "struct", "enum", "mod", "pub",
+    "const", "static", "ref", "mut", "dyn", "type", "use", "crate", "self", "super", "Self",
+    "true", "false", "break", "continue",
+];
+
+/// Call-shaped names in one line: `name(`, `.name(`, `path::name(`.
+/// Definitions (`fn name(`), macros (`name!(`) and keywords excluded.
+fn call_names_in_line(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let name = &line[start..i];
+            // Skip whitespace and turbofish before `(`.
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' && !CALL_KEYWORDS.contains(&name) {
+                // `fn name(` is a definition, not a call.
+                let before = line[..start].trim_end();
+                if !before.ends_with("fn") {
+                    names.push(name.to_string());
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    names
+}
+
+// ----------------------------------------------------------------------
+// rust-analyzer resolved edges (ADR-082)
+//
+// rust-analyzer is an official Rust component and type-resolves
+// references; text matching cannot. When the binary is present and
+// actually works (a rustup shim without the component errors — probe,
+// never assume), `rust-analyzer scip` exports a SCIP index whose
+// occurrences pair every reference with its exact definition. We parse
+// the protobuf wire format minimally (zero dependencies) and keep
+// only workspace-internal edges. Any failure — absent, shim, timeout,
+// malformed index — falls back to text edges; the caller logs why.
+
+/// Probe: binary exists AND runs (rustup shims fail this).
+pub fn probe_rust_analyzer() -> bool {
+    std::process::Command::new("rust-analyzer")
+        .arg("--version")
+        .output()
+        .map(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("rust-analyzer")
+        })
+        .unwrap_or(false)
+}
+
+/// Time-boxed SCIP export + parse. `Err(reason)` is the fallback note.
+pub fn rust_analyzer_edges(
+    root: &Path,
+    map: &RepoMap,
+    timeout: std::time::Duration,
+) -> Result<Vec<RepoEdge>, String> {
+    if !probe_rust_analyzer() {
+        return Err("rust-analyzer not available".to_string());
+    }
+    let scratch = std::env::temp_dir().join(format!(
+        "va-graph-scip-{}-{}",
+        std::process::id(),
+        map.fingerprint()
+    ));
+    let _ = std::fs::create_dir_all(&scratch);
+    let index_path = scratch.join("index.scip");
+    let mut child = std::process::Command::new("rust-analyzer")
+        .arg("scip")
+        .arg(root)
+        .arg("--output")
+        .arg(&index_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("rust-analyzer spawn failed: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_dir_all(&scratch);
+                    return Err(format!(
+                        "rust-analyzer scip timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("rust-analyzer wait failed: {e}")),
+        }
+    };
+    // Older builds ignore --output and write ./index.scip in cwd.
+    let bytes = std::fs::read(&index_path)
+        .or_else(|_| std::fs::read(root.join("index.scip")))
+        .map_err(|e| format!("rust-analyzer scip produced no index (status {status}): {e}"))?;
+    let _ = std::fs::remove_dir_all(&scratch);
+    parse_scip_edges(&bytes, map)
+}
+
+/// Minimal SCIP (protobuf) reader. Index: documents=2.
+/// Document: relative_path=1, occurrences=2.
+/// Occurrence: range=1 (packed int32), symbol=2, symbol_roles=3
+/// (bit 0x1 = definition). Symbol strings end in a descriptor like
+/// `name().` (function) or `Name#` (type); the display name is the
+/// last descriptor without its suffix punctuation.
+fn parse_scip_edges(bytes: &[u8], map: &RepoMap) -> Result<Vec<RepoEdge>, String> {
+    #[derive(Default)]
+    struct Occurrence {
+        line: u32,
+        symbol: String,
+        is_definition: bool,
+    }
+    let mut documents: Vec<(String, Vec<Occurrence>)> = Vec::new();
+    for (field, value) in proto_fields(bytes)? {
+        if field != 2 {
+            continue;
+        }
+        let doc_bytes = value.ok_or("scip document not length-delimited")?;
+        let mut path = String::new();
+        let mut occurrences = Vec::new();
+        for (dfield, dvalue) in proto_fields(doc_bytes)? {
+            match dfield {
+                1 => {
+                    path = String::from_utf8_lossy(dvalue.ok_or("scip path not length-delimited")?)
+                        .to_string()
+                }
+                2 => {
+                    let occ_bytes = dvalue.ok_or("scip occurrence not length-delimited")?;
+                    let mut occ = Occurrence::default();
+                    for (ofield, ovalue) in proto_fields(occ_bytes)? {
+                        match ofield {
+                            1 => {
+                                if let Some(packed) = ovalue {
+                                    let mut pos = 0;
+                                    if let Some(first) = proto_varint(packed, &mut pos) {
+                                        occ.line = first as u32;
+                                    }
+                                }
+                            }
+                            2 => {
+                                occ.symbol = String::from_utf8_lossy(
+                                    ovalue.ok_or("scip symbol not length-delimited")?,
+                                )
+                                .to_string()
+                            }
+                            3 => {
+                                // varint field: value rides in the
+                                // length slot as raw bytes by our
+                                // reader's convention below.
+                                if let Some(raw) = ovalue {
+                                    let mut pos = 0;
+                                    let roles = proto_varint(raw, &mut pos).unwrap_or(0);
+                                    occ.is_definition = roles & 0x1 != 0;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !occ.symbol.is_empty() {
+                        occurrences.push(occ);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !path.is_empty() {
+            documents.push((path, occurrences));
+        }
+    }
+    if documents.is_empty() {
+        return Err("scip index held no documents".to_string());
+    }
+
+    // Definition site per symbol string.
+    let mut definitions: BTreeMap<&str, &str> = BTreeMap::new();
+    for (path, occurrences) in &documents {
+        for occ in occurrences {
+            if occ.is_definition {
+                definitions.insert(occ.symbol.as_str(), path.as_str());
+            }
+        }
+    }
+
+    let mut edges = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    for (path, occurrences) in &documents {
+        let from_file = PathBuf::from(path);
+        if !map.files.contains_key(&from_file) {
+            continue;
+        }
+        for occ in occurrences {
+            if occ.is_definition {
+                continue;
+            }
+            let Some(def_path) = definitions.get(occ.symbol.as_str()) else {
+                continue; // external symbol: no workspace edge
+            };
+            let to_file = PathBuf::from(def_path);
+            if to_file == from_file || !map.files.contains_key(&to_file) {
+                continue;
+            }
+            let Some(name) = scip_symbol_name(&occ.symbol) else {
+                continue;
+            };
+            let caller = map.files.get(&from_file).and_then(|entry| {
+                entry
+                    .symbols
+                    .iter()
+                    .filter(|s| {
+                        matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                            && s.block_range.0 <= (occ.line as usize + 1)
+                            && (occ.line as usize + 1) <= s.block_range.1
+                    })
+                    .min_by_key(|s| s.block_range.1 - s.block_range.0)
+                    .map(|s| s.name.clone())
+            });
+            let key = (
+                path.clone(),
+                caller.clone().unwrap_or_default(),
+                name.clone(),
+            );
+            if seen.insert(key) {
+                edges.push(RepoEdge {
+                    from_file: from_file.clone(),
+                    from_symbol: caller,
+                    to_file: Some(to_file),
+                    to_symbol: name,
+                    kind: EdgeKind::Call,
+                    confidence: EdgeConfidence::Resolved,
+                    candidates: 1,
+                });
+            }
+        }
+    }
+    Ok(edges)
+}
+
+fn scip_symbol_name(symbol: &str) -> Option<String> {
+    // `rust-analyzer cargo crate 0.1.0 module/name().` — descriptors
+    // are slash-separated; locals look like `local 12`.
+    if symbol.starts_with("local ") {
+        return None;
+    }
+    let last = symbol.rsplit('/').next()?.trim();
+    let name: String = last
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Protobuf wire reader: yields (field_number, value) where value is
+/// `Some(bytes)` for length-delimited fields and for varint fields
+/// the raw varint bytes (callers decode with `proto_varint`).
+/// Fixed32/64 fields yield `None`. Malformed input is an error,
+/// never a panic — the index is external data.
+type ProtoField<'a> = (u32, Option<&'a [u8]>);
+
+fn proto_fields(bytes: &[u8]) -> Result<Vec<ProtoField<'_>>, String> {
+    let mut fields = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let tag = proto_varint(bytes, &mut pos).ok_or("scip: truncated tag")?;
+        let field = (tag >> 3) as u32;
+        match tag & 0x7 {
+            0 => {
+                let start = pos;
+                proto_varint(bytes, &mut pos).ok_or("scip: truncated varint")?;
+                fields.push((field, Some(&bytes[start..pos])));
+            }
+            2 => {
+                let len = proto_varint(bytes, &mut pos).ok_or("scip: truncated length")? as usize;
+                let end = pos.checked_add(len).ok_or("scip: length overflow")?;
+                if end > bytes.len() {
+                    return Err("scip: length past end".to_string());
+                }
+                fields.push((field, Some(&bytes[pos..end])));
+                pos = end;
+            }
+            5 => {
+                pos = pos.checked_add(4).ok_or("scip: truncated fixed32")?;
+                if pos > bytes.len() {
+                    return Err("scip: fixed32 past end".to_string());
+                }
+                fields.push((field, None));
+            }
+            1 => {
+                pos = pos.checked_add(8).ok_or("scip: truncated fixed64")?;
+                if pos > bytes.len() {
+                    return Err("scip: fixed64 past end".to_string());
+                }
+                fields.push((field, None));
+            }
+            other => return Err(format!("scip: unknown wire type {other}")),
+        }
+    }
+    Ok(fields)
+}
+
+fn proto_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value: u64 = 0;
+    let mut shift = 0;
+    loop {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+/// Cache file for resolved edges, keyed by workspace fingerprint.
+/// A patch changes the fingerprint, so stale resolved edges are
+/// never served (ADR-079 refresh + fingerprint = invalidation).
+pub fn graph_cache_path(root: &Path) -> PathBuf {
+    root.join(".ai").join("agent_runs").join("graph-cache.json")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphCache {
+    pub fingerprint: u64,
+    pub edges: Vec<RepoEdge>,
+}
+
+pub fn load_graph_cache(root: &Path, fingerprint: u64) -> Option<Vec<RepoEdge>> {
+    let text = std::fs::read_to_string(graph_cache_path(root)).ok()?;
+    let cache: GraphCache = serde_json::from_str(&text).ok()?;
+    if cache.fingerprint == fingerprint {
+        Some(cache.edges)
+    } else {
+        None
+    }
+}
+
+pub fn store_graph_cache(root: &Path, fingerprint: u64, edges: &[RepoEdge]) {
+    let path = graph_cache_path(root);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let cache = GraphCache {
+        fingerprint,
+        edges: edges.to_vec(),
+    };
+    if let Ok(text) = serde_json::to_string(&cache) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    fn fixture_map() -> RepoMap {
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(
+            Path::new("src/lib.rs"),
+            "pub mod alpha;\npub mod beta;\npub fn run() {\n    alpha::parse();\n    unique_helper();\n}\npub fn unique_helper() {}\n",
+        );
+        map.add_file(
+            Path::new("src/alpha.rs"),
+            "use crate::beta::Widget;\npub fn parse() {\n    let w = Widget::new();\n    shared();\n}\npub fn shared() {}\n",
+        );
+        map.add_file(
+            Path::new("src/beta.rs"),
+            "pub struct Widget;\nimpl Widget {\n    pub fn new() -> Self { Widget }\n}\npub fn shared() {}\n",
+        );
+        map
+    }
+
+    #[test]
+    fn unique_call_is_exact_ambiguous_call_claims_no_target() {
+        let map = fixture_map();
+        let edges = map.edges();
+        let unique = edges
+            .iter()
+            .find(|e| e.to_symbol == "unique_helper")
+            .expect("unique call edge");
+        assert_eq!(unique.confidence, EdgeConfidence::Exact);
+        assert_eq!(unique.to_file.as_deref(), Some(Path::new("src/lib.rs")));
+        // `shared` is defined in alpha and beta: ambiguous, no file.
+        let shared = edges
+            .iter()
+            .find(|e| e.to_symbol == "shared")
+            .expect("shared call edge");
+        assert_eq!(shared.confidence, EdgeConfidence::Ambiguous);
+        assert_eq!(shared.to_file, None);
+        assert_eq!(shared.candidates, 2);
+    }
+
+    #[test]
+    fn import_resolves_module_file_and_brace_expansion() {
+        let mut map = fixture_map();
+        map.add_file(
+            Path::new("src/gamma.rs"),
+            "use crate::alpha::{parse, shared};\nuse std::collections::HashMap;\npub fn go() { parse(); }\n",
+        );
+        let edges = map.edges();
+        let import = edges
+            .iter()
+            .find(|e| {
+                e.kind == EdgeKind::Import
+                    && e.from_file == Path::new("src/gamma.rs")
+                    && e.to_symbol == "parse"
+            })
+            .expect("brace import edge");
+        assert_eq!(import.confidence, EdgeConfidence::Exact);
+        assert_eq!(import.to_file.as_deref(), Some(Path::new("src/alpha.rs")));
+        // std imports never become edges.
+        assert!(!edges.iter().any(|e| e.to_symbol == "HashMap"));
+        // alpha's `use crate::beta::Widget` lands on beta.rs.
+        let widget = edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::Import && e.to_symbol == "Widget")
+            .expect("widget import");
+        assert_eq!(widget.to_file.as_deref(), Some(Path::new("src/beta.rs")));
+    }
+
+    #[test]
+    fn render_edges_near_is_seeded_and_budgeted() {
+        let map = fixture_map();
+        let rendered = map.render_edges_near("fix parse in alpha", &[], 1024, &[]);
+        assert!(rendered.contains("parse"), "{rendered}");
+        assert!(rendered.len() <= 1024 + 64);
+        // Nothing near an unrelated task: empty, section omitted.
+        assert!(map
+            .render_edges_near("write documentation prose", &[], 1024, &[])
+            .is_empty());
+        // Tight budget truncates with the omission stated.
+        let tight = map.render_edges_near("parse shared Widget run", &[], 40, &[]);
+        assert!(tight.len() < 200, "{tight}");
+    }
+
+    #[test]
+    fn graph_aggregates_files_and_counts_ambiguous() {
+        let map = fixture_map();
+        let graph = map.graph(&[]);
+        assert_eq!(graph.nodes.len(), 3);
+        assert!(graph.ambiguous_edges >= 1);
+        assert!(graph
+            .edges
+            .iter()
+            .all(|e| e.from != e.to && !e.to.is_empty()));
+        assert!(graph.nodes.iter().all(|n| n.group == "src"));
+        let text = render_graph_text(&graph);
+        assert!(text.contains("ambiguous"), "{text}");
+    }
+
+    #[test]
+    fn fingerprint_changes_when_a_file_changes() {
+        let mut map = fixture_map();
+        let before = map.fingerprint();
+        map.add_file(Path::new("src/alpha.rs"), "pub fn parse() {}\n");
+        assert_ne!(before, map.fingerprint());
+    }
+
+    #[test]
+    fn graph_cache_round_trips_and_rejects_stale_fingerprint() {
+        let root = std::env::temp_dir().join(format!("va-graph-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let edges = vec![RepoEdge {
+            from_file: PathBuf::from("src/a.rs"),
+            from_symbol: Some("run".to_string()),
+            to_file: Some(PathBuf::from("src/b.rs")),
+            to_symbol: "parse".to_string(),
+            kind: EdgeKind::Call,
+            confidence: EdgeConfidence::Resolved,
+            candidates: 1,
+        }];
+        store_graph_cache(&root, 42, &edges);
+        assert_eq!(load_graph_cache(&root, 42), Some(edges));
+        assert_eq!(load_graph_cache(&root, 43), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rust_analyzer_absence_is_an_honest_error_not_a_panic() {
+        // Whatever this machine has, the call must return (probe
+        // first, time-boxed) and never panic. With no working
+        // rust-analyzer it is Err; with one, Ok edges are Resolved.
+        let map = fixture_map();
+        let root = std::env::temp_dir().join(format!("va-graph-ra-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(root.join("src"));
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"x\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn run() {}\n").unwrap();
+        match rust_analyzer_edges(&root, &map, std::time::Duration::from_secs(20)) {
+            Ok(edges) => assert!(edges
+                .iter()
+                .all(|e| e.confidence == EdgeConfidence::Resolved)),
+            Err(reason) => assert!(!reason.is_empty()),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scip_parser_reads_definitions_and_references() {
+        // Hand-built SCIP index: doc src/a.rs references symbol
+        // defined in src/b.rs.
+        fn len_field(field: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![((field << 3) | 2) as u8];
+            out.push(payload.len() as u8);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn occurrence(symbol: &str, roles: u8, line: u8) -> Vec<u8> {
+            let mut occ = len_field(1, &[line, 0, 4]); // packed range
+            occ.extend(len_field(2, symbol.as_bytes()));
+            occ.push((3 << 3) as u8);
+            occ.push(roles);
+            occ
+        }
+        let symbol = "rust-analyzer cargo x 0.1.0 beta/parse().";
+        let mut doc_b = len_field(1, b"src/b.rs");
+        doc_b.extend(len_field(2, &occurrence(symbol, 1, 0)));
+        let mut doc_a = len_field(1, b"src/a.rs");
+        doc_a.extend(len_field(2, &occurrence(symbol, 0, 2)));
+        let mut index = len_field(2, &doc_b);
+        index.extend(len_field(2, &doc_a));
+
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(Path::new("src/a.rs"), "pub fn run() { parse(); }\n");
+        map.add_file(Path::new("src/b.rs"), "pub fn parse() {}\n");
+        let edges = parse_scip_edges(&index, &map).expect("parse scip");
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].confidence, EdgeConfidence::Resolved);
+        assert_eq!(edges[0].to_symbol, "parse");
+        assert_eq!(edges[0].to_file.as_deref(), Some(Path::new("src/b.rs")));
+        // Malformed bytes error, never panic.
+        assert!(parse_scip_edges(&[0xff, 0xff, 0xff], &map).is_err());
+    }
 }
