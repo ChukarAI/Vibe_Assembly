@@ -4,7 +4,7 @@
 
 - Prefer explicit, declarative Rust over clever shorthand or macro-heavy abstractions.
 - Keep third-party dependencies to a bare minimum; add one only with explicit developer approval and a Cargo.lock update.
-- Preserve the four-crate split: `va-core` (state/router), `va-harness` (execution), `va-cli` (terminal), `va-desktop` (GPUI).
+- Preserve the five-crate split: `va-core` (state/router), `va-cli` (terminal), `va-agent` (agent binary: MCP server + agent CLI), `va-desktop` (GPUI), `va-harness` (execution).
 - Keep the `.ai/` parser and the ticket contract in sync; the Rust parser is the implementation.
 
 ## Stack Constraints
