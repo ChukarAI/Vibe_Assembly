@@ -720,27 +720,6 @@ impl LiveRouterPlanner {
         std::fs::read_to_string(path).is_ok_and(|text| !text.trim().is_empty())
     }
 
-    /// The opening of the inlined task text, quoted in the abort
-    /// re-prompt as concrete proof the TASK section is present
-    /// (ADR-043): the first non-empty line, trimmed, capped at 120
-    /// chars with an ellipsis when truncated. Only called when
-    /// `task_inlined()` holds, so a non-empty line always exists;
-    /// the quote discloses nothing the model does not already hold
-    /// in the TASK section.
-    fn task_opening_quote(&self) -> String {
-        let text = self.task_text();
-        let line = text
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("");
-        let mut quote: String = line.chars().take(120).collect();
-        if line.chars().count() > 120 {
-            quote.push('…');
-        }
-        quote
-    }
-
     /// Fresh working set from every patch on the current branch.
     fn working_set(&self, session: &Session) -> Vec<WorkingSetEntry> {
         let path = match session.current_path() {
@@ -1265,12 +1244,20 @@ impl LiveRouterPlanner {
         } else {
             ""
         };
-        let repair_prompt = format!(
-            "Your previous reply was not valid JSON ({detail}). Here is the raw reply{cut_note}:\n\
-             ---\n{capped}\n---\n\
-             Reply with ONLY the corrected JSON, using exactly this schema:\n\
-             {schema}\n\
-             No prose, no markdown fences, no commentary."
+        // The repair prompt carries the original prompt (ADR-054):
+        // completions are stateless, so a repair that sent only
+        // the raw reply would ask the model to fix JSON for a task
+        // it can no longer see. The original is already in hand
+        // here, so including it costs no plumbing.
+        let repair_prompt = follow_up_prompt(
+            prompt,
+            &format!(
+                "Your previous reply was not valid JSON ({detail}). Here is the raw reply{cut_note}:\n\
+                 ---\n{capped}\n---\n\
+                 Reply with ONLY the corrected JSON, using exactly this schema:\n\
+                 {schema}\n\
+                 No prose, no markdown fences, no commentary."
+            ),
         );
         let repaired = self.complete(role, &repair_prompt, session)?;
         match extract_json(&repaired) {
@@ -1711,7 +1698,7 @@ impl LiveRouterPlanner {
         // charged for the refusing model's reads.
         let mut read_rounds: Vec<(String, u32)> = Vec::new();
         let mut outcome = self.interpret_code_value(&value)?;
-        outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
+        outcome = self.handle_read_rounds(role, session, &prompt, outcome, &mut read_rounds)?;
         // The three one-shot re-prompts — empty-action (ADR-030),
         // missing-context abort (ADR-041), and malformed read
         // (ADR-051) — compose in any order (ADR-043). The loop
@@ -1761,11 +1748,18 @@ impl LiveRouterPlanner {
                 // nothing was read.
                 malformed_read_reprompt_used = true;
                 let detail = malformed_read_detail(&value);
-                let reprompt = format!(
-                    "Your previous reply asked to read a file but named none ({detail}), so nothing can be inlined. A read request must carry a non-empty \"file\" naming a path inside the workspace. Reply with ONLY JSON using exactly this schema:\n\
-                     {}\n\
-                     Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request naming a non-empty \"file\", or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
-                    self.patch_schema(),
+                // ADR-054: the re-prompt repeats the original code
+                // prompt — completions are stateless, so a
+                // correction sent alone leaves the model with no
+                // TASK and no blocks to edit.
+                let reprompt = follow_up_prompt(
+                    &prompt,
+                    &format!(
+                        "Your previous reply asked to read a file but named none ({detail}), so nothing can be inlined. A read request must carry a non-empty \"file\" naming a path inside the workspace. Reply with ONLY JSON using exactly this schema:\n\
+                         {}\n\
+                         Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request naming a non-empty \"file\", or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
+                        self.patch_schema(),
+                    ),
                 );
                 value =
                     self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
@@ -1784,7 +1778,8 @@ impl LiveRouterPlanner {
                 // A well-formed read on the re-prompt reply spends
                 // the answering model's own read budget (ADR-046),
                 // not a fresh one.
-                outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
+                outcome =
+                    self.handle_read_rounds(role, session, &prompt, outcome, &mut read_rounds)?;
                 self.emit(
                     AgentEventKind::MalformedRead {
                         role: role.to_string(),
@@ -1808,11 +1803,16 @@ impl LiveRouterPlanner {
                 // chain and max_tokens all apply by construction.
                 empty_reprompt_used = true;
                 let detail = empty_action_detail(&value);
-                let reprompt = format!(
-                    "Your previous reply contained no patches, no rewrite, and done was not true ({detail}), so the run cannot proceed. Reply with ONLY JSON using exactly this schema:\n\
-                     {}\n\
-                     Return either one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. Do not reply with empty patches and done:false. No prose, no markdown fences, no commentary.",
-                    self.patch_schema(),
+                // ADR-054: carry the original code prompt (see the
+                // malformed-read re-prompt above).
+                let reprompt = follow_up_prompt(
+                    &prompt,
+                    &format!(
+                        "Your previous reply contained no patches, no rewrite, and done was not true ({detail}), so the run cannot proceed. Reply with ONLY JSON using exactly this schema:\n\
+                         {}\n\
+                         Return either one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. Do not reply with empty patches and done:false. No prose, no markdown fences, no commentary.",
+                        self.patch_schema(),
+                    ),
                 );
                 value =
                     self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
@@ -1820,7 +1820,8 @@ impl LiveRouterPlanner {
                 // A read request may also arrive on the re-prompt
                 // reply; it spends the answering model's own read
                 // budget (ADR-046), not a fresh one.
-                outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
+                outcome =
+                    self.handle_read_rounds(role, session, &prompt, outcome, &mut read_rounds)?;
                 self.emit(
                     AgentEventKind::EmptyAction {
                         role: role.to_string(),
@@ -1858,8 +1859,9 @@ impl LiveRouterPlanner {
             let current_model = self.resolve_model(role);
             if abort_reprompt_spent_for.contains(&current_model) {
                 // Refusal loop (ADR-044): this model already got its
-                // re-prompt — with the task opening quoted back at
-                // it — and repeated the provably-false claim.
+                // re-prompt — with the original code prompt repeated
+                // above the correction (ADR-054) — and repeated the
+                // provably-false claim.
                 // Re-prompting it again does not break the loop
                 // (expense-cli run-a21b570cb4ce02da); switching
                 // models might. Treat the repeat like ADR-032's
@@ -1890,8 +1892,13 @@ impl LiveRouterPlanner {
                         // A read request from the new model spends
                         // its own read budget (ADR-046), not the
                         // refusing model's leftovers.
-                        outcome =
-                            self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
+                        outcome = self.handle_read_rounds(
+                            role,
+                            session,
+                            &prompt,
+                            outcome,
+                            &mut read_rounds,
+                        )?;
                         continue;
                     }
                     None => {
@@ -1924,16 +1931,24 @@ impl LiveRouterPlanner {
                 }
             }
             abort_reprompt_spent_for.push(current_model);
-            // Quote the task opening back at the model (ADR-043): the
-            // bare assertion that the TASK section is inlined was
-            // twice answered with an empty reply live; the quote is
-            // concrete proof from the prompt the model already holds.
-            let quote = self.task_opening_quote();
-            let reprompt = format!(
-                "Your previous reply aborted claiming the task/ticket context is missing, but the TASK section IS inlined in the prompt above — it begins: \"{quote}\" — together with the exact blocks to edit and their hashes. There is no ticket file to read and no further context to provide. Reply with ONLY JSON using exactly this schema:\n\
-                 {}\n\
-                 Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file inside the workspace, or {{\"done\":true}} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — do not repeat the missing-context claim. No prose, no markdown fences, no commentary.",
-                self.patch_schema(),
+            // ADR-054: the re-prompt repeats the original code
+            // prompt verbatim, so the TASK section and the exact
+            // blocks are in the prompt above the correction — the
+            // ADR-043 task-opening quote is redundant once the
+            // full TASK is present and is removed. (The bare
+            // assertion alone was twice answered with an empty
+            // reply live; the repeated prompt is the concrete
+            // proof, and completions are stateless, so without it
+            // the claim the model just made would be true of this
+            // prompt.)
+            let reprompt = follow_up_prompt(
+                &prompt,
+                &format!(
+                    "Your previous reply aborted claiming the task/ticket context is missing, but the TASK section IS inlined in the prompt above, together with the exact blocks to edit and their hashes. There is no ticket file to read and no further context to provide. Reply with ONLY JSON using exactly this schema:\n\
+                     {}\n\
+                     Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file inside the workspace, or {{\"done\":true}} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — do not repeat the missing-context claim. No prose, no markdown fences, no commentary.",
+                    self.patch_schema(),
+                ),
             );
             value = self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
             outcome = self.interpret_code_value(&value)?;
@@ -1942,7 +1957,7 @@ impl LiveRouterPlanner {
             // (ADR-046), not a fresh one. An empty reply loops back
             // to the empty-action budget above when that is still
             // unspent (ADR-043).
-            outcome = self.handle_read_rounds(role, session, outcome, &mut read_rounds)?;
+            outcome = self.handle_read_rounds(role, session, &prompt, outcome, &mut read_rounds)?;
             let detail = truncate_chars(&claim, 200);
             self.emit(
                 AgentEventKind::AbortReprompt {
@@ -2393,6 +2408,7 @@ impl LiveRouterPlanner {
         &mut self,
         role: &str,
         session: &Session,
+        prompt: &str,
         mut outcome: CodeOutcome,
         rounds: &mut Vec<(String, u32)>,
     ) -> Result<CodeOutcome, EngineError> {
@@ -2428,13 +2444,27 @@ impl LiveRouterPlanner {
             } else {
                 "The read you asked for could not be inlined:"
             };
-            let reprompt = format!(
-                "{intro}\n{}\n\
-                 Reply with ONLY JSON using exactly this schema:\n\
-                 {}\n\
-                 Return one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. You may ask to read again (at most {MAX_READ_ROUNDS} read rounds per step), but prefer patching with the content above. No prose, no markdown fences, no commentary.",
-                inline.section,
-                self.patch_schema(),
+            // ADR-054: the read result rides on the original code
+            // prompt. Completions are stateless, so sending the
+            // read content alone — as this prompt did — leaves
+            // the model with no TASK, no STEP SCOPE, and no
+            // blocks to edit; live, its refusal ("Only the
+            // existing Expense struct block was supplied, so
+            // there is no authorized edit to implement") was
+            // factually correct for the prompt it received. That
+            // is the refusal family's mechanism: patch-first
+            // models succeed, read-first models face a
+            // context-free follow-up and refuse accurately.
+            let reprompt = follow_up_prompt(
+                prompt,
+                &format!(
+                    "{intro}\n{}\n\
+                     Reply with ONLY JSON using exactly this schema:\n\
+                     {}\n\
+                     Return one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. You may ask to read again (at most {MAX_READ_ROUNDS} read rounds per step), but prefer patching with the content above. No prose, no markdown fences, no commentary.",
+                    inline.section,
+                    self.patch_schema(),
+                ),
             );
             let value =
                 self.complete_json(role, &reprompt, self.patch_schema(), session, "code")?;
@@ -3753,6 +3783,27 @@ fn malformed_read_detail(value: &Value) -> String {
 /// char-counted, so a multi-byte character is never split. Used
 /// for the abort claim recorded on the `AbortReprompt` event and
 /// named in the ADR-044 `FallbackUsed` reason.
+/// A follow-up prompt (read result, corrective re-prompt, JSON
+/// repair) carrying the original prompt it follows up on (ADR-054).
+/// Every completion is stateless — system plus one user message —
+/// so a follow-up that sends only its own section (the read
+/// content, the correction) leaves the model with no TASK, no
+/// STEP SCOPE, and no blocks to edit: live, the read-follow-up
+/// prompt was exactly that, and the model's refusal ("Only the
+/// existing Expense struct block was supplied, so there is no
+/// authorized edit to implement") was factually correct for the
+/// prompt it received. The follow-up therefore repeats the
+/// original prompt verbatim and appends its own section after a
+/// `FOLLOW-UP` delimiter: the model sees exactly what it saw
+/// first, plus the new information. Growth is bounded — the
+/// original code prompt is ~4–5 KB and a call makes at most
+/// candidates × (one abort re-prompt + ≤4 read rounds) plus one
+/// empty and one malformed-read re-prompt, each with at most one
+/// JSON repair.
+fn follow_up_prompt(original: &str, follow_up: &str) -> String {
+    format!("{original}\n\n---\nFOLLOW-UP\n{follow_up}")
+}
+
 fn truncate_chars(text: &str, max: usize) -> String {
     let truncated: String = text.chars().take(max).collect();
     if text.chars().count() > max {
@@ -4745,6 +4796,20 @@ mod tests {
             "repair prompt must carry the raw output: {}",
             bodies[1]
         );
+        // ADR-054: the repair prompt repeats the original prompt
+        // above its FOLLOW-UP section — completions are
+        // stateless, so the model fixing the JSON still sees the
+        // task the JSON was for.
+        assert!(
+            bodies[1].contains("do the thing"),
+            "repair prompt must carry the original prompt: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[1].contains("FOLLOW-UP"),
+            "repair prompt must delimit the follow-up: {}",
+            bodies[1]
+        );
         let repairs = json_repair_events(&events);
         assert_eq!(repairs.len(), 1, "events: {:?}", events.borrow());
         assert_eq!(repairs[0].0, "code");
@@ -5063,7 +5128,7 @@ mod tests {
 
     #[test]
     fn empty_patches_first_then_real_patch_on_reprompt() {
-        let (root, _short, valid) = patch_lib_root("empty-then-patch");
+        let (root, short, valid) = patch_lib_root("empty-then-patch");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(EMPTY_ACTION)),
             (200, chat_body(&valid)),
@@ -5092,6 +5157,8 @@ mod tests {
             !prompt.contains("corrected"),
             "re-prompt is not a JSON repair: {prompt}"
         );
+        // ADR-054: the correction rides on the original code prompt.
+        assert_follow_up_carries_original(&prompt, "Add a greet function.", &short);
         let empties = empty_action_events(&events);
         assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
         assert_eq!(empties[0].0, "code");
@@ -5315,7 +5382,7 @@ mod tests {
     const MISSING_CONTEXT_ABORT_5: &str = r#"{"patches":[],"done":false,"abort":"No active ticket/TASK was inlined in the prompt, so there is no specification or authorized target block to implement."}"#;
     /// The expense-cli run-5 phrasing (ADR-044,
     /// run-a21b570cb4ce02da): the read worked, the abort re-prompt
-    /// fired with the task opening quoted, and the reply was this
+    /// fired (then with the ADR-043 task opening quoted), and the reply was this
     /// same missing-context abort again — the refusal loop a
     /// re-prompt cannot break, answered by switching models.
     const MISSING_CONTEXT_ABORT_6: &str = r#"{"patches":[],"done":false,"abort":"No TASK section/ticket is present in the prompt I received; only harness surface system prompts (c1-c8) were provided, so there is no specification to implement."}"#;
@@ -5388,7 +5455,7 @@ mod tests {
 
     #[test]
     fn missing_context_abort_then_real_patch_on_reprompt() {
-        let (root, _short, valid) = patch_lib_root("abort-then-patch");
+        let (root, short, valid) = patch_lib_root("abort-then-patch");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(MISSING_CONTEXT_ABORT_1)),
             (200, chat_body(&valid)),
@@ -5420,6 +5487,10 @@ mod tests {
             !prompt.contains("second abort will be respected"),
             "re-prompt must not promise what ADR-044 changed: {prompt}"
         );
+        // ADR-054: the correction rides on the original code
+        // prompt, so the TASK section the re-prompt asserts is
+        // inlined actually is — in this very prompt.
+        assert_follow_up_carries_original(&prompt, "Add a greet function.", &short);
         let reprompts = abort_reprompt_events(&events);
         assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
         assert_eq!(reprompts[0].0, "code");
@@ -5673,12 +5744,18 @@ mod tests {
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
-        // The abort re-prompt quotes the task opening as proof the
-        // TASK section is present.
+        // ADR-054: the abort re-prompt repeats the original code
+        // prompt, TASK section included — the proof the claim is
+        // false is in the prompt itself (the ADR-043 opening
+        // quote is superseded).
         let abort_prompt = user_prompt_of(&bodies[2]);
         assert!(
-            abort_prompt.contains("it begins: \"Add a greet function.\""),
-            "abort re-prompt quotes the task: {abort_prompt}"
+            abort_prompt.contains("TASK\nAdd a greet function."),
+            "abort re-prompt carries the TASK: {abort_prompt}"
+        );
+        assert!(
+            !abort_prompt.contains("it begins:"),
+            "the ADR-043 opening quote is gone: {abort_prompt}"
         );
         // The empty-action re-prompt follows it, naming the missing
         // patches.
@@ -5749,17 +5826,21 @@ mod tests {
     }
 
     #[test]
-    fn abort_reprompt_quotes_the_task_opening_truncated() {
-        // The quoted proof is the task's first non-empty line,
-        // capped at 120 chars with an ellipsis (ADR-043) — never
-        // the whole task, never a later line.
-        let (root, _short, valid) = patch_lib_root("abort-quote-truncated");
+    fn abort_reprompt_carries_the_full_original_prompt() {
+        // ADR-054 supersedes the ADR-043 task-opening quote: the
+        // abort re-prompt repeats the original code prompt
+        // verbatim, so the whole TASK — every line, untruncated —
+        // and the exact blocks are in the prompt above the
+        // correction. Completions are stateless; without the
+        // repeat, the missing-context claim the model just made
+        // would be true of the re-prompt itself.
+        let (root, short, valid) = patch_lib_root("abort-full-prompt");
         let first_line = "Build the expense tracker CLI: add, list, total and remove commands over a plain-text store, pure std only, unit tests included, verify with cargo test.";
         assert!(
             first_line.chars().count() > 120,
-            "fixture line must truncate"
+            "fixture line exceeds the old ADR-043 quote cap"
         );
-        let task = format!("{first_line}\nSecond line marker ZQXW must not be quoted.");
+        let task = format!("{first_line}\nSecond line marker ZQXW is part of the task.");
         std::fs::write(root.join(".ai/active_task.md"), &task).unwrap();
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(MISSING_CONTEXT_ABORT_5)),
@@ -5774,18 +5855,14 @@ mod tests {
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
         let prompt = user_prompt_of(&bodies[1]);
-        let expected: String = first_line.chars().take(120).collect();
+        assert_follow_up_carries_original(&prompt, first_line, &short);
         assert!(
-            prompt.contains(&format!("it begins: \"{expected}…\"")),
-            "re-prompt quotes the truncated opening: {prompt}"
+            prompt.contains("ZQXW"),
+            "later task lines are present, not quoted away: {prompt}"
         );
         assert!(
-            !prompt.contains(first_line),
-            "the whole first line is not quoted: {prompt}"
-        );
-        assert!(
-            !prompt.contains("ZQXW"),
-            "later task lines are not quoted: {prompt}"
+            !prompt.contains("it begins:"),
+            "the ADR-043 opening quote is gone: {prompt}"
         );
         match action {
             Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
@@ -5795,11 +5872,130 @@ mod tests {
     }
 
     #[test]
+    fn expense_read_follow_up_carries_context_and_run_finishes_ok() {
+        // The expense-cli2 resume4 shape (ADR-054), replayed:
+        // the Boss correctly plans the report/main stubs, the
+        // code role reads src/model.rs for the Expense struct
+        // first — and before this fix the read-follow-up prompt
+        // carried only the read block, so the model's refusal
+        // ("Only the existing Expense struct block was supplied,
+        // so there is no authorized edit to implement") was
+        // factually correct and the segment died. Now the
+        // follow-up repeats the original code prompt above the
+        // read content, the model patches both stubs, the gate
+        // passes, the completion review accepts, and the run
+        // finishes ok.
+        let root = temp_root("follow-up-expense");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"expense\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod model;\npub mod report;\npub mod store;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/model.rs"),
+            "pub struct Expense {\n    pub category: String,\n    pub cents: i64,\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/store.rs"),
+            "pub fn load() -> Vec<String> {\n    Vec::new()\n}\n",
+        )
+        .unwrap();
+        let main_stub = "fn main() {}\n";
+        let report_stub = "// Reporting goes here.\n";
+        std::fs::write(root.join("src/main.rs"), main_stub).unwrap();
+        std::fs::write(root.join("src/report.rs"), report_stub).unwrap();
+        let task = "Build the expense CLI with add, list, total and remove commands and \
+                    per-category totals. Files: src/main.rs, src/model.rs, src/store.rs, \
+                    src/report.rs, src/lib.rs. Verify with cargo test.";
+        std::fs::write(root.join(".ai/active_task.md"), task).unwrap();
+        let short = |content: &str| {
+            let block = segment_blocks(content).first().cloned().unwrap();
+            format!("{:04X}", (block.hash >> 48) as u16)
+        };
+        let main_replacement = "fn main() {\n    let args: Vec<String> = std::env::args().collect();\n    match args.get(1).map(String::as_str) {\n        Some(\"add\") | Some(\"list\") | Some(\"total\") | Some(\"remove\") => println!(\"ok\"),\n        _ => println!(\"usage: add|list|total|remove\"),\n    }\n}";
+        let report_replacement =
+            "pub fn category_totals() -> Vec<(String, i64)> {\n    Vec::new()\n}";
+        let code_patches = format!(
+            "{{\"patches\":[{{\"file\":\"src/report.rs\",\"target_hash\":\"{}\",\"replacement\":{}}},{{\"file\":\"src/main.rs\",\"target_hash\":\"{}\",\"replacement\":{}}}],\"done\":false,\"abort\":null}}",
+            short(report_stub),
+            serde_json::to_string(report_replacement).unwrap(),
+            short(main_stub),
+            serde_json::to_string(main_replacement).unwrap(),
+        );
+        let boss_plan = r#"{"files":["src/report.rs","src/main.rs"],"verify":"cargo check --all-targets","done":false}"#;
+        let read_model = read_reply("src/model.rs", None);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(boss_plan)),
+            (200, chat_body(&read_model)),
+            (200, chat_body(&code_patches)),
+            (200, chat_body(REVIEW_ACCEPT)),
+        ]);
+        let (mut planner, events) = review_planner(&root, port);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        let records = engine
+            .run(&mut session, &mut planner)
+            .expect("the run patches the stubs and ends ok");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
+        // The read follow-up (third request) carries the whole
+        // original code prompt above the read content: TASK,
+        // STEP SCOPE naming the stubs, both target hashes, and
+        // the Expense struct it asked for.
+        let follow_up = user_prompt_of(&bodies[2]);
+        assert_follow_up_carries_original(
+            &follow_up,
+            "Build the expense CLI with add, list, total and remove commands",
+            &short(report_stub),
+        );
+        assert!(
+            follow_up.contains(&short(main_stub)),
+            "follow-up must carry the main target hash: {follow_up}"
+        );
+        assert!(
+            follow_up.contains("files: src/report.rs, src/main.rs"),
+            "follow-up STEP SCOPE must name this step's files: {follow_up}"
+        );
+        assert!(
+            follow_up.contains("READ FILE src/model.rs"),
+            "follow-up must inline the requested file: {follow_up}"
+        );
+        assert!(
+            follow_up.contains("pub struct Expense"),
+            "follow-up must carry the read content: {follow_up}"
+        );
+        // The stubs were really patched and the review accepted.
+        let main = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
+        assert!(
+            main.contains("usage: add|list|total|remove"),
+            "main: {main}"
+        );
+        let report = std::fs::read_to_string(root.join("src/report.rs")).unwrap();
+        assert!(report.contains("category_totals"), "report: {report}");
+        let reviews = completion_review_events(&events);
+        assert_eq!(reviews.len(), 1, "events: {:?}", events.borrow());
+        assert!(reviews[0].1, "the review accepts: {reviews:?}");
+        assert!(
+            !records.is_empty(),
+            "the run recorded its steps: {records:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn refusal_loop_falls_back_and_stays_on_the_fallback() {
         // The expense-cli run-5 shape (ADR-044,
         // run-a21b570cb4ce02da): the read works, the model aborts
         // claiming no TASK was inlined, the abort re-prompt fires
-        // with the task opening quoted — and the reply is the same
+        // with the task opening quoted (ADR-043, since superseded by ADR-054) — and the reply is the same
         // missing-context abort again. Re-prompting this model a
         // third time would not break the loop; the role advances
         // to the next candidate and the step's original code call
@@ -6568,7 +6764,7 @@ mod tests {
         // ADR-037 end-to-end: the first reply asks to read the file
         // the patch needs, the harness inlines it and re-prompts,
         // and the second reply carries the patch.
-        let (root, _short, valid) = patch_lib_root("read-then-patch");
+        let (root, short, valid) = patch_lib_root("read-then-patch");
         let read = read_reply("src/lib.rs", None);
         let (port, server, bodies) =
             run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
@@ -6600,6 +6796,13 @@ mod tests {
             !prompt.contains("contained no patches"),
             "read re-prompt is not an empty-action re-prompt: {prompt}"
         );
+        // ADR-054: the read result rides on the original code
+        // prompt — TASK, STEP SCOPE and the target hash are all
+        // present above the FOLLOW-UP section. Without the
+        // repeat the model has no task and no blocks to edit,
+        // and its missing-context refusal is factually correct
+        // (the expense-cli2 gateway-log shape).
+        assert_follow_up_carries_original(&prompt, "Add a greet function.", &short);
         let reads = code_read_events(&events);
         assert_eq!(reads.len(), 1, "events: {:?}", events.borrow());
         assert_eq!(reads[0].0, "code");
@@ -7215,7 +7418,7 @@ mod tests {
         // ADR-051: the live shape — a read request naming no file
         // (here whitespace only) — gets one corrective re-prompt,
         // and the patch on the re-prompt reply applies.
-        let (root, _short, valid) = patch_lib_root("malformed-read-then-patch");
+        let (root, short, valid) = patch_lib_root("malformed-read-then-patch");
         let read = read_reply("  ", None);
         let (port, server, bodies) =
             run_fake_router_capturing(vec![(200, chat_body(&read)), (200, chat_body(&valid))]);
@@ -7242,6 +7445,8 @@ mod tests {
             prompt.contains("abort"),
             "re-prompt must offer the abort way out: {prompt}"
         );
+        // ADR-054: the correction rides on the original code prompt.
+        assert_follow_up_carries_original(&prompt, "Add a greet function.", &short);
         let malformed = malformed_read_events(&events);
         assert_eq!(malformed.len(), 1, "events: {:?}", events.borrow());
         assert_eq!(malformed[0].0, "code");
@@ -7549,6 +7754,38 @@ mod tests {
             .as_str()
             .expect("second message is the user prompt")
             .to_string()
+    }
+
+    /// ADR-054: a follow-up prompt (read result, corrective
+    /// re-prompt) repeats the original code prompt verbatim above
+    /// its FOLLOW-UP section — completions are stateless, so
+    /// without the repeat the model has no TASK, no STEP SCOPE,
+    /// and no target hashes, and its missing-context refusal is
+    /// factually correct. Asserts the load-bearing substrings of
+    /// the original prompt plus the delimiter.
+    fn assert_follow_up_carries_original(prompt: &str, task_text: &str, target_hash: &str) {
+        for needle in [
+            "TASK\n",
+            task_text,
+            "STEP SCOPE:",
+            "EXACT BLOCKS TO EDIT",
+            target_hash,
+            "\n---\nFOLLOW-UP\n",
+        ] {
+            assert!(
+                prompt.contains(needle),
+                "follow-up prompt must carry {needle:?} from the original code prompt: {prompt}"
+            );
+        }
+        // The original prompt comes first, the follow-up after it.
+        let task_at = prompt.find("TASK\n").expect("TASK section present");
+        let follow_up_at = prompt
+            .find("\n---\nFOLLOW-UP\n")
+            .expect("delimiter present");
+        assert!(
+            task_at < follow_up_at,
+            "original prompt precedes the follow-up section: {prompt}"
+        );
     }
 
     /// The system message of a captured chat-completions request body:
