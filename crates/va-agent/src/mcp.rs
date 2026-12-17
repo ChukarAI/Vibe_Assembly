@@ -38,7 +38,7 @@ use serde_json::{json, Value};
 
 use va_core::agent_roles::{
     load_agent_roles, parse_agent_roles, save_agent_roles, serialize_agent_roles,
-    validate_against_router, AgentRoles, RoleModel, RoleScope,
+    validate_against_router, validate_local_targets, AgentRoles, RoleModel, RoleScope,
 };
 use va_core::knowledge::{auto_combo, Role};
 use va_core::model_recommend::{metadata_for, recommend};
@@ -72,7 +72,8 @@ use va_harness::review::parse_unified_diff;
 use va_harness::session::{NodeKind, Session};
 
 use crate::doctor::{
-    run_doctor_checks, run_doctor_probe, validate_probe_timeout_ms, PROBE_DEFAULT_TIMEOUT_MS,
+    apply_local_offer_action, run_doctor_checks, run_doctor_probe, validate_probe_timeout_ms,
+    LocalOfferAction, PROBE_DEFAULT_TIMEOUT_MS,
 };
 use va_harness::tournament::{CandidatePatch, SpeculativeTournament};
 
@@ -329,13 +330,14 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_doctor",
-                    "description": "Pre-flight check for the agent surface: workspace initialised, role map parses, caps set, depth sane, Router reachable, mapped models resolvable against the live pool, Vibe Local reachable. Each check reports pass/warn/fail with a fix. With probe: true, also prove each mapped role's primary and first fallback model actually answer (one tiny completion per model, sequential, external roles skipped; per-role pass/warn/fail/skipped with latency and error class; failed when any role's primary and fallback both fail). Plain doctor makes no completion calls.",
+                    "description": "Pre-flight check for the agent surface: workspace initialised, role map parses, caps set, depth sane, Router reachable, mapped models resolvable against the live pool, Vibe Local health and offer state (reachable/latency/model/tier; detected-but-unaccepted is an offer, never a silent provider; absence is a pass — Assembly runs fully without local models), local role targets resolvable against the accepted catalogue. Each check reports pass/warn/fail with a fix. With probe: true, also prove each mapped role's primary and first fallback model actually answer (one tiny completion per model, sequential, external roles skipped; per-role pass/warn/fail/skipped with latency and error class; failed when any role's primary and fallback both fail). Plain doctor makes no completion calls.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "probe": { "type": "boolean", "description": "Also probe each mapped role's primary and first fallback model with one tiny completion (default false)" },
                             "probe_timeout_ms": { "type": "integer", "description": "Per-call probe timeout in milliseconds (100..=300000, default 30000); only valid together with probe" },
-                            "models_timeout_ms": { "type": "integer", "description": "Timeout in milliseconds for the plain checks' GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router. Does not bound probe completions." }
+                            "models_timeout_ms": { "type": "integer", "description": "Timeout in milliseconds for the plain checks' GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router. Does not bound probe completions." },
+                            "local_offer": { "type": "string", "enum": ["accept", "decline", "reset"], "description": "Explicit answer to the Vibe Local offer (ADR-113), applied before the checks report: accept adds the detected node as a provider (fails closed when none is detected), decline remembers the no, reset forgets the answer so the next detection offers again. Omit to only report." }
                         }
                     }
                 },
@@ -1003,7 +1005,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     let models_timeout_ms = resolved_models_timeout_ms(None)?;
                     match fetch_v1_models_detailed_default(models_timeout_ms) {
                         Ok(advertised) => {
-                            let results: Vec<Value> =
+                            let mut results: Vec<Value> =
                                 validate_against_router(&roles, &advertised)
                                     .into_iter()
                                     .map(|v| match v {
@@ -1025,6 +1027,11 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                         } => json!({"role": role, "model": model, "fallback": true, "status": "unknown", "reason": "fallback not advertised by the Router"}),
                                     })
                                     .collect();
+                            // ADR-113: local targets validate
+                            // against the accepted catalogue.
+                            results.extend(validate_local_targets(r, &roles).iter().map(|v| {
+                                json!({"role": v.role, "model": v.model, "fallback": v.fallback, "status": if v.ok { "local" } else { "unknown" }, "reason": v.reason})
+                            }));
                             Ok(tool_text(&json!({
                                 "file_exists": true,
                                 "router_reachable": true,
@@ -1038,6 +1045,14 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                 .map(|(role, entry)| {
                                     if entry.is_external() {
                                         json!({"role": role, "model": entry.model, "status": "external", "reason": "caller-supplied; no Router validation needed"})
+                                    } else if entry.is_local() {
+                                        let v = validate_local_targets(r, &roles)
+                                            .into_iter()
+                                            .find(|v| &v.role == role && !v.fallback);
+                                        match v {
+                                            Some(v) => json!({"role": role, "model": entry.model, "status": if v.ok { "local" } else { "unknown" }, "reason": v.reason}),
+                                            None => json!({"role": role, "model": entry.model, "status": "unvalidated", "reason": "local target could not be validated"}),
+                                        }
                                     } else {
                                         json!({"role": role, "model": entry.model, "status": "unvalidated", "reason": format!("Router unreachable: {e}")})
                                     }
@@ -1649,6 +1664,24 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 }
             };
             let models_timeout_ms = models_timeout_arg(args)?;
+            // ADR-113: an explicit offer answer applies before the
+            // checks report the resulting state; a bad slug or an
+            // accept with no node detected is an error, never a
+            // silent no-op.
+            let offer_message = match args.get("local_offer") {
+                None => None,
+                Some(v) => {
+                    let slug = v.as_str().ok_or_else(|| {
+                        json!({"code": -32602, "message": "`local_offer` must be a string (accept|decline|reset)"})
+                    })?;
+                    let action = LocalOfferAction::parse(slug)
+                        .map_err(|e| json!({"code": -32602, "message": e}))?;
+                    Some(
+                        apply_local_offer_action(r, action)
+                            .map_err(|e| json!({"code": -32602, "message": e}))?,
+                    )
+                }
+            };
             let checks = run_doctor_checks(r, models_timeout_ms);
             let probe_report = if probe {
                 Some(run_doctor_probe(r, probe_timeout_ms))
@@ -1661,6 +1694,9 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 "checks": checks,
                 "failed": failed,
             });
+            if let Some(message) = &offer_message {
+                doc["local_offer"] = json!(message);
+            }
             if let Some(report) = &probe_report {
                 doc["probe"] = serde_json::to_value(report).unwrap_or_default();
             }

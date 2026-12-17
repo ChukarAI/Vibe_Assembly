@@ -15,8 +15,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use va_core::agent_roles::{load_agent_roles, validate_against_router, AgentRoles};
-use va_core::local_node::{local_endpoint, probe_vibe_local};
+use va_core::agent_roles::{
+    load_agent_roles, local_role_targets, validate_against_router, AgentRoles,
+};
+use va_core::local_node::{
+    clear_local_offer, load_local_offer, local_health_label, local_model_id, local_offer_decision,
+    local_offer_target, local_tier_statement, local_token, probe_vibe_local, save_local_offer,
+    LocalNodeStatus, LocalOfferDecision, LocalOfferRecord, LocalOfferState,
+};
 use va_core::modes::ReasoningEffort;
 use va_core::router_client::{
     chat_completion, fetch_v1_models_detailed_default, resolve_models_timeout_ms,
@@ -65,6 +71,120 @@ impl DoctorCheck {
     }
 }
 
+/// The local-node facts one doctor pass works from (ADR-113): the
+/// probed node (if any), the persisted offer answer (or why it could
+/// not be read), and the endpoint that was probed. Gathered once in
+/// [`run_doctor_checks`] so tests can drive every offer state without
+/// a node on the machine.
+#[derive(Debug, Clone)]
+pub struct LocalDoctorState {
+    pub node: Option<LocalNodeStatus>,
+    pub record: Result<Option<LocalOfferRecord>, String>,
+    pub host: String,
+    pub port: u16,
+}
+
+impl LocalDoctorState {
+    /// Probe the workspace's offer target and read its record.
+    pub fn gather(root: &Path) -> Self {
+        let (host, port) = local_offer_target(root);
+        let node = probe_vibe_local(&host, port, 300);
+        Self {
+            node,
+            record: load_local_offer(root),
+            host,
+            port,
+        }
+    }
+
+    /// No node, no answer: the normal optional case.
+    pub fn absent() -> Self {
+        let (host, port) = va_core::local_node::local_endpoint();
+        Self {
+            node: None,
+            record: Ok(None),
+            host,
+            port,
+        }
+    }
+}
+
+/// An explicit answer to the local-node offer (ADR-113), from
+/// `doctor --accept-local | --decline-local | --reset-local-offer`
+/// (or the MCP `local_offer` argument). Doctor is otherwise
+/// read-only; these flags are the one deliberate write, and only on
+/// the operator's explicit ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalOfferAction {
+    Accept,
+    Decline,
+    Reset,
+}
+
+impl LocalOfferAction {
+    /// Parse the MCP/CLI slug, fail-closed.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "accept" => Ok(LocalOfferAction::Accept),
+            "decline" => Ok(LocalOfferAction::Decline),
+            "reset" => Ok(LocalOfferAction::Reset),
+            other => Err(format!(
+                "unknown local offer action `{other}` (expected accept|decline|reset)"
+            )),
+        }
+    }
+}
+
+/// Apply one offer answer and state what happened. Accept requires a
+/// detected node — accepting an absent endpoint would record a
+/// provider that was never seen, so it fails closed and records
+/// nothing. Decline records even when no node answers today: the
+/// operator said no, and a later detection stays quiet. Reset
+/// forgets the answer so the next detection offers again.
+pub fn apply_local_offer_action(root: &Path, action: LocalOfferAction) -> Result<String, String> {
+    match action {
+        LocalOfferAction::Reset => {
+            clear_local_offer(root)?;
+            Ok(
+                "local-node offer reset — the next detected Vibe Local will be offered again"
+                    .to_string(),
+            )
+        }
+        LocalOfferAction::Accept => {
+            let (host, port) = local_offer_target(root);
+            let node = probe_vibe_local(&host, port, 400).ok_or_else(|| {
+                format!(
+                    "no Vibe Local detected at {host}:{port} — start it first; nothing was recorded"
+                )
+            })?;
+            let record = LocalOfferRecord::for_node(LocalOfferState::Accepted, &node);
+            save_local_offer(root, &record)?;
+            Ok(format!(
+                "Vibe Local added as a provider ({}) — its models join the pool and `local:<model-id>` role targets route to it",
+                local_health_label(Some(&node))
+            ))
+        }
+        LocalOfferAction::Decline => {
+            let (host, port) = local_offer_target(root);
+            let node = probe_vibe_local(&host, port, 300);
+            let record = match &node {
+                Some(node) => LocalOfferRecord::for_node(LocalOfferState::Declined, node),
+                None => LocalOfferRecord {
+                    state: LocalOfferState::Declined,
+                    host,
+                    port,
+                    model: None,
+                },
+            };
+            save_local_offer(root, &record)?;
+            Ok(
+                "Vibe Local declined — remembered for this workspace; reset with `doctor --reset-local-offer` to be offered again"
+                    .to_string(),
+            )
+        }
+    }
+}
+
 /// Run every check. The Router is fetched at most once and the result
 /// shared between the checks that need it. This path makes no
 /// completion calls, ever (ADR-063): the only Router traffic is the
@@ -83,7 +203,7 @@ pub fn run_doctor_checks(root: &Path, models_timeout_ms: Option<u64>) -> Vec<Doc
                 "invalid models timeout: {e} (no Router call was made)"
             )),
         };
-    run_doctor_checks_with(root, &advertised)
+    run_doctor_checks_with(root, &advertised, &LocalDoctorState::gather(root))
 }
 
 /// [`run_doctor_checks`] with the model-list fetch already done, so
@@ -92,6 +212,7 @@ pub fn run_doctor_checks(root: &Path, models_timeout_ms: Option<u64>) -> Vec<Doc
 fn run_doctor_checks_with(
     root: &Path,
     advertised: &Result<Vec<GatewayModel>, String>,
+    local: &LocalDoctorState,
 ) -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
 
@@ -244,19 +365,105 @@ fn run_doctor_checks_with(
         }
     }
 
-    // 7. Vibe Local reachable (info-only: local models are optional).
-    let (host, port) = local_endpoint();
-    if probe_vibe_local(&host, port, 300).is_some() {
-        checks.push(DoctorCheck::pass(
+    // 7. Vibe Local health + offer state (ADR-113). Local models are
+    // optional: absence is a pass with the fact stated, never a
+    // warning and never offer spam. A detected node with no recorded
+    // answer is the one offer; a decline is remembered and stays a
+    // pass; an accepted node that stopped answering warns, because
+    // local roles now depend on it.
+    let health = local_health_label(local.node.as_ref());
+    match &local.record {
+        Err(e) => checks.push(DoctorCheck::warn(
             "vibe_local_reachable",
-            format!("Vibe Local answers at {host}:{port}"),
-        ));
-    } else {
-        checks.push(DoctorCheck::warn(
-            "vibe_local_reachable",
-            format!("no Vibe Local at {host}:{port} — local models unavailable"),
-            "start Vibe Local (`vibe-assembly-agent up` spawns it when found), or ignore this if the Router serves every model",
-        ));
+            format!("{health} · offer record unreadable: {e}"),
+            "reset it with `vibe-assembly-agent doctor --reset-local-offer` (local routing stays off until then)",
+        )),
+        Ok(record) => {
+            match local_offer_decision(local.node.is_some(), record.as_ref()) {
+                LocalOfferDecision::Absent => {
+                    if record
+                        .as_ref()
+                        .is_some_and(|r| r.state == LocalOfferState::Accepted)
+                    {
+                        checks.push(DoctorCheck::warn(
+                            "vibe_local_reachable",
+                            format!(
+                                "accepted Vibe Local at {}:{} is not answering — local roles will fail over or refuse",
+                                local.host, local.port
+                            ),
+                            "start Vibe Local, or reset the offer with `vibe-assembly-agent doctor --reset-local-offer`",
+                        ));
+                    } else if record.is_some() {
+                        checks.push(DoctorCheck::pass(
+                            "vibe_local_reachable",
+                            format!("{health} · offer declined (remembered)"),
+                        ));
+                    } else {
+                        checks.push(DoctorCheck::pass("vibe_local_reachable", health));
+                    }
+                }
+                LocalOfferDecision::Offer => checks.push(DoctorCheck::warn(
+                    "vibe_local_reachable",
+                    format!("Vibe Local detected · {health} · not yet a provider"),
+                    "add it with `vibe-assembly-agent doctor --accept-local`, or decline with `--decline-local` (remembered; Assembly runs fully without it)",
+                )),
+                LocalOfferDecision::Accepted => checks.push(DoctorCheck::pass(
+                    "vibe_local_reachable",
+                    format!("{health} · provider (accepted)"),
+                )),
+                LocalOfferDecision::Declined => checks.push(DoctorCheck::pass(
+                    "vibe_local_reachable",
+                    format!("{health} · offer declined (remembered)"),
+                )),
+            }
+        }
+    }
+
+    // 8. Local role targets resolve against the accepted catalogue
+    // (ADR-113) — only when the map names any, so a workspace without
+    // local roles sees no extra check. The stated tier rides along:
+    // a local role's strength is part of its health.
+    let targets = local_role_targets(&roles);
+    if !targets.is_empty() {
+        let accepted = matches!(
+            &local.record,
+            Ok(Some(record)) if record.state == LocalOfferState::Accepted
+        );
+        let mut problems: Vec<String> = Vec::new();
+        let mut stated: Vec<String> = Vec::new();
+        for (role, inner, fallback) in &targets {
+            stated.push(format!(
+                "role `{role}`{} → local:{inner} ({})",
+                if *fallback { " fallback" } else { "" },
+                local_tier_statement(inner)
+            ));
+            match &local.node {
+                Some(node) if accepted && node.models.iter().any(|m| m == inner) => {}
+                Some(node) if accepted => problems.push(format!(
+                    "role `{role}` targets `local:{inner}`, which the accepted node does not advertise (it serves: {})",
+                    if node.models.is_empty() {
+                        "no models".to_string()
+                    } else {
+                        node.models.join(", ")
+                    }
+                )),
+                _ => problems.push(format!(
+                    "role `{role}` targets `local:{inner}` but no accepted Vibe Local node is answering"
+                )),
+            }
+        }
+        if problems.is_empty() {
+            checks.push(DoctorCheck::pass(
+                "local_models_resolvable",
+                stated.join("; "),
+            ));
+        } else {
+            checks.push(DoctorCheck::fail(
+                "local_models_resolvable",
+                problems.join("; "),
+                "start Vibe Local and accept it (`vibe-assembly-agent doctor --accept-local`), load the named model, or map the role to a Router model",
+            ));
+        }
     }
 
     checks
@@ -480,6 +687,7 @@ fn probe_roles_at(
     timeout_ms: u64,
     endpoint: &RouterEndpoint,
     auth: &RouterAuth,
+    local: Option<(String, u16)>,
 ) -> DoctorProbe {
     // Credentials are scrubbed from any error text before it can reach
     // the report: an upstream that echoes request headers in its error
@@ -494,6 +702,7 @@ fn probe_roles_at(
     let mut complete = move |role: &str, model: &str, effort: ReasoningEffort| {
         let endpoint = endpoint.clone();
         let auth = auth.clone();
+        let local = local.clone();
         let secrets = secrets.clone();
         let role = role.to_string();
         let model = model.to_string();
@@ -509,18 +718,43 @@ fn probe_roles_at(
             // The same completion path a run uses (ADR-057): the one
             // resolved endpoint, discovered auth, the role's effort —
             // only the prompt, the output cap, and the timeout differ.
-            let completion = chat_completion(
-                &endpoint.host,
-                endpoint.port,
-                &endpoint.chat_path,
-                &auth,
-                &ctx,
-                &model,
-                &messages,
-                0.0,
-                Some(PROBE_MAX_TOKENS),
-                timeout_ms,
-            )
+            // A `local:` target probes the accepted local endpoint
+            // with the inner id (ADR-113); without an accepted node
+            // it fails closed here and is never sent to the Router.
+            let completion = match local_model_id(&model) {
+                Some(inner) => match &local {
+                    Some((host, port)) => chat_completion(
+                        host,
+                        *port,
+                        "/v1/chat/completions",
+                        &RouterAuth {
+                            bearer: local_token(),
+                            api_key: None,
+                        },
+                        &ctx,
+                        inner,
+                        &messages,
+                        0.0,
+                        Some(PROBE_MAX_TOKENS),
+                        timeout_ms,
+                    ),
+                    None => Err(format!(
+                        "connect: local target `{model}` has no accepted Vibe Local endpoint — run `vibe-assembly-agent doctor --accept-local` with Vibe Local running"
+                    )),
+                },
+                None => chat_completion(
+                    &endpoint.host,
+                    endpoint.port,
+                    &endpoint.chat_path,
+                    &auth,
+                    &ctx,
+                    &model,
+                    &messages,
+                    0.0,
+                    Some(PROBE_MAX_TOKENS),
+                    timeout_ms,
+                ),
+            }
             .map_err(|e| scrub_secrets(&e, &secrets))?;
             if completion.content.trim().is_empty() {
                 return Err(
@@ -567,16 +801,31 @@ pub fn run_doctor_probe(root: &Path, timeout_ms: u64) -> DoctorProbe {
             ))
         }
     };
+    // A map whose probed candidates are all external/local never
+    // calls the Router (ADR-113), so a malformed Router override
+    // does not block its probe; the default endpoint value is then
+    // never used, exactly as in the planner.
+    let router_needed = roles.roles.values().any(|entry| {
+        !entry.is_external()
+            && (local_model_id(&entry.model).is_none()
+                || entry
+                    .fallbacks
+                    .first()
+                    .is_some_and(|f| local_model_id(f).is_none()))
+    });
     let endpoint = match resolve_router_endpoint() {
         Ok(endpoint) => endpoint,
-        Err(e) => {
+        Err(e) if router_needed => {
             return cannot_probe(format!(
                 "cannot probe: invalid router endpoint: {e} — fix or unset the named VIBE_ROUTER_* variable; no completion was sent"
             ))
         }
+        Err(_) => va_core::router_client::RouterEndpoint::default_endpoint(),
     };
     let auth = RouterAuth::discover(Some(root));
-    probe_roles_at(&roles, timeout_ms, &endpoint, &auth)
+    let local =
+        va_core::local_node::accepted_local_node(root, 400).map(|node| (node.host, node.port));
+    probe_roles_at(&roles, timeout_ms, &endpoint, &auth, local)
 }
 
 #[cfg(test)]
@@ -662,7 +911,13 @@ mod tests {
     fn probe_healthy_model_reports_ok_and_latency() {
         let roles = roles_from(r#"{"version":3,"roles":{"code":{"model":"healthy-model"}}}"#);
         let (port, server, seen) = run_mock_router(vec![(200, ok_body())]);
-        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        let report = probe_roles_at(
+            &roles,
+            5_000,
+            &endpoint_at(port),
+            &RouterAuth::default(),
+            None,
+        );
         server.join().unwrap();
         assert!(!report.failed, "{report:?}");
         assert_eq!(report.roles.len(), 1);
@@ -702,7 +957,13 @@ mod tests {
             503,
             r#"{"error":{"message":"overloaded"}}"#.to_string(),
         )]);
-        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        let report = probe_roles_at(
+            &roles,
+            5_000,
+            &endpoint_at(port),
+            &RouterAuth::default(),
+            None,
+        );
         server.join().unwrap();
         assert!(report.failed, "no fallback: a dead primary fails the probe");
         assert_eq!(report.roles[0].status, "fail");
@@ -717,7 +978,13 @@ mod tests {
             401,
             r#"{"error":{"message":"bad key"}}"#.to_string(),
         )]);
-        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        let report = probe_roles_at(
+            &roles,
+            5_000,
+            &endpoint_at(port),
+            &RouterAuth::default(),
+            None,
+        );
         server.join().unwrap();
         assert!(report.failed);
         let primary = report.roles[0].primary.as_ref().unwrap();
@@ -736,7 +1003,13 @@ mod tests {
             (503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
             (200, ok_body()),
         ]);
-        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        let report = probe_roles_at(
+            &roles,
+            5_000,
+            &endpoint_at(port),
+            &RouterAuth::default(),
+            None,
+        );
         server.join().unwrap();
         assert!(!report.failed, "the fallback covers the role: {report:?}");
         let boss = report.roles.iter().find(|r| r.role == "boss").unwrap();
@@ -755,7 +1028,13 @@ mod tests {
             (200, ok_body()),
             (503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
         ]);
-        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        let report = probe_roles_at(
+            &roles,
+            5_000,
+            &endpoint_at(port),
+            &RouterAuth::default(),
+            None,
+        );
         server.join().unwrap();
         assert!(!report.failed);
         let code = report.roles.iter().find(|r| r.role == "code").unwrap();
@@ -769,7 +1048,13 @@ mod tests {
             (503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
             (503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
         ]);
-        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &RouterAuth::default());
+        let report = probe_roles_at(
+            &roles,
+            5_000,
+            &endpoint_at(port),
+            &RouterAuth::default(),
+            None,
+        );
         server.join().unwrap();
         assert!(report.failed);
         let code = report.roles.iter().find(|r| r.role == "code").unwrap();
@@ -812,12 +1097,222 @@ mod tests {
             bearer: Some("secret-token-value".to_string()),
             api_key: Some("secret-api-key".to_string()),
         };
-        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &auth);
+        let report = probe_roles_at(&roles, 5_000, &endpoint_at(port), &auth, None);
         server.join().unwrap();
         let json = serde_json::to_string(&report).unwrap();
         assert!(!json.contains("secret-token-value"), "{json}");
         assert!(!json.contains("secret-api-key"), "{json}");
         assert!(json.contains("[redacted]"), "{json}");
+    }
+
+    fn local_state(
+        node: Option<LocalNodeStatus>,
+        record: Result<Option<LocalOfferRecord>, String>,
+    ) -> LocalDoctorState {
+        LocalDoctorState {
+            node,
+            record,
+            host: "127.0.0.1".to_string(),
+            port: 20129,
+        }
+    }
+
+    fn detected_node() -> LocalNodeStatus {
+        LocalNodeStatus {
+            host: "127.0.0.1".to_string(),
+            port: 20129,
+            endpoint: "http://127.0.0.1:20129".to_string(),
+            reachable: true,
+            models: vec!["qwen3-1.7b".to_string()],
+            backend: Some("vulkan".to_string()),
+            device: None,
+            lan: false,
+            latency_ms: Some(3),
+        }
+    }
+
+    fn doctor_root(tag: &str, roles_doc: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "va-doctor-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        std::fs::write(root.join(".ai").join("agent_roles.json"), roles_doc).unwrap();
+        root
+    }
+
+    #[test]
+    fn doctor_local_offer_states_are_honest_and_never_spam() {
+        // ADR-113 item 4: no local node => no error, no offer, normal
+        // operation. The check passes and states the optional fact.
+        let root = doctor_root(
+            "local-absent",
+            r#"{"version":3,"roles":{"code":{"model":"healthy-model"}}}"#,
+        );
+        let advertised = Ok(vec![GatewayModel {
+            id: "healthy-model".to_string(),
+            ..Default::default()
+        }]);
+        let checks = run_doctor_checks_with(&root, &advertised, &LocalDoctorState::absent());
+        let local = checks
+            .iter()
+            .find(|c| c.name == "vibe_local_reachable")
+            .unwrap();
+        assert_eq!(local.status, "pass", "{checks:?}");
+        assert!(local.detail.contains("optional"), "{}", local.detail);
+        assert!(local.fix.is_none(), "absence offers nothing: {local:?}");
+        assert!(
+            checks.iter().all(|c| c.name != "local_models_resolvable"),
+            "no local targets, no extra check: {checks:?}"
+        );
+
+        // Detected, no answer: the one offer, with both answers named.
+        let checks = run_doctor_checks_with(
+            &root,
+            &advertised,
+            &local_state(Some(detected_node()), Ok(None)),
+        );
+        let local = checks
+            .iter()
+            .find(|c| c.name == "vibe_local_reachable")
+            .unwrap();
+        assert_eq!(local.status, "warn");
+        assert!(
+            local.detail.contains("3 ms"),
+            "health badge: {}",
+            local.detail
+        );
+        assert!(local.detail.contains("qwen3-1.7b"), "{}", local.detail);
+        assert!(
+            local.detail.contains("weak"),
+            "stated tier: {}",
+            local.detail
+        );
+        let fix = local.fix.as_deref().unwrap();
+        assert!(fix.contains("--accept-local"), "{fix}");
+        assert!(fix.contains("--decline-local"), "{fix}");
+
+        // Declined: remembered, quiet pass, health still stated.
+        let declined = LocalOfferRecord::for_node(LocalOfferState::Declined, &detected_node());
+        let checks = run_doctor_checks_with(
+            &root,
+            &advertised,
+            &local_state(Some(detected_node()), Ok(Some(declined))),
+        );
+        let local = checks
+            .iter()
+            .find(|c| c.name == "vibe_local_reachable")
+            .unwrap();
+        assert_eq!(local.status, "pass");
+        assert!(
+            local.detail.contains("declined (remembered)"),
+            "{}",
+            local.detail
+        );
+        assert!(local.fix.is_none());
+
+        // Accepted but down: warn, because local roles depend on it.
+        let accepted = LocalOfferRecord::for_node(LocalOfferState::Accepted, &detected_node());
+        let checks =
+            run_doctor_checks_with(&root, &advertised, &local_state(None, Ok(Some(accepted))));
+        let local = checks
+            .iter()
+            .find(|c| c.name == "vibe_local_reachable")
+            .unwrap();
+        assert_eq!(local.status, "warn");
+        assert!(local.detail.contains("not answering"), "{}", local.detail);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doctor_local_targets_resolve_against_the_local_catalogue() {
+        let root = doctor_root(
+            "local-targets",
+            r#"{"version":3,"roles":{"chat":{"model":"local:qwen3-1.7b"}}}"#,
+        );
+        // Router down does not fail a local role: models_resolvable
+        // warns about the Router, local check judges the local list.
+        let advertised: Result<Vec<GatewayModel>, String> = Err("down".to_string());
+        let accepted = LocalOfferRecord::for_node(LocalOfferState::Accepted, &detected_node());
+        let checks = run_doctor_checks_with(
+            &root,
+            &advertised,
+            &local_state(Some(detected_node()), Ok(Some(accepted))),
+        );
+        let local = checks
+            .iter()
+            .find(|c| c.name == "local_models_resolvable")
+            .unwrap();
+        assert_eq!(local.status, "pass", "{checks:?}");
+        assert!(local.detail.contains("weak · 1.7B"), "{}", local.detail);
+
+        // Not accepted: the local target fails with the accept fix.
+        let checks = run_doctor_checks_with(
+            &root,
+            &advertised,
+            &local_state(Some(detected_node()), Ok(None)),
+        );
+        let local = checks
+            .iter()
+            .find(|c| c.name == "local_models_resolvable")
+            .unwrap();
+        assert_eq!(local.status, "fail");
+        assert!(local.fix.as_deref().unwrap().contains("--accept-local"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_local_offer_action_persists_and_fails_closed() {
+        let root = doctor_root("local-apply", r#"{"version":3,"roles":{}}"#);
+        // Decline with no node answering still records the answer.
+        // (The offer target here is the default endpoint; whether a
+        // node answers on it in the sandbox, the record must land.)
+        let message = apply_local_offer_action(&root, LocalOfferAction::Decline).unwrap();
+        assert!(message.contains("declined"), "{message}");
+        let record = load_local_offer(&root).unwrap().unwrap();
+        assert_eq!(record.state, LocalOfferState::Declined);
+        // Reset forgets it.
+        apply_local_offer_action(&root, LocalOfferAction::Reset).unwrap();
+        assert_eq!(load_local_offer(&root).unwrap(), None);
+        // Slug parsing is fail-closed.
+        assert_eq!(
+            LocalOfferAction::parse("accept"),
+            Ok(LocalOfferAction::Accept)
+        );
+        assert!(LocalOfferAction::parse("maybe").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_local_target_completes_on_the_local_endpoint() {
+        // ADR-113: --probe sends a local target to the local endpoint
+        // with the inner id; the Router mock must see nothing, and
+        // without an accepted endpoint the probe fails closed.
+        let roles = roles_from(r#"{"version":3,"roles":{"chat":{"model":"local:qwen3-1.7b"}}}"#);
+        let (local_port, local_server, local_seen) = run_mock_router(vec![(200, ok_body())]);
+        let report = probe_roles_at(
+            &roles,
+            5_000,
+            &endpoint_at(1),
+            &RouterAuth::default(),
+            Some(("127.0.0.1".to_string(), local_port)),
+        );
+        local_server.join().unwrap();
+        assert!(!report.failed, "{report:?}");
+        let requests = local_seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("qwen3-1.7b"), "{}", requests[0]);
+        assert!(!requests[0].contains("local:qwen3"), "{}", requests[0]);
+        drop(requests);
+
+        let report = probe_roles_at(&roles, 5_000, &endpoint_at(1), &RouterAuth::default(), None);
+        assert!(report.failed, "no accepted endpoint fails closed");
+        let primary = report.roles[0].primary.as_ref().unwrap();
+        assert!(primary.error.as_deref().unwrap().contains("--accept-local"));
     }
 
     #[test]
@@ -840,7 +1335,7 @@ mod tests {
             price_micros: None,
             ..Default::default()
         }]);
-        let checks = run_doctor_checks_with(&root, &advertised);
+        let checks = run_doctor_checks_with(&root, &advertised, &LocalDoctorState::absent());
         assert!(checks.iter().all(|c| c.status != "fail"), "{checks:?}");
         assert!(
             checks.iter().all(|c| !c.name.contains("probe")),

@@ -5,12 +5,25 @@
 //! announces itself (and LAN Pocket Workers) over UDP on port `20131`.
 //! Everything here is dependency-free `std::net` so the workspace stays
 //! offline-buildable.
+//!
+//! The node is an *optional* provider (ADR-113): Assembly runs fully
+//! without it, detection only ever produces an offer, and the user's
+//! accept/decline answer persists in `.ai/local_node.json` so a decline
+//! is remembered across restarts and surfaces. Local models join the
+//! pool, the desktop catalogue, and role-map routing only after an
+//! explicit accept — never silently. A role-map entry names a local
+//! model as `local:<model-id>` so the target endpoint is stated in the
+//! map itself, not guessed from an id collision with the Router.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use crate::model_profile::{parse_param_billions, ModelSignals, StrengthTier};
+use crate::runtime::AtomicStateSync;
 
 pub const DEFAULT_LOCAL_HOST: &str = "127.0.0.1";
 pub const DEFAULT_LOCAL_PORT: u16 = 20129;
@@ -34,6 +47,12 @@ pub struct LocalNodeStatus {
     /// True when the node was discovered over LAN UDP rather than probed
     /// directly on this machine.
     pub lan: bool,
+    /// Measured `GET /v1/models` round-trip in milliseconds (ADR-113
+    /// health badge). `None` when no probe measured it — an announced
+    /// worker whose HTTP enrichment failed, or a record written before
+    /// this field existed. Never invented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
 }
 
 /// Resolve the local node endpoint from the environment.
@@ -89,8 +108,10 @@ pub fn normalize_backend(raw: &str) -> Option<String> {
 /// Returns `None` when the node is unreachable, answers non-2xx, or returns
 /// a body that is not a valid OpenAI-style model catalogue.
 pub fn probe_vibe_local(host: &str, port: u16, timeout_ms: u64) -> Option<LocalNodeStatus> {
+    let started = Instant::now();
     let (status, headers, body) =
         http_get_local(host, port, "/v1/models", Duration::from_millis(timeout_ms)).ok()?;
+    let latency_ms = started.elapsed().as_millis() as u64;
     if !(200..300).contains(&status) {
         return None;
     }
@@ -116,6 +137,7 @@ pub fn probe_vibe_local(host: &str, port: u16, timeout_ms: u64) -> Option<LocalN
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty()),
         lan: false,
+        latency_ms: Some(latency_ms),
     })
 }
 
@@ -177,9 +199,13 @@ pub fn discover_lan_workers(discovery_port: u16, timeout_ms: u64) -> Vec<LocalNo
                 }
                 worker.backend = worker.backend.take().or(probed.backend);
                 worker.device = worker.device.take().or(probed.device);
+                worker.latency_ms = probed.latency_ms;
                 worker.reachable = true;
             }
-            None => worker.reachable = false,
+            None => {
+                worker.reachable = false;
+                worker.latency_ms = None;
+            }
         }
     }
     workers
@@ -267,7 +293,347 @@ pub fn parse_worker_announcement(
             .filter(|d| !d.is_empty())
             .cloned(),
         lan: true,
+        // An announcement measures nothing; the enrichment probe in
+        // `discover_lan_workers` fills this in when HTTP answers.
+        latency_ms: None,
     })
+}
+
+// ------------------------------------------------------------ offer state
+//
+// ADR-113: detection produces an offer, never a silent provider. The
+// answer persists per workspace in `.ai/local_node.json`, shared by the
+// desktop, both doctors, the model pool, and role-map routing, so a
+// decline on one surface is a decline on every surface and across
+// restarts. Re-offering happens only on an explicit reset
+// (`doctor --reset-local-offer` and kin), never on a timer.
+
+/// File name (inside `.ai/`) holding the local-node offer answer.
+pub const LOCAL_OFFER_FILE: &str = "local_node.json";
+/// The role-map prefix naming a Vibe Local model: `local:<model-id>`.
+/// The prefix is the target statement — a plain id always means the
+/// Router, so an id collision can never reroute a role by accident.
+pub const LOCAL_MODEL_PREFIX: &str = "local:";
+
+/// The inner model id of a `local:<model-id>` role-map target, or
+/// `None` when the id is not a well-formed local target. Fail-closed:
+/// an empty or whitespace-bearing inner id is not a target at all, so
+/// `local:` alone can never reach a completion call.
+pub fn local_model_id(model: &str) -> Option<&str> {
+    let inner = model.strip_prefix(LOCAL_MODEL_PREFIX)?;
+    if inner.is_empty() || inner.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(inner)
+}
+
+/// Whether a role-map model id targets the local endpoint.
+pub fn is_local_model(model: &str) -> bool {
+    local_model_id(model).is_some()
+}
+
+/// The user's persisted answer to the local-node offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalOfferState {
+    /// Add Vibe Local as a provider: its models join the pool and the
+    /// desktop catalogue, and `local:` role targets may route to it.
+    Accepted,
+    /// Do not add it, and do not ask again until an explicit reset.
+    Declined,
+}
+
+impl LocalOfferState {
+    /// Canonical slug as written in `.ai/local_node.json`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LocalOfferState::Accepted => "accepted",
+            LocalOfferState::Declined => "declined",
+        }
+    }
+}
+
+/// One persisted offer answer: the state plus the endpoint it was
+/// answered for, so an accepted node is probed where the user accepted
+/// it even if the environment later points elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalOfferRecord {
+    pub state: LocalOfferState,
+    pub host: String,
+    pub port: u16,
+    /// The model the node advertised when the offer was answered, when
+    /// it advertised one. Recorded for the health line; routing always
+    /// re-probes the live catalogue, never trusts this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl LocalOfferRecord {
+    /// The record for answering the offer on a detected node.
+    pub fn for_node(state: LocalOfferState, node: &LocalNodeStatus) -> Self {
+        Self {
+            state,
+            host: node.host.clone(),
+            port: node.port,
+            model: node.models.first().cloned(),
+        }
+    }
+
+    /// Base URL of the endpoint this answer was given for.
+    pub fn endpoint(&self) -> String {
+        format!("http://{}:{}", self.host, self.port)
+    }
+}
+
+fn local_offer_path(root: &Path) -> PathBuf {
+    root.join(".ai").join(LOCAL_OFFER_FILE)
+}
+
+/// Load the persisted offer answer for a workspace. `Ok(None)` when no
+/// answer was ever recorded (the offer may be made). A present but
+/// malformed file is an error: callers fail closed — no offer, no
+/// local routing — and surface the reason instead of guessing.
+pub fn load_local_offer(root: &Path) -> Result<Option<LocalOfferRecord>, String> {
+    let path = local_offer_path(root);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    parse_local_offer(&text).map(Some)
+}
+
+/// Parse and validate one offer document. Strict, like the role map:
+/// an unknown key, a bad state, or an unusable endpoint is an error
+/// naming the field, never a silent default.
+pub fn parse_local_offer(text: &str) -> Result<LocalOfferRecord, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid {LOCAL_OFFER_FILE}: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| format!("invalid {LOCAL_OFFER_FILE}: top level must be an object"))?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "version" | "state" | "host" | "port" | "model"
+        ) {
+            return Err(format!(
+                "invalid {LOCAL_OFFER_FILE}: unknown top-level key `{key}`"
+            ));
+        }
+    }
+    let version = obj.get("version").and_then(|v| v.as_u64()).ok_or_else(|| {
+        format!("invalid {LOCAL_OFFER_FILE}: `version` is required and must be a number")
+    })?;
+    if version != 1 {
+        return Err(format!(
+            "invalid {LOCAL_OFFER_FILE}: unsupported version {version} (expected 1)"
+        ));
+    }
+    let state = match obj.get("state").and_then(|v| v.as_str()) {
+        Some("accepted") => LocalOfferState::Accepted,
+        Some("declined") => LocalOfferState::Declined,
+        other => {
+            return Err(format!(
+                "invalid {LOCAL_OFFER_FILE}: `state` must be accepted|declined (got {other:?})"
+            ))
+        }
+    };
+    let host = obj
+        .get("host")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && !h.chars().any(char::is_whitespace))
+        .ok_or_else(|| {
+            format!("invalid {LOCAL_OFFER_FILE}: `host` must be a non-empty host name or address")
+        })?
+        .to_string();
+    let port = obj
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0)
+        .ok_or_else(|| format!("invalid {LOCAL_OFFER_FILE}: `port` must be 1..=65535"))?;
+    let model = match obj.get("model") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !m.chars().any(char::is_whitespace))
+                .ok_or_else(|| {
+                    format!("invalid {LOCAL_OFFER_FILE}: `model` must be a model id string")
+                })?
+                .to_string(),
+        ),
+    };
+    Ok(LocalOfferRecord {
+        state,
+        host,
+        port,
+        model,
+    })
+}
+
+/// Serialize an offer answer in canonical form.
+pub fn serialize_local_offer(record: &LocalOfferRecord) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("version".to_string(), serde_json::Value::from(1));
+    obj.insert(
+        "state".to_string(),
+        serde_json::Value::String(record.state.as_str().to_string()),
+    );
+    obj.insert(
+        "host".to_string(),
+        serde_json::Value::String(record.host.clone()),
+    );
+    obj.insert("port".to_string(), serde_json::Value::from(record.port));
+    if let Some(model) = &record.model {
+        obj.insert(
+            "model".to_string(),
+            serde_json::Value::String(model.clone()),
+        );
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_default()
+}
+
+/// Persist an offer answer atomically. The `.ai/` directory is created
+/// when missing: answering the offer in a fresh workspace must not fail
+/// for want of a directory the answer itself belongs in.
+pub fn save_local_offer(root: &Path, record: &LocalOfferRecord) -> Result<(), String> {
+    let path = local_offer_path(root);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    AtomicStateSync::write_atomic(&path, serialize_local_offer(record).as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Forget the persisted answer (explicit reset): the next detection
+/// offers again. Resetting when nothing was recorded is a no-op, not
+/// an error — the state the caller asked for already holds.
+pub fn clear_local_offer(root: &Path) -> Result<(), String> {
+    let path = local_offer_path(root);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove {}: {e}", path.display())),
+    }
+}
+
+/// What a surface should do about the local node right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalOfferDecision {
+    /// No node detected: no offer, no error, normal operation. This
+    /// holds even with a recorded answer — an accepted node that is
+    /// down is a health line, not a new offer.
+    Absent,
+    /// A node is detected and no answer is recorded: offer to add it.
+    Offer,
+    /// Detected and previously accepted: it is a provider already.
+    Accepted,
+    /// Detected and previously declined: stay quiet until a reset.
+    Declined,
+}
+
+/// The one offer decision every surface shares. A corrupt record is
+/// the caller's error path (fail closed, surface it); this function
+/// only ever sees a parsed record or none.
+pub fn local_offer_decision(
+    detected: bool,
+    record: Option<&LocalOfferRecord>,
+) -> LocalOfferDecision {
+    if !detected {
+        return LocalOfferDecision::Absent;
+    }
+    match record {
+        None => LocalOfferDecision::Offer,
+        Some(record) => match record.state {
+            LocalOfferState::Accepted => LocalOfferDecision::Accepted,
+            LocalOfferState::Declined => LocalOfferDecision::Declined,
+        },
+    }
+}
+
+/// The endpoint to probe for offer/health purposes in a workspace: the
+/// recorded endpoint when an answer exists (that is the node the user
+/// answered for), else the environment-resolved default. A corrupt
+/// record falls back to the environment endpoint for *detection* only;
+/// routing still fails closed on the corrupt record itself.
+pub fn local_offer_target(root: &Path) -> (String, u16) {
+    match load_local_offer(root) {
+        Ok(Some(record)) => (record.host, record.port),
+        _ => local_endpoint(),
+    }
+}
+
+/// The accepted local node, probed live, or `None` when the offer was
+/// never accepted, was declined, the record is corrupt, or the node is
+/// unreachable. This is the gate every consumer (pool, catalogue,
+/// role-map routing) goes through: no accept, no local models.
+pub fn accepted_local_node(root: &Path, timeout_ms: u64) -> Option<LocalNodeStatus> {
+    let record = load_local_offer(root).ok()??;
+    if record.state != LocalOfferState::Accepted {
+        return None;
+    }
+    probe_vibe_local(&record.host, record.port, timeout_ms)
+}
+
+/// The honest strength tier of a local model (ADR-113): derived from
+/// the parameter count stated in its id through the same table the
+/// Router signals use (ADR-081), and Weak when the id states no size.
+/// A local model gets no benefit of the doubt — unknown is Weak, so
+/// step sizing and harness weight stay on the safe side.
+pub fn local_model_tier(model: &str) -> StrengthTier {
+    ModelSignals::default()
+        .derive(model)
+        .unwrap_or(StrengthTier::Weak)
+}
+
+/// The tier with its basis stated, for doctor output, the desktop
+/// health badge, and catalogue blurbs: `weak · 1.7B in model id`, or
+/// `weak · size unknown (fail-closed)` when the id states no size.
+pub fn local_tier_statement(model: &str) -> String {
+    let tier = local_model_tier(model);
+    match parse_param_billions(model) {
+        Some(params) => {
+            let size = if params.fract() == 0.0 {
+                format!("{params:.0}")
+            } else {
+                format!("{params}")
+            };
+            format!("{} · {size}B in model id", tier.as_str())
+        }
+        None => format!("{} · size unknown (fail-closed)", tier.as_str()),
+    }
+}
+
+/// One health line for a probed node (ADR-113 badge): reachable,
+/// measured latency, first advertised model, and its stated tier.
+/// Absence is stated as the normal optional case, never as an error.
+/// A latency that was not measured is omitted, never invented.
+pub fn local_health_label(node: Option<&LocalNodeStatus>) -> String {
+    let Some(node) = node else {
+        return "not detected · optional — Assembly runs fully without it".to_string();
+    };
+    if !node.reachable {
+        return format!("unreachable at {}", node.endpoint);
+    }
+    let mut parts = vec!["reachable".to_string()];
+    if let Some(latency) = node.latency_ms {
+        parts.push(format!("{latency} ms"));
+    }
+    match node.models.first() {
+        Some(model) => {
+            parts.push(model.clone());
+            parts.push(local_tier_statement(model));
+        }
+        None => parts.push("no model loaded".to_string()),
+    }
+    if let Some(backend) = &node.backend {
+        parts.push(backend.clone());
+    }
+    parts.join(" · ")
 }
 
 /// Minimal raw HTTP/1.1 GET with the local-node auth headers.
@@ -403,5 +769,161 @@ mod tests {
     #[test]
     fn probe_of_a_closed_port_is_none() {
         assert!(probe_vibe_local("127.0.0.1", 1, 150).is_none());
+    }
+
+    fn node(models: &[&str], latency_ms: Option<u64>) -> LocalNodeStatus {
+        LocalNodeStatus {
+            host: "127.0.0.1".to_string(),
+            port: 20129,
+            endpoint: "http://127.0.0.1:20129".to_string(),
+            reachable: true,
+            models: models.iter().map(|m| m.to_string()).collect(),
+            backend: Some("vulkan".to_string()),
+            device: None,
+            lan: false,
+            latency_ms,
+        }
+    }
+
+    #[test]
+    fn offer_decision_never_spams_and_remembers_declines() {
+        let accepted =
+            LocalOfferRecord::for_node(LocalOfferState::Accepted, &node(&["qwen3-1.7b"], Some(3)));
+        let declined =
+            LocalOfferRecord::for_node(LocalOfferState::Declined, &node(&["qwen3-1.7b"], Some(3)));
+        // No node: no offer and no error, whatever was recorded — an
+        // accepted node that is down is a health line, not a re-offer.
+        assert_eq!(
+            local_offer_decision(false, None),
+            LocalOfferDecision::Absent
+        );
+        assert_eq!(
+            local_offer_decision(false, Some(&accepted)),
+            LocalOfferDecision::Absent
+        );
+        assert_eq!(
+            local_offer_decision(false, Some(&declined)),
+            LocalOfferDecision::Absent
+        );
+        // Detected with no answer: offer exactly once.
+        assert_eq!(local_offer_decision(true, None), LocalOfferDecision::Offer);
+        assert_eq!(
+            local_offer_decision(true, Some(&accepted)),
+            LocalOfferDecision::Accepted
+        );
+        // The decline is the remembered answer: detection stays quiet.
+        assert_eq!(
+            local_offer_decision(true, Some(&declined)),
+            LocalOfferDecision::Declined
+        );
+    }
+
+    #[test]
+    fn offer_record_round_trips_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "va-local-offer-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        // Absent file: no answer recorded, not an error.
+        assert_eq!(load_local_offer(&dir).unwrap(), None);
+        let record =
+            LocalOfferRecord::for_node(LocalOfferState::Declined, &node(&["qwen3-1.7b"], Some(3)));
+        save_local_offer(&dir, &record).unwrap();
+        assert_eq!(load_local_offer(&dir).unwrap(), Some(record.clone()));
+        // The recorded endpoint wins over the environment default.
+        assert_eq!(local_offer_target(&dir), ("127.0.0.1".to_string(), 20129));
+        // Reset forgets the answer; resetting again is a no-op.
+        clear_local_offer(&dir).unwrap();
+        assert_eq!(load_local_offer(&dir).unwrap(), None);
+        clear_local_offer(&dir).unwrap();
+
+        // Corrupt documents fail closed with the field named.
+        for bad in [
+            "not json",
+            r#"{"version":2,"state":"accepted","host":"127.0.0.1","port":20129}"#,
+            r#"{"version":1,"state":"maybe","host":"127.0.0.1","port":20129}"#,
+            r#"{"version":1,"state":"accepted","host":"","port":20129}"#,
+            r#"{"version":1,"state":"accepted","host":"127.0.0.1","port":0}"#,
+            r#"{"version":1,"state":"accepted","host":"127.0.0.1","port":20129,"surprise":true}"#,
+        ] {
+            assert!(parse_local_offer(bad).is_err(), "{bad}");
+        }
+        // A corrupt file on disk is an error, and the accepted gate
+        // stays shut (no silent local routing).
+        std::fs::create_dir_all(dir.join(".ai")).unwrap();
+        std::fs::write(dir.join(".ai").join(LOCAL_OFFER_FILE), "not json").unwrap();
+        assert!(load_local_offer(&dir).is_err());
+        assert!(accepted_local_node(&dir, 50).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_tier_is_honest_and_unknown_is_weak() {
+        // Size stated in the id, same table as Router derivation.
+        assert_eq!(local_model_tier("qwen3-1.7b"), StrengthTier::Weak);
+        assert_eq!(local_model_tier("qwen3-8b"), StrengthTier::Weak);
+        assert_eq!(
+            local_model_tier("qwen2.5-coder-32b"),
+            StrengthTier::Standard
+        );
+        // No size stated: Weak, fail-closed, basis stated.
+        assert_eq!(local_model_tier("phi-4"), StrengthTier::Weak);
+        assert_eq!(local_model_tier("bonsai-2"), StrengthTier::Weak);
+        assert_eq!(
+            local_tier_statement("qwen3-1.7b"),
+            "weak · 1.7B in model id"
+        );
+        assert_eq!(
+            local_tier_statement("qwen2.5-coder-32b"),
+            "standard · 32B in model id"
+        );
+        assert_eq!(
+            local_tier_statement("phi-4"),
+            "weak · size unknown (fail-closed)"
+        );
+    }
+
+    #[test]
+    fn health_label_states_reachability_latency_model_and_tier() {
+        assert_eq!(
+            local_health_label(Some(&node(&["qwen3-1.7b"], Some(3)))),
+            "reachable · 3 ms · qwen3-1.7b · weak · 1.7B in model id · vulkan"
+        );
+        // Unmeasured latency is omitted, never invented.
+        assert_eq!(
+            local_health_label(Some(&node(&["phi-4"], None))),
+            "reachable · phi-4 · weak · size unknown (fail-closed) · vulkan"
+        );
+        // A live node with nothing loaded says so.
+        assert_eq!(
+            local_health_label(Some(&node(&[], Some(1)))),
+            "reachable · 1 ms · no model loaded · vulkan"
+        );
+        // Absence is the normal optional case, not an error.
+        assert_eq!(
+            local_health_label(None),
+            "not detected · optional — Assembly runs fully without it"
+        );
+        let mut down = node(&["qwen3-1.7b"], None);
+        down.reachable = false;
+        assert_eq!(
+            local_health_label(Some(&down)),
+            "unreachable at http://127.0.0.1:20129"
+        );
+    }
+
+    #[test]
+    fn local_model_targets_are_fail_closed() {
+        assert_eq!(local_model_id("local:qwen3-1.7b"), Some("qwen3-1.7b"));
+        assert!(is_local_model("local:phi-4"));
+        // A plain id always means the Router.
+        assert_eq!(local_model_id("qwen3-1.7b"), None);
+        assert_eq!(local_model_id("local:"), None);
+        assert_eq!(local_model_id("local:two words"), None);
+        assert_eq!(local_model_id("Local:qwen3-1.7b"), None);
     }
 }

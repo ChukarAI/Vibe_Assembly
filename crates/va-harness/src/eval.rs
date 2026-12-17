@@ -487,6 +487,14 @@ fn run_attempt_in(
         }
     }
 
+    // ADR-113: a role map naming local targets routes to the
+    // accepted node recorded in the attempt workspace, same gate as
+    // a run. No local target, no probe.
+    if !va_core::agent_roles::local_role_targets(roles).is_empty() {
+        config.local_endpoint = va_core::local_node::accepted_local_node(workspace, 400)
+            .map(|node| (node.host, node.port));
+    }
+
     // Offline: a fresh fake Router per attempt serving the script
     // from the top, roles pinned to the script model so resolution
     // never reaches for an assignment endpoint.

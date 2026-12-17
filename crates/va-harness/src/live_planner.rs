@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use va_core::local_node::{is_local_model, local_model_id, local_model_tier, local_token};
 use va_core::model_profile::{ModelSignals, StrengthTier};
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::parser::parse_active_task;
@@ -239,6 +240,13 @@ pub struct LivePlannerConfig {
     /// Route the completion over HTTPS (WinHTTP) instead of raw TCP —
     /// set for direct `https://` provider endpoints only.
     pub tls: bool,
+    /// The accepted Vibe Local endpoint (ADR-113), when the user
+    /// accepted the local-node offer and the node answered the
+    /// pre-flight probe. A `local:<model-id>` candidate routes here
+    /// (inner id on the wire, local token as bearer); with `None` a
+    /// local candidate fails closed as fallback-eligible and is never
+    /// sent to the Router. Router candidates never use this endpoint.
+    pub local_endpoint: Option<(String, u16)>,
 }
 
 impl LivePlannerConfig {
@@ -292,6 +300,7 @@ impl LivePlannerConfig {
             task_prompt: None,
             wire_format: WireFormat::OpenAi,
             tls: false,
+            local_endpoint: None,
         }
     }
 
@@ -1974,6 +1983,12 @@ impl LiveRouterPlanner {
         if model == va_core::agent_roles::EXTERNAL_MODEL {
             return StrengthTier::Standard;
         }
+        // ADR-113: a local target's tier is stated from its own id
+        // (unknown size is Weak) — Router signals never describe it,
+        // and the Standard absence default must not inflate it.
+        if let Some(inner) = local_model_id(model) {
+            return local_model_tier(inner);
+        }
         let signals = self
             .config
             .model_signals
@@ -2222,6 +2237,10 @@ impl LiveRouterPlanner {
     /// the same evidence `is_free_model` uses without a catalogue),
     /// else `None`: unknown, never guessed.
     fn known_price_micros(&self, model: &str) -> Option<u64> {
+        // ADR-113: a local target is zero-cost by construction.
+        if is_local_model(model) {
+            return Some(0);
+        }
         if let Some(price) = self.config.model_pricing_micros.get(model) {
             return Some(*price);
         }
@@ -2372,10 +2391,23 @@ impl LiveRouterPlanner {
         // the default Router the operator did not choose. The wording
         // matches no fallback-eligible class, so neither the fallback
         // chain nor auto-resume retries it.
+        // ADR-113: a role whose pinned/mapped model is a local target
+        // never touches the Router first, so a malformed Router
+        // override does not refuse it; a later Router fallback
+        // candidate is refused at its own attempt below, before any
+        // call to the default endpoint.
+        let local_primary = self
+            .config
+            .model
+            .as_deref()
+            .or_else(|| self.config.role_models.get(role).map(String::as_str))
+            .is_some_and(is_local_model);
         if let Some(e) = &self.config.endpoint_error {
-            return Err(EngineError::Aborted(format!(
-                "invalid router endpoint: {e} — fix or unset the named VIBE_ROUTER_* variable; no completion was sent"
-            )));
+            if !local_primary {
+                return Err(EngineError::Aborted(format!(
+                    "invalid router endpoint: {e} — fix or unset the named VIBE_ROUTER_* variable; no completion was sent"
+                )));
+            }
         }
         // Deadline reserve (ADR-036): refuse to start a completion when
         // less than one configured per-call timeout for this role
@@ -2475,230 +2507,281 @@ impl LiveRouterPlanner {
             let model = candidates[candidate].clone();
             tried.push(model.clone());
             let mut retried = false;
-            let outcome = loop {
-                // Caps and cancel: checked before every completion
-                // (including the retry and every fallback attempt), so a
-                // run that already spent its budget — or was cancelled —
-                // places no further calls. A single call can still
-                // overshoot its cap: its price is only known after it
-                // returns.
-                self.check_caps(role, session)?;
-                // Deadline-aware attempt timeout (ADR-065): every
-                // attempt — first, transport retry, fallback — gets
-                // the configured timeout clamped to the time left
-                // before the deadline minus the finalization reserve,
-                // so a hung retry cannot eat past the deadline; when
-                // only the reserve remains the attempt does not start
-                // and the run ends on the deadline error. (The full
-                // ADR-036 reserve gated starting this completion, at
-                // entry above; re-gating a continuation attempt by a
-                // whole call timeout would throw away a fallback that
-                // could still answer inside the time left.)
-                let mut attempt_timeout_ms = self.attempt_timeout_ms(role, &model)?;
-                // ADR-091: every attempt after this completion's
-                // first — same-model retry or fallback candidate —
-                // is charged to the step's retry budget and its
-                // timeout is clamped to what remains. With nothing
-                // left, no further attempt is placed: the run
-                // stops structured instead of burning another
-                // full call timeout per chain link (the wave-10
-                // live eval waited 734 s this way: 180 s first +
-                // retry + fallback + fallback-retry).
-                let charged_to_retry_budget = attempt_number > 0;
-                if charged_to_retry_budget {
-                    let remaining = self
-                        .config
-                        .transport_retry_budget_ms
-                        .saturating_sub(self.transport_retry_spent_ms);
-                    if remaining == 0 {
-                        return Err(self.transport_retry_budget_error(
-                            role,
-                            &tried,
-                            &last_transport_error,
-                            session,
-                        ));
-                    }
-                    attempt_timeout_ms = attempt_timeout_ms.min(remaining);
-                }
-                attempt_number += 1;
-                let attempt_started = std::time::Instant::now();
-                let ctx = RequestContext {
-                    role: Some(role.to_string()),
-                    node_id: session.head(),
-                    profile: Some(self.config.mode.as_str().to_string()),
-                    is_retry: retried
-                        || !self.last_diagnostics.is_empty()
-                        || self.last_failure_detail.is_some(),
-                    reasoning_effort: self.effort_for(role),
-                };
-                // ADR-075 measurement seam: this attempt is about to
-                // be sent, so its prompt bytes count — retries and
-                // fallback candidates included, because each one
-                // really re-sends the whole prompt.
-                {
-                    let usage = self.prompt_usage.entry(role.to_string()).or_default();
-                    usage.calls = usage.calls.saturating_add(1);
-                    usage.system_bytes = usage
-                        .system_bytes
-                        .saturating_add(messages[0].content.len() as u64);
-                    usage.user_bytes = usage
-                        .user_bytes
-                        .saturating_add(messages[1].content.len() as u64);
-                }
-                // The wire format selects the client: OpenAI chat
-                // completions for the router / local nodes / OpenAI-shaped
-                // providers, the Anthropic Messages client for direct
-                // Anthropic providers. `tls` picks the WinHTTP HTTPS
-                // transport in either case.
-                let completion = match self.config.wire_format {
-                    WireFormat::Anthropic => {
-                        let key = self
+            // ADR-113 candidate routing, decided before any wire
+            // attempt so a refused candidate counts no call: a local
+            // target with no accepted endpoint fails closed as
+            // fallback-eligible (the chain may still walk to a Router
+            // model, and the `local:` id is never sent to the Router);
+            // a Router candidate under a malformed endpoint override
+            // refuses outright instead of calling the default Router.
+            let outcome = if is_local_model(&model) && self.config.local_endpoint.is_none() {
+                Err(format!(
+                    "connect: local target `{model}` has no accepted Vibe Local endpoint — start Vibe Local and accept it with `vibe-assembly-agent doctor --accept-local`, or map the role to a Router model"
+                ))
+            } else if !is_local_model(&model) && self.config.endpoint_error.is_some() {
+                let e = self.config.endpoint_error.clone().unwrap_or_default();
+                return Err(EngineError::Aborted(format!(
+                    "invalid router endpoint: {e} — fix or unset the named VIBE_ROUTER_* variable; no completion was sent"
+                )));
+            } else {
+                loop {
+                    // Caps and cancel: checked before every completion
+                    // (including the retry and every fallback attempt), so a
+                    // run that already spent its budget — or was cancelled —
+                    // places no further calls. A single call can still
+                    // overshoot its cap: its price is only known after it
+                    // returns.
+                    self.check_caps(role, session)?;
+                    // Deadline-aware attempt timeout (ADR-065): every
+                    // attempt — first, transport retry, fallback — gets
+                    // the configured timeout clamped to the time left
+                    // before the deadline minus the finalization reserve,
+                    // so a hung retry cannot eat past the deadline; when
+                    // only the reserve remains the attempt does not start
+                    // and the run ends on the deadline error. (The full
+                    // ADR-036 reserve gated starting this completion, at
+                    // entry above; re-gating a continuation attempt by a
+                    // whole call timeout would throw away a fallback that
+                    // could still answer inside the time left.)
+                    let mut attempt_timeout_ms = self.attempt_timeout_ms(role, &model)?;
+                    // ADR-091: every attempt after this completion's
+                    // first — same-model retry or fallback candidate —
+                    // is charged to the step's retry budget and its
+                    // timeout is clamped to what remains. With nothing
+                    // left, no further attempt is placed: the run
+                    // stops structured instead of burning another
+                    // full call timeout per chain link (the wave-10
+                    // live eval waited 734 s this way: 180 s first +
+                    // retry + fallback + fallback-retry).
+                    let charged_to_retry_budget = attempt_number > 0;
+                    if charged_to_retry_budget {
+                        let remaining = self
                             .config
-                            .auth
-                            .api_key
-                            .as_deref()
-                            .or(self.config.auth.bearer.as_deref())
-                            .unwrap_or("");
-                        anthropic_chat_completion(
-                            &self.config.router_host,
-                            self.config.router_port,
-                            &self.config.router_path,
-                            self.config.tls,
-                            key,
-                            &ctx,
-                            &model,
-                            &messages,
-                            self.config.temperature,
-                            Some(self.effective_max_tokens(role)),
-                            attempt_timeout_ms,
-                        )
-                    }
-                    WireFormat::OpenAi if self.config.tls => chat_completion_tls(
-                        &self.config.router_host,
-                        self.config.router_port,
-                        &self.config.router_path,
-                        &self.config.auth,
-                        &ctx,
-                        &model,
-                        &messages,
-                        self.config.temperature,
-                        Some(self.effective_max_tokens(role)),
-                        attempt_timeout_ms,
-                    ),
-                    WireFormat::OpenAi => chat_completion(
-                        &self.config.router_host,
-                        self.config.router_port,
-                        &self.config.router_path,
-                        &self.config.auth,
-                        &ctx,
-                        &model,
-                        &messages,
-                        self.config.temperature,
-                        Some(self.effective_max_tokens(role)),
-                        attempt_timeout_ms,
-                    ),
-                };
-                if charged_to_retry_budget {
-                    self.transport_retry_spent_ms = self
-                        .transport_retry_spent_ms
-                        .saturating_add(attempt_started.elapsed().as_millis() as u64);
-                }
-                // ADR-106: observed wall latency per model, every
-                // attempt, success or failure — the seam deadline
-                // sizing reads. Telemetry latency (when present)
-                // still feeds `last_latency_ms` below.
-                let attempt_latency_ms = attempt_started.elapsed().as_millis() as u64;
-                self.observed_latency_ms
-                    .insert(model.clone(), attempt_latency_ms);
-                // ADR-111: per-role latency accounting + the
-                // ModelCall event, for every wire attempt success
-                // or failure. This is the record `runs show`
-                // derives calls / prompt bytes / latency from;
-                // refused calls never reach here and count
-                // nothing, exactly as ADR-075 usage.
-                {
-                    let usage = self.prompt_usage.entry(role.to_string()).or_default();
-                    usage.latency_ms_total =
-                        usage.latency_ms_total.saturating_add(attempt_latency_ms);
-                    usage.latency_ms_max = usage.latency_ms_max.max(attempt_latency_ms);
-                }
-                let call = ChatCall {
-                    role: role.to_string(),
-                    model: model.clone(),
-                    system_bytes: messages[0].content.len() as u64,
-                    user_bytes: messages[1].content.len() as u64,
-                    completion_bytes: match &completion {
-                        Ok(result) => result.content.len() as u64,
-                        Err(_) => 0,
-                    },
-                    latency_ms: attempt_latency_ms,
-                    succeeded: completion.is_ok(),
-                };
-                self.emit(call.to_event_kind(), session);
-                self.last_model_call = Some(call);
-                match completion {
-                    Ok(result) => {
-                        // ADR-075: completion bytes that came back.
-                        {
-                            let usage = self.prompt_usage.entry(role.to_string()).or_default();
-                            usage.completion_bytes = usage
-                                .completion_bytes
-                                .saturating_add(result.content.len() as u64);
-                        }
-                        if let Some(cost) = result.telemetry.cost_micros {
-                            self.last_cost_micros = cost;
-                            self.total_cost_micros = self.total_cost_micros.saturating_add(cost);
-                            let entry = self.role_cost_spent.entry(role.to_string()).or_insert(0);
-                            *entry = entry.saturating_add(cost);
-                            let role_total = self.role_cost_spent.get(role).copied().unwrap_or(0);
-                            self.emit(
-                                AgentEventKind::Completion {
-                                    role: role.to_string(),
-                                    model: model.clone(),
-                                    cost_micros: cost,
-                                    total_cost_micros: self.total_cost_micros,
-                                    role_total_cost_micros: role_total,
-                                },
+                            .transport_retry_budget_ms
+                            .saturating_sub(self.transport_retry_spent_ms);
+                        if remaining == 0 {
+                            return Err(self.transport_retry_budget_error(
+                                role,
+                                &tried,
+                                &last_transport_error,
                                 session,
-                            );
+                            ));
                         }
-                        if let Some(latency) = result.telemetry.latency_ms {
-                            self.last_latency_ms = latency;
-                        }
-                        if let Some(tps) = result.telemetry.tok_per_sec {
-                            self.last_tok_per_sec = Some(tps);
-                        }
-                        if let Some(backend) = &result.telemetry.backend {
-                            self.last_backend = Some(backend.clone());
-                        }
-                        break Ok(result.content);
+                        attempt_timeout_ms = attempt_timeout_ms.min(remaining);
                     }
-                    Err(e) => {
-                        last_transport_error = e.clone();
-                        let retryable =
-                            !e.contains("401") && !e.contains("403") && !e.contains("HTTP 4");
-                        // ADR-091: a timeout with a fallback still
-                        // untried goes straight to the fallback.
-                        // Retrying the model that just hung would
-                        // spend the whole retry budget re-asking
-                        // it and starve the healthy candidate;
-                        // quick transient faults (502, reset)
-                        // keep their same-model retry.
-                        // ADR-108: same for a model already
-                        // observed slow even with no fallback —
-                        // one longer attempt (adaptive timeout
-                        // above) instead of a second slow wait.
-                        let timeout_with_fallback = completion_failure_is_timeout(&e)
-                            && (candidate + 1 < candidates.len()
-                                || slow_model_timeout_skips_retry(
-                                    self.observed_latency_ms.get(&model).copied(),
-                                ));
-                        if retried || !retryable || timeout_with_fallback {
-                            break Err(e);
+                    attempt_number += 1;
+                    let attempt_started = std::time::Instant::now();
+                    let ctx = RequestContext {
+                        role: Some(role.to_string()),
+                        node_id: session.head(),
+                        profile: Some(self.config.mode.as_str().to_string()),
+                        is_retry: retried
+                            || !self.last_diagnostics.is_empty()
+                            || self.last_failure_detail.is_some(),
+                        reasoning_effort: self.effort_for(role),
+                    };
+                    // ADR-075 measurement seam: this attempt is about to
+                    // be sent, so its prompt bytes count — retries and
+                    // fallback candidates included, because each one
+                    // really re-sends the whole prompt.
+                    {
+                        let usage = self.prompt_usage.entry(role.to_string()).or_default();
+                        usage.calls = usage.calls.saturating_add(1);
+                        usage.system_bytes = usage
+                            .system_bytes
+                            .saturating_add(messages[0].content.len() as u64);
+                        usage.user_bytes = usage
+                            .user_bytes
+                            .saturating_add(messages[1].content.len() as u64);
+                    }
+                    // ADR-113: a local target routes to the accepted Vibe
+                    // Local endpoint with the inner model id on the wire
+                    // and the local token as bearer — the Router endpoint,
+                    // wire format, and credentials never see it. The
+                    // endpoint's presence was checked before the attempt
+                    // loop; the fallback arm is unreachable by construction
+                    // and fails closed rather than guessing a destination.
+                    // Otherwise the wire format selects the client: OpenAI
+                    // chat completions for the router / OpenAI-shaped
+                    // providers, the Anthropic Messages client for direct
+                    // Anthropic providers. `tls` picks the WinHTTP HTTPS
+                    // transport in either case.
+                    let completion = if let Some(inner) = local_model_id(&model) {
+                        match &self.config.local_endpoint {
+                            Some((host, port)) => chat_completion(
+                                host,
+                                *port,
+                                "/v1/chat/completions",
+                                &RouterAuth {
+                                    bearer: local_token(),
+                                    api_key: None,
+                                },
+                                &ctx,
+                                inner,
+                                &messages,
+                                self.config.temperature,
+                                Some(self.effective_max_tokens(role)),
+                                attempt_timeout_ms,
+                            ),
+                            None => Err(format!(
+                            "connect: local target `{model}` has no accepted Vibe Local endpoint"
+                        )),
                         }
-                        // One transparent retry for transport / 5xx faults;
-                        // the second request carries X-Vibe-Retry: 1.
-                        retried = true;
+                    } else {
+                        match self.config.wire_format {
+                            WireFormat::Anthropic => {
+                                let key = self
+                                    .config
+                                    .auth
+                                    .api_key
+                                    .as_deref()
+                                    .or(self.config.auth.bearer.as_deref())
+                                    .unwrap_or("");
+                                anthropic_chat_completion(
+                                    &self.config.router_host,
+                                    self.config.router_port,
+                                    &self.config.router_path,
+                                    self.config.tls,
+                                    key,
+                                    &ctx,
+                                    &model,
+                                    &messages,
+                                    self.config.temperature,
+                                    Some(self.effective_max_tokens(role)),
+                                    attempt_timeout_ms,
+                                )
+                            }
+                            WireFormat::OpenAi if self.config.tls => chat_completion_tls(
+                                &self.config.router_host,
+                                self.config.router_port,
+                                &self.config.router_path,
+                                &self.config.auth,
+                                &ctx,
+                                &model,
+                                &messages,
+                                self.config.temperature,
+                                Some(self.effective_max_tokens(role)),
+                                attempt_timeout_ms,
+                            ),
+                            WireFormat::OpenAi => chat_completion(
+                                &self.config.router_host,
+                                self.config.router_port,
+                                &self.config.router_path,
+                                &self.config.auth,
+                                &ctx,
+                                &model,
+                                &messages,
+                                self.config.temperature,
+                                Some(self.effective_max_tokens(role)),
+                                attempt_timeout_ms,
+                            ),
+                        }
+                    };
+                    if charged_to_retry_budget {
+                        self.transport_retry_spent_ms = self
+                            .transport_retry_spent_ms
+                            .saturating_add(attempt_started.elapsed().as_millis() as u64);
+                    }
+                    // ADR-106: observed wall latency per model, every
+                    // attempt, success or failure — the seam deadline
+                    // sizing reads. Telemetry latency (when present)
+                    // still feeds `last_latency_ms` below.
+                    let attempt_latency_ms = attempt_started.elapsed().as_millis() as u64;
+                    self.observed_latency_ms
+                        .insert(model.clone(), attempt_latency_ms);
+                    // ADR-111: per-role latency accounting + the
+                    // ModelCall event, for every wire attempt success
+                    // or failure. This is the record `runs show`
+                    // derives calls / prompt bytes / latency from;
+                    // refused calls never reach here and count
+                    // nothing, exactly as ADR-075 usage.
+                    {
+                        let usage = self.prompt_usage.entry(role.to_string()).or_default();
+                        usage.latency_ms_total =
+                            usage.latency_ms_total.saturating_add(attempt_latency_ms);
+                        usage.latency_ms_max = usage.latency_ms_max.max(attempt_latency_ms);
+                    }
+                    let call = ChatCall {
+                        role: role.to_string(),
+                        model: model.clone(),
+                        system_bytes: messages[0].content.len() as u64,
+                        user_bytes: messages[1].content.len() as u64,
+                        completion_bytes: match &completion {
+                            Ok(result) => result.content.len() as u64,
+                            Err(_) => 0,
+                        },
+                        latency_ms: attempt_latency_ms,
+                        succeeded: completion.is_ok(),
+                    };
+                    self.emit(call.to_event_kind(), session);
+                    self.last_model_call = Some(call);
+                    match completion {
+                        Ok(result) => {
+                            // ADR-075: completion bytes that came back.
+                            {
+                                let usage = self.prompt_usage.entry(role.to_string()).or_default();
+                                usage.completion_bytes = usage
+                                    .completion_bytes
+                                    .saturating_add(result.content.len() as u64);
+                            }
+                            if let Some(cost) = result.telemetry.cost_micros {
+                                self.last_cost_micros = cost;
+                                self.total_cost_micros =
+                                    self.total_cost_micros.saturating_add(cost);
+                                let entry =
+                                    self.role_cost_spent.entry(role.to_string()).or_insert(0);
+                                *entry = entry.saturating_add(cost);
+                                let role_total =
+                                    self.role_cost_spent.get(role).copied().unwrap_or(0);
+                                self.emit(
+                                    AgentEventKind::Completion {
+                                        role: role.to_string(),
+                                        model: model.clone(),
+                                        cost_micros: cost,
+                                        total_cost_micros: self.total_cost_micros,
+                                        role_total_cost_micros: role_total,
+                                    },
+                                    session,
+                                );
+                            }
+                            if let Some(latency) = result.telemetry.latency_ms {
+                                self.last_latency_ms = latency;
+                            }
+                            if let Some(tps) = result.telemetry.tok_per_sec {
+                                self.last_tok_per_sec = Some(tps);
+                            }
+                            if let Some(backend) = &result.telemetry.backend {
+                                self.last_backend = Some(backend.clone());
+                            }
+                            break Ok(result.content);
+                        }
+                        Err(e) => {
+                            last_transport_error = e.clone();
+                            let retryable =
+                                !e.contains("401") && !e.contains("403") && !e.contains("HTTP 4");
+                            // ADR-091: a timeout with a fallback still
+                            // untried goes straight to the fallback.
+                            // Retrying the model that just hung would
+                            // spend the whole retry budget re-asking
+                            // it and starve the healthy candidate;
+                            // quick transient faults (502, reset)
+                            // keep their same-model retry.
+                            // ADR-108: same for a model already
+                            // observed slow even with no fallback —
+                            // one longer attempt (adaptive timeout
+                            // above) instead of a second slow wait.
+                            let timeout_with_fallback = completion_failure_is_timeout(&e)
+                                && (candidate + 1 < candidates.len()
+                                    || slow_model_timeout_skips_retry(
+                                        self.observed_latency_ms.get(&model).copied(),
+                                    ));
+                            if retried || !retryable || timeout_with_fallback {
+                                break Err(e);
+                            }
+                            // One transparent retry for transport / 5xx faults;
+                            // the second request carries X-Vibe-Retry: 1.
+                            retried = true;
+                        }
                     }
                 }
             };
@@ -9832,6 +9915,95 @@ mod tests {
         config.timeout_ms = 5_000;
         config.max_cost_micros = 1_000;
         config
+    }
+
+    #[test]
+    fn local_target_routes_to_the_local_endpoint_with_the_inner_id() {
+        // ADR-113: a `local:<model-id>` role target completes against
+        // the accepted local endpoint, inner id on the wire; the
+        // Router sees nothing.
+        let root = temp_root("local-target-routing");
+        let (router_port, router_server, router_bodies) = run_fake_router_costly(vec![]);
+        let (local_port, local_server, local_bodies) =
+            run_fake_router_costly(vec![(200, chat_body("local answer"), Some(0))]);
+        let mut config = budget_config(&root, router_port);
+        config.local_endpoint = Some(("127.0.0.1".to_string(), local_port));
+        config
+            .role_models
+            .insert("chat".to_string(), "local:qwen3-1.7b".to_string());
+        config
+            .role_fallbacks
+            .insert("chat".to_string(), vec!["cloud-free".to_string()]);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        let answer = planner.complete("chat", "hello", &session).unwrap();
+        assert_eq!(answer, "local answer");
+        local_server.join().expect("fake local thread");
+        router_server.join().expect("fake Router thread");
+        assert_eq!(
+            models_of(&local_bodies.lock().expect("local recorder")),
+            vec!["qwen3-1.7b"],
+            "inner id on the wire, prefix never sent"
+        );
+        assert!(
+            router_bodies.lock().expect("router recorder").is_empty(),
+            "the Router must see no call for a local target"
+        );
+        // Tier is stated from the local id, unknown size Weak, pin wins.
+        assert_eq!(planner.role_tier("chat"), StrengthTier::Weak);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_target_without_accept_fails_closed_and_walks_the_chain() {
+        // ADR-113: no accepted endpoint — the local candidate fails
+        // closed (fallback-eligible) and the chain walks to the
+        // Router model; the `local:` id is never sent to the Router.
+        // With no fallback the error names the accept step.
+        let root = temp_root("local-target-no-accept");
+        let (router_port, router_server, router_bodies) =
+            run_fake_router_costly(vec![(200, chat_body("cloud answer"), Some(0))]);
+        let mut config = budget_config(&root, router_port);
+        config
+            .role_models
+            .insert("chat".to_string(), "local:phi-4".to_string());
+        config
+            .role_fallbacks
+            .insert("chat".to_string(), vec!["cloud-free".to_string()]);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        // Unknown local size tiers Weak even before any call.
+        assert_eq!(planner.role_tier("chat"), StrengthTier::Weak);
+        let answer = planner.complete("chat", "hello", &session).unwrap();
+        assert_eq!(answer, "cloud answer");
+        router_server.join().expect("fake Router thread");
+        assert_eq!(
+            models_of(&router_bodies.lock().expect("router recorder")),
+            vec!["cloud-free"],
+            "only the Router fallback reaches the Router"
+        );
+
+        // No fallback: structured failure naming the accept command,
+        // and no wire attempt was counted for the refused candidate.
+        let (router_port, router_server, router_bodies) = run_fake_router_costly(vec![]);
+        let mut config = budget_config(&root, router_port);
+        config
+            .role_models
+            .insert("chat".to_string(), "local:qwen2.5-coder-32b".to_string());
+        let mut planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(planner.role_tier("chat"), StrengthTier::Standard);
+        let error = planner.complete("chat", "hello", &session).unwrap_err();
+        assert!(
+            error.to_string().contains("--accept-local"),
+            "error names the accept step: {error}"
+        );
+        router_server.join().expect("fake Router thread");
+        assert!(router_bodies.lock().expect("router recorder").is_empty());
+        assert!(
+            planner.prompt_usage().is_empty(),
+            "a refused local candidate counts no call"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

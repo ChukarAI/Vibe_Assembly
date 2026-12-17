@@ -13,7 +13,11 @@ use clap::{Parser, Subcommand};
 use va_core::allocator::{allocate, load_knowledge};
 use va_core::bootstrap;
 use va_core::knowledge::context_window_tokens;
-use va_core::local_node::{discover_lan_workers, discovery_port, local_endpoint, probe_vibe_local};
+use va_core::local_node::{
+    accepted_local_node, discover_lan_workers, discovery_port, load_local_offer,
+    local_health_label, local_offer_decision, local_offer_target, probe_vibe_local,
+    LocalOfferDecision, LocalOfferState,
+};
 use va_core::lock::check_task_lock;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::parser::{parse_active_task, validate_contract, verified_steps};
@@ -118,7 +122,18 @@ enum Command {
         action: va_agent::AgentCommand,
     },
     /// Run a workspace health check
-    Doctor,
+    Doctor {
+        /// Add the detected Vibe Local node as a provider (ADR-113).
+        /// Plain doctor only offers — never adds silently.
+        #[arg(long, conflicts_with_all = ["decline_local", "reset_local_offer"])]
+        accept_local: bool,
+        /// Decline the Vibe Local offer and remember it (ADR-113)
+        #[arg(long, conflicts_with_all = ["accept_local", "reset_local_offer"])]
+        decline_local: bool,
+        /// Forget the recorded local-node answer (ADR-113)
+        #[arg(long, conflicts_with_all = ["accept_local", "decline_local"])]
+        reset_local_offer: bool,
+    },
     /// Create a new Vibe Assembly workspace
     Init {
         /// Directory name for the new project
@@ -738,7 +753,25 @@ fn real_main() -> ExitCode {
         Some(Command::Agent { action }) => {
             return va_agent::run_agent(&root, action, &agent_style(&p))
         }
-        Some(Command::Doctor) => return run_doctor(&root, &p),
+        Some(Command::Doctor {
+            accept_local,
+            decline_local,
+            reset_local_offer,
+        }) => {
+            return run_doctor(
+                &root,
+                &p,
+                if *accept_local {
+                    Some(va_agent::LocalOfferAction::Accept)
+                } else if *decline_local {
+                    Some(va_agent::LocalOfferAction::Decline)
+                } else if *reset_local_offer {
+                    Some(va_agent::LocalOfferAction::Reset)
+                } else {
+                    None
+                },
+            )
+        }
         _ => {}
     }
 
@@ -1006,10 +1039,10 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
         }
     }
 
-    // Router offline: merge zero-cost Vibe Local models into the pool so
-    // local inference is allocated automatically alongside the combo file.
-    let (local_host, local_port) = local_endpoint();
-    let local_node = probe_vibe_local(&local_host, local_port, 300);
+    // Router offline: merge the accepted Vibe Local node's zero-cost
+    // models into the pool (ADR-113 — detection alone never adds a
+    // provider; `doctor` offers, the user answers).
+    let local_node = accepted_local_node(root, 300);
     let mut local_added = 0usize;
     if let Some(node) = &local_node {
         for model in &node.models {
@@ -1122,7 +1155,23 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
 }
 
 /// One JSON error document (agent runs) or human error line.
-fn run_doctor(root: &Path, p: &Palette) -> ExitCode {
+fn run_doctor(
+    root: &Path,
+    p: &Palette,
+    offer_action: Option<va_agent::LocalOfferAction>,
+) -> ExitCode {
+    // ADR-113: an explicit offer answer applies first; a failed
+    // apply (accept with no node detected) refuses and records
+    // nothing.
+    if let Some(action) = offer_action {
+        match va_agent::apply_local_offer_action(root, action) {
+            Ok(message) => println!("✅ {message}"),
+            Err(e) => {
+                eprintln!("❌ {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     let mut checks: Vec<(bool, String, String)> = Vec::new();
 
     let ai = root.join(".ai");
@@ -1182,26 +1231,41 @@ fn run_doctor(root: &Path, p: &Palette) -> ExitCode {
         )),
     }
 
-    // Vibe Local inference node (informational)
-    let (local_host, local_port) = local_endpoint();
-    match probe_vibe_local(&local_host, local_port, 300) {
-        Some(node) => {
-            let backend = node.backend.as_deref().unwrap_or("cpu");
-            checks.push((
-                true,
-                "Vibe Local inference node".to_string(),
-                format!(
-                    "live on {local_host}:{local_port} ({backend}, {} model(s), $0/local)",
-                    node.models.len()
-                ),
-            ));
-        }
-        None => checks.push((
-            true,
-            "Vibe Local inference node".to_string(),
-            format!("offline on {local_host}:{local_port} — cloud or --offline-mock ready"),
-        )),
-    }
+    // Vibe Local health + offer state (ADR-113, informational):
+    // absence is the normal optional case; a detected node with no
+    // recorded answer is the one offer; a decline is remembered.
+    let (local_host, local_port) = local_offer_target(root);
+    let local_node = probe_vibe_local(&local_host, local_port, 300);
+    let health = local_health_label(local_node.as_ref());
+    let detail = match load_local_offer(root) {
+        Err(e) => format!(
+            "{health} — offer record unreadable: {e} (reset with `doctor --reset-local-offer`)"
+        ),
+        Ok(record) => match local_offer_decision(local_node.is_some(), record.as_ref()) {
+            LocalOfferDecision::Absent => {
+                if record
+                    .as_ref()
+                    .is_some_and(|r| r.state == LocalOfferState::Accepted)
+                {
+                    format!(
+                        "accepted at {local_host}:{local_port} but not answering — start Vibe Local or `doctor --reset-local-offer`"
+                    )
+                } else if record.is_some() {
+                    format!("{health} — offer declined (remembered)")
+                } else {
+                    health
+                }
+            }
+            LocalOfferDecision::Offer => format!(
+                "detected · {health} — add as provider with `doctor --accept-local`, or decline with `--decline-local` (remembered)"
+            ),
+            LocalOfferDecision::Accepted => format!("{health} · provider (accepted)"),
+            LocalOfferDecision::Declined => {
+                format!("{health} — offer declined (remembered)")
+            }
+        },
+    };
+    checks.push((true, "Vibe Local inference node".to_string(), detail));
     let workers = discover_lan_workers(discovery_port(), 200);
     if !workers.is_empty() {
         let listed = workers
@@ -1543,11 +1607,10 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
         }
     }
 
-    // Router offline + auto-combo: merge zero-cost Vibe Local models into
-    // the pool so local inference is allocated without a combo file.
+    // Router offline + auto-combo: merge the accepted Vibe Local
+    // node's zero-cost models into the pool (ADR-113 — never silent).
     if auto_combo && !gateway.is_live() {
-        let (local_host, local_port) = local_endpoint();
-        if let Some(node) = probe_vibe_local(&local_host, local_port, 300) {
+        if let Some(node) = accepted_local_node(root, 300) {
             let mut added = 0usize;
             for model in node.models {
                 if !models.contains(&model) {

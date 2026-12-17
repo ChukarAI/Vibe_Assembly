@@ -23,7 +23,10 @@ use gpui::{
     SharedString, Stateful, StyleRefinement, StyledText, UTF16Selection, UnderlineStyle, Window,
     WindowControlArea,
 };
-use va_core::local_node::LocalNodeStatus;
+use va_core::local_node::{
+    load_local_offer, local_health_label, local_offer_decision, local_tier_statement,
+    save_local_offer, LocalNodeStatus, LocalOfferDecision, LocalOfferRecord, LocalOfferState,
+};
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort, SurfaceMode};
 use va_core::router_client::{GatewayModel, WireFormat};
 use va_harness::chat_store::{
@@ -801,6 +804,107 @@ fn write_preference(key: &str, value: &str) {
     }
     let raw = std::fs::read_to_string(&path).unwrap_or_default();
     let _ = std::fs::write(path, upsert_preference(&raw, key, value));
+}
+
+/// The local-node offer answer (ADR-113) when no workspace root is
+/// known: the same record the workspace file carries, encoded in
+/// preferences as `state|host|port|model`. With a root, the
+/// workspace `.ai/local_node.json` governs and this is ignored.
+fn encode_local_offer_preference(record: &LocalOfferRecord) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        match record.state {
+            LocalOfferState::Accepted => "accepted",
+            LocalOfferState::Declined => "declined",
+        },
+        record.host,
+        record.port,
+        record.model.as_deref().unwrap_or("")
+    )
+}
+
+fn parse_local_offer_preference(raw: &str) -> Option<LocalOfferRecord> {
+    let value = raw.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "local.offer").then(|| value.trim().to_string())
+    })?;
+    let mut parts = value.splitn(4, '|');
+    let state = match parts.next()? {
+        "accepted" => LocalOfferState::Accepted,
+        "declined" => LocalOfferState::Declined,
+        _ => return None,
+    };
+    let host = parts.next()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let port: u16 = parts.next()?.trim().parse().ok()?;
+    let model = parts
+        .next()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string);
+    Some(LocalOfferRecord {
+        state,
+        host: host.to_string(),
+        port,
+        model,
+    })
+}
+
+fn stored_local_offer_preference() -> Option<LocalOfferRecord> {
+    std::fs::read_to_string(preferences_path()?)
+        .ok()
+        .and_then(|raw| parse_local_offer_preference(&raw))
+}
+
+/// The status-bar health badge for the local node (ADR-113):
+/// `(label, tooltip)`. `None` is the normal no-node / declined
+/// case — no badge, no offer spam. Cheap properties only: text
+/// and tint, never an animated property.
+fn local_badge(
+    decision: LocalOfferDecision,
+    node: Option<&LocalNodeStatus>,
+    record: Option<&LocalOfferRecord>,
+) -> Option<(String, String)> {
+    match decision {
+        LocalOfferDecision::Offer => {
+            let health = local_health_label(node);
+            Some((
+                "Vibe Local found".to_string(),
+                format!("{health} — open the model menu to add it as a provider"),
+            ))
+        }
+        LocalOfferDecision::Accepted => {
+            let health = local_health_label(node);
+            let model = node
+                .and_then(|node| node.models.first())
+                .map(|model| ellipsize(model, 18));
+            let label = match (node.and_then(|node| node.latency_ms), model) {
+                (Some(ms), Some(model)) => format!("Vibe Local · {ms} ms · {model}"),
+                (None, Some(model)) => format!("Vibe Local · {model}"),
+                (Some(ms), None) => format!("Vibe Local · {ms} ms"),
+                (None, None) => "Vibe Local".to_string(),
+            };
+            Some((label, format!("{health} · provider (accepted)")))
+        }
+        LocalOfferDecision::Absent
+            if record.is_some_and(|record| record.state == LocalOfferState::Accepted) =>
+        {
+            Some((
+                "Vibe Local offline".to_string(),
+                "accepted as a provider but not answering — start Vibe Local".to_string(),
+            ))
+        }
+        LocalOfferDecision::Absent | LocalOfferDecision::Declined => None,
+    }
+}
+
+/// What the model menu needs to render the one-time offer row.
+#[derive(Clone)]
+struct LocalOfferView {
+    health: String,
+    workers: usize,
 }
 
 fn store_theme(day: bool) {
@@ -2609,19 +2713,21 @@ fn merge_model_catalog(
     };
     let push_local = |node: &LocalNodeStatus, models: &mut Vec<ModelChoice>| {
         let badge = backend_badge(node.backend.as_deref(), node.lan);
-        let blurb = if node.lan {
-            "$0 / local · LAN worker"
-        } else {
-            "$0 / local"
-        };
         for id in &node.models {
             if models.iter().any(|choice| &choice.id == id) {
                 continue;
             }
+            // ADR-113: the stated tier rides the row — honest
+            // size when the id carries one, Weak when unknown.
+            let blurb = if node.lan {
+                format!("$0 / local · LAN worker · {}", local_tier_statement(id))
+            } else {
+                format!("$0 / local · {}", local_tier_statement(id))
+            };
             models.push(ModelChoice {
                 id: id.clone(),
                 label: id.clone(),
-                blurb: blurb.to_string(),
+                blurb,
                 combo: false,
                 local: true,
                 backend: badge.clone(),
@@ -3800,6 +3906,13 @@ pub struct GlassPreview {
     thinking_from: Option<usize>,
     model_menu: bool,
     custom_providers: Vec<CustomProvider>,
+    /// Last detected Vibe Local node + LAN workers and the recorded
+    /// offer answer (ADR-113). Local rows join the catalogue only
+    /// when the answer is accepted; detection alone offers.
+    local_node: Option<LocalNodeStatus>,
+    local_workers: Vec<LocalNodeStatus>,
+    local_record: Option<LocalOfferRecord>,
+    local_offer_error: Option<String>,
     /// Session-level model lists discovered from custom providers'
     /// endpoints; never persisted (see `ProviderDiscovery`).
     provider_discovery: Vec<ProviderDiscovery>,
@@ -3893,6 +4006,15 @@ fn draft_title(text: &str) -> String {
     ellipsize(text.lines().next().unwrap_or(text).trim(), 32)
 }
 
+/// One model-refresh answer: Router catalogue, detected local
+/// node, LAN workers, and the recorded offer answer (ADR-113).
+type DiscoveredModels = (
+    Result<Vec<GatewayModel>, String>,
+    Option<LocalNodeStatus>,
+    Vec<LocalNodeStatus>,
+    Result<Option<LocalOfferRecord>, String>,
+);
+
 impl GlassPreview {
     pub fn new(mode: ExecutionMode, cx: &mut Context<Self>) -> Self {
         REDUCE_MOTION.store(prefers_reduced_motion(), Ordering::Relaxed);
@@ -3962,6 +4084,10 @@ impl GlassPreview {
             thinking_from: None,
             model_menu: false,
             custom_providers,
+            local_node: None,
+            local_workers: Vec::new(),
+            local_record: None,
+            local_offer_error: None,
             provider_discovery: Vec::new(),
             discovery_attempted: HashSet::new(),
             provider_form: ProviderForm::new(),
@@ -4028,10 +4154,11 @@ impl GlassPreview {
         }
         self.model_catalog = ModelCatalog::Loading;
         cx.notify();
+        let offer_root = live_target_root(self.active_workspace_ref(), self.launch_root.as_deref());
         cx.spawn(async move |this, cx| {
             let fetched = cx
                 .background_executor()
-                .spawn(async {
+                .spawn(async move {
                     // Models-fetch timeout (ADR-073): environment,
                     // else the 900 ms default. A malformed value
                     // makes no call and degrades like an unreachable
@@ -4039,13 +4166,24 @@ impl GlassPreview {
                     // fallback to probing with the default.
                     let router = va_core::router_client::resolve_models_timeout_ms(None)
                         .and_then(va_core::router_client::fetch_v1_models_detailed_default);
-                    let (host, port) = va_core::local_node::local_endpoint();
+                    // ADR-113: the recorded answer decides the
+                    // probe target and whether local rows may join
+                    // the catalogue at all. A corrupt record fails
+                    // closed (no offer, no rows) and is surfaced.
+                    let record = match &offer_root {
+                        Some(root) => load_local_offer(root),
+                        None => Ok(stored_local_offer_preference()),
+                    };
+                    let (host, port) = match &record {
+                        Ok(Some(record)) => (record.host.clone(), record.port),
+                        _ => va_core::local_node::local_endpoint(),
+                    };
                     let local = va_core::local_node::probe_vibe_local(&host, port, 400);
                     let workers = va_core::local_node::discover_lan_workers(
                         va_core::local_node::discovery_port(),
                         200,
                     );
-                    (router, local, workers)
+                    (router, local, workers, record)
                 })
                 .await;
             this.update(cx, |this, cx| this.apply_discovered_models(fetched, cx))
@@ -4054,17 +4192,31 @@ impl GlassPreview {
         .detach();
     }
 
-    fn apply_discovered_models(
-        &mut self,
-        fetched: (
-            Result<Vec<GatewayModel>, String>,
-            Option<LocalNodeStatus>,
-            Vec<LocalNodeStatus>,
-        ),
-        cx: &mut Context<Self>,
-    ) {
-        let (router, local, workers) = fetched;
-        let mut models = merge_model_catalog(router, local, workers);
+    fn apply_discovered_models(&mut self, fetched: DiscoveredModels, cx: &mut Context<Self>) {
+        let (router, local, workers, record) = fetched;
+        self.local_node = local.clone();
+        self.local_workers = workers.clone();
+        match record {
+            Ok(record) => {
+                self.local_record = record;
+                self.local_offer_error = None;
+            }
+            Err(error) => {
+                self.local_record = None;
+                self.local_offer_error = Some(error);
+            }
+        }
+        // ADR-113: never silent — local + LAN rows join only after
+        // an explicit accept. Detected-but-unanswered offers in the
+        // model menu; declined stays hidden and remembered.
+        let accepted = self.local_offer_error.is_none()
+            && local_offer_decision(local.is_some(), self.local_record.as_ref())
+                == LocalOfferDecision::Accepted;
+        let mut models = if accepted {
+            merge_model_catalog(router, local, workers)
+        } else {
+            merge_model_catalog(router, None, Vec::new())
+        };
         if models.is_empty() {
             self.model_catalog = ModelCatalog::Builtin;
             cx.notify();
@@ -4089,6 +4241,95 @@ impl GlassPreview {
             .get(self.model)
             .and_then(|choice| stored_thinking(&choice.id))
             .unwrap_or(ThinkingLevel::Auto);
+        cx.notify();
+    }
+
+    /// The root whose `.ai/local_node.json` governs the offer, if
+    /// one is known; otherwise the preferences fallback applies.
+    fn local_offer_root(&self) -> Option<PathBuf> {
+        live_target_root(self.active_workspace_ref(), self.launch_root.as_deref())
+    }
+
+    fn persist_local_offer(&mut self, record: LocalOfferRecord) {
+        match self.local_offer_root() {
+            Some(root) => {
+                if save_local_offer(&root, &record).is_ok() {
+                    self.local_record = Some(record);
+                    self.local_offer_error = None;
+                }
+            }
+            None => {
+                write_preference("local.offer", &encode_local_offer_preference(&record));
+                self.local_record = Some(record);
+                self.local_offer_error = None;
+            }
+        }
+    }
+
+    fn local_offer_view(&self) -> Option<LocalOfferView> {
+        if self.local_offer_error.is_some() {
+            return None;
+        }
+        let decision = local_offer_decision(self.local_node.is_some(), self.local_record.as_ref());
+        if decision != LocalOfferDecision::Offer {
+            return None;
+        }
+        Some(LocalOfferView {
+            health: local_health_label(self.local_node.as_ref()),
+            workers: self.local_workers.len(),
+        })
+    }
+
+    /// Accept the detected node as a provider (ADR-113): persist
+    /// the answer, then merge the already-discovered local + LAN
+    /// rows immediately — no relaunch, selection preserved by id.
+    fn accept_local_offer(&mut self, cx: &mut Context<Self>) {
+        let Some(node) = self.local_node.clone() else {
+            return;
+        };
+        self.persist_local_offer(LocalOfferRecord {
+            state: LocalOfferState::Accepted,
+            host: node.host.clone(),
+            port: node.port,
+            model: node.models.first().cloned(),
+        });
+        let selected_id = self.models.get(self.model).map(|choice| choice.id.clone());
+        let extra = merge_model_catalog(Ok(Vec::new()), Some(node), self.local_workers.clone());
+        for choice in extra {
+            if !self.models.iter().any(|existing| existing.id == choice.id) {
+                self.models.push(choice);
+            }
+        }
+        if let Some(id) = selected_id {
+            if let Some(index) = self.models.iter().position(|choice| choice.id == id) {
+                self.model = index;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Decline the offer and remember it (ADR-113): no local rows,
+    /// no re-offer on refresh or relaunch; only an explicit doctor
+    /// reset asks again.
+    fn decline_local_offer(&mut self, cx: &mut Context<Self>) {
+        let (host, port) = match &self.local_node {
+            Some(node) => (node.host.clone(), node.port),
+            None => va_core::local_node::local_endpoint(),
+        };
+        self.persist_local_offer(LocalOfferRecord {
+            state: LocalOfferState::Declined,
+            host,
+            port,
+            model: self
+                .local_node
+                .as_ref()
+                .and_then(|node| node.models.first().cloned()),
+        });
+        let selected_id = self.models.get(self.model).map(|choice| choice.id.clone());
+        self.models.retain(|choice| !choice.local);
+        self.model = selected_id
+            .and_then(|id| self.models.iter().position(|choice| choice.id == id))
+            .unwrap_or(0);
         cx.notify();
     }
 
@@ -6254,6 +6495,8 @@ impl Render for GlassPreview {
                                             thinking_epoch,
                                             thinking_from,
                                             model_menu,
+                                            local_offer: self.local_offer_view(),
+                                            local_notice: self.local_offer_error.clone(),
                                             provider_form: provider_form.clone(),
                                             provider_editing,
                                             provider_active,
@@ -6356,6 +6599,15 @@ impl Render for GlassPreview {
                 self.repo.loading,
                 self.live.as_ref().and_then(|l| l.last_tok_per_sec),
                 self.live.as_ref().and_then(|l| l.last_backend.clone()),
+                if self.local_offer_error.is_some() {
+                    None
+                } else {
+                    local_badge(
+                        local_offer_decision(self.local_node.is_some(), self.local_record.as_ref()),
+                        self.local_node.as_ref(),
+                        self.local_record.as_ref(),
+                    )
+                },
                 cx,
             ))
     }
@@ -7488,6 +7740,8 @@ struct ConversationState {
     thinking_epoch: usize,
     thinking_from: Option<usize>,
     model_menu: bool,
+    local_offer: Option<LocalOfferView>,
+    local_notice: Option<String>,
     provider_form: ProviderForm,
     provider_editing: bool,
     provider_active: usize,
@@ -7578,6 +7832,8 @@ fn conversation(
         thinking_epoch,
         thinking_from,
         model_menu,
+        local_offer,
+        local_notice,
         provider_form,
         provider_editing,
         provider_active,
@@ -7626,6 +7882,8 @@ fn conversation(
             thinking_epoch,
             thinking_from,
             model_menu,
+            local_offer,
+            local_notice,
             &provider_form,
             provider_editing,
             provider_active,
@@ -8899,6 +9157,8 @@ fn model_menu_panel(
     thinking: ThinkingLevel,
     thinking_epoch: usize,
     thinking_from: Option<usize>,
+    local_offer: Option<LocalOfferView>,
+    local_notice: Option<String>,
     form: &ProviderForm,
     provider_editing: bool,
     provider_active: usize,
@@ -8981,7 +9241,31 @@ fn model_menu_panel(
             ))
         })
         .when(!form.open, |this| {
-            this.child(
+            this.when_some(local_offer, |this, offer| {
+                this.child(local_offer_row(offer, cx))
+            })
+            .when_some(local_notice, |this, notice| {
+                this.child(
+                    div()
+                        .mx(px(2.0))
+                        .mb(px(4.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(tint(0x0A))
+                        .border_1()
+                        .border_color(panel_border_soft())
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(ink_muted())
+                                .child(format!(
+                                    "Local-node offer record unreadable: {notice} — reset it with `doctor --reset-local-offer`"
+                                )),
+                        ),
+                )
+            })
+            .child(
                 div()
                     .id("glass-model-list")
                     .max_h(px(340.0))
@@ -9054,6 +9338,109 @@ fn model_menu_panel(
                         .active(|style| style.bg(press_wash()))
                         .on_click(cx.listener(|this, _event, _window, cx| this.refresh_models(cx)))
                         .child(icon("refresh-cw", 11.0, ink_muted())),
+                ),
+        )
+}
+
+/// The one-time Vibe Local offer (ADR-113): health first, then an
+/// explicit Add / Not now. Instant state change only — cheap
+/// properties, nothing animated, reduced motion has nothing to
+/// collapse. Declining is remembered; the row never reappears
+/// without an explicit doctor reset.
+fn local_offer_row(offer: LocalOfferView, cx: &mut Context<GlassPreview>) -> Div {
+    let workers = if offer.workers > 0 {
+        format!(
+            " · {} LAN worker{} also found",
+            offer.workers,
+            if offer.workers == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+    div()
+        .mx(px(2.0))
+        .mb(px(4.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .rounded(px(10.0))
+        .bg(brand_tint())
+        .border_1()
+        .border_color(brand_line())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(icon("monitor", 12.0, brand()))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink())
+                        .child("Vibe Local found"),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(ink_muted())
+                .child(format!("{}{workers}", offer.health)),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("glass-local-accept")
+                        .h(px(24.0))
+                        .px(px(10.0))
+                        .flex()
+                        .items_center()
+                        .rounded_full()
+                        .bg(brand_tint())
+                        .border_1()
+                        .border_color(brand_line())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(hover_wash()))
+                        .active(|style| style.bg(press_wash()))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.accept_local_offer(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink())
+                                .child("Add as provider"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("glass-local-decline")
+                        .h(px(24.0))
+                        .px(px(10.0))
+                        .flex()
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(panel_border_soft())
+                        .cursor_pointer()
+                        .tooltip(hint("Remembered — only a doctor reset asks again"))
+                        .hover(|style| style.bg(hover_wash()))
+                        .active(|style| style.bg(press_wash()))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.decline_local_offer(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(ink_muted())
+                                .child("Not now"),
+                        ),
                 ),
         )
 }
@@ -9359,6 +9746,8 @@ fn conversation_header(
     thinking_epoch: usize,
     thinking_from: Option<usize>,
     model_menu: bool,
+    local_offer: Option<LocalOfferView>,
+    local_notice: Option<String>,
     provider_form: &ProviderForm,
     provider_editing: bool,
     provider_active: usize,
@@ -9476,6 +9865,8 @@ fn conversation_header(
                         thinking,
                         thinking_epoch,
                         thinking_from,
+                        local_offer,
+                        local_notice,
                         provider_form,
                         provider_editing,
                         provider_active,
@@ -12619,6 +13010,7 @@ fn status_bar(
     repo_loading: bool,
     tok_per_sec: Option<f32>,
     backend: Option<String>,
+    local_badge: Option<(String, String)>,
     cx: &mut Context<GlassPreview>,
 ) -> Div {
     div()
@@ -12657,6 +13049,17 @@ fn status_bar(
             "Local",
             "Running on this machine",
         ))
+        // ADR-113 health badge: reachable / latency / model when a
+        // node is accepted or awaiting an answer; absent entirely
+        // in the normal no-node and declined cases.
+        .when_some(local_badge, |bar, (label, tooltip)| {
+            bar.child(separator()).child(status_chip(
+                "status-vibe-local",
+                "monitor",
+                &label,
+                &tooltip,
+            ))
+        })
         .when_some(backend, |bar, backend| {
             bar.child(separator()).child(
                 div()
@@ -12791,12 +13194,9 @@ fn branch_chip(
         .child(div().text_color(ink_soft()).child(ellipsize(label, 18)))
 }
 
-fn status_chip(
-    id: &'static str,
-    name: &'static str,
-    label: &'static str,
-    tip: &'static str,
-) -> Stateful<Div> {
+fn status_chip(id: &'static str, name: &'static str, label: &str, tip: &str) -> Stateful<Div> {
+    let label = label.to_string();
+    let tip = tip.to_string();
     div()
         .id(id)
         .flex()
@@ -12808,7 +13208,7 @@ fn status_chip(
         .bg(tint(0x0A))
         .border_1()
         .border_color(panel_border_soft())
-        .tooltip(hint(tip))
+        .tooltip(hint(&tip))
         .child(icon(name, 11.0, ink_muted()))
         .child(div().text_color(ink_soft()).child(label))
 }
@@ -14509,6 +14909,7 @@ mod tests {
             backend: Some(backend.to_string()),
             device: None,
             lan,
+            latency_ms: Some(3),
         }
     }
 
@@ -14540,7 +14941,7 @@ mod tests {
         assert!(phi.local);
         assert_eq!(phi.endpoint.as_deref(), Some("http://127.0.0.1:20129"));
         assert_eq!(phi.backend.as_deref(), Some("Vulkan"));
-        assert_eq!(phi.blurb, "$0 / local");
+        assert_eq!(phi.blurb, "$0 / local · weak · size unknown (fail-closed)");
         let llama = merged.iter().find(|m| m.id == "llama-3.1-8b").unwrap();
         assert!(llama.local);
         assert_eq!(llama.backend.as_deref(), Some("LAN"));
@@ -14558,8 +14959,67 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert!(merged[0].local);
         assert_eq!(merged[0].backend.as_deref(), Some("CUDA"));
-        assert_eq!(merged[0].blurb, "$0 / local");
+        assert_eq!(merged[0].blurb, "$0 / local · weak · 8B in model id");
         assert!(merge_model_catalog(Err("x".into()), None, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn local_badge_states_are_honest_and_never_spam() {
+        // ADR-113: no node and declined both mean no badge at all.
+        assert_eq!(local_badge(LocalOfferDecision::Absent, None, None), None);
+        let node = local_node(&["qwen3-1.7b"], "vulkan", false, "127.0.0.1");
+        let declined = LocalOfferRecord {
+            state: LocalOfferState::Declined,
+            host: "127.0.0.1".to_string(),
+            port: 20129,
+            model: None,
+        };
+        assert_eq!(
+            local_badge(LocalOfferDecision::Declined, Some(&node), Some(&declined)),
+            None
+        );
+        // Offer pending: found, with health in the tooltip.
+        let (label, tip) = local_badge(LocalOfferDecision::Offer, Some(&node), None).unwrap();
+        assert_eq!(label, "Vibe Local found");
+        assert!(tip.contains("reachable · 3 ms · qwen3-1.7b"), "{tip}");
+        assert!(tip.contains("weak · 1.7B in model id"), "{tip}");
+        // Accepted + answering: latency + model on the badge itself.
+        let accepted = LocalOfferRecord {
+            state: LocalOfferState::Accepted,
+            ..declined.clone()
+        };
+        let (label, tip) =
+            local_badge(LocalOfferDecision::Accepted, Some(&node), Some(&accepted)).unwrap();
+        assert_eq!(label, "Vibe Local · 3 ms · qwen3-1.7b");
+        assert!(tip.contains("provider (accepted)"), "{tip}");
+        // Accepted but down: stated, never claimed reachable.
+        let (label, tip) = local_badge(LocalOfferDecision::Absent, None, Some(&accepted)).unwrap();
+        assert_eq!(label, "Vibe Local offline");
+        assert!(!tip.contains("reachable"), "{tip}");
+    }
+
+    #[test]
+    fn local_offer_preference_round_trips_and_fails_closed() {
+        let record = LocalOfferRecord {
+            state: LocalOfferState::Declined,
+            host: "127.0.0.1".to_string(),
+            port: 20129,
+            model: Some("phi-4".to_string()),
+        };
+        let raw = format!(
+            "theme=night\nlocal.offer={}\n",
+            encode_local_offer_preference(&record)
+        );
+        assert_eq!(parse_local_offer_preference(&raw), Some(record));
+        assert_eq!(parse_local_offer_preference("theme=night\n"), None);
+        assert_eq!(
+            parse_local_offer_preference("local.offer=maybe|127.0.0.1|20129|\n"),
+            None
+        );
+        assert_eq!(
+            parse_local_offer_preference("local.offer=accepted||20129|\n"),
+            None
+        );
     }
 
     #[test]

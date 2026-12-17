@@ -15,8 +15,8 @@ use va_core::agent_errors::{
 };
 use va_core::agent_roles::{
     load_agent_roles, parse_agent_roles, save_agent_roles, serialize_agent_roles,
-    to_json as agent_roles_json, validate_against_router, AgentRoles, RoleModel, RoleScope,
-    RoleValidation,
+    to_json as agent_roles_json, validate_against_router, validate_local_targets, AgentRoles,
+    RoleModel, RoleScope, RoleValidation,
 };
 use va_core::bootstrap;
 use va_core::knowledge::Role;
@@ -44,7 +44,10 @@ use va_harness::agent_runs::{
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 
-use crate::doctor::{run_doctor_checks, run_doctor_probe, PROBE_DEFAULT_TIMEOUT_MS};
+use crate::doctor::{
+    apply_local_offer_action, run_doctor_checks, run_doctor_probe, LocalOfferAction,
+    PROBE_DEFAULT_TIMEOUT_MS,
+};
 
 /// Terminal styling for the agent commands. The agent binary runs plain
 /// (agents parse output); the human CLI builds one from its `Palette`
@@ -1300,6 +1303,20 @@ pub enum AgentCommand {
         /// (that is --probe-timeout-ms).
         #[arg(long, value_parser = clap::value_parser!(u64).range(100..=30_000))]
         models_timeout_ms: Option<u64>,
+        /// Add the detected Vibe Local node as a provider (ADR-113):
+        /// records the accept in `.ai/local_node.json`, then reports.
+        /// Fails closed when no node is detected. Plain doctor only
+        /// ever offers — it never adds a provider silently.
+        #[arg(long, conflicts_with_all = ["decline_local", "reset_local_offer"])]
+        accept_local: bool,
+        /// Decline the Vibe Local offer and remember it (ADR-113):
+        /// detection stays quiet until `--reset-local-offer`.
+        #[arg(long, conflicts_with_all = ["accept_local", "reset_local_offer"])]
+        decline_local: bool,
+        /// Forget the recorded local-node answer (ADR-113): the next
+        /// detected node is offered again.
+        #[arg(long, conflicts_with_all = ["accept_local", "decline_local"])]
+        reset_local_offer: bool,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1782,6 +1799,9 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             match fetch_v1_models_detailed_default(models_timeout_ms) {
                 Ok(advertised) => {
                     let results = validate_against_router(&roles, &advertised);
+                    // ADR-113: local targets validate against the
+                    // accepted catalogue, never the Router list.
+                    let local_results = validate_local_targets(root, &roles);
                     let unknown = results
                         .iter()
                         .filter(|r| {
@@ -1791,9 +1811,10 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                                     | RoleValidation::UnknownFallback { .. }
                             )
                         })
-                        .count();
+                        .count()
+                        + local_results.iter().filter(|r| !r.ok).count();
                     if *json {
-                        let entries: Vec<serde_json::Value> = results
+                        let mut entries: Vec<serde_json::Value> = results
                             .iter()
                             .map(|v| match v {
                                 RoleValidation::Ok { role, model } => serde_json::json!({"role": role, "model": model, "status": "ok"}),
@@ -1802,6 +1823,9 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                                 RoleValidation::UnknownFallback { role, model } => serde_json::json!({"role": role, "model": model, "fallback": true, "status": "unknown", "reason": "fallback not advertised by the Router"}),
                             })
                             .collect();
+                        entries.extend(local_results.iter().map(|v| {
+                            serde_json::json!({"role": v.role, "model": v.model, "fallback": v.fallback, "status": if v.ok { "local" } else { "unknown" }, "reason": v.reason})
+                        }));
                         println!(
                             "{}",
                             serde_json::json!({
@@ -1835,6 +1859,19 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                                 ),
                             }
                         }
+                        for v in &local_results {
+                            if v.ok {
+                                println!(
+                                    " {}✓ {:<7} → {} (local · {}){}",
+                                    style.green, v.role, v.model, v.reason, style.reset
+                                );
+                            } else {
+                                println!(
+                                    " {}✗ {:<7} → {} ({}){}",
+                                    style.red, v.role, v.model, v.reason, style.reset
+                                );
+                            }
+                        }
                     }
                     if unknown > 0 {
                         ExitCode::from(1)
@@ -1850,6 +1887,17 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                             .map(|(role, entry)| {
                                 if entry.is_external() {
                                     serde_json::json!({"role": role, "model": entry.model, "status": "external", "reason": "caller-supplied; no Router validation needed"})
+                                } else if entry.is_local() {
+                                    // ADR-113: a local role does not
+                                    // need the Router; judge it
+                                    // against the local catalogue.
+                                    let v = validate_local_targets(root, &roles)
+                                        .into_iter()
+                                        .find(|v| &v.role == role && !v.fallback);
+                                    match v {
+                                        Some(v) => serde_json::json!({"role": role, "model": entry.model, "status": if v.ok { "local" } else { "unknown" }, "reason": v.reason}),
+                                        None => serde_json::json!({"role": role, "model": entry.model, "status": "unvalidated", "reason": "local target could not be validated"}),
+                                    }
                                 } else {
                                     serde_json::json!({"role": role, "model": entry.model, "status": "unvalidated", "reason": format!("Router unreachable: {e}")})
                                 }
@@ -2500,8 +2548,31 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             probe,
             probe_timeout_ms,
             models_timeout_ms,
+            accept_local,
+            decline_local,
+            reset_local_offer,
             json,
         } => {
+            // ADR-113: an explicit offer answer is applied first, so
+            // the checks below report the state the operator just
+            // chose. A failed apply (accept with no node detected)
+            // refuses before any check runs and records nothing.
+            let offer_action = if *accept_local {
+                Some(LocalOfferAction::Accept)
+            } else if *decline_local {
+                Some(LocalOfferAction::Decline)
+            } else if *reset_local_offer {
+                Some(LocalOfferAction::Reset)
+            } else {
+                None
+            };
+            let offer_message = match offer_action {
+                Some(action) => match apply_local_offer_action(root, action) {
+                    Ok(message) => Some(message),
+                    Err(e) => return agent_error(&e, *json),
+                },
+                None => None,
+            };
             let checks = run_doctor_checks(root, *models_timeout_ms);
             // ADR-063: --probe adds the per-role completion proof on
             // top of the plain checks; without it, doctor's output
@@ -2521,12 +2592,19 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     "checks": checks,
                     "failed": failed,
                 });
+                if let Some(message) = &offer_message {
+                    doc["local_offer"] = serde_json::Value::String(message.clone());
+                }
                 if let Some(report) = &probe_report {
                     doc["probe"] = serde_json::to_value(report).unwrap_or_default();
                 }
                 println!("{doc}");
             } else {
                 println!();
+                if let Some(message) = &offer_message {
+                    println!(" ✓ local offer — {message}");
+                    println!();
+                }
                 for check in &checks {
                     let mark = match check.status {
                         "pass" => "✓",
@@ -3268,6 +3346,7 @@ mod tests {
                 probe_timeout_ms,
                 models_timeout_ms,
                 json,
+                ..
             } => {
                 assert!(!probe);
                 assert_eq!(probe_timeout_ms, None);
@@ -3292,6 +3371,7 @@ mod tests {
                 probe_timeout_ms,
                 models_timeout_ms,
                 json,
+                ..
             } => {
                 assert!(probe);
                 assert_eq!(probe_timeout_ms, Some(5_000));
@@ -3313,6 +3393,41 @@ mod tests {
             "--probe",
             "--probe-timeout-ms",
             "300001"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn doctor_local_offer_flags_parse_and_conflict() {
+        // ADR-113: exactly one explicit answer at a time.
+        for (flag, want) in [
+            ("--accept-local", (true, false, false)),
+            ("--decline-local", (false, true, false)),
+            ("--reset-local-offer", (false, false, true)),
+        ] {
+            let cli = TestCli::try_parse_from(["va", "doctor", flag]).unwrap();
+            match cli.cmd {
+                AgentCommand::Doctor {
+                    accept_local,
+                    decline_local,
+                    reset_local_offer,
+                    ..
+                } => assert_eq!(
+                    (accept_local, decline_local, reset_local_offer),
+                    want,
+                    "{flag}"
+                ),
+                _ => panic!("expected a doctor subcommand"),
+            }
+        }
+        assert!(
+            TestCli::try_parse_from(["va", "doctor", "--accept-local", "--decline-local"]).is_err()
+        );
+        assert!(TestCli::try_parse_from([
+            "va",
+            "doctor",
+            "--decline-local",
+            "--reset-local-offer"
         ])
         .is_err());
     }

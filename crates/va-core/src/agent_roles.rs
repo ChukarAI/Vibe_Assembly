@@ -57,7 +57,15 @@
 //! set. A role may likewise pin a strength `tier`
 //! (`weak|standard|strong`, ADR-081) that overrides the tier derived
 //! from Router-advertised signals for step sizing and harness weight;
-//! same additive-optional shape, fail-closed on an unknown slug.
+//! same additive-optional shape, fail-closed on an unknown slug. A
+//! role's `model` (or a fallback) may also be `local:<model-id>`
+//! (ADR-113): the role targets the accepted Vibe Local endpoint
+//! instead of the Router, with the tier stated from the model id
+//! (unknown size is Weak). The prefix is the target statement — a
+//! plain id always means the Router — and a local target routes only
+//! after the user accepted the local-node offer
+//! (`.ai/local_node.json`); without that accept it fails closed and
+//! is never sent to the Router.
 //!
 //! `max_cost_micros: 0` in `limits` means "no cost cap" (the historical
 //! behaviour, still honoured when an operator sets it explicitly); the
@@ -70,6 +78,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::knowledge::Role;
+use crate::local_node::{is_local_model, local_model_id, LOCAL_MODEL_PREFIX};
 use crate::model_profile::StrengthTier;
 use crate::modes::ReasoningEffort;
 use crate::router_client::{validate_call_timeout_ms, validate_max_tokens, GatewayModel};
@@ -238,6 +247,17 @@ impl RoleModel {
     /// this role, so Assembly must never call a model for it.
     pub fn is_external(&self) -> bool {
         self.model == EXTERNAL_MODEL
+    }
+
+    /// The inner model id when this assignment targets the accepted
+    /// Vibe Local endpoint (`local:<model-id>`, ADR-113).
+    pub fn local_model_id(&self) -> Option<&str> {
+        local_model_id(&self.model)
+    }
+
+    /// Whether this assignment targets the local endpoint.
+    pub fn is_local(&self) -> bool {
+        self.local_model_id().is_some()
     }
 
     /// The effective tool scope for this assignment: the explicit override
@@ -480,6 +500,22 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                     "invalid {AGENT_ROLES_FILE}: role `{key}` uses the `external` marker, which needs schema version {AGENT_ROLES_VERSION}"
                 ));
             }
+            // A `local:<model-id>` target (ADR-113) is likewise a
+            // version 3 feature, and the inner id must be a real model
+            // id: `local:` alone names nothing and fails closed here,
+            // not at completion time.
+            if model.starts_with(LOCAL_MODEL_PREFIX) {
+                if version != u64::from(AGENT_ROLES_VERSION) {
+                    return Err(format!(
+                        "invalid {AGENT_ROLES_FILE}: role `{key}` uses a `local:` target, which needs schema version {AGENT_ROLES_VERSION}"
+                    ));
+                }
+                if local_model_id(model).is_none() {
+                    return Err(format!(
+                        "invalid {AGENT_ROLES_FILE}: role `{key}` model `{model}` is not a valid local target (expected `local:<model-id>`)"
+                    ));
+                }
+            }
             let effort = match entry_obj.get("effort") {
                 Some(v) => {
                     let s = v.as_str().ok_or_else(|| {
@@ -615,6 +651,11 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                         if id.chars().any(char::is_whitespace) {
                             return Err(format!(
                                 "invalid {AGENT_ROLES_FILE}: role `{key}` fallback `{id}` contains whitespace"
+                            ));
+                        }
+                        if id.starts_with(LOCAL_MODEL_PREFIX) && local_model_id(id).is_none() {
+                            return Err(format!(
+                                "invalid {AGENT_ROLES_FILE}: role `{key}` fallback `{id}` is not a valid local target (expected `local:<model-id>`)"
                             ));
                         }
                         if id == model {
@@ -916,6 +957,10 @@ pub enum RoleValidation {
 /// Router's advertised models. Returns one entry per checked model, in
 /// role order, primaries before their fallbacks. External roles are
 /// skipped: the caller supplies them, so there is nothing to validate.
+/// Local targets (`local:<model-id>`, ADR-113) are skipped too: the
+/// Router does not advertise them, and judging them against its list
+/// would refuse a valid local role — they validate against the local
+/// catalogue instead (see [`local_role_targets`]).
 pub fn validate_against_router(
     roles: &AgentRoles,
     advertised: &[GatewayModel],
@@ -926,18 +971,23 @@ pub fn validate_against_router(
         if entry.is_external() {
             continue;
         }
-        if ids.contains(entry.model.as_str()) {
-            out.push(RoleValidation::Ok {
-                role: role.clone(),
-                model: entry.model.clone(),
-            });
-        } else {
-            out.push(RoleValidation::UnknownModel {
-                role: role.clone(),
-                model: entry.model.clone(),
-            });
+        if !entry.is_local() {
+            if ids.contains(entry.model.as_str()) {
+                out.push(RoleValidation::Ok {
+                    role: role.clone(),
+                    model: entry.model.clone(),
+                });
+            } else {
+                out.push(RoleValidation::UnknownModel {
+                    role: role.clone(),
+                    model: entry.model.clone(),
+                });
+            }
         }
         for fallback in &entry.fallbacks {
+            if is_local_model(fallback) {
+                continue;
+            }
             if ids.contains(fallback.as_str()) {
                 out.push(RoleValidation::OkFallback {
                     role: role.clone(),
@@ -954,10 +1004,93 @@ pub fn validate_against_router(
     out
 }
 
-/// Free-model detection for Router-advertised ids: the `:free` suffix
+/// Every local target in the map (ADR-113), in role order, primaries
+/// before fallbacks: `(role, inner model id, is_fallback)`. Doctor and
+/// run pre-flight validate these against the accepted node's live
+/// catalogue — the Router list never judges a local target.
+pub fn local_role_targets(roles: &AgentRoles) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    for (role, entry) in &roles.roles {
+        if entry.is_external() {
+            continue;
+        }
+        if let Some(inner) = entry.local_model_id() {
+            out.push((role.clone(), inner.to_string(), false));
+        }
+        for fallback in &entry.fallbacks {
+            if let Some(inner) = local_model_id(fallback) {
+                out.push((role.clone(), inner.to_string(), true));
+            }
+        }
+    }
+    out
+}
+
+/// One local target's validation against the accepted node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalValidation {
+    pub role: String,
+    /// The full `local:<model-id>` target as written in the map.
+    pub model: String,
+    pub fallback: bool,
+    pub ok: bool,
+    /// The stated tier when ok; the exact problem when not.
+    pub reason: String,
+}
+
+/// Validate every local target in the map against the accepted Vibe
+/// Local node's live catalogue (ADR-113), probing it once. No local
+/// targets means no probe and an empty list. A target is ok only
+/// when the offer was accepted, the node answers, and it advertises
+/// the inner model id.
+pub fn validate_local_targets(root: &Path, roles: &AgentRoles) -> Vec<LocalValidation> {
+    let targets = local_role_targets(roles);
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let node = crate::local_node::accepted_local_node(root, 400);
+    targets
+        .into_iter()
+        .map(|(role, inner, fallback)| {
+            let (ok, reason) = match &node {
+                Some(node) if node.models.iter().any(|m| m == &inner) => {
+                    (true, crate::local_node::local_tier_statement(&inner))
+                }
+                Some(node) => (
+                    false,
+                    format!(
+                        "accepted Vibe Local does not advertise `{inner}` (it serves: {})",
+                        if node.models.is_empty() {
+                            "no models".to_string()
+                        } else {
+                            node.models.join(", ")
+                        }
+                    ),
+                ),
+                None => (
+                    false,
+                    "no accepted Vibe Local node is answering (run `vibe-assembly-agent doctor --accept-local` with Vibe Local running)".to_string(),
+                ),
+            };
+            LocalValidation {
+                role,
+                model: format!("{LOCAL_MODEL_PREFIX}{inner}"),
+                fallback,
+                ok,
+                reason,
+            }
+        })
+        .collect()
+}
+
+/// Free-model detection: a `local:` target is zero-cost by
+/// construction (ADR-113); Router ids are free by the `:free` suffix
 /// (OpenRouter free tier) or membership in the Router's `daily-free` /
 /// `free` combo.
 pub fn is_free_model(id: &str, advertised: &[GatewayModel]) -> bool {
+    if is_local_model(id) {
+        return true;
+    }
     if id.ends_with(":free") {
         return true;
     }
@@ -1479,6 +1612,53 @@ mod tests {
         assert!(roles.roles["code"].fallbacks.is_empty());
         roles.set_fallbacks(Role::Code, vec!["z".to_string()]);
         assert_eq!(roles.roles["code"].fallbacks, vec!["z"]);
+    }
+
+    #[test]
+    fn local_targets_parse_validate_and_skip_the_router() {
+        // ADR-113: `local:<model-id>` is a first-class role target;
+        // the Router list never judges it, and the local catalogue
+        // list is what doctor/pre-flight check instead.
+        let roles = parse_agent_roles(
+            r#"{"version":3,"roles":{"chat":{"model":"local:qwen3-1.7b","fallbacks":["cloud-free","local:phi-4"]},"code":{"model":"cloud-free"}}}"#,
+        )
+        .unwrap();
+        let chat = roles.roles.get("chat").unwrap();
+        assert!(chat.is_local());
+        assert_eq!(chat.local_model_id(), Some("qwen3-1.7b"));
+        assert_eq!(
+            local_role_targets(&roles),
+            vec![
+                ("chat".to_string(), "qwen3-1.7b".to_string(), false),
+                ("chat".to_string(), "phi-4".to_string(), true),
+            ]
+        );
+        // Router validation sees only the plain ids.
+        let advertised = vec![GatewayModel {
+            id: "cloud-free".to_string(),
+            ..Default::default()
+        }];
+        let results = validate_against_router(&roles, &advertised);
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(results.iter().all(|v| matches!(
+            v,
+            RoleValidation::Ok { .. } | RoleValidation::OkFallback { .. }
+        )));
+        // Local is zero-cost by construction.
+        assert!(is_free_model("local:qwen3-1.7b", &[]));
+        // Round-trip keeps the prefix verbatim.
+        let reparsed = parse_agent_roles(&serialize_agent_roles(&roles)).unwrap();
+        assert_eq!(reparsed, roles);
+
+        // Fail-closed shapes: empty inner id, and the marker in an
+        // older schema version.
+        for bad in [
+            r#"{"version":3,"roles":{"chat":{"model":"local:"}}}"#,
+            r#"{"version":3,"roles":{"chat":{"model":"cloud","fallbacks":["local:"]}}}"#,
+            r#"{"version":2,"roles":{"chat":{"model":"local:qwen3-1.7b"}}}"#,
+        ] {
+            assert!(parse_agent_roles(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

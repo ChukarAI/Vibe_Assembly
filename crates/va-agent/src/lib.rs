@@ -32,8 +32,8 @@ pub(crate) static TEST_RUN_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new((
 
 pub use commands::{run_agent, AgentCommand, Style};
 pub use doctor::{
-    run_doctor_checks, run_doctor_probe, validate_probe_timeout_ms, DoctorCheck, DoctorProbe,
-    ProbeModelResult, RoleProbe, PROBE_DEFAULT_TIMEOUT_MS, PROBE_MAX_TIMEOUT_MS,
-    PROBE_MIN_TIMEOUT_MS,
+    apply_local_offer_action, run_doctor_checks, run_doctor_probe, validate_probe_timeout_ms,
+    DoctorCheck, DoctorProbe, LocalDoctorState, LocalOfferAction, ProbeModelResult, RoleProbe,
+    PROBE_DEFAULT_TIMEOUT_MS, PROBE_MAX_TIMEOUT_MS, PROBE_MIN_TIMEOUT_MS,
 };
 pub use mcp::{handle_mcp_request, run_mcp_server};

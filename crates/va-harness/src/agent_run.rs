@@ -10,7 +10,10 @@
 //! 3. Pre-flight (skipped for `--offline-mock`): the Router must answer
 //!    `GET /v1/models`; otherwise the run refuses with
 //!    `router_unreachable` before any engine work, and every mapped model
-//!    is checked against the advertised list.
+//!    is checked against the advertised list. A run whose used roles are
+//!    all external or `local:` targets (ADR-113) skips the Router
+//!    pre-flight entirely — it never calls the Router — and local
+//!    targets validate against the accepted node's live catalogue.
 //! 4. Chat mode is a single read-only ask; every other mode runs the full
 //!    Observe → Think → Patch → Verify → Debug → Judge loop with the
 //!    engine's step cap, a wall-clock deadline, and the planner's cost cap.
@@ -31,10 +34,14 @@ use va_core::agent_errors::{
     invalid_models_timeout, invalid_router_endpoint, unknown_role as unknown_role_error, AgentError,
 };
 use va_core::agent_roles::{
-    check_depth, is_free_model, load_agent_roles, validate_against_router, AgentRoles, RoleModel,
-    AGENT_DEPTH_ENV,
+    check_depth, is_free_model, load_agent_roles, local_role_targets, validate_against_router,
+    AgentRoles, RoleModel, AGENT_DEPTH_ENV,
 };
 use va_core::knowledge::context_window_tokens;
+use va_core::local_node::{
+    accepted_local_node, is_local_model, load_local_offer, local_model_id, LocalNodeStatus,
+    LocalOfferState,
+};
 use va_core::model_profile::ModelSignals;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::router_client::{
@@ -1160,6 +1167,150 @@ fn roles_all_external(req: &AgentRunRequest, roles: &AgentRoles) -> bool {
         })
 }
 
+/// The roles a run in this mode will actually call.
+fn used_roles_for(mode: ExecutionMode) -> &'static [&'static str] {
+    if mode == ExecutionMode::Chat {
+        &["chat"]
+    } else {
+        &["boss", "code", "debug"]
+    }
+}
+
+/// One used role's candidate models in chain order (primary, then
+/// fallbacks), honouring per-call overrides exactly as the run merge
+/// does: an override replaces the primary and keeps the map's chain,
+/// an external override drops the chain. `None` when the role is
+/// unmapped — the allocator may still pick a Router model for it.
+fn used_role_candidates(
+    req: &AgentRunRequest,
+    roles: &AgentRoles,
+    role: &str,
+) -> Option<Vec<String>> {
+    let entry = roles.roles.get(role);
+    let primary = match req.role_overrides.get(role) {
+        Some(o) if !o.model.trim().is_empty() => o.model.trim().to_string(),
+        _ => entry?.model.clone(),
+    };
+    let mut candidates = vec![primary.clone()];
+    if primary != va_core::agent_roles::EXTERNAL_MODEL {
+        if let Some(entry) = entry {
+            candidates.extend(entry.fallbacks.iter().cloned());
+        }
+    }
+    Some(candidates)
+}
+
+/// Whether every role this run will use is external or targets only
+/// the local endpoint (ADR-113): such a run never calls the Router,
+/// so the Router pre-flight (and a malformed Router override) must
+/// not refuse it. An unmapped role counts as NOT local-only, and a
+/// single Router candidate anywhere in a used chain makes the run
+/// Router-touching.
+fn roles_all_local_or_external(req: &AgentRunRequest, roles: &AgentRoles) -> bool {
+    used_roles_for(req.mode).iter().all(|role| {
+        used_role_candidates(req, roles, role).is_some_and(|candidates| {
+            candidates
+                .iter()
+                .all(|model| model == va_core::agent_roles::EXTERNAL_MODEL || is_local_model(model))
+        })
+    })
+}
+
+/// Validate the used roles' local targets against the accepted node
+/// (ADR-113), probing it once. Returns the live node (for the planner
+/// config) and every problem that must refuse the run before spend:
+///
+/// - a local model the accepted node does not advertise — its
+///   completion would 404, which never falls back, so a Router
+///   fallback behind it does not save the chain;
+/// - a used role whose candidates are all local while no accepted
+///   node answers — there is nothing to call.
+///
+/// A local primary with a Router fallback and the node down is NOT a
+/// problem: the planner's local candidate fails fallback-eligible and
+/// the chain walks, exactly as a dead Router primary would.
+fn local_target_problems(
+    root: &Path,
+    req: &AgentRunRequest,
+    roles: &AgentRoles,
+) -> (Option<LocalNodeStatus>, Vec<String>) {
+    let used = used_roles_for(req.mode);
+    let targets: Vec<(String, String, bool)> = local_role_targets(roles)
+        .into_iter()
+        .filter(|(role, _, _)| used.contains(&role.as_str()))
+        .collect();
+    // Per-call overrides can name a local target the map does not.
+    let mut override_targets: Vec<(String, String)> = Vec::new();
+    for role in used {
+        if let Some(o) = req.role_overrides.get(*role) {
+            if let Some(inner) = local_model_id(o.model.trim()) {
+                override_targets.push((role.to_string(), inner.to_string()));
+            }
+        }
+    }
+    if targets.is_empty() && override_targets.is_empty() {
+        return (None, Vec::new());
+    }
+    let node = accepted_local_node(root, 400);
+    let mut problems = Vec::new();
+    match &node {
+        Some(node) => {
+            for (role, inner, fallback) in &targets {
+                if !node.models.iter().any(|m| m == inner) {
+                    problems.push(format!(
+                        "role `{role}`{} targets `local:{inner}`, which the accepted Vibe Local node does not advertise (it serves: {})",
+                        if *fallback { " fallback" } else { "" },
+                        if node.models.is_empty() {
+                            "no models".to_string()
+                        } else {
+                            node.models.join(", ")
+                        }
+                    ));
+                }
+            }
+            for (role, inner) in &override_targets {
+                if !node.models.iter().any(|m| m == inner) {
+                    problems.push(format!(
+                        "role `{role}` override targets `local:{inner}`, which the accepted Vibe Local node does not advertise"
+                    ));
+                }
+            }
+        }
+        None => {
+            // Why is there no accepted node? Name the exact state so
+            // the fix is one step, not a guess.
+            let reason = match load_local_offer(root) {
+                Ok(Some(record)) if record.state == LocalOfferState::Declined => {
+                    "the local-node offer was declined for this workspace (reset it with `vibe-assembly-agent doctor --reset-local-offer`, then accept)".to_string()
+                }
+                Ok(Some(record)) => format!(
+                    "the accepted Vibe Local node at {} is not answering",
+                    record.endpoint()
+                ),
+                Ok(None) => {
+                    "Vibe Local has not been accepted as a provider for this workspace (run `vibe-assembly-agent doctor --accept-local` with Vibe Local running)".to_string()
+                }
+                Err(e) => format!("the local-node offer record is unreadable: {e}"),
+            };
+            for role in used {
+                let Some(candidates) = used_role_candidates(req, roles, role) else {
+                    continue;
+                };
+                let all_local = candidates.iter().all(|model| {
+                    model == va_core::agent_roles::EXTERNAL_MODEL || is_local_model(model)
+                });
+                let has_local = candidates.iter().any(|model| is_local_model(model));
+                if all_local && has_local {
+                    problems.push(format!(
+                        "role `{role}` targets only local models but {reason}"
+                    ));
+                }
+            }
+        }
+    }
+    (node, problems)
+}
+
 /// Pre-run cost estimate. Honest by construction:
 /// - offline mock: 0 (no Router calls are made);
 /// - every model the run will use is free: 0;
@@ -1206,7 +1357,13 @@ fn estimate_cost(
     if models.iter().all(|m| is_free_model(m, advertised)) {
         (
             Some(0),
-            "every model this run will use is free via the Router".to_string(),
+            if models.iter().all(|m| is_local_model(m)) {
+                "every model this run will use is local ($0)".to_string()
+            } else if models.iter().any(|m| is_local_model(m)) {
+                "every model this run will use is free or local ($0)".to_string()
+            } else {
+                "every model this run will use is free via the Router".to_string()
+            },
         )
     } else {
         (
@@ -1223,6 +1380,14 @@ pub struct PreviewRole {
     pub role: String,
     pub model: String,
     pub external: bool,
+    /// The model targets the accepted Vibe Local endpoint
+    /// (`local:<model-id>`, ADR-113) instead of the Router.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
+    /// The local model's stated tier with its basis (ADR-113), e.g.
+    /// `weak · 1.7B in model id`. Present only for local targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallbacks: Vec<String>,
     pub tools: PreviewTools,
@@ -1260,7 +1425,7 @@ pub struct PreviewTools {
 pub struct PreviewValidation {
     pub role: String,
     pub model: String,
-    /// `ok` | `unknown` | `external` | `unvalidated` | `mock`.
+    /// `ok` | `unknown` | `external` | `local` | `unvalidated` | `mock`.
     pub status: String,
 }
 
@@ -1388,8 +1553,11 @@ pub fn preview_agent_run(
             .call_timeout_ms
             .or_else(|| roles.role_call_timeout_ms(role))
             .unwrap_or(DEFAULT_CHAT_TIMEOUT_MS);
+        let local_tier = local_model_id(&model).map(va_core::local_node::local_tier_statement);
         preview_roles.push(PreviewRole {
             role: role.to_string(),
+            local: local_tier.is_some(),
+            local_tier,
             model,
             external,
             fallbacks,
@@ -1432,6 +1600,32 @@ pub fn preview_agent_run(
                 role: row.role.clone(),
                 model: row.model.clone(),
                 status: "external".to_string(),
+            });
+        }
+    } else if roles_all_local_or_external(req, &roles) {
+        // ADR-113: an all-local run never calls the Router, so the
+        // preview validates against the accepted node's catalogue
+        // exactly as the run's pre-flight does — no Router fetch, and
+        // a malformed Router override cannot refuse it.
+        let (_node, problems) = local_target_problems(root, req, &roles);
+        for row in &preview_roles {
+            validated.push(PreviewValidation {
+                role: row.role.clone(),
+                model: row.model.clone(),
+                status: if row.external {
+                    "external".to_string()
+                } else if problems.is_empty() {
+                    "local".to_string()
+                } else {
+                    "unknown".to_string()
+                },
+            });
+        }
+        if !problems.is_empty() {
+            refusal = Some(PreviewRefusal {
+                code: "local_unavailable".to_string(),
+                message: problems.join("; "),
+                fix: "start Vibe Local and accept it (`vibe-assembly-agent doctor --accept-local`), or map the role to a Router model".to_string(),
             });
         }
     } else if let Err(e) = resolve_router_endpoint() {
@@ -1505,9 +1699,25 @@ pub fn preview_agent_run(
                         });
                     }
                 }
-                let bad: Vec<String> = validated
+                // ADR-113 mixed shape: local targets validate against
+                // the accepted node's catalogue, never the Router list.
+                let (local_node, local_problems) = local_target_problems(root, req, &roles);
+                for (role, inner, _fallback) in local_role_targets(&roles)
+                    .into_iter()
+                    .filter(|(role, _, _)| used_roles.contains(&role.as_str()))
+                {
+                    let known = local_node
+                        .as_ref()
+                        .is_some_and(|node| node.models.iter().any(|m| m == &inner));
+                    validated.push(PreviewValidation {
+                        role,
+                        model: format!("local:{inner}"),
+                        status: if known { "local" } else { "unknown" }.to_string(),
+                    });
+                }
+                let mut bad: Vec<String> = validated
                     .iter()
-                    .filter(|v| v.status == "unknown")
+                    .filter(|v| v.status == "unknown" && !is_local_model(&v.model))
                     .map(|v| {
                         format!(
                             "role `{}` maps to `{}`, which the Router does not advertise",
@@ -1515,6 +1725,7 @@ pub fn preview_agent_run(
                         )
                     })
                     .collect();
+                bad.extend(local_problems);
                 if !bad.is_empty() {
                     refusal = Some(PreviewRefusal {
                         code: "unknown_model".to_string(),
@@ -1670,15 +1881,16 @@ fn execute_run(
     // the same Router. A malformed `VIBE_ROUTER_*` override refuses
     // the run before any call — never a silent fallback to the
     // default Router. Skipped exactly when the pre-flight is
-    // (offline mock, or every used role external): those runs never
-    // call the Router, so a broken override must not refuse them.
+    // (offline mock, or every used role external/local, ADR-113):
+    // those runs never call the Router, so a broken override must
+    // not refuse them.
     let mut router_endpoint: Option<RouterEndpoint> = None;
     // Models-fetch timeout for the pre-flight below (ADR-073):
     // environment, else the 900 ms default. Resolved in the same
     // gate as the endpoint, so a malformed value refuses before
     // any call and never refuses an offline/external run.
     let mut models_timeout_ms = DEFAULT_MODELS_TIMEOUT_MS;
-    if !req.offline_mock && !roles_all_external(&req, &roles) {
+    if !req.offline_mock && !roles_all_local_or_external(&req, &roles) {
         match resolve_router_endpoint() {
             Ok(endpoint) => router_endpoint = Some(endpoint),
             Err(e) => {
@@ -1758,11 +1970,15 @@ fn execute_run(
     }
 
     // Pre-flight + model validation against the live Router list.
-    // Skipped when every role this run will use is external: the run
-    // will never call the Router, so demanding it answer first would
-    // refuse a run that needs nothing from it.
+    // Skipped when every role this run will use is external or local
+    // (ADR-113): the run will never call the Router, so demanding it
+    // answer first would refuse a run that needs nothing from it.
+    // Local targets validate against the accepted node's catalogue
+    // instead, in both the mixed and the all-local shapes.
     let mut advertised: Vec<GatewayModel> = Vec::new();
-    if !req.offline_mock && !roles_all_external(&req, &roles) {
+    let mut local_node: Option<LocalNodeStatus> = None;
+    let mut local_problems: Vec<String> = Vec::new();
+    if !req.offline_mock && !roles_all_local_or_external(&req, &roles) {
         match fetch_v1_models_detailed_with_auth(&auth, models_timeout_ms) {
             Ok(list) => {
                 advertised = list;
@@ -1783,6 +1999,10 @@ fn execute_run(
                         | va_core::agent_roles::RoleValidation::OkFallback { .. } => None,
                     })
                     .collect();
+                let mut bad = bad;
+                let (node, problems) = local_target_problems(root, &req, &roles);
+                local_node = node;
+                bad.extend(problems);
                 if !bad.is_empty() {
                     let result = AgentRunResult {
                         status: "refused".to_string(),
@@ -1857,6 +2077,52 @@ fn execute_run(
         }
     }
 
+    // All-local shape (ADR-113): no Router pre-flight ran, so the
+    // local validation is the pre-flight. A problem here refuses
+    // before any spend, naming the exact accept/catalogue fix.
+    if !req.offline_mock
+        && roles_all_local_or_external(&req, &roles)
+        && !roles_all_external(&req, &roles)
+    {
+        let (node, problems) = local_target_problems(root, &req, &roles);
+        local_node = node;
+        local_problems = problems;
+    }
+    if !local_problems.is_empty() {
+        let result = AgentRunResult {
+            status: "refused".to_string(),
+            mode: mode.as_str().to_string(),
+            run_id: run_id.clone(),
+            models_used: BTreeMap::new(),
+            steps: base.steps,
+            patches: base.patches,
+            verifications: base.verifications,
+            judge_rejections: base.judge_rejections,
+            cost_micros: base.cost_micros,
+            duration_ms: base.duration_ms + started.elapsed().as_millis() as u64,
+            files_touched: base.files_touched.clone(),
+            answer: None,
+            error: Some(local_problems.join("; ")),
+            error_kind: Some("local_unavailable".to_string()),
+            stop_reason: StopReason::UpstreamUnavailable,
+            budget_kind: None,
+            estimated_cost_micros: None,
+            cost_estimate_basis: None,
+            escalate_tournament: false,
+            auto_resume_attempts: 0,
+            model_calls: base
+                .usage_by_role
+                .as_ref()
+                .map(|b| b.values().map(|u| u.calls).sum()),
+            prompt_bytes: base
+                .usage_by_role
+                .as_ref()
+                .map(|b| b.values().map(|u| u.prompt_bytes()).sum()),
+            usage_by_role: base.usage_by_role.clone(),
+        };
+        return finalize_run(&state, &session, started, result);
+    }
+
     // Cost estimate, before any spend.
     let (estimate, basis) = estimate_cost(&req, &roles, &advertised);
     {
@@ -1889,6 +2155,11 @@ fn execute_run(
         config.endpoint_error = None;
     }
     config.auth = auth;
+    // ADR-113: the accepted local endpoint the pre-flight probed.
+    // Only `local:` candidates route here; Router candidates never do.
+    config.local_endpoint = local_node
+        .as_ref()
+        .map(|node| (node.host.clone(), node.port));
     config.mode = mode;
     config.language = LanguageLens::Auto;
     config.task_prompt = Some(req.task.clone());
@@ -2546,6 +2817,100 @@ mod tests {
             result.models_used.get("code").map(|s| s.as_str()),
             Some("mapped-code-model")
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A one-model Vibe Local stand-in: answers `GET /v1/models`
+    /// with the given id until the test drops the listener thread.
+    fn mock_local_models(model: &str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = format!("{{\"data\":[{{\"id\":\"{model}\"}}],\"backend\":\"vulkan\"}}");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn all_local_preview_validates_without_the_router() {
+        // ADR-113: a chat role mapped to the accepted local node
+        // previews as runnable with the stated tier — no Router
+        // fetch, so gateway state cannot flake this.
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("local-preview");
+        let port = mock_local_models("qwen3-1.7b");
+        let roles = parse_agent_roles(
+            r#"{"version": 3, "roles": {"chat": {"model": "local:qwen3-1.7b"}}}"#,
+        )
+        .unwrap();
+        va_core::agent_roles::save_agent_roles(&root, &roles).unwrap();
+        va_core::local_node::save_local_offer(
+            &root,
+            &va_core::local_node::LocalOfferRecord {
+                state: va_core::local_node::LocalOfferState::Accepted,
+                host: "127.0.0.1".to_string(),
+                port,
+                model: Some("qwen3-1.7b".to_string()),
+            },
+        )
+        .unwrap();
+        let preview = preview_agent_run(
+            &root,
+            &AgentRunRequest {
+                task: "hello".to_string(),
+                mode: ExecutionMode::Chat,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(preview.would_run, "refusal: {:?}", preview.refusal);
+        assert_eq!(preview.roles.len(), 1);
+        assert!(preview.roles[0].local);
+        assert_eq!(
+            preview.roles[0].local_tier.as_deref(),
+            Some("weak · 1.7B in model id")
+        );
+        assert_eq!(preview.models_validated.len(), 1);
+        assert_eq!(preview.models_validated[0].status, "local");
+        assert_eq!(preview.estimated_cost_micros, Some(0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_preview_without_accept_refuses_honestly() {
+        // ADR-113: detection is not consent — a local target with
+        // no accepted node refuses in preview, naming the fix.
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("local-preview-refused");
+        let roles = parse_agent_roles(
+            r#"{"version": 3, "roles": {"chat": {"model": "local:qwen3-1.7b"}}}"#,
+        )
+        .unwrap();
+        va_core::agent_roles::save_agent_roles(&root, &roles).unwrap();
+        let preview = preview_agent_run(
+            &root,
+            &AgentRunRequest {
+                task: "hello".to_string(),
+                mode: ExecutionMode::Chat,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!preview.would_run);
+        let refusal = preview.refusal.expect("refusal stated");
+        assert_eq!(refusal.code, "local_unavailable");
+        assert!(refusal.fix.contains("--accept-local"), "{}", refusal.fix);
         let _ = std::fs::remove_dir_all(&root);
     }
 

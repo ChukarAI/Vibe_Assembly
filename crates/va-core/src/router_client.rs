@@ -1478,43 +1478,50 @@ pub fn assignment_from_models(models: &[String], source: &str) -> RouterAssignme
 
 /// The model pool agent surfaces allocate from: live Router models when
 /// the Router answers, else `.ai/model_combo.txt` (plain ids; `role=model`
-/// locks are not pool members), plus zero-cost Vibe Local models when the
-/// Router is offline. Returns the pool and a human source label.
+/// locks are not pool members), plus the accepted Vibe Local node's
+/// zero-cost models (ADR-113). Returns the pool and a human source label.
+///
+/// Local models join only after the user accepted the local-node offer
+/// (`.ai/local_node.json`): detection alone never adds a provider, and
+/// a remembered decline keeps them out. An accepted node joins whether
+/// or not the Router is live — it is a provider, not only an offline
+/// fallback. Without a node (or without an accept) the pool is exactly
+/// what it was before: Assembly runs fully without local models.
 ///
 /// Unlike the old MCP auto-combo fallback, this never invents model ids:
 /// an empty pool is reported as empty, and the caller decides what that
 /// means.
 pub fn available_model_pool(root: &Path) -> (Vec<String>, String) {
     let gateway = fetch_default();
-    if gateway.is_live() {
+    let (mut models, mut source) = if gateway.is_live() {
         let models = gateway.model_names();
         let n = models.len();
-        return (models, format!("Vibe Router ({n} model(s))"));
-    }
-
-    let mut models: Vec<String> = Vec::new();
-    let mut source = String::new();
-    if let Ok(text) = std::fs::read_to_string(root.join(".ai").join("model_combo.txt")) {
-        for line in text.lines() {
-            let l = line.trim();
-            if l.is_empty() || l.starts_with('#') {
-                continue;
+        (models, format!("Vibe Router ({n} model(s))"))
+    } else {
+        let mut models: Vec<String> = Vec::new();
+        let mut source = String::new();
+        if let Ok(text) = std::fs::read_to_string(root.join(".ai").join("model_combo.txt")) {
+            for line in text.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') {
+                    continue;
+                }
+                let clean = l.split('#').next().unwrap_or(l).trim();
+                if clean.is_empty() || clean.contains('=') {
+                    continue;
+                }
+                models.push(clean.to_string());
             }
-            let clean = l.split('#').next().unwrap_or(l).trim();
-            if clean.is_empty() || clean.contains('=') {
-                continue;
+            if !models.is_empty() {
+                source = ".ai/model_combo.txt".to_string();
             }
-            models.push(clean.to_string());
         }
-        if !models.is_empty() {
-            source = ".ai/model_combo.txt".to_string();
-        }
-    }
+        (models, source)
+    };
 
-    // Router offline: merge zero-cost Vibe Local models into the pool so
-    // local inference is allocated without a combo file.
-    let (local_host, local_port) = crate::local_node::local_endpoint();
-    if let Some(node) = crate::local_node::probe_vibe_local(&local_host, local_port, 300) {
+    // Accepted Vibe Local (ADR-113): merge its zero-cost models into
+    // the pool. Unaccepted or declined detection merges nothing.
+    if let Some(node) = crate::local_node::accepted_local_node(root, 300) {
         let mut added = 0usize;
         for model in node.models {
             if !models.contains(&model) {
@@ -2714,6 +2721,79 @@ mod tests {
         assert!(models.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn model_pool_merges_local_only_after_accept() {
+        // ADR-113: a detected node is an offer, not a provider. The
+        // pool merges its models only with a recorded accept; a
+        // recorded decline (or no answer) merges nothing, and the
+        // rest of the pool is unaffected either way.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    buf.push(byte[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = r#"{"data":[{"id":"local-only-model-9b"}]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "va-pool-local-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".ai")).unwrap();
+        let record = |state| crate::local_node::LocalOfferRecord {
+            state,
+            host: "127.0.0.1".to_string(),
+            port,
+            model: Some("local-only-model-9b".to_string()),
+        };
+
+        // Declined: detected but remembered — nothing merges.
+        crate::local_node::save_local_offer(
+            &dir,
+            &record(crate::local_node::LocalOfferState::Declined),
+        )
+        .unwrap();
+        let (models, _source) = available_model_pool(&dir);
+        assert!(
+            !models.iter().any(|m| m == "local-only-model-9b"),
+            "declined local must not join the pool: {models:?}"
+        );
+
+        // Accepted: the node is a provider and its model joins.
+        crate::local_node::save_local_offer(
+            &dir,
+            &record(crate::local_node::LocalOfferState::Accepted),
+        )
+        .unwrap();
+        let (models, source) = available_model_pool(&dir);
+        assert!(
+            models.iter().any(|m| m == "local-only-model-9b"),
+            "accepted local must join the pool: {models:?}"
+        );
+        assert!(source.contains("Vibe Local"), "{source}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Resolve from a fixed variable table — the pure core, so these
