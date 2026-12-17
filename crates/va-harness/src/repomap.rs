@@ -1618,6 +1618,26 @@ fn symbol_degrees(edges: &[RepoEdge]) -> BTreeMap<(PathBuf, String), usize> {
 }
 
 impl RepoMap {
+    /// In+out degree per file over exact/resolved edges only
+    /// (ADR-104): hub files for ranked inventory. Ambiguous
+    /// edges contribute nothing — their target is not claimed,
+    /// so they must not rank anything (ADR-082 honesty rule).
+    pub fn file_degrees(&self, resolved: &[RepoEdge]) -> BTreeMap<PathBuf, usize> {
+        let mut degrees: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        for edge in self.edges_with_resolved(resolved) {
+            if edge.confidence == EdgeConfidence::Ambiguous {
+                continue;
+            }
+            *degrees.entry(edge.from_file.clone()).or_default() += 1;
+            if let Some(to) = &edge.to_file {
+                if *to != edge.from_file {
+                    *degrees.entry(to.clone()).or_default() += 1;
+                }
+            }
+        }
+        degrees
+    }
+
     /// Blast radius for task-mentioned symbols plus priority
     /// files, reverse-traversing Exact/Resolved dependents
     /// to `max_depth` (clamped 1..=2). Ambiguous seeds and

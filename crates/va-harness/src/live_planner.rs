@@ -6135,6 +6135,8 @@ impl LiveRouterPlanner {
             }
         }
         walked.sort();
+        let touched_set: BTreeSet<PathBuf> = touched.iter().cloned().collect();
+        let task_named_set: BTreeSet<PathBuf> = task_named.iter().cloned().collect();
         // Tiers in order, de-duplicated: touched, task-named, rest.
         let mut ordered: Vec<PathBuf> = Vec::new();
         for rel in touched.into_iter().chain(task_named).chain(walked) {
@@ -6146,6 +6148,32 @@ impl LiveRouterPlanner {
             return "(no source files found in the workspace)".to_string();
         }
         let total = ordered.len();
+        // ADR-104 Boss inventory diet: only the Lean listing,
+        // only when it would exceed the byte cap (estimated from
+        // path lengths, so small workspaces stay byte-identical
+        // and no file is read just to decide). Ranked fill:
+        // touched, task-named, task-relevant (path tokens or a
+        // defined symbol named in the task), hubs by exact/
+        // resolved degree, then path order. Omitted count and
+        // top omitted trees are stated — omitted files exist,
+        // and the note says how to orient beyond the list.
+        if evidence == InventoryEvidence::Lean {
+            let estimated: usize = ordered
+                .iter()
+                .take(MAX_INVENTORY_FILES)
+                .map(|rel| display_rel_path(rel).len() + 36)
+                .sum();
+            if estimated > MAX_BOSS_INVENTORY_BYTES {
+                return self.ranked_boss_inventory(
+                    &root,
+                    &ordered,
+                    &touched_set,
+                    &task_named_set,
+                    &task_text,
+                    walk_truncated,
+                );
+            }
+        }
         let mut lines: Vec<String> = Vec::new();
         // Evidence budget (ADR-059/090): the reserve keeps room
         // for the omitted-evidence note, so evidence plus
@@ -6211,6 +6239,188 @@ impl LiveRouterPlanner {
             lines.push("[inventory truncated: workspace too large to list fully]".to_string());
         }
         lines.join("\n")
+    }
+
+    /// Ranked, byte-capped Boss inventory (ADR-104). See the
+    /// diet branch in `workspace_inventory` for when this runs.
+    fn ranked_boss_inventory(
+        &self,
+        root: &Path,
+        ordered: &[PathBuf],
+        touched: &BTreeSet<PathBuf>,
+        task_named: &BTreeSet<PathBuf>,
+        task_text: &str,
+        walk_truncated: bool,
+    ) -> String {
+        let degrees = self
+            .repomap_map
+            .as_ref()
+            .map(|map| map.file_degrees(&self.resolved_edges))
+            .unwrap_or_default();
+        // Task words for path-token relevance: lowercase,
+        // at least 3 chars, common verbs/articles excluded so
+        // "add" does not make every add_* file relevant.
+        let task_words: BTreeSet<String> = task_text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .map(|w| w.to_lowercase())
+            .filter(|w| {
+                w.len() >= 3
+                    && !matches!(
+                        w.as_str(),
+                        "add"
+                            | "the"
+                            | "and"
+                            | "for"
+                            | "with"
+                            | "this"
+                            | "that"
+                            | "from"
+                            | "into"
+                            | "when"
+                            | "then"
+                            | "file"
+                            | "files"
+                            | "test"
+                            | "tests"
+                    )
+            })
+            .collect();
+        // Files defining a symbol the task names as a whole word.
+        let mut symbol_relevant: BTreeSet<PathBuf> = BTreeSet::new();
+        if let Some(map) = &self.repomap_map {
+            for (path, entry) in &map.files {
+                if entry
+                    .symbols
+                    .iter()
+                    .any(|sym| sym.name.len() >= 3 && contains_symbol_word(task_text, &sym.name))
+                {
+                    symbol_relevant.insert(path.clone());
+                }
+            }
+        }
+        let relevance = |rel: &Path| -> usize {
+            let mut score = 0usize;
+            for component in rel.components() {
+                let text = component.as_os_str().to_string_lossy().to_lowercase();
+                for token in text.split(|c: char| !c.is_alphanumeric()) {
+                    if task_words.contains(token) {
+                        score += 1;
+                    }
+                }
+            }
+            if symbol_relevant.contains(rel) {
+                score += 2;
+            }
+            score
+        };
+        let tier = |rel: &Path| -> u8 {
+            if touched.contains(rel) {
+                0
+            } else if task_named.contains(rel) {
+                1
+            } else if relevance(rel) > 0 {
+                2
+            } else if degrees.get(rel).copied().unwrap_or(0) > 0 {
+                3
+            } else {
+                4
+            }
+        };
+        let mut ranked: Vec<PathBuf> = ordered.to_vec();
+        ranked.sort_by(|a, b| {
+            tier(a)
+                .cmp(&tier(b))
+                .then_with(|| relevance(b).cmp(&relevance(a)))
+                .then_with(|| {
+                    degrees
+                        .get(b)
+                        .copied()
+                        .unwrap_or(0)
+                        .cmp(&degrees.get(a).copied().unwrap_or(0))
+                })
+                .then_with(|| a.cmp(b))
+        });
+        let budget = MAX_BOSS_INVENTORY_BYTES - BOSS_INVENTORY_NOTE_RESERVE;
+        let mut lines: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        let mut shown: BTreeSet<PathBuf> = BTreeSet::new();
+        for rel in &ranked {
+            let full = root.join(rel);
+            let line = match std::fs::symlink_metadata(&full) {
+                Ok(metadata) if metadata.is_file() => {
+                    let bytes = metadata.len();
+                    if bytes <= INVENTORY_LINE_COUNT_MAX_BYTES {
+                        match std::fs::read(&full) {
+                            Ok(content) => {
+                                let mut count = content.iter().filter(|b| **b == b'\n').count();
+                                if !content.is_empty() && !content.ends_with(b"\n") {
+                                    count += 1;
+                                }
+                                format!(
+                                    "- {} — {bytes} bytes, {count} lines",
+                                    display_rel_path(rel)
+                                )
+                            }
+                            Err(_) => {
+                                format!("- {} — {bytes} bytes", display_rel_path(rel))
+                            }
+                        }
+                    } else {
+                        format!("- {} — {bytes} bytes", display_rel_path(rel))
+                    }
+                }
+                Ok(_) => continue,
+                Err(_) => format!("- {} — missing", display_rel_path(rel)),
+            };
+            if used + line.len() + 1 > budget && !lines.is_empty() {
+                continue;
+            }
+            used += line.len() + 1;
+            shown.insert(rel.clone());
+            lines.push(line);
+        }
+        let omitted: Vec<&PathBuf> = ranked.iter().filter(|rel| !shown.contains(*rel)).collect();
+        if !omitted.is_empty() {
+            let mut trees: BTreeMap<String, usize> = BTreeMap::new();
+            for rel in &omitted {
+                let top = rel
+                    .components()
+                    .next()
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .unwrap_or_default();
+                *trees.entry(top).or_default() += 1;
+            }
+            let mut tree_list: Vec<(String, usize)> = trees.into_iter().collect();
+            tree_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let trees_text = tree_list
+                .iter()
+                .take(4)
+                .map(|(name, count)| format!("{name}: {count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "[inventory capped at {MAX_BOSS_INVENTORY_BYTES} bytes: showing {} of {} source files, task-relevant and hub files first; {} omitted ({trees_text}) — omitted files exist; use graph_query or read to orient beyond this list{}]",
+                shown.len(),
+                ordered.len(),
+                omitted.len(),
+                if walk_truncated {
+                    "; workspace too large to walk fully"
+                } else {
+                    ""
+                }
+            ));
+        }
+        let mut out = lines.join("\n");
+        if out.len() > MAX_BOSS_INVENTORY_BYTES {
+            // The note reserve should prevent this; truncate on
+            // a char boundary rather than ever exceed the cap.
+            let mut cut = MAX_BOSS_INVENTORY_BYTES;
+            while !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+        }
+        out
     }
 
     /// Deterministic offline synthesis, used only by unit tests and
@@ -6894,6 +7104,16 @@ const MAX_COMPLETION_REVIEW_REJECTIONS: u32 = 2;
 /// this many files, saying so when it truncates.
 const MAX_COMPLETION_MISSING_ITEMS: usize = 20;
 const MAX_INVENTORY_FILES: usize = 200;
+/// Boss (Lean) inventory byte cap (ADR-104): on a real workspace
+/// the path listing alone was 13,748 B (200 of 261 files on this
+/// repo) and dominated the Boss prompt. Over the cap the listing
+/// ranks touched/task-named/task-relevant/hub files first and
+/// states the omitted count; under it, byte-identical to before.
+/// Review inventories are not capped this way — completeness is
+/// judged on them.
+const MAX_BOSS_INVENTORY_BYTES: usize = 4096;
+/// Reserve inside the cap for the omitted-count note.
+const BOSS_INVENTORY_NOTE_RESERVE: usize = 384;
 /// File-head caps for the completion-review inventory (ADR-059):
 /// at most this many lines per listed file, at most this many
 /// rendered bytes per head block (prefixes and the truncation
@@ -17551,6 +17771,72 @@ mod tests {
     }
 
     #[test]
+    fn boss_inventory_diet_ranks_relevant_and_hubs_under_cap() {
+        // ADR-104: over the byte cap the Lean inventory ranks
+        // task-relevant and hub files first, states the omitted
+        // count, and never exceeds the cap; under the cap it is
+        // the old listing byte-for-byte (no capped note).
+        let root = temp_root("inventory-diet");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/hub.rs"),
+            "pub fn normalize_key(value: &str) -> String {\n    value.to_lowercase()\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/eval.rs"),
+            "pub fn list_fixtures() -> Vec<String> {\n    Vec::new()\n}\n",
+        )
+        .unwrap();
+        for n in 0..120 {
+            std::fs::write(
+                root.join(format!("src/mod_{n:03}.rs")),
+                format!(
+                    "pub fn worker_{n}(value: &str) -> String {{\n    crate::hub::normalize_key(value)\n}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("src/lib.rs"), "pub mod hub;\npub mod eval;\n").unwrap();
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig {
+            task_prompt: Some("Add an eval --list flag with a test".to_string()),
+            ..LivePlannerConfig::default_for(&root)
+        });
+        planner.ensure_repomap();
+        let session = Session::new();
+        let inventory = planner.workspace_inventory(&session, InventoryEvidence::Lean);
+        assert!(
+            inventory.len() <= MAX_BOSS_INVENTORY_BYTES,
+            "{} bytes over cap",
+            inventory.len()
+        );
+        assert!(inventory.contains("src/eval.rs"), "{inventory}");
+        assert!(inventory.contains("src/hub.rs"), "{inventory}");
+        assert!(
+            inventory.contains("inventory capped at 4096 bytes"),
+            "{inventory}"
+        );
+        assert!(inventory.contains("omitted"), "{inventory}");
+        // Relevant/hub files come before the module tail.
+        let eval_at = inventory.find("src/eval.rs").unwrap();
+        let mod_at = inventory.find("src/mod_").unwrap_or(usize::MAX);
+        assert!(eval_at < mod_at, "{inventory}");
+        // Review inventory is not dieted: no capped note.
+        let review = planner.workspace_inventory(&session, InventoryEvidence::Review);
+        assert!(!review.contains("inventory capped"), "{review}");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Small workspace: unchanged listing, no note.
+        let (root, _short, _valid) = patch_lib_root("inventory-diet-small");
+        let planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        let session = Session::new();
+        let inventory = planner.workspace_inventory(&session, InventoryEvidence::Lean);
+        assert!(!inventory.contains("inventory capped"), "{inventory}");
+        assert!(inventory.contains("src/lib.rs"), "{inventory}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn workspace_inventory_lists_sizes_and_excludes_secrets_and_trees() {
         // The lean inventory is paths with byte/line counts only
         // and the headed one (ADR-059) adds capped first lines for
@@ -17681,8 +17967,8 @@ mod tests {
             );
         }
         assert!(
-            prompt.contains("[inventory truncated: showing 200 of"),
-            "over-cap inventory must state truncation: {prompt}"
+            prompt.contains("[inventory capped at 4096 bytes: showing"),
+            "over-cap inventory must state the cap and omitted count (ADR-104): {prompt}"
         );
         assert!(
             prompt.contains("Plan steps only for work the WORKSPACE FILES inventory shows is missing or stub-sized"),
