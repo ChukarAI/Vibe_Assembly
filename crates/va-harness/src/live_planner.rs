@@ -708,6 +708,18 @@ pub struct LiveRouterPlanner {
     response_files: std::collections::HashSet<PathBuf>,
     /// Raw failure text when diagnostics could not be pinned to a span.
     last_failure_detail: Option<String>,
+    /// ADR-117 stagnation-breaker section for the next code/debug
+    /// prompt: set when the same normalized verification failure
+    /// repeats (strategy change) or the debug model escalates,
+    /// rendered after the raw failure output, cleared once the
+    /// prompt that carries it is placed. `None` on every ordinary
+    /// round, so those prompts stay byte-identical to before.
+    stagnation_strategy: Option<String>,
+    /// API-shaped tokens (`Command::factory`, `.try_parse_from(`)
+    /// from the most recent patch/rewrite this planner produced:
+    /// the "patch shape" a strategy-change round forbids repeating
+    /// (ADR-117). Bounded and sorted; empty until the first patch.
+    last_patch_shape: Vec<String>,
     /// Durable lessons.
     experience: ExperienceStore,
     /// The EXPERIENCE section for the Boss plan prompt (ADR-067),
@@ -1134,6 +1146,8 @@ impl LiveRouterPlanner {
             failed_verifications: BTreeMap::new(),
             response_files: std::collections::HashSet::new(),
             last_failure_detail: None,
+            stagnation_strategy: None,
+            last_patch_shape: Vec::new(),
             experience,
             run_experience: None,
             prompt_usage: BTreeMap::new(),
@@ -1615,6 +1629,8 @@ impl LiveRouterPlanner {
         self.response_files.clear();
         self.offline_patched = false;
         self.last_failure_detail = None;
+        self.stagnation_strategy = None;
+        self.last_patch_shape.clear();
         self.action_role = None;
         self.format_failure_streak = 0;
         self.format_failure_step = 0;
@@ -4483,6 +4499,15 @@ impl LiveRouterPlanner {
         let mut block_sections = String::new();
         let mut full_sections = String::new();
         let mut content_bytes = 0usize;
+        // ADR-117: when the task adds tests — or the failing
+        // block Debug is fixing is itself a test — the coder
+        // slice carries the nearest existing test block as a
+        // template plus the prefer-existing-APIs rule.
+        let adds_tests = task_adds_tests(&self.task_text())
+            || self.last_diagnostics.iter().any(|d| {
+                d.snippet.contains("#[test]") || display_rel_path(&d.file_path).contains("test")
+            });
+        let mut test_template: Option<(PathBuf, String)> = None;
         // ADR-106: large-file slice summary for patch-or-abort
         // forcing, rebuilt on every code prompt.
         self.large_slice_summary = None;
@@ -4831,6 +4856,20 @@ impl LiveRouterPlanner {
                 content_bytes += emitted.len();
                 block_sections.push_str(&emitted);
             }
+            // ADR-117: capture the nearest existing test block as
+            // the template, unless the whole file is already
+            // inlined (then its tests are already in the prompt
+            // and a second copy is pure cost).
+            if adds_tests && test_template.is_none() && !use_full {
+                let target_lines: Vec<usize> = blocks
+                    .iter()
+                    .filter(|b| specific.contains(&b.hash))
+                    .map(|b| b.start_line)
+                    .collect();
+                if let Some(template) = nearest_test_template(&content, &blocks, &target_lines) {
+                    test_template = Some((file.clone(), template));
+                }
+            }
             if large_file {
                 let shown_blocks: Vec<&&Block> = wanted
                     .iter()
@@ -4890,6 +4929,23 @@ impl LiveRouterPlanner {
                 diagnostics.push('\n');
             }
         }
+        // ADR-117: the stagnation-breaker instruction rides last
+        // (recency), after the evidence it refers to.
+        if let Some(strategy) = &self.stagnation_strategy {
+            diagnostics.push_str(strategy);
+            if !strategy.ends_with('\n') {
+                diagnostics.push('\n');
+            }
+        }
+        let test_section = if adds_tests {
+            test_guidance_section(
+                test_template
+                    .as_ref()
+                    .map(|(file, template)| (file.as_path(), template.as_str())),
+            )
+        } else {
+            String::new()
+        };
 
         let rewrite_rules = if rewrite_files.is_empty() {
             String::new()
@@ -4966,7 +5022,7 @@ impl LiveRouterPlanner {
              - A FULL FILE marked \"for reference\" is context to reuse (structs, methods, dispatch), not a rewrite offer — patch the EXACT BLOCKS.\n\
              - Orient via graph before reading: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2, path takes \"to\" + hop bound; ambiguous claims no target; half a read round).\n\
              - Need unseen content? {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches; it is inlined and you are asked again. Non-empty workspace path only, secret-looking files refused, at most {MAX_READ_ROUNDS} read rounds per step. Files ≤{REFERENCE_MAX_BYTES} bytes inline whole; reads stay inlined later this step, so never re-ask.\n\
-             - No change needed: {{\"done\":true}}.\n{}\n{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
+             - No change needed: {{\"done\":true}}.\n{}\n{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
             self.task_text(),
             self.patch_schema(),
             rewrite_rules,
@@ -4975,6 +5031,7 @@ impl LiveRouterPlanner {
             block_sections,
             full_sections,
             neighbor_section,
+            test_section,
             // ADR-053: write prompts omit recorded abort thoughts.
             surface.render_for_write_prompt(&working_set),
             diagnostics,
@@ -5000,6 +5057,7 @@ impl LiveRouterPlanner {
         )?;
         self.last_diagnostics.clear();
         self.last_failure_detail = None;
+        self.stagnation_strategy = None;
         // Read rounds are bounded per `code_action` call (ADR-037)
         // and per candidate model within it (ADR-046): the counter
         // is created here, keyed by answering model, and shared by
@@ -6487,6 +6545,9 @@ impl LiveRouterPlanner {
         if first_in_file {
             op = op.with_expected_file_hash(hash_file(&content));
         }
+        // ADR-117: remember this patch's API shape so a
+        // strategy-change round can forbid repeating it.
+        self.last_patch_shape = patch_shape_tokens(&op.replacement);
         self.last_patch = Some((file.clone(), signature));
         self.repomap_dirty = true;
         Ok(Some(Action::Patch { path: file, op }))
@@ -6545,6 +6606,7 @@ impl LiveRouterPlanner {
         // The rewrite replaces the file, so there is no block to
         // re-target afterwards: the next Debug round targets the
         // whole file (see `on_failure`).
+        self.last_patch_shape = patch_shape_tokens(&content);
         self.last_patch = Some((file.clone(), None));
         self.repomap_dirty = true;
         Ok(Some(Action::Rewrite {
@@ -7625,6 +7687,10 @@ impl Planner for LiveRouterPlanner {
         if !self.is_live() {
             return false;
         }
+        // A fresh failure supersedes any breaker section a
+        // previous streak left behind; the repeat/escalation
+        // hooks set theirs after calling this (ADR-117).
+        self.stagnation_strategy = None;
         // ADR-099: a selected-test failure forces the full
         // suite on the next gate pass (after the fix), so the
         // full evidence lands before completion review.
@@ -7861,6 +7927,89 @@ impl Planner for LiveRouterPlanner {
         self.verification_emitted = false;
         self.canonical_verification_emitted = false;
         self.canonical_test_emitted = false;
+        true
+    }
+
+    /// ADR-117 strategy-change round: the same normalized
+    /// verification failure repeated after a code change, so the
+    /// next Debug prompt is deliberately not the previous round
+    /// again — exact span + block, previous patch shape
+    /// forbidden, simplify-or-remove ordering. The ordinary
+    /// failure routing (diagnostics, re-targeting, atomic rules)
+    /// runs first and unchanged.
+    fn on_failure_repeat(
+        &mut self,
+        failure: &StepFailure,
+        attempts: u32,
+        session: &Session,
+    ) -> bool {
+        if !self.on_failure(failure, session) {
+            return false;
+        }
+        self.stagnation_strategy = Some(stagnation_strategy_section(
+            attempts,
+            None,
+            failure,
+            &self.last_diagnostics,
+            &self.last_patch_shape,
+        ));
+        self.emit(
+            AgentEventKind::StagnationBreak {
+                attempts,
+                action: "strategy_change".to_string(),
+                signature: crate::experience::failure_core(&failure.detail),
+            },
+            session,
+        );
+        true
+    }
+
+    /// ADR-117 model-escalation round: the strategy-change round
+    /// also failed identically, so the debug role advances to the
+    /// next candidate in its fallback chain (sticky, announced
+    /// with the usual `FallbackUsed` event) and gets one Debug
+    /// round with the strategy section naming the escalation.
+    /// No candidate left — a pinned model, an external role, or
+    /// an exhausted chain — declines, and the engine stops with
+    /// the structured stagnation diagnosis instead of looping.
+    /// Chain order is the operator's stated preference; the
+    /// harness claims a different model, not a proven-stronger
+    /// one.
+    fn on_stagnation_escalation(
+        &mut self,
+        failure: &StepFailure,
+        attempts: u32,
+        session: &Session,
+    ) -> bool {
+        if !self.is_live() {
+            return false;
+        }
+        let Some(next_model) = self.advance_role_fallback(
+            "debug",
+            session,
+            "stagnation: identical verification failure repeated after a strategy-change round",
+            &[],
+        ) else {
+            return false;
+        };
+        if !self.on_failure(failure, session) {
+            return false;
+        }
+        self.stagnation_strategy = Some(stagnation_strategy_section(
+            attempts,
+            Some(&next_model),
+            failure,
+            &self.last_diagnostics,
+            &self.last_patch_shape,
+        ));
+        self.emit(
+            AgentEventKind::StagnationBreak {
+                attempts,
+                action: "model_escalation".to_string(),
+                signature: crate::experience::failure_core(&failure.detail),
+            },
+            session,
+        );
         true
     }
 }
@@ -8910,6 +9059,182 @@ fn malformed_read_detail(value: &Value) -> String {
 /// identical sections stored once).
 fn follow_up_prompt(original: &str, follow_up: &str) -> String {
     format!("{original}\n\n---\nFOLLOW-UP\n{follow_up}")
+}
+
+/// The API-shaped tokens of a patch replacement (ADR-117): the
+/// `Type::method` paths and `.method(` calls it uses, sorted and
+/// bounded. This is the "patch shape" a strategy-change round
+/// forbids repeating — wave 30's debug loop kept re-emitting the
+/// same invented `clap::Command::factory` test API round after
+/// round because nothing named it as the thing to stop doing.
+fn patch_shape_tokens(text: &str) -> Vec<String> {
+    let mut tokens: BTreeSet<String> = BTreeSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &text[start..i];
+            // `Type::method` path.
+            if text[i..].starts_with("::") {
+                let tail_start = i + 2;
+                let mut j = tail_start;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > tail_start {
+                    tokens.insert(format!("{word}::{}", &text[tail_start..j]));
+                }
+            }
+            // `.method(` call.
+            if start > 0 && bytes[start - 1] == b'.' && text[i..].starts_with('(') {
+                tokens.insert(format!(".{word}("));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    tokens.into_iter().take(12).collect()
+}
+
+/// Whether the task text asks for tests (ADR-117): a whole-word
+/// `test` / `tests` / `testing` mention. Word-bounded so
+/// `latest` or `contest` never trigger the template section.
+fn task_adds_tests(task: &str) -> bool {
+    task.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "test" | "tests" | "testing"
+            )
+        })
+}
+
+/// The nearest existing test block in one file (ADR-117): a block
+/// carrying a `#[test]`-style attribute, closest by line distance
+/// to a targeted block (the first test block when nothing
+/// specific is targeted). Returns the block text, bounded — the
+/// template a coder copies instead of inventing test APIs.
+fn nearest_test_template(
+    content: &str,
+    blocks: &[Block],
+    target_lines: &[usize],
+) -> Option<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut best: Option<(usize, &Block)> = None;
+    for block in blocks {
+        let text = lines[block.start_line - 1..block.end_line].join("\n");
+        let is_test = text.lines().any(|line| {
+            let line = line.trim();
+            // `#[test]` / `#[tokio::test]`, never the
+            // `#[cfg(test)]` module gate above them.
+            line.starts_with("#[")
+                && line.contains("test")
+                && line.contains(']')
+                && !line.starts_with("#[cfg")
+        });
+        if !is_test {
+            continue;
+        }
+        let distance = if target_lines.is_empty() {
+            block.start_line
+        } else {
+            target_lines
+                .iter()
+                .map(|line| line.abs_diff(block.start_line))
+                .min()
+                .unwrap_or(usize::MAX)
+        };
+        if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+            best = Some((distance, block));
+        }
+    }
+    best.map(|(_, block)| {
+        let text = lines[block.start_line - 1..block.end_line].join("\n");
+        crate::diagnostics::truncate_observation(&text, 2400)
+    })
+}
+
+/// The test-writing guidance section (ADR-117), rendered when the
+/// task adds tests: the nearest existing test block as a template
+/// when the target file has one, and the rule either way — copy
+/// existing test patterns and APIs (clap/test helpers already used
+/// nearby) over inventing new ones. Wave 30's coder invented a
+/// `clap::Command::factory` parse test that never compiled while
+/// the same file's tests already showed the working shape.
+fn test_guidance_section(template: Option<(&Path, &str)>) -> String {
+    let mut section = String::from(
+        "\nTEST-WRITING GUIDANCE (this task adds tests)\n\
+         - Copy the shape of an existing test in the same file: same attribute, same setup helpers, same assertion style.\n\
+         - Prefer test/clap APIs already used in this file over inventing new ones. If an API (a clap constructor, a parse helper, a fixture) is not already used nearby, do not guess it — use a simpler test over a pure function, or the exact helper the existing tests use.\n",
+    );
+    if let Some((file, template)) = template {
+        section.push_str(&format!(
+            "EXISTING TEST TEMPLATE (nearest test block in {}; copy this shape, do not patch it unless the task says so)\n---\n{template}\n---\n",
+            display_rel_path(file)
+        ));
+    }
+    section
+}
+
+/// The stagnation-breaker prompt section (ADR-117): names the
+/// identical failure, the exact pinned span and block when
+/// pinning succeeded, and forbids the previous patch shape. The
+/// ordinary diagnostics/raw sections already carry the evidence;
+/// this section is the instruction to change approach, which is
+/// what the wave-30 loop never received.
+fn stagnation_strategy_section(
+    attempts: u32,
+    escalated_to: Option<&str>,
+    failure: &StepFailure,
+    diagnostics: &[PinnedDiagnostic],
+    previous_shape: &[String],
+) -> String {
+    let core = crate::experience::failure_core(&failure.detail);
+    let mut section = format!(
+        "\nSTRATEGY CHANGE — IDENTICAL FAILURE #{attempts} (stagnation breaker)\n\
+         The verification `{}` has now failed identically {attempts} times: {core}\n",
+        failure.command
+    );
+    if let Some(model) = escalated_to {
+        section.push_str(&format!(
+            "The previous model could not break this loop, so this round was escalated to a different model ({model}). Do not repeat its approach.\n"
+        ));
+    }
+    for diagnostic in diagnostics.iter().take(3) {
+        section.push_str(&format!(
+            "Exact error span: {} lines {}-{} (block {}): {}{}\n",
+            display_rel_path(&diagnostic.file_path),
+            diagnostic.span_lines.0,
+            diagnostic.span_lines.1,
+            diagnostic.block_short_hash,
+            diagnostic
+                .error_code
+                .as_deref()
+                .map(|code| format!("[{code}] "))
+                .unwrap_or_default(),
+            diagnostic.message,
+        ));
+        if !diagnostic.snippet.is_empty() {
+            section.push_str(&format!(
+                "Current block at the span:\n---\n{}\n---\n",
+                crate::diagnostics::truncate_observation(&diagnostic.snippet, 1600)
+            ));
+        }
+    }
+    if !previous_shape.is_empty() {
+        section.push_str(&format!(
+            "Forbidden: do not repeat the previous patch shape — it used {} and produced this exact failure. A patch that keeps those calls in the same arrangement will be rejected by the same error.\n",
+            previous_shape.join(", ")
+        ));
+    }
+    section.push_str(
+        "Change approach, in this order: (1) if the failing code is test code you added, simplify it — copy an existing test's shape from this file and use only APIs already used nearby, or delete the invented construct entirely; (2) otherwise fix the root cause at the exact span above, not a neighbouring symptom; (3) if the construct cannot be made to compile with APIs shown in this prompt, remove it and keep the smallest change that still satisfies the task. Do not emit a near-copy of the previous patch.\n",
+    );
+    section
 }
 
 /// Render every read section inlined so far in this `code_action`
@@ -16678,6 +17003,162 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+    /// The wave-30 failure shape: a coder-added parse test using
+    /// an invented clap API, pinned to the test block.
+    fn invented_api_failure() -> StepFailure {
+        StepFailure {
+            language: "rust".into(),
+            domain: "code".into(),
+            file: None,
+            block_hash: None,
+            command: "cargo test".into(),
+            detail: "error[E0599]: no method named `factory` found for struct `Command` in the current scope\n  --> src/lib.rs:10:34\nerror: could not compile `va-cli` due to 1 previous error\n"
+                .to_string(),
+        }
+    }
+
+    #[test]
+    fn stagnation_strategy_change_reaches_the_debug_prompt() {
+        // ADR-117: the second identical failure must not produce
+        // the same Debug round again — the prompt names the
+        // identical failure, the exact span/block, and forbids
+        // the previous patch shape (the invented API).
+        let (root, _short, _valid) = patch_lib_root("breaker-strategy");
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner.last_patch_shape =
+            patch_shape_tokens("let cmd = clap::Command::factory(); cmd.try_parse_from(args);");
+        assert!(
+            planner
+                .last_patch_shape
+                .contains(&"Command::factory".to_string()),
+            "shape: {:?}",
+            planner.last_patch_shape
+        );
+        let session = Session::new();
+        assert!(planner.on_failure_repeat(&invented_api_failure(), 2, &session));
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        assert_eq!(models_of(&bodies), vec!["debug-model".to_string()]);
+        let prompt = user_prompt_of(&bodies[0]);
+        for needle in [
+            "STRATEGY CHANGE — IDENTICAL FAILURE #2",
+            "E0599 no method named `factory`",
+            "Exact error span: src/lib.rs",
+            "Forbidden: do not repeat the previous patch shape",
+            "Command::factory",
+            "copy an existing test's shape",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
+        }
+        assert!(
+            events.borrow().iter().any(|k| matches!(
+                k,
+                AgentEventKind::StagnationBreak { attempts: 2, action, .. }
+                    if action == "strategy_change"
+            )),
+            "events: {:?}",
+            events.borrow()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stagnation_escalation_switches_the_debug_model_once() {
+        // ADR-117: the third identical failure advances the debug
+        // role along its fallback chain; the escalated round's
+        // prompt says so. No chain left declines (the engine then
+        // aborts with the diagnosis).
+        let (root, _short, _valid) = patch_lib_root("breaker-escalation");
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("debug".to_string(), vec!["stronger-model".to_string()]);
+        let session = Session::new();
+        assert!(planner.on_stagnation_escalation(&invented_api_failure(), 3, &session));
+        assert_eq!(planner.active_model("debug"), "stronger-model");
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(models_of(&bodies), vec!["stronger-model".to_string()]);
+        let prompt = user_prompt_of(&bodies[0]);
+        assert!(
+            prompt.contains("IDENTICAL FAILURE #3") && prompt.contains("stronger-model"),
+            "prompt: {prompt}"
+        );
+        assert!(
+            events.borrow().iter().any(|k| matches!(
+                k,
+                AgentEventKind::StagnationBreak { attempts: 3, action, .. }
+                    if action == "model_escalation"
+            )),
+            "events: {:?}",
+            events.borrow()
+        );
+        // Chain exhausted: a further escalation declines.
+        assert!(!planner.on_stagnation_escalation(&invented_api_failure(), 3, &session));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_task_slice_carries_nearest_existing_test_template() {
+        // ADR-117: a task that adds tests gets the nearest
+        // existing test block as a template plus the
+        // prefer-existing-APIs rule; a task that does not mention
+        // tests gets neither.
+        let root = temp_root("test-template");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut big = String::new();
+        for n in 0..400 {
+            big.push_str(&format!(
+                "pub fn handler_{n}(value: u64) -> u64 {{\n    value + {n}\n}}\n\n"
+            ));
+        }
+        big.push_str(
+            "#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn handler_0_adds_zero() {\n        assert_eq!(handler_0(2), 2);\n    }\n\n    #[test]\n    fn handler_1_adds_one() {\n        assert_eq!(handler_1(2), 3);\n    }\n}\n",
+        );
+        assert!(big.len() > REFERENCE_MAX_BYTES);
+        std::fs::write(root.join("src/big.rs"), &big).unwrap();
+        let blocks = segment_blocks(&big);
+        let target = blocks
+            .iter()
+            .find(|b| b.signature.contains("handler_200"))
+            .expect("target block")
+            .hash;
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig {
+            task_prompt: Some("Add a runs count handler and a parse test for it.".to_string()),
+            ..LivePlannerConfig::default_for(&root)
+        });
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/big.rs"),
+            block_hash: Some(target),
+        }];
+        let session = Session::new();
+        let prompt = planner.code_prompt(&session).expect("code prompt");
+        for needle in [
+            "TEST-WRITING GUIDANCE",
+            "Prefer test/clap APIs already used in this file over inventing new ones",
+            "EXISTING TEST TEMPLATE",
+            "handler_0_adds_zero",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
+        }
+
+        planner.config.task_prompt = Some("Change handler_200 to double its input.".to_string());
+        let prompt = planner.code_prompt(&session).expect("code prompt");
+        assert!(
+            !prompt.contains("TEST-WRITING GUIDANCE"),
+            "non-test task must not carry the section: {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The live-trial shape (run 7): `mod tests` lost its closing `}`.
     const BROKEN_LIB: &str = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\npub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq!(result, 4);\n    }\n\n    #[test]\n    fn greet_returns_hello() {\n        assert_eq!(greet(\"World\"), \"Hello, World!\");\n    }\n";
     /// The same file with the missing delimiter restored.

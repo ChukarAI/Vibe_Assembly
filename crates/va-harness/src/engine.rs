@@ -43,6 +43,40 @@ pub trait Planner {
         false
     }
 
+    /// Called instead of [`Planner::on_failure`] when the *same*
+    /// normalized verification failure repeats
+    /// (ADR-117, `attempts` is 2): the recovery round must change
+    /// strategy — exact error span and block in the prompt, the
+    /// previous patch shape forbidden — never a verbatim repeat of
+    /// the round that just failed. The default delegates to
+    /// `on_failure`, preserving scripted-planner behaviour.
+    fn on_failure_repeat(
+        &mut self,
+        failure: &StepFailure,
+        _attempts: u32,
+        session: &Session,
+    ) -> bool {
+        self.on_failure(failure, session)
+    }
+
+    /// Called when the same normalized verification failure
+    /// repeats a third time, after the strategy-change round also
+    /// changed code and failed identically (ADR-117). Return
+    /// `true` only if the planner escalated the recovery — a
+    /// different model from the debug role's fallback chain — and
+    /// set up one more Debug round; that round is the last: a
+    /// fourth identical failure always stops the run. The default
+    /// declines, and the engine stops with the structured
+    /// stagnation diagnosis.
+    fn on_stagnation_escalation(
+        &mut self,
+        _failure: &StepFailure,
+        _attempts: u32,
+        _session: &Session,
+    ) -> bool {
+        false
+    }
+
     /// The planner role that produced the last action (`boss` / `code` /
     /// `debug` / `chat`), when the planner tracks one. The engine uses it
     /// for per-role tool scoping; the default (`None`) means "unscoped"
@@ -485,6 +519,12 @@ pub enum EngineError {
         /// stop reason can say `verification_failed` honestly
         /// (ADR-061) instead of guessing from the signature text.
         verification_failure: bool,
+        /// Structured diagnosis (ADR-117): the normalized failure
+        /// core and which breaker rounds were spent (strategy
+        /// change, model escalation, or why neither was earned),
+        /// so the stop says what was tried, not just that it
+        /// repeated.
+        diagnosis: String,
     },
     /// The run-level wall-clock deadline fired. `steps` is how many steps
     /// completed before the deadline; the trajectory DAG keeps them all, so
@@ -590,10 +630,11 @@ impl std::fmt::Display for EngineError {
                 signature,
                 attempts,
                 escalate_tournament,
+                diagnosis,
                 ..
             } => write!(
                 f,
-                "stagnation detected after {attempts} identical failures ({signature}); escalate_tournament={escalate_tournament}"
+                "stagnation detected after {attempts} identical failures ({signature}); escalate_tournament={escalate_tournament}; diagnosis: {diagnosis}"
             ),
         }
     }
@@ -723,7 +764,7 @@ pub struct EngineStats {
 /// erase the streak: if the next verification produces exactly the
 /// same failure, the engine can distinguish "the model changed code
 /// and the error survived" from "nothing changed and the loop is
-/// spinning". The former earns one extra Debug round (ADR-060);
+/// spinning". The former earns the strategy-change round (ADR-117);
 /// the latter trips stagnation at the second failure as before.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FailureStreak {
@@ -738,6 +779,9 @@ struct FailureStreak {
     attempts: u32,
     changed_since_failure: bool,
     second_chance_used: bool,
+    /// The one model-escalation round (ADR-117) has been spent
+    /// on this streak; a fourth identical failure always stops.
+    escalation_used: bool,
 }
 
 /// What to do when the same failure repeats.
@@ -1688,37 +1732,50 @@ impl Engine {
         session: &mut Session,
     ) -> Result<bool, EngineError> {
         let key = failure.signature();
-        let (attempts, changed_since_failure, second_chance_used) = match &self.last_failure {
-            Some(streak) if streak.signature == key => (
-                streak.attempts + 1,
-                streak.changed_since_failure,
-                streak.second_chance_used,
-            ),
-            _ => (1, false, false),
-        };
+        let (attempts, changed_since_failure, second_chance_used, escalation_used) =
+            match &self.last_failure {
+                Some(streak) if streak.signature == key => (
+                    streak.attempts + 1,
+                    streak.changed_since_failure,
+                    streak.second_chance_used,
+                    streak.escalation_used,
+                ),
+                _ => (1, false, false, false),
+            };
+        let verification_failure = !matches!(failure.command.as_str(), "patch" | "rewrite");
 
-        // ADR-060: exactly one additional recovery round is earned
-        // when the second identical *verification* failure arrives
-        // after an actual file change. That bounds one identical-
-        // failure streak to two planner recovery rounds: after the
-        // first failure, and after the changed-code second failure.
-        // A third identical failure always stagnates, even if code
-        // changed again; an unchanged second failure stagnates
-        // immediately, preserving the original spin guard. Write
-        // failures (`patch` / `rewrite`) never earn the extra round:
-        // repeating the same failed write is not evidence that a
-        // Debug change was tested.
-        let earns_second_chance = attempts == 2
+        // ADR-060 + ADR-117: one identical-failure streak earns at
+        // most three recovery rounds, and no two are the same
+        // round twice. After the first failure, the ordinary Debug
+        // round. A second identical *verification* failure earns
+        // the strategy-change round (`on_failure_repeat`: exact
+        // span + block, previous patch shape forbidden) whether
+        // or not code changed — the wave-31 dogfood shape was a
+        // planner re-running the gate sequence with no patch in
+        // between, and aborting there never gave Debug the
+        // changed instruction. A third identical failure after
+        // that round changed code earns one model-escalation
+        // round if the planner can advance the debug role's
+        // fallback chain; a third with no code change since the
+        // strategy round stagnates (escalating a model to
+        // re-verify unchanged code is waste). A fourth identical
+        // failure always stagnates. Write failures (`patch` /
+        // `rewrite`) never earn either round: repeating the same
+        // failed write is not evidence that a Debug change was
+        // tested.
+        let earns_second_chance = attempts == 2 && !second_chance_used && verification_failure;
+        let earns_escalation = attempts == 3
             && changed_since_failure
-            && !second_chance_used
-            && failure.command != "patch"
-            && failure.command != "rewrite";
+            && second_chance_used
+            && !escalation_used
+            && verification_failure;
         self.last_failure = Some(FailureStreak {
             signature: key.clone(),
             command: failure.command.clone(),
             attempts,
             changed_since_failure: false,
             second_chance_used: second_chance_used || earns_second_chance,
+            escalation_used: escalation_used || earns_escalation,
         });
 
         session.push(NodeKind::Observation {
@@ -1729,14 +1786,51 @@ impl Engine {
         });
         session.commit()?;
 
-        if attempts >= 2 && !earns_second_chance {
+        if attempts >= 2 && !earns_second_chance && !earns_escalation {
             self.stats.stagnation_events += 1;
             return Err(EngineError::StagnationDetected {
                 signature: key,
                 attempts,
                 escalate_tournament: self.stagnation_policy == StagnationPolicy::EscalateTournament,
-                verification_failure: !matches!(failure.command.as_str(), "patch" | "rewrite"),
+                verification_failure,
+                diagnosis: stagnation_diagnosis(
+                    failure,
+                    attempts,
+                    changed_since_failure,
+                    second_chance_used,
+                    escalation_used,
+                    verification_failure,
+                ),
             });
+        }
+        if earns_escalation {
+            if planner.on_stagnation_escalation(failure, attempts, session) {
+                return Ok(true);
+            }
+            // No candidate to escalate to (or the planner
+            // declined): structured abort with the diagnosis,
+            // never another identical round.
+            self.stats.stagnation_events += 1;
+            return Err(EngineError::StagnationDetected {
+                signature: key,
+                attempts,
+                escalate_tournament: self.stagnation_policy == StagnationPolicy::EscalateTournament,
+                verification_failure,
+                diagnosis: format!(
+                    "{}; model escalation unavailable or declined",
+                    stagnation_diagnosis(
+                        failure,
+                        attempts,
+                        changed_since_failure,
+                        second_chance_used,
+                        escalation_used,
+                        verification_failure,
+                    )
+                ),
+            });
+        }
+        if earns_second_chance {
+            return Ok(planner.on_failure_repeat(failure, attempts, session));
         }
         Ok(planner.on_failure(failure, session))
     }
@@ -1764,6 +1858,44 @@ impl Engine {
             self.working_set.push(WorkingSetEntry { path: rel, blocks });
         }
     }
+}
+
+/// The structured stagnation diagnosis (ADR-117): the normalized
+/// failure core plus which breaker rounds this streak spent, so a
+/// stopped run states what was tried — ordinary Debug, strategy
+/// change, model escalation — or why a round was never earned.
+fn stagnation_diagnosis(
+    failure: &StepFailure,
+    attempts: u32,
+    changed_since_failure: bool,
+    second_chance_used: bool,
+    escalation_used: bool,
+    verification_failure: bool,
+) -> String {
+    let core = crate::experience::failure_core(&failure.detail);
+    let core = if core.is_empty() {
+        "(no error output)".to_string()
+    } else {
+        core
+    };
+    let mut tried = vec!["debug round after first failure"];
+    if second_chance_used {
+        tried.push("strategy-change round after second identical failure");
+    }
+    if escalation_used {
+        tried.push("model-escalation round after third identical failure");
+    }
+    let mut diagnosis = format!(
+        "`{}` failed identically {attempts} time(s): {core}; tried: {}",
+        failure.command,
+        tried.join(", ")
+    );
+    if !verification_failure {
+        diagnosis.push_str("; write failures earn no breaker rounds");
+    } else if !changed_since_failure && attempts >= 2 {
+        diagnosis.push_str("; no code changed since the previous failure");
+    }
+    diagnosis
 }
 
 fn describe(action: &Action) -> String {
@@ -2023,6 +2155,50 @@ mod tests {
         }
     }
 
+    /// A scripted planner recording which breaker round the engine
+    /// granted (ADR-117), optionally accepting the escalation.
+    struct BreakerPlanner {
+        script: Vec<Action>,
+        index: usize,
+        rounds: Vec<&'static str>,
+        accept_escalation: bool,
+    }
+
+    impl Planner for BreakerPlanner {
+        fn next_action(&mut self, _session: &Session) -> Result<Action, EngineError> {
+            let action = self.script.get(self.index).cloned().unwrap_or(Action::Done);
+            self.index += 1;
+            Ok(action)
+        }
+
+        fn on_failure(&mut self, _failure: &StepFailure, _session: &Session) -> bool {
+            self.rounds.push("debug");
+            true
+        }
+
+        fn on_failure_repeat(
+            &mut self,
+            _failure: &StepFailure,
+            attempts: u32,
+            _session: &Session,
+        ) -> bool {
+            assert_eq!(attempts, 2, "strategy change fires on the second failure");
+            self.rounds.push("strategy_change");
+            true
+        }
+
+        fn on_stagnation_escalation(
+            &mut self,
+            _failure: &StepFailure,
+            attempts: u32,
+            _session: &Session,
+        ) -> bool {
+            assert_eq!(attempts, 3, "escalation fires on the third failure");
+            self.rounds.push("model_escalation");
+            self.accept_escalation
+        }
+    }
+
     /// A unique temp repo per call - cargo runs tests in parallel threads, so
     /// a shared fixed name would let one test delete another's directory.
     fn temp_repo(tag: &str) -> PathBuf {
@@ -2180,7 +2356,13 @@ mod tests {
                 escalate_tournament,
                 ..
             }) => {
-                assert_eq!(attempts, 2, "two identical failures must trip the guard");
+                // ADR-117: failure 2 earns the strategy-change
+                // round even with no code change; failure 3 with
+                // still no change trips the guard.
+                assert_eq!(
+                    attempts, 3,
+                    "the third unchanged failure must trip the guard"
+                );
                 assert!(escalate_tournament, "policy must request the tournament");
             }
             other => panic!("expected StagnationDetected, got {other:?}"),
@@ -2188,8 +2370,8 @@ mod tests {
         assert_eq!(engine.stats().stagnation_events, 1);
         let failures = session.to_jsonl().matches("[failure:").count();
         assert_eq!(
-            failures, 2,
-            "both failed attempts must stay in the DAG even when the branch is rolled back"
+            failures, 3,
+            "all failed attempts must stay in the DAG even when the branch is rolled back"
         );
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -2242,6 +2424,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
+    /// verify/patch/verify/patch/... against a one-block file,
+    /// every verification failing identically (`exit 1`, no
+    /// output): the script a stagnation streak consumes.
+    fn identical_failure_script(values: &[u32]) -> Vec<Action> {
+        let mut script = vec![Action::Verify {
+            command: "exit 1".to_string(),
+        }];
+        for pair in values.windows(2) {
+            let before = format!("fn value() -> u32 {{\n    {}\n}}\n", pair[0]);
+            let after = format!("fn value() -> u32 {{\n    {}\n}}\n", pair[1]);
+            let block = segment_blocks(&before).first().cloned().unwrap();
+            script.push(Action::Patch {
+                path: PathBuf::from("lib.rs"),
+                op: PatchOp::new(block.hash, after),
+            });
+            script.push(Action::Verify {
+                command: "exit 1".to_string(),
+            });
+        }
+        script
+    }
+
+    #[test]
+    fn stagnation_breaker_grants_strategy_then_escalation_then_stops() {
+        // ADR-117: no two recovery rounds in one identical streak
+        // are the same round — debug, strategy change, model
+        // escalation — and the fourth identical failure stops
+        // with a diagnosis naming all three.
+        let repo = temp_repo("breaker-escalates");
+        std::fs::write(repo.join("lib.rs"), "fn value() -> u32 {\n    1\n}\n").unwrap();
+        let mut planner = BreakerPlanner {
+            script: identical_failure_script(&[1, 2, 3, 4]),
+            index: 0,
+            rounds: Vec::new(),
+            accept_escalation: true,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected {
+                attempts,
+                diagnosis,
+                ..
+            }) => {
+                assert_eq!(attempts, 4, "the fourth identical failure must stop");
+                assert!(
+                    diagnosis.contains("strategy-change round"),
+                    "diagnosis: {diagnosis}"
+                );
+                assert!(
+                    diagnosis.contains("model-escalation round"),
+                    "diagnosis: {diagnosis}"
+                );
+            }
+            other => panic!("expected fourth-failure stagnation, got {other:?}"),
+        }
+        assert_eq!(
+            planner.rounds,
+            vec!["debug", "strategy_change", "model_escalation"]
+        );
+        assert_eq!(engine.stats().stagnation_events, 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn stagnation_breaker_declined_escalation_aborts_with_diagnosis() {
+        // ADR-117: no fallback candidate to escalate to means a
+        // structured abort at the third failure — never a repeat
+        // of the strategy round.
+        let repo = temp_repo("breaker-declines");
+        std::fs::write(repo.join("lib.rs"), "fn value() -> u32 {\n    1\n}\n").unwrap();
+        let mut planner = BreakerPlanner {
+            script: identical_failure_script(&[1, 2, 3]),
+            index: 0,
+            rounds: Vec::new(),
+            accept_escalation: false,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected {
+                attempts,
+                diagnosis,
+                ..
+            }) => {
+                assert_eq!(attempts, 3);
+                assert!(
+                    diagnosis.contains("model escalation unavailable or declined"),
+                    "diagnosis: {diagnosis}"
+                );
+            }
+            other => panic!("expected third-failure stagnation, got {other:?}"),
+        }
+        assert_eq!(
+            planner.rounds,
+            vec!["debug", "strategy_change", "model_escalation"]
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
     #[test]
     fn passing_other_command_does_not_reset_failure_streak() {
         // Wave 24 live shape: `cargo check` passes, `cargo test`
@@ -2253,7 +2535,12 @@ mod tests {
             command: command.to_string(),
         };
         let mut planner = ScriptedRetryPlanner {
-            script: vec![verify("exit 1"), verify("exit 0"), verify("exit 1")],
+            script: vec![
+                verify("exit 1"),
+                verify("exit 0"),
+                verify("exit 1"),
+                verify("exit 1"),
+            ],
             index: 0,
             recoveries: 0,
         };
@@ -2261,7 +2548,11 @@ mod tests {
         let mut session = Session::new();
         match engine.run(&mut session, &mut planner) {
             Err(EngineError::StagnationDetected { attempts, .. }) => {
-                assert_eq!(attempts, 2, "the second identical failure must stagnate");
+                // ADR-117: the second identical failure earns the
+                // strategy round; the third unchanged stagnates —
+                // the streak was never cleared by the passing
+                // other command.
+                assert_eq!(attempts, 3, "the third identical failure must stagnate");
             }
             other => panic!("expected StagnationDetected, got {other:?}"),
         }

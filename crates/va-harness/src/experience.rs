@@ -38,7 +38,14 @@ pub struct StepFailure {
 }
 
 impl StepFailure {
-    /// Stable identity for stagnation detection and de-duplication.
+    /// Stable identity for stagnation detection and de-duplication
+    /// (ADR-117). The detail core is the normalized error identity —
+    /// error code + message core, failing test names — never the raw
+    /// first line: the pinned-diagnostic header is constant across
+    /// unrelated compile errors (different failures counted as one
+    /// streak), while raw compiler output carries path/line noise
+    /// that changes between rounds of the *same* failure (one streak
+    /// counted as many, so the debug loop never tripped the guard).
     pub fn signature(&self) -> String {
         format!(
             "{}|{}|{}|{}",
@@ -47,9 +54,248 @@ impl StepFailure {
                 .map(|h| format!("{h:016x}"))
                 .unwrap_or_else(|| "-".to_string()),
             self.command,
-            self.detail.lines().next().unwrap_or("").trim()
+            failure_core(&self.detail)
         )
     }
+}
+
+/// The normalized identity of a failure detail (ADR-117): up to four
+/// distinct error cores, sorted, joined with `; `. A core keeps the
+/// error code and message (`E0599 no method named \`factory\` ...`,
+/// `test foo::bar FAILED`) and drops the noise that changes between
+/// rounds of the same failure — directory paths (the basename
+/// stays: the same message in a different file is a different
+/// failure), `line:col` spans, block hashes, durations. When no
+/// recognized error line exists, the first non-noise line,
+/// normalized the same way, is the core; an empty detail stays
+/// empty so a silent `exit 1` keeps its historical identity.
+pub fn failure_core(detail: &str) -> String {
+    let mut cores: Vec<String> = Vec::new();
+    let mut lines = detail.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if let Some(core) = error_line_core(trimmed) {
+            cores.push(core);
+        } else if trimmed.contains("panicked at") {
+            // `thread 'x' panicked at src/lib.rs:12:3:` carries the
+            // message on the next line; the old same-line form
+            // `panicked at 'msg', src/lib.rs:12` carries it inline.
+            let inline = trimmed
+                .split_once("panicked at")
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("");
+            let message = if let Some(quoted) = inline.strip_prefix('\'') {
+                quoted.split('\'').next().unwrap_or("").to_string()
+            } else {
+                lines
+                    .peek()
+                    .map(|next| next.trim().to_string())
+                    .unwrap_or_default()
+            };
+            // Assertion panics append a variable diff after
+            // `failed: ` — the identity is the assertion itself.
+            let message = if message.starts_with("assertion") {
+                message.split(": ").next().unwrap_or(&message).to_string()
+            } else {
+                message
+            };
+            if !message.is_empty() {
+                cores.push(normalize_core(&format!("panic {message}")));
+            }
+        }
+    }
+    cores.sort();
+    cores.dedup();
+    // Drop a core that merely extends another (panic assertion
+    // diffs append a variable tail to the same message): the
+    // shorter core is the identity, the tail is noise.
+    let mut kept: Vec<String> = Vec::new();
+    for core in cores {
+        if kept
+            .iter()
+            .any(|shorter| core.starts_with(shorter.as_str()))
+        {
+            continue;
+        }
+        kept.push(core);
+    }
+    if !kept.is_empty() {
+        kept.truncate(4);
+        return kept.join("; ");
+    }
+    for line in detail.lines() {
+        let trimmed = line.trim();
+        if is_noise_line(trimmed) {
+            continue;
+        }
+        return normalize_core(trimmed);
+    }
+    String::new()
+}
+
+/// One recognized error line as a normalized core, or `None` when
+/// the line is not an error identity: rustc `error[E0599]: msg` /
+/// `error: msg`, the pinpointer's `- ERROR [E0599] path: msg`,
+/// cargo-test `test NAME ... FAILED`, and the gcc/clang/TS
+/// `path:line:col: error: msg` shape. Warnings are never a core —
+/// they are not why verification failed.
+fn error_line_core(trimmed: &str) -> Option<String> {
+    if let Some(rest) = trimmed.strip_prefix("- ERROR") {
+        // `- ERROR [E0599] crates/x/src/main.rs: message` — the
+        // first token after the optional code is the path; the
+        // basename joins the core, the directories do not.
+        let rest = rest.trim();
+        let (code, rest) = match rest.strip_prefix('[') {
+            Some(after) => match after.split_once(']') {
+                Some((code, tail)) => (Some(code.trim().to_string()), tail.trim()),
+                None => (None, rest),
+            },
+            None => (None, rest),
+        };
+        let (path, message) = match rest.split_once(char::is_whitespace) {
+            Some((path, message)) => (path.trim_end_matches(':'), message.trim()),
+            None => ("", rest),
+        };
+        let mut core = String::new();
+        if let Some(code) = code {
+            core.push_str(&code);
+            core.push(' ');
+        }
+        if !path.is_empty() {
+            core.push_str(basename(path));
+            core.push_str(": ");
+        }
+        core.push_str(message);
+        return Some(normalize_core(&core));
+    }
+    if let Some(rest) = trimmed.strip_prefix("error") {
+        if let Some(after) = rest.strip_prefix('[') {
+            if let Some((code, tail)) = after.split_once("]:") {
+                return Some(normalize_core(&format!("{} {}", code.trim(), tail.trim())));
+            }
+        }
+        if let Some(message) = rest.strip_prefix(':') {
+            let message = message.trim();
+            // Cargo's summary of the errors above it: the count
+            // changes as errors come and go, the root error is
+            // already a core of its own.
+            if message.starts_with("could not compile")
+                || message.starts_with("aborting due to")
+                || message.starts_with("test failed, to rerun pass")
+            {
+                return None;
+            }
+            return Some(normalize_core(message));
+        }
+        // `error TS2304: Cannot find name ...` (tsc).
+        let rest = rest.trim_start();
+        if let Some((code, message)) = rest.split_once(':') {
+            if !code.is_empty()
+                && code.chars().all(|c| c.is_ascii_alphanumeric())
+                && code.chars().any(|c| c.is_ascii_digit())
+            {
+                return Some(normalize_core(&format!("{} {}", code, message.trim())));
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("test ") {
+        if let Some(name) = rest.strip_suffix(" ... FAILED") {
+            return Some(normalize_core(&format!("test {} FAILED", name.trim())));
+        }
+        return None;
+    }
+    // `src/main.c:12:5: error: 'x' undeclared` — keep from the
+    // `error:` on, with the basename for file identity. The left
+    // side must look like a file span: test-output assertion
+    // lines also contain `: error:` (`assertion failed: error:
+    // Some(...)`) and are not compiler diagnostics (wave-31
+    // dogfood signature garbage).
+    if let Some(at) = trimmed.find(": error:") {
+        let (path, message) = trimmed.split_at(at);
+        let message = message.trim_start_matches(": error:").trim();
+        let path = path
+            .rsplit(|c: char| c.is_whitespace())
+            .next()
+            .unwrap_or(path);
+        if path.contains('.') || path.contains('/') {
+            return Some(normalize_core(&format!("{}: {}", basename(path), message)));
+        }
+    }
+    None
+}
+
+/// Lines that carry no failure identity: cargo progress, the
+/// pinpointer's own framing, rustc span gutters and notes.
+fn is_noise_line(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with("Compiling ")
+        || trimmed.starts_with("Checking ")
+        || trimmed.starts_with("Finished ")
+        || trimmed.starts_with("Running ")
+        || trimmed.starts_with("Updating ")
+        || trimmed.starts_with("Downloading ")
+        || trimmed.starts_with("Blocking ")
+        || trimmed.starts_with("Compiler Diagnostics")
+        || trimmed.starts_with("-->")
+        || trimmed.starts_with("Current Block Snippet")
+        || trimmed.starts_with("warning")
+        || trimmed.starts_with("- WARNING")
+        || trimmed.starts_with('=')
+        || trimmed.starts_with('|')
+        || trimmed.chars().all(|c| c == '-' || c == '^' || c == '~')
+}
+
+/// The last path component, for file identity without directory
+/// noise. A trailing `:line:col` span is stripped first.
+fn basename(path: &str) -> &str {
+    let path = strip_span_suffix(path);
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Drop a trailing `:digits` or `:digits:digits` span suffix.
+fn strip_span_suffix(text: &str) -> &str {
+    let mut rest = text;
+    for _ in 0..2 {
+        match rest.rsplit_once(':') {
+            Some((head, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => {
+                rest = head;
+            }
+            _ => break,
+        }
+    }
+    rest
+}
+
+/// Normalize one core: path tokens collapse to their basename,
+/// span suffixes and long hex hashes (block hashes change every
+/// patch) drop out, whitespace collapses, length caps. Small
+/// numbers stay — `expected 2 arguments, found 1` is identity,
+/// not noise.
+fn normalize_core(text: &str) -> String {
+    let mut out = String::new();
+    for token in text.split_whitespace() {
+        let token = strip_span_suffix(token.trim_end_matches(','));
+        if token.is_empty() {
+            continue;
+        }
+        if token.len() >= 8 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let token = if token.contains('/') || token.contains('\\') {
+            basename(token)
+        } else {
+            token
+        };
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(token);
+        if out.len() >= 96 {
+            break;
+        }
+    }
+    out.chars().take(96).collect()
 }
 
 /// One candidate explanation for a failure.
@@ -584,6 +830,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn failure_with(detail: &str) -> StepFailure {
+        StepFailure {
+            language: "rust".into(),
+            domain: "code".into(),
+            file: None,
+            block_hash: None,
+            command: "cargo test".into(),
+            detail: detail.to_string(),
+        }
+    }
+
+    #[test]
+    fn failure_signature_keeps_error_core_and_drops_round_noise() {
+        // ADR-117, the wave-30 shape: the same invented-API error
+        // across debug rounds, with the path, span, block hash and
+        // cargo progress all moving. One streak, one signature.
+        let round1 = "Compiler Diagnostics (Pinpointed to Target Blocks):\n\
+            - ERROR [E0599] crates/va-cli/src/main.rs: no method named `factory` found for struct `Command` in the current scope\n\
+              --> Block: 1A2B (lines 3700..3720)\n\
+            Compiling va-cli v2.9.0 (/home/x/Vibe_Assembly/crates/va-cli)\n\
+            error[E0599]: no method named `factory` found for struct `Command` in the current scope\n\
+              --> crates/va-cli/src/main.rs:3712:34\n\
+            error: could not compile `va-cli` (bin \"va-cli\" test) due to 1 previous error\n";
+        let round2 = "Compiler Diagnostics (Pinpointed to Target Blocks):\n\
+            - ERROR [E0599] crates/va-cli/src/main.rs: no method named `factory` found for struct `Command` in the current scope\n\
+              --> Block: 9F0E (lines 3715..3731)\n\
+            error[E0599]: no method named `factory` found for struct `Command` in the current scope\n\
+              --> crates/va-cli/src/main.rs:3727:34\n\
+            error: could not compile `va-cli` (bin \"va-cli\" test) due to 1 previous error\n";
+        assert_eq!(
+            failure_with(round1).signature(),
+            failure_with(round2).signature()
+        );
+        assert!(failure_with(round1)
+            .signature()
+            .contains("E0599 no method named `factory`"));
+
+        // A different error under the same constant pinned header
+        // is a different failure, not the same streak (the old
+        // first-line signature conflated them).
+        let other = "Compiler Diagnostics (Pinpointed to Target Blocks):\n\
+            - ERROR [E0308] crates/va-cli/src/main.rs: mismatched types\n";
+        assert_ne!(
+            failure_with(round1).signature(),
+            failure_with(other).signature()
+        );
+
+        // The same message in a different file is a different
+        // failure: the basename stays in the core.
+        let other_file = "Compiler Diagnostics (Pinpointed to Target Blocks):\n\
+            - ERROR [E0599] crates/va-cli/src/lib.rs: no method named `factory` found for struct `Command` in the current scope\n";
+        assert_ne!(
+            failure_with(round1).signature(),
+            failure_with(other_file).signature()
+        );
+    }
+
+    #[test]
+    fn failure_core_covers_test_failures_panics_and_fallbacks() {
+        assert_eq!(
+            failure_core(
+                "running 3 tests\ntest runs::count_parses ... FAILED\ntest runs::list_ok ... ok\n"
+            ),
+            "test runs::count_parses FAILED"
+        );
+        assert_eq!(
+            failure_core(
+                "thread 'runs::count_parses' panicked at crates/va-cli/src/main.rs:3712:9:\nassertion `left == right` failed\n"
+            ),
+            "panic assertion `left == right` failed"
+        );
+        // No recognized error line: first non-noise line,
+        // normalized; cargo progress never becomes the identity.
+        assert_eq!(
+            failure_core(
+                "Compiling va-cli v2.9.0\nFinished test profile in 1.23s\nlinker `cc` not found\n"
+            ),
+            "linker `cc` not found"
+        );
+        // Wave-31 dogfood shape: assertion diff lines contain
+        // `: error:` but are not compiler diagnostics, and panic
+        // tails vary — the core stays the failing test names and
+        // the short panic message.
+        let core = failure_core(
+            "test mcp::tests::mcp_run_task_returns_the_event_log_without_streaming ... FAILED\n\
+             thread 'mcp::tests::x' (96354) panicked at crates/va-agent/src/mcp.rs:2571:9:\n\
+             assertion `left == right` failed: error: Some(\"[depth_exceeded] refusing nested Assembly run\")\n\
+             error: test failed, to rerun pass `-p va-agent --lib`\n",
+        );
+        assert!(
+            core.contains(
+                "test mcp::tests::mcp_run_task_returns_the_event_log_without_streaming FAILED"
+            ),
+            "core: {core}"
+        );
+        assert!(!core.contains("depth_exceeded"), "core: {core}");
+        assert!(core.len() <= 220, "core bounded: {core}");
+        // A silent failure keeps its historical empty identity.
+        assert_eq!(failure_core(""), "");
+        assert_eq!(failure_core("Compiling va-cli v2.9.0\n"), "");
     }
 
     #[test]

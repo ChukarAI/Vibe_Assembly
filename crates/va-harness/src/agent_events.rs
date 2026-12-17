@@ -163,6 +163,21 @@ pub enum AgentEventKind {
         cap_micros: u64,
         basis: String,
     },
+    /// The debug-loop stagnation breaker fired (ADR-117): the same
+    /// normalized verification failure repeated, so the next Debug
+    /// round is deliberately not a repeat of the last one.
+    /// `action` is `strategy_change` (second identical failure:
+    /// exact span + block, previous patch shape forbidden) or
+    /// `model_escalation` (third: the debug role advanced along
+    /// its fallback chain, paired with a `FallbackUsed` event).
+    /// `signature` is the normalized failure core both rounds
+    /// share. A fourth identical failure stops the run with a
+    /// structured stagnation diagnosis instead of looping.
+    StagnationBreak {
+        attempts: u32,
+        action: String,
+        signature: String,
+    },
     /// A role's JSON reply failed to parse, so the run re-prompted the
     /// same role once with the raw output and asked for the corrected
     /// JSON only. `attempt` is always 1 today: exactly one repair per

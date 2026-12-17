@@ -1830,11 +1830,12 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
                 signature,
                 attempts,
                 escalate_tournament,
+                diagnosis,
                 ..
             }) => {
                 eprintln!(
-                    " {}WARN Stagnation detected after {} attempts: {}{}",
-                    p.yellow, attempts, signature, p.reset
+                    " {}WARN Stagnation detected after {} attempts: {} — {}{}",
+                    p.yellow, attempts, signature, diagnosis, p.reset
                 );
                 if escalate_tournament {
                     eprintln!(
@@ -2118,6 +2119,7 @@ fn run_prompt(
             signature,
             attempts,
             escalate_tournament,
+            diagnosis,
             ..
         }) => {
             if json {
@@ -2129,12 +2131,13 @@ fn run_prompt(
                         "signature": signature,
                         "attempts": attempts,
                         "escalate_tournament": escalate_tournament,
+                        "diagnosis": diagnosis,
                     })
                 );
             } else {
                 eprintln!(
-                    " {}⚠ Stagnation after {} attempts: {}{}",
-                    p.yellow, attempts, signature, p.reset
+                    " {}⚠ Stagnation after {} attempts: {} — {}{}",
+                    p.yellow, attempts, signature, diagnosis, p.reset
                 );
                 if escalate_tournament {
                     eprintln!(
