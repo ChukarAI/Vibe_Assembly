@@ -3474,6 +3474,7 @@ mod tests {
                     round: 1,
                     file: "src/a.rs".to_string(),
                     block_hash: None,
+                    duplicate: false,
                 },
             ),
         );

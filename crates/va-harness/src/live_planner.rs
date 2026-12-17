@@ -594,6 +594,9 @@ pub struct LiveRouterPlanner {
     /// graph-query saving is measured, not assumed.
     graph_query_count: u32,
     code_read_count: u32,
+    /// Duplicate orientation requests served from cache without
+    /// a budget charge (ADR-102), across every role.
+    duplicate_orientation_count: u32,
     /// Atomic steps declared this planner's lifetime
     /// (ADR-098): eval reports it so an atomic-mechanism
     /// effect is measured, not assumed from pass rates.
@@ -709,6 +712,135 @@ struct OrientationBudget {
     graph_queries: u32,
 }
 
+/// Free duplicate re-prompts allowed in one orientation session
+/// (ADR-102): a repeat is answered from cache with no budget
+/// charge, but each repeat is still a model call, so the loop is
+/// bounded — the fourth duplicate request in one session aborts
+/// naming the loop instead of re-prompting forever.
+const MAX_FREE_DUPLICATE_ORIENTATION: u32 = 3;
+
+/// Canonical spelling of a graph-query target for dedupe
+/// (ADR-102): trimmed, forward slashes, no leading `./`, no
+/// trailing slash. Symbol case is preserved — `Add` and `add`
+/// are different symbols and never dedupe into each other.
+fn canonical_graph_target(text: &str) -> String {
+    let mut out = text.trim().replace('\\', "/");
+    while let Some(rest) = out.strip_prefix("./") {
+        out = rest.to_string();
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+/// What a graph query means for dedupe: the cached answer covers
+/// the request, the request asks deeper than the cache (answer
+/// fresh, still charged once in total), or it is new.
+enum GraphCacheHit {
+    Duplicate(String),
+    Upgrade,
+    Miss,
+}
+
+struct SeenGraphQuery {
+    kind: GraphQueryKind,
+    target: String,
+    to: Option<String>,
+    max_depth: usize,
+    answer: String,
+}
+
+/// Orientation answers already shown in one session (ADR-102):
+/// one Boss planning round, or one `code_action` call. A repeat
+/// request whose answer is already in the follow-up prompt is
+/// served from here with a note and no budget charge — live, the
+/// Boss sent the identical query three times and burned three of
+/// its four queries learning nothing new. Near-duplicates count
+/// once at max depth: same kind+target(+`to`) at a shallower or
+/// equal depth is a duplicate; deeper re-answers and replaces
+/// the cached answer without a second charge. Reads key on the
+/// resolved content (whole file / block hash / block index /
+/// missing), so spelling variants of one read dedupe too.
+#[derive(Default)]
+struct OrientationCache {
+    graph: Vec<SeenGraphQuery>,
+    reads: Vec<(String, String)>,
+    free_duplicates: u32,
+}
+
+impl OrientationCache {
+    fn graph_lookup(&self, query: &GraphQuery) -> GraphCacheHit {
+        let target = canonical_graph_target(&query.target);
+        let to = query.to.as_deref().map(canonical_graph_target);
+        for seen in &self.graph {
+            if seen.kind == query.kind && seen.target == target && seen.to == to {
+                return if query.depth <= seen.max_depth {
+                    GraphCacheHit::Duplicate(seen.answer.clone())
+                } else {
+                    GraphCacheHit::Upgrade
+                };
+            }
+        }
+        GraphCacheHit::Miss
+    }
+
+    fn graph_cached_answer(&self, query: &GraphQuery) -> Option<String> {
+        let target = canonical_graph_target(&query.target);
+        let to = query.to.as_deref().map(canonical_graph_target);
+        self.graph
+            .iter()
+            .find(|s| s.kind == query.kind && s.target == target && s.to == to)
+            .map(|s| s.answer.clone())
+    }
+
+    fn graph_store(&mut self, query: &GraphQuery, answer: String) {
+        let target = canonical_graph_target(&query.target);
+        let to = query.to.as_deref().map(canonical_graph_target);
+        if let Some(seen) = self
+            .graph
+            .iter_mut()
+            .find(|s| s.kind == query.kind && s.target == target && s.to == to)
+        {
+            seen.max_depth = seen.max_depth.max(query.depth);
+            seen.answer = answer;
+        } else {
+            self.graph.push(SeenGraphQuery {
+                kind: query.kind,
+                target,
+                to,
+                max_depth: query.depth,
+                answer,
+            });
+        }
+    }
+
+    fn read_lookup(&self, key: &str) -> Option<String> {
+        self.reads
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, section)| section.clone())
+    }
+
+    fn read_store(&mut self, key: String, section: String) {
+        if !self.reads.iter().any(|(k, _)| *k == key) {
+            self.reads.push((key, section));
+        }
+    }
+
+    /// Charge one free duplicate re-prompt against the loop
+    /// bound. `what` names the repeated request for the abort.
+    fn note_duplicate(&mut self, what: &str) -> Result<(), EngineError> {
+        self.free_duplicates += 1;
+        if self.free_duplicates > MAX_FREE_DUPLICATE_ORIENTATION {
+            return Err(EngineError::Aborted(format!(
+                "orientation loop: {what} was requested again after {MAX_FREE_DUPLICATE_ORIENTATION} duplicate answers from cache in one step — the answer is already in the prompt; patch, reply done:true, or abort with a reason instead of asking again"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// What one read round resolved to: the workspace-relative label the
 /// event log and re-prompt carry, the section inlined into the
 /// re-prompt, and whether real file content was inlined (`false` for
@@ -717,6 +849,11 @@ struct ReadInline {
     file: String,
     section: String,
     found: bool,
+    /// Canonical identity of the resolved content (ADR-102):
+    /// whole-file / block / block-index / missing, keyed on the
+    /// content hash where content was inlined, so spelling
+    /// variants of one read dedupe against each other.
+    key: String,
 }
 
 /// A read request after workspace confinement and the secret-file
@@ -813,6 +950,7 @@ impl LiveRouterPlanner {
             prompt_usage: BTreeMap::new(),
             graph_query_count: 0,
             code_read_count: 0,
+            duplicate_orientation_count: 0,
             atomic_step_count: 0,
             format_failure_streak: 0,
             format_failure_step: 0,
@@ -1106,6 +1244,12 @@ impl LiveRouterPlanner {
         (self.graph_query_count, self.code_read_count)
     }
 
+    /// Duplicate orientation requests answered from cache with
+    /// no budget charge (ADR-102).
+    pub fn duplicate_orientation_count(&self) -> u32 {
+        self.duplicate_orientation_count
+    }
+
     /// Atomic steps declared so far (ADR-098).
     pub fn atomic_step_count(&self) -> u32 {
         self.atomic_step_count
@@ -1378,6 +1522,7 @@ impl LiveRouterPlanner {
         query: &GraphQuery,
         round: u32,
         max_bytes: usize,
+        count_toward_total: bool,
     ) -> String {
         self.ensure_resolved_edges(session);
         let (answer, generation) = match &self.repomap_map {
@@ -1390,7 +1535,9 @@ impl LiveRouterPlanner {
                 0,
             ),
         };
-        self.graph_query_count += 1;
+        if count_toward_total {
+            self.graph_query_count += 1;
+        }
         self.emit(
             AgentEventKind::GraphQuery {
                 role: role.to_string(),
@@ -1400,10 +1547,40 @@ impl LiveRouterPlanner {
                 depth: query.depth as u32,
                 generation,
                 answer_bytes: answer.len(),
+                duplicate: false,
             },
             session,
         );
         answer
+    }
+
+    /// Emit the structured duplicate note for a graph query
+    /// served from the orientation cache (ADR-102): the event
+    /// log says the repeat happened and was uncharged, and the
+    /// charged-query counter does not move.
+    fn emit_duplicate_graph_query(
+        &mut self,
+        role: &str,
+        session: &Session,
+        query: &GraphQuery,
+        round: u32,
+        answer_bytes: usize,
+    ) {
+        self.duplicate_orientation_count += 1;
+        let generation = self.repomap_map.as_ref().map(|m| m.generation).unwrap_or(0);
+        self.emit(
+            AgentEventKind::GraphQuery {
+                role: role.to_string(),
+                round,
+                kind: query.kind.as_str().to_string(),
+                target: query.target.clone(),
+                depth: query.depth as u32,
+                generation,
+                answer_bytes,
+                duplicate: true,
+            },
+            session,
+        );
     }
 
     /// ADR-099: blast-radius section for the Boss prompt —
@@ -2831,6 +3008,9 @@ impl LiveRouterPlanner {
         let mut denial_used = false;
         let mut graph_rounds = 0u32;
         let mut graph_answers: Vec<String> = Vec::new();
+        // ADR-102: repeats inside this planning round are
+        // answered from cache, uncharged.
+        let mut graph_cache = OrientationCache::default();
         let value = loop {
             let attempt_prompt = match &denial_hint {
                 None => prompt.clone(),
@@ -2860,10 +3040,93 @@ impl LiveRouterPlanner {
                 .is_some_and(|list| !list.is_empty());
             if !has_targets && value.get("graph_query").is_some_and(|q| !q.is_null()) {
                 match parse_graph_query(value.get("graph_query")) {
+                    // ADR-102: a repeat (identical, or same
+                    // kind+target at no greater depth) is served
+                    // from cache with a note and no budget charge
+                    // — even after the budget is exhausted, since
+                    // the answer is already in the prompt. A
+                    // deeper repeat re-answers once at max depth,
+                    // still one charge in total.
+                    Ok(Some(query))
+                        if !matches!(graph_cache.graph_lookup(&query), GraphCacheHit::Miss) =>
+                    {
+                        let note = match graph_cache.graph_lookup(&query) {
+                            GraphCacheHit::Duplicate(answer) => {
+                                graph_cache.note_duplicate(&format!(
+                                    "graph query {} {}",
+                                    query.kind.as_str(),
+                                    query.target
+                                ))?;
+                                self.emit_duplicate_graph_query(
+                                    "boss",
+                                    session,
+                                    &query,
+                                    graph_rounds,
+                                    answer.len(),
+                                );
+                                format!(
+                                    "DUPLICATE graph query ({} {} depth {}): already answered above; served from cache, no budget charged ({} of {} used). Do NOT ask it again.",
+                                    query.kind.as_str(),
+                                    query.target,
+                                    query.depth,
+                                    graph_rounds,
+                                    MAX_BOSS_GRAPH_QUERIES
+                                )
+                            }
+                            GraphCacheHit::Upgrade => {
+                                let old = graph_cache.graph_cached_answer(&query);
+                                let answer = self.graph_query_answer(
+                                    "boss",
+                                    session,
+                                    &query,
+                                    graph_rounds,
+                                    2048,
+                                    false,
+                                );
+                                // Replace the shallower answer so
+                                // the prompt carries one answer per
+                                // query, at max depth.
+                                if let Some(old) = old {
+                                    if let Some(slot) =
+                                        graph_answers.iter_mut().find(|a| **a == old)
+                                    {
+                                        *slot = answer.clone();
+                                    }
+                                }
+                                graph_cache.graph_store(&query, answer);
+                                format!(
+                                    "Graph query {} {} deepened to depth {}: re-answered above at max depth, still charged once in total ({} of {} used).",
+                                    query.kind.as_str(),
+                                    query.target,
+                                    query.depth,
+                                    graph_rounds,
+                                    MAX_BOSS_GRAPH_QUERIES
+                                )
+                            }
+                            GraphCacheHit::Miss => unreachable!("guarded by the match arm"),
+                        };
+                        denial_hint = Some(format!(
+                            "Graph answers so far:\n{}\n{note} {} Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
+                            graph_answers.join("\n"),
+                            if graph_rounds >= MAX_BOSS_GRAPH_QUERIES {
+                                "Graph query budget is now exhausted: do NOT send graph_query again. Reply with a plan carrying non-empty targets now.".to_string()
+                            } else {
+                                "Plan the next step from these answers, or ask a DIFFERENT graph_query.".to_string()
+                            }
+                        ));
+                        continue;
+                    }
                     Ok(Some(query)) if graph_rounds < MAX_BOSS_GRAPH_QUERIES => {
                         graph_rounds += 1;
-                        let answer =
-                            self.graph_query_answer("boss", session, &query, graph_rounds, 2048);
+                        let answer = self.graph_query_answer(
+                            "boss",
+                            session,
+                            &query,
+                            graph_rounds,
+                            2048,
+                            true,
+                        );
+                        graph_cache.graph_store(&query, answer.clone());
                         if !graph_answers.contains(&answer) {
                             graph_answers.push(answer);
                         }
@@ -2874,7 +3137,7 @@ impl LiveRouterPlanner {
                                 "Graph query budget is now exhausted: do NOT send graph_query again. Reply with a plan carrying non-empty targets now.".to_string()
                             } else {
                                 format!(
-                                    "Plan the next step from these answers, or ask another graph_query ({} of {} used).",
+                                    "Plan the next step from these answers, or ask another graph_query ({} of {} used). Repeating a query already answered is served from cache and charges nothing, but wastes a call — do not repeat.",
                                     graph_rounds, MAX_BOSS_GRAPH_QUERIES
                                 )
                             }
@@ -3858,6 +4121,11 @@ impl LiveRouterPlanner {
         // content is context for free, inheriting spent rounds
         // was the starvation).
         let mut read_sections: Vec<String> = Vec::new();
+        // ADR-102: orientation already shown in this call;
+        // repeats are served from cache, uncharged. Shared
+        // across candidates like `read_sections` — the fallback
+        // inherits the content, so its repeat is a duplicate too.
+        let mut orientation_cache = OrientationCache::default();
         let mut outcome = self.interpret_code_value(&value, session)?;
         outcome = self.handle_read_rounds(
             role,
@@ -3866,6 +4134,7 @@ impl LiveRouterPlanner {
             outcome,
             &mut read_rounds,
             &mut read_sections,
+            &mut orientation_cache,
         )?;
         // The three one-shot re-prompts — empty-action (ADR-030),
         // missing-context abort (ADR-041), and malformed read
@@ -3954,6 +4223,7 @@ impl LiveRouterPlanner {
                     outcome,
                     &mut read_rounds,
                     &mut read_sections,
+                    &mut orientation_cache,
                 )?;
                 continue;
             }
@@ -4021,6 +4291,7 @@ impl LiveRouterPlanner {
                     outcome,
                     &mut read_rounds,
                     &mut read_sections,
+                    &mut orientation_cache,
                 )?;
                 self.emit(
                     AgentEventKind::MalformedRead {
@@ -4077,6 +4348,7 @@ impl LiveRouterPlanner {
                     outcome,
                     &mut read_rounds,
                     &mut read_sections,
+                    &mut orientation_cache,
                 )?;
                 self.emit(
                     AgentEventKind::EmptyAction {
@@ -4157,6 +4429,7 @@ impl LiveRouterPlanner {
                             outcome,
                             &mut read_rounds,
                             &mut read_sections,
+                            &mut orientation_cache,
                         )?;
                         continue;
                     }
@@ -4235,6 +4508,7 @@ impl LiveRouterPlanner {
                 outcome,
                 &mut read_rounds,
                 &mut read_sections,
+                &mut orientation_cache,
             )?;
             let detail = truncate_chars(&claim, 200);
             self.emit(
@@ -4790,6 +5064,7 @@ impl LiveRouterPlanner {
                     section: format!(
                         "READ FILE {label} does not exist in the workspace. No content was inlined.\n"
                     ),
+                    key: format!("missing:{label}"),
                     file: label,
                     found: false,
                 });
@@ -4800,6 +5075,7 @@ impl LiveRouterPlanner {
                     section: format!(
                         "READ PATH {label} is not a regular file in the workspace. No content was inlined.\n"
                     ),
+                    key: format!("notfile:{label}"),
                     file: label,
                     found: false,
                 });
@@ -4822,7 +5098,7 @@ impl LiveRouterPlanner {
         }
         let content = std::fs::read_to_string(&canonical)
             .map_err(|e| EngineError::Aborted(format!("cannot read {label}: {e}")))?;
-        let section = match block_hash {
+        let (section, key) = match block_hash {
             Some(hash_text) => match lookup_block(&content, hash_text) {
                 Some((_hash, block)) => {
                     if content.len() <= REFERENCE_MAX_BYTES {
@@ -4834,29 +5110,38 @@ impl LiveRouterPlanner {
                         // per file would have done. The label
                         // says so, and names the asked-for block
                         // so the model can find it in the whole.
-                        format!(
-                            "READ FILE {label} (whole file, {} bytes; you asked for block {hash_text})\n---\n{}\n---\n",
-                            content.len(),
-                            content
+                        (
+                            format!(
+                                "READ FILE {label} (whole file, {} bytes; you asked for block {hash_text})\n---\n{}\n---\n",
+                                content.len(),
+                                content
+                            ),
+                            format!("whole:{label}:{:016X}", hash_file(&content)),
                         )
                     } else {
                         let lines: Vec<&str> = content.lines().collect();
                         let body = lines[block.start_line - 1..block.end_line].join("\n");
-                        format!(
-                            "READ BLOCK {label} hash={:04X} lines={}-{}\n---\n{}\n---\n",
-                            (block.hash >> 48) as u16,
-                            block.start_line,
-                            block.end_line,
-                            body
+                        (
+                            format!(
+                                "READ BLOCK {label} hash={:04X} lines={}-{}\n---\n{}\n---\n",
+                                (block.hash >> 48) as u16,
+                                block.start_line,
+                                block.end_line,
+                                body
+                            ),
+                            format!("block:{label}:{:016X}", block.hash),
                         )
                     }
                 }
                 None => {
                     if content.len() <= REFERENCE_MAX_BYTES {
-                        format!(
-                            "READ FILE {label} ({} bytes — the requested block hash {hash_text} was not found, so the whole file is shown instead)\n---\n{}\n---\n",
-                            content.len(),
-                            content
+                        (
+                            format!(
+                                "READ FILE {label} ({} bytes — the requested block hash {hash_text} was not found, so the whole file is shown instead)\n---\n{}\n---\n",
+                                content.len(),
+                                content
+                            ),
+                            format!("whole:{label}:{:016X}", hash_file(&content)),
                         )
                     } else {
                         // Wave-19 dogfood: an invented hash in a
@@ -4871,6 +5156,7 @@ impl LiveRouterPlanner {
                                     "READ BLOCK {label} hash={hash_text} was not found; no content was inlined. Valid blocks in this file (ask for one by hash):"
                                 ),
                             ),
+                            key: format!("index:{label}:{:016X}", hash_file(&content)),
                             file: label,
                             found: false,
                         });
@@ -4879,10 +5165,13 @@ impl LiveRouterPlanner {
             },
             None => {
                 if content.len() <= REFERENCE_MAX_BYTES {
-                    format!(
-                        "READ FILE {label} ({} bytes)\n---\n{}\n---\n",
-                        content.len(),
-                        content
+                    (
+                        format!(
+                            "READ FILE {label} ({} bytes)\n---\n{}\n---\n",
+                            content.len(),
+                            content
+                        ),
+                        format!("whole:{label}:{:016X}", hash_file(&content)),
                     )
                 } else {
                     return Ok(ReadInline {
@@ -4895,6 +5184,7 @@ impl LiveRouterPlanner {
                                 REFERENCE_MAX_BYTES
                             ),
                         ),
+                        key: format!("index:{label}:{:016X}", hash_file(&content)),
                         file: label,
                         found: false,
                     });
@@ -4905,6 +5195,7 @@ impl LiveRouterPlanner {
             file: label,
             section,
             found: true,
+            key,
         })
     }
 
@@ -4960,6 +5251,7 @@ impl LiveRouterPlanner {
         mut outcome: CodeOutcome,
         rounds: &mut Vec<(String, OrientationBudget)>,
         read_sections: &mut Vec<String>,
+        cache: &mut OrientationCache,
     ) -> Result<CodeOutcome, EngineError> {
         // ADR-096: reads and graph queries share one
         // orientation budget per answering model — read 2
@@ -4968,62 +5260,160 @@ impl LiveRouterPlanner {
         // (ADR-055): every follow-up repeats all orientation
         // gathered so far, in first-asked order.
         loop {
+            // ADR-102: `duplicate_note` is set when the request
+            // was already answered in this call — the cached
+            // section rides the follow-up again with the note,
+            // and no budget unit moves.
+            let mut duplicate_note: Option<String> = None;
             let (section, intro) = match &outcome {
                 CodeOutcome::Read { file, block_hash } => {
-                    let model = self.resolve_model(role);
-                    let budget = match rounds.iter_mut().find(|(m, _)| *m == model) {
-                        Some((_, budget)) => budget,
-                        None => {
-                            rounds.push((model, OrientationBudget::default()));
-                            &mut rounds.last_mut().expect("just pushed").1
-                        }
-                    };
-                    budget.units += 2;
-                    budget.reads += 1;
-                    let round = budget.reads;
-                    if budget.units > MAX_ORIENTATION_UNITS {
-                        return Err(EngineError::Aborted(format!(
-                            "code asked for read round {round} in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per model in one step (graph queries cost half a round); patch with what has been shown, reply done:true, or abort with a reason"
-                        )));
-                    }
-                    let inline = self.read_inline(file, block_hash.as_deref())?;
-                    self.code_read_count += 1;
-                    self.emit(
-                        AgentEventKind::CodeRead {
-                            role: role.to_string(),
-                            round,
-                            file: inline.file.clone(),
-                            block_hash: block_hash.clone(),
-                        },
-                        session,
-                    );
-                    let intro = if inline.found {
-                        "Here is the content you asked to read:"
+                    let file = file.clone();
+                    let block_hash = block_hash.clone();
+                    // Resolve first: the canonical key decides
+                    // duplicate-vs-new before any budget moves.
+                    // A refused read (confinement, secret,
+                    // over-cap whole) still aborts exactly as
+                    // before, charged or not.
+                    let inline = self.read_inline(&file, block_hash.as_deref())?;
+                    if let Some(cached) = cache.read_lookup(&inline.key) {
+                        cache.note_duplicate(&format!("read of {}", inline.file))?;
+                        self.duplicate_orientation_count += 1;
+                        let round = rounds
+                            .iter()
+                            .find(|(m, _)| *m == self.resolve_model(role))
+                            .map(|(_, b)| b.reads)
+                            .unwrap_or(0);
+                        self.emit(
+                            AgentEventKind::CodeRead {
+                                role: role.to_string(),
+                                round,
+                                file: inline.file.clone(),
+                                block_hash: block_hash.clone(),
+                                duplicate: true,
+                            },
+                            session,
+                        );
+                        duplicate_note = Some(format!(
+                            "DUPLICATE read ({}): that content is already inlined below; served from cache, no orientation budget charged. Do NOT ask for it again — patch with what is shown.",
+                            inline.file
+                        ));
+                        (cached, "Here is the content you asked to read:")
                     } else {
-                        "The read you asked for could not be inlined:"
-                    };
-                    (inline.section, intro)
+                        let model = self.resolve_model(role);
+                        let budget = match rounds.iter_mut().find(|(m, _)| *m == model) {
+                            Some((_, budget)) => budget,
+                            None => {
+                                rounds.push((model, OrientationBudget::default()));
+                                &mut rounds.last_mut().expect("just pushed").1
+                            }
+                        };
+                        budget.units += 2;
+                        budget.reads += 1;
+                        let round = budget.reads;
+                        if budget.units > MAX_ORIENTATION_UNITS {
+                            return Err(EngineError::Aborted(format!(
+                                "code asked for read round {round} in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per model in one step (graph queries cost half a round); patch with what has been shown, reply done:true, or abort with a reason"
+                            )));
+                        }
+                        cache.read_store(inline.key.clone(), inline.section.clone());
+                        self.code_read_count += 1;
+                        self.emit(
+                            AgentEventKind::CodeRead {
+                                role: role.to_string(),
+                                round,
+                                file: inline.file.clone(),
+                                block_hash: block_hash.clone(),
+                                duplicate: false,
+                            },
+                            session,
+                        );
+                        let intro = if inline.found {
+                            "Here is the content you asked to read:"
+                        } else {
+                            "The read you asked for could not be inlined:"
+                        };
+                        (inline.section, intro)
+                    }
                 }
                 CodeOutcome::GraphQuery(query) => {
                     let query = query.clone();
-                    let model = self.resolve_model(role);
-                    let budget = match rounds.iter_mut().find(|(m, _)| *m == model) {
-                        Some((_, budget)) => budget,
-                        None => {
-                            rounds.push((model, OrientationBudget::default()));
-                            &mut rounds.last_mut().expect("just pushed").1
+                    match cache.graph_lookup(&query) {
+                        GraphCacheHit::Duplicate(answer) => {
+                            cache.note_duplicate(&format!(
+                                "graph query {} {}",
+                                query.kind.as_str(),
+                                query.target
+                            ))?;
+                            let round = rounds
+                                .iter()
+                                .find(|(m, _)| *m == self.resolve_model(role))
+                                .map(|(_, b)| b.graph_queries)
+                                .unwrap_or(0);
+                            self.emit_duplicate_graph_query(
+                                role,
+                                session,
+                                &query,
+                                round,
+                                answer.len(),
+                            );
+                            duplicate_note = Some(format!(
+                                "DUPLICATE graph query ({} {} depth {}): already answered below; served from cache, no orientation budget charged. Do NOT ask it again — patch with what is shown.",
+                                query.kind.as_str(),
+                                query.target,
+                                query.depth
+                            ));
+                            (answer, "Here is the graph answer you asked for:")
                         }
-                    };
-                    budget.units += 1;
-                    budget.graph_queries += 1;
-                    let round = budget.graph_queries;
-                    if budget.units > MAX_ORIENTATION_UNITS {
-                        return Err(EngineError::Aborted(format!(
-                            "code asked for graph query round {round} in one step — orientation budget exhausted (at most {MAX_READ_ROUNDS} read rounds per model in one step, graph queries cost half); patch with what has been shown, reply done:true, or abort with a reason"
-                        )));
+                        GraphCacheHit::Upgrade => {
+                            // Deeper than cached: re-answer at
+                            // max depth, charged once in total —
+                            // no new budget unit, and the deeper
+                            // answer replaces the shallower one.
+                            let old = cache.graph_cached_answer(&query);
+                            let round = rounds
+                                .iter()
+                                .find(|(m, _)| *m == self.resolve_model(role))
+                                .map(|(_, b)| b.graph_queries)
+                                .unwrap_or(0);
+                            let answer =
+                                self.graph_query_answer(role, session, &query, round, 1536, false);
+                            if let Some(old) = old {
+                                if let Some(slot) = read_sections.iter_mut().find(|s| **s == old) {
+                                    *slot = answer.clone();
+                                }
+                            }
+                            cache.graph_store(&query, answer.clone());
+                            duplicate_note = Some(format!(
+                                "Graph query {} {} deepened to depth {}: re-answered below at max depth, still charged once in total.",
+                                query.kind.as_str(),
+                                query.target,
+                                query.depth
+                            ));
+                            (answer, "Here is the graph answer you asked for:")
+                        }
+                        GraphCacheHit::Miss => {
+                            let model = self.resolve_model(role);
+                            let budget = match rounds.iter_mut().find(|(m, _)| *m == model) {
+                                Some((_, budget)) => budget,
+                                None => {
+                                    rounds.push((model, OrientationBudget::default()));
+                                    &mut rounds.last_mut().expect("just pushed").1
+                                }
+                            };
+                            budget.units += 1;
+                            budget.graph_queries += 1;
+                            let round = budget.graph_queries;
+                            if budget.units > MAX_ORIENTATION_UNITS {
+                                return Err(EngineError::Aborted(format!(
+                                    "code asked for graph query round {round} in one step — orientation budget exhausted (at most {MAX_READ_ROUNDS} read rounds per model in one step, graph queries cost half); patch with what has been shown, reply done:true, or abort with a reason"
+                                )));
+                            }
+                            let answer =
+                                self.graph_query_answer(role, session, &query, round, 1536, true);
+                            cache.graph_store(&query, answer.clone());
+                            (answer, "Here is the graph answer you asked for:")
+                        }
                     }
-                    let answer = self.graph_query_answer(role, session, &query, round, 1536);
-                    (answer, "Here is the graph answer you asked for:")
                 }
                 _ => break,
             };
@@ -5035,10 +5425,10 @@ impl LiveRouterPlanner {
             } else {
                 intro
             };
-            // ADR-054: the result rides on the original code
-            // prompt — completions are stateless, so sending
-            // orientation alone leaves the model with no TASK
-            // and no blocks to edit.
+            let intro = match &duplicate_note {
+                Some(note) => format!("{note}\n{intro}"),
+                None => intro.to_string(),
+            };
             let reprompt = follow_up_prompt(
                 prompt,
                 &format!(
@@ -10189,11 +10579,20 @@ mod tests {
         // The exhausted hint must carry the answers and forbid
         // another query; the plan then lands.
         let (root, short, _valid) = patch_lib_root("boss-graph-budget");
-        let query = r#"{"graph_query":{"kind":"callers","target":"add","depth":1},"done":false}"#;
+        // Distinct queries: identical repeats are cache-served
+        // and uncharged since ADR-102, so they cannot burn the
+        // budget this test exhausts.
+        let queries = [
+            r#"{"graph_query":{"kind":"callers","target":"add","depth":1},"done":false}"#,
+            r#"{"graph_query":{"kind":"callees","target":"add","depth":1},"done":false}"#,
+            r#"{"graph_query":{"kind":"neighbors","target":"add","depth":1},"done":false}"#,
+            r#"{"graph_query":{"kind":"callers","target":"greet","depth":1},"done":false}"#,
+            r#"{"graph_query":{"kind":"neighbors","target":"greet","depth":1},"done":false}"#,
+        ];
         let plan = format!(
             "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"true\",\"done\":false,\"recipe\":null}}"
         );
-        let mut replies: Vec<(u16, String)> = (0..5).map(|_| (200, chat_body(query))).collect();
+        let mut replies: Vec<(u16, String)> = queries.iter().map(|q| (200, chat_body(q))).collect();
         replies.push((200, chat_body(&plan)));
         let (port, server, bodies) = run_fake_router_capturing(replies);
         let (mut planner, _events) = repair_planner(&root, port);
@@ -10222,8 +10621,19 @@ mod tests {
         // ADR-096: eight graph queries fit the orientation
         // budget that allows four reads; the ninth is refused.
         let (root, _short, valid) = patch_lib_root("coder-graph-budget");
-        let query = r#"{"graph_query":{"kind":"neighbors","target":"add","depth":1},"done":false}"#;
-        let mut replies: Vec<(u16, String)> = (0..8).map(|_| (200, chat_body(query))).collect();
+        // Distinct queries: identical repeats are cache-served
+        // and uncharged since ADR-102.
+        let queries = [
+            r#"{"graph_query":{"kind":"neighbors","target":"add","depth":1},"done":false}"#,
+            r#"{"graph_query":{"kind":"callers","target":"add","depth":1},"done":false}"#,
+            r#"{"graph_query":{"kind":"callees","target":"add","depth":1},"done":false}"#,
+            r#"{"graph_query":{"kind":"used_by","target":"add","depth":1},"done":false}"#,
+            r#"{"graph_query":{"kind":"depends_on","target":"add","depth":1},"done":false}"#,
+            r#"{"graph_query":{"kind":"neighbors","target":"greet","depth":1},"done":false}"#,
+            r#"{"graph_query":{"kind":"callers","target":"greet","depth":1},"done":false}"#,
+            r#"{"graph_query":{"kind":"callees","target":"greet","depth":1},"done":false}"#,
+        ];
+        let mut replies: Vec<(u16, String)> = queries.iter().map(|q| (200, chat_body(q))).collect();
         replies.push((200, chat_body(&valid)));
         let (port, server, bodies) = run_fake_router_capturing(replies);
         let (mut planner, events) = patch_lib_planner(&root, port);
@@ -10236,12 +10646,12 @@ mod tests {
         server.join().expect("fake Router thread");
         assert_eq!(bodies.lock().expect("request recorder").len(), 9);
         assert!(matches!(action, Action::Patch { .. }), "{action:?}");
-        let queries = events
+        let query_events = events
             .borrow()
             .iter()
             .filter(|k| matches!(k, AgentEventKind::GraphQuery { role, .. } if role == "code"))
             .count();
-        assert_eq!(queries, 8);
+        assert_eq!(query_events, 8);
         // First prompt carries neighbour signatures, not bodies.
         let bodies = bodies.lock().expect("request recorder");
         let first = user_prompt_of(&bodies[0]);
@@ -10251,7 +10661,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
 
         let (root, _short, _valid) = patch_lib_root("coder-graph-over-budget");
-        let replies: Vec<(u16, String)> = (0..9).map(|_| (200, chat_body(query))).collect();
+        let mut replies: Vec<(u16, String)> = queries.iter().map(|q| (200, chat_body(q))).collect();
+        replies.push((
+            200,
+            chat_body(
+                r#"{"graph_query":{"kind":"used_by","target":"greet","depth":1},"done":false}"#,
+            ),
+        ));
         let (port, server, _bodies) = run_fake_router_capturing(replies);
         let (mut planner, _events) = patch_lib_planner(&root, port);
         let session = Session::new();
@@ -10264,6 +10680,207 @@ mod tests {
             "{error}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_duplicate_graph_queries_are_cached_and_uncharged() {
+        // ADR-102 (wave-19 dogfood): the identical Boss query
+        // repeated 3x burned 3 of 4 queries. Repeats — identical
+        // or shallower than the cached depth — now answer from
+        // cache with a note and no charge; a deeper repeat
+        // re-answers at max depth, still one charge in total.
+        let (root, short, _valid) = patch_lib_root("boss-graph-duplicate");
+        let deep = r#"{"graph_query":{"kind":"callers","target":"add","depth":2},"done":false}"#;
+        let shallow =
+            r#"{"graph_query":{"kind":"callers","target":"./add","depth":1},"done":false}"#;
+        let plan = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"true\",\"done\":false,\"recipe\":null}}"
+        );
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(deep)),
+            (200, chat_body(deep)),
+            (200, chat_body(shallow)),
+            (200, chat_body(&plan)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        let session = Session::new();
+        planner.boss_plan(&session).expect("duplicates then plan");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 4);
+        let dup_prompt = user_prompt_of(&bodies[2]);
+        assert!(dup_prompt.contains("DUPLICATE graph query"), "{dup_prompt}");
+        assert!(dup_prompt.contains("no budget charged"), "{dup_prompt}");
+        assert!(dup_prompt.contains("1 of 4 used"), "{dup_prompt}");
+        assert_eq!(planner.orientation_counts().0, 1, "one charged query");
+        assert_eq!(planner.duplicate_orientation_count(), 2);
+        let dup_events = events
+            .borrow()
+            .iter()
+            .filter(|k| {
+                matches!(
+                    k,
+                    AgentEventKind::GraphQuery {
+                        duplicate: true,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(dup_events, 2);
+        drop(bodies);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Deeper repeat: one charge total, answer replaced.
+        let (root, short, _valid) = patch_lib_root("boss-graph-upgrade");
+        let shallow = r#"{"graph_query":{"kind":"callers","target":"add","depth":1},"done":false}"#;
+        let deep = r#"{"graph_query":{"kind":"callers","target":"add","depth":2},"done":false}"#;
+        let plan = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"true\",\"done\":false,\"recipe\":null}}"
+        );
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(shallow)),
+            (200, chat_body(deep)),
+            (200, chat_body(&plan)),
+        ]);
+        let (mut planner, _events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        let session = Session::new();
+        planner.boss_plan(&session).expect("upgrade then plan");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        let upgraded = user_prompt_of(&bodies[2]);
+        assert!(upgraded.contains("deepened to depth 2"), "{upgraded}");
+        assert!(upgraded.contains("charged once in total"), "{upgraded}");
+        assert_eq!(planner.orientation_counts().0, 1);
+        assert_eq!(planner.duplicate_orientation_count(), 0);
+        drop(bodies);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn coder_duplicate_reads_and_queries_do_not_burn_orientation_budget() {
+        // ADR-102: same block read twice + repeats exhausted
+        // the coder budget live. One charged read, three free
+        // duplicates, then three distinct reads still fit the
+        // four-read budget and the patch lands.
+        let (root, _short, valid) = patch_lib_root("coder-duplicate-read");
+        std::fs::write(root.join("src/model.rs"), "pub struct Expense;\n").unwrap();
+        std::fs::write(root.join("src/store.rs"), "pub struct Store;\n").unwrap();
+        std::fs::write(root.join("src/report.rs"), "pub fn total() {}\n").unwrap();
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&read_reply("src/lib.rs", None))),
+            (200, chat_body(&read_reply("./src/lib.rs", None))),
+            (200, chat_body(&read_reply("src/lib.rs", None))),
+            (200, chat_body(&read_reply("src/lib.rs", None))),
+            (200, chat_body(&read_reply("src/model.rs", None))),
+            (200, chat_body(&read_reply("src/store.rs", None))),
+            (200, chat_body(&read_reply("src/report.rs", None))),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("duplicates free, distinct reads fit, patch lands");
+        server.join().expect("fake Router thread");
+        assert!(matches!(action, Action::Patch { .. }), "{action:?}");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 8);
+        let dup_prompt = user_prompt_of(&bodies[2]);
+        assert!(dup_prompt.contains("DUPLICATE read"), "{dup_prompt}");
+        assert!(
+            dup_prompt.contains("no orientation budget charged"),
+            "{dup_prompt}"
+        );
+        assert_eq!(planner.orientation_counts().1, 4, "four charged reads");
+        assert_eq!(planner.duplicate_orientation_count(), 3);
+        let dup_events = events
+            .borrow()
+            .iter()
+            .filter(|k| {
+                matches!(
+                    k,
+                    AgentEventKind::CodeRead {
+                        duplicate: true,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(dup_events, 3);
+        drop(bodies);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_orientation_loop_is_bounded() {
+        // ADR-102: free duplicates are bounded — the fourth
+        // duplicate request in one session aborts naming the
+        // loop instead of re-prompting forever.
+        let (root, _short, _valid) = patch_lib_root("coder-duplicate-loop");
+        let replies: Vec<(u16, String)> = (0..5)
+            .map(|_| (200, chat_body(&read_reply("src/lib.rs", None))))
+            .collect();
+        let (port, server, bodies) = run_fake_router_capturing(replies);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let error = planner
+            .code_action(&session)
+            .expect_err("fourth duplicate aborts");
+        server.join().expect("fake Router thread");
+        assert!(error.to_string().contains("orientation loop"), "{error}");
+        assert_eq!(bodies.lock().expect("request recorder").len(), 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orientation_cache_canonical_keys() {
+        // ADR-102: spelling variants dedupe; symbol case and
+        // path case do not collapse into each other.
+        let mut cache = OrientationCache::default();
+        let query = GraphQuery {
+            kind: GraphQueryKind::Neighbors,
+            target: "src/lib.rs".to_string(),
+            depth: 2,
+            to: None,
+        };
+        cache.graph_store(&query, "answer".to_string());
+        let variant = GraphQuery {
+            kind: GraphQueryKind::Neighbors,
+            target: "./src/lib.rs/".to_string(),
+            depth: 1,
+            to: None,
+        };
+        assert!(matches!(
+            cache.graph_lookup(&variant),
+            GraphCacheHit::Duplicate(_)
+        ));
+        let other_case = GraphQuery {
+            kind: GraphQueryKind::Neighbors,
+            target: "src/Lib.rs".to_string(),
+            depth: 1,
+            to: None,
+        };
+        assert!(matches!(
+            cache.graph_lookup(&other_case),
+            GraphCacheHit::Miss
+        ));
+        let deeper = GraphQuery {
+            depth: 2,
+            ..variant
+        };
+        assert!(matches!(
+            cache.graph_lookup(&deeper),
+            GraphCacheHit::Duplicate(_)
+        ));
     }
 
     #[test]
@@ -12257,6 +12874,7 @@ mod tests {
                     round,
                     file,
                     block_hash,
+                    ..
                 } => Some((role.clone(), *round, file.clone(), block_hash.clone())),
                 _ => None,
             })

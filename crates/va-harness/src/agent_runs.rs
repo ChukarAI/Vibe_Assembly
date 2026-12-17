@@ -1327,6 +1327,10 @@ pub struct RunSummary {
     /// the event log. The cheaper alternative to code reads.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub graph_queries: u32,
+    /// Duplicate orientation requests served from cache without
+    /// a budget charge (ADR-102), counted from the event log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub duplicate_orientation: u32,
     /// Last graph test-selection decision (ADR-099), e.g.
     /// `selected 3 of 40 tests first; full suite still runs
     /// before review`. Empty when no gate selection happened.
@@ -1383,6 +1387,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut malformed_reads = 0u32;
     let mut code_reads = 0u32;
     let mut graph_queries = 0u32;
+    let mut duplicate_orientation = 0u32;
     let mut test_selection = String::new();
     let mut deadline_warnings = 0u32;
     let mut completion_reviews = 0u32;
@@ -1409,8 +1414,20 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             AgentEventKind::TruncationRecovery { .. } => truncation_recoveries += 1,
             AgentEventKind::EmptyAction { .. } => empty_actions += 1,
             AgentEventKind::MalformedRead { .. } => malformed_reads += 1,
-            AgentEventKind::CodeRead { .. } => code_reads += 1,
-            AgentEventKind::GraphQuery { .. } => graph_queries += 1,
+            AgentEventKind::CodeRead { duplicate, .. } => {
+                if *duplicate {
+                    duplicate_orientation += 1;
+                } else {
+                    code_reads += 1;
+                }
+            }
+            AgentEventKind::GraphQuery { duplicate, .. } => {
+                if *duplicate {
+                    duplicate_orientation += 1;
+                } else {
+                    graph_queries += 1;
+                }
+            }
             AgentEventKind::TestSelection {
                 selected,
                 total,
@@ -1614,6 +1631,11 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if graph_queries > 0 {
         lines.push(format!("graph queries: {graph_queries}"));
     }
+    if duplicate_orientation > 0 {
+        lines.push(format!(
+            "duplicate orientation (cached, uncharged): {duplicate_orientation}"
+        ));
+    }
     if !test_selection.is_empty() {
         lines.push(format!("test selection: {test_selection}"));
     }
@@ -1705,6 +1727,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         malformed_reads,
         code_reads,
         graph_queries,
+        duplicate_orientation,
         test_selection,
         deadline_warnings,
         completion_reviews,
@@ -2207,6 +2230,7 @@ mod tests {
                     round: 1,
                     file: "src/a.rs".to_string(),
                     block_hash: None,
+                    duplicate: false,
                 },
             ),
         );

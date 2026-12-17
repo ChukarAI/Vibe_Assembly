@@ -347,6 +347,11 @@ pub enum AgentEventKind {
         round: u32,
         file: String,
         block_hash: Option<String>,
+        /// ADR-102: the same content was already inlined in this
+        /// orientation session, so the answer came from cache and
+        /// no orientation budget was charged. Absent in old logs.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        duplicate: bool,
     },
     /// A Boss/code reply asked the live graph instead of
     /// reading a file to orient (ADR-096). `round` is the
@@ -362,6 +367,11 @@ pub enum AgentEventKind {
         depth: u32,
         generation: u64,
         answer_bytes: usize,
+        /// ADR-102: identical (or shallower) repeat of a query
+        /// already answered in this orientation session — served
+        /// from cache, no budget charged. Absent in old logs.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        duplicate: bool,
     },
     /// The Boss completion review judged the run before `Done` was
     /// accepted (ADR-050): after the canonical check/test gate

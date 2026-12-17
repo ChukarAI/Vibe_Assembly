@@ -220,6 +220,10 @@ pub struct EvalRunReport {
     /// Code reads inlined (ADR-097): orientation by reading.
     #[serde(default)]
     pub code_reads: u32,
+    /// Duplicate orientation requests served from cache without
+    /// a budget charge (ADR-102).
+    #[serde(default)]
+    pub duplicate_orientation: u32,
     /// Atomic steps declared (ADR-098): whether the Boss used
     /// the definition+sites mechanism at all.
     #[serde(default)]
@@ -556,6 +560,7 @@ fn run_attempt_in(
         judge_rejections: stats.judge_rejections,
         graph_queries: planner.orientation_counts().0,
         code_reads: planner.orientation_counts().1,
+        duplicate_orientation: planner.duplicate_orientation_count(),
         atomic_steps: planner.atomic_step_count(),
         test_selected: planner.last_test_selection().map(|d| d.0).unwrap_or(0),
         test_total: planner.last_test_selection().map(|d| d.1).unwrap_or(0),
