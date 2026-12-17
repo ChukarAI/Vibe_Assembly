@@ -340,6 +340,47 @@ fn deadline_clamped_timeout_ms(configured_ms: u64, remaining_ms: Option<u64>) ->
     }
 }
 
+/// ADR-108 timeout-adaptive retry: a model observed to answer
+/// slowly (dogfood wall: 60–180 s upstream calls timing out at
+/// the 180 s default, then retry/fallback burning the step
+/// budget re-asking) gets a longer single attempt instead of
+/// retry burn. Bounds, all stated: adaptation only stretches,
+/// never shrinks; only when observed latency reached at least
+/// half the configured timeout (a fast model is untouched);
+/// stretch is observed × 3/2 + 30 s, capped at
+/// `MAX_CALL_TIMEOUT_MS` (600 s, the ADR-065 validation
+/// ceiling); an explicit operator timeout (run-wide override
+/// or role-map value) is never stretched — the operator's
+/// number is the whole answer. The deadline clamp
+/// (`deadline_clamped_timeout_ms`) still applies after this.
+fn adaptive_call_timeout_ms(configured_ms: u64, observed_ms: Option<u64>, explicit: bool) -> u64 {
+    if explicit {
+        return configured_ms;
+    }
+    match observed_ms {
+        Some(observed) if observed >= configured_ms / 2 && observed > 0 => {
+            let stretched = observed
+                .saturating_mul(3)
+                .saturating_div(2)
+                .saturating_add(30_000);
+            configured_ms
+                .max(stretched)
+                .min(va_core::router_client::MAX_CALL_TIMEOUT_MS)
+        }
+        _ => configured_ms,
+    }
+}
+
+/// ADR-108: a timeout from a model already observed slow
+/// (≥60 s) is not same-model retried — the retry would burn a
+/// second slow wait for the same answer; the chain falls back
+/// or fails structured instead. Quick transient faults
+/// (502/reset, fast-fail connection errors) keep their retry:
+/// this only fires on timeout-class failures.
+fn slow_model_timeout_skips_retry(observed_ms: Option<u64>) -> bool {
+    matches!(observed_ms, Some(observed) if observed >= 60_000)
+}
+
 /// One block the Boss wants Code to rewrite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
@@ -1215,8 +1256,16 @@ impl LiveRouterPlanner {
     /// `deadline_exceeded` kind) as the start gate. The first attempt
     /// of a completion that passed the start gate with ample time
     /// gets its full configured timeout.
-    fn attempt_timeout_ms(&self, role: &str) -> Result<u64, EngineError> {
-        let configured = self.configured_call_timeout_ms(role);
+    fn attempt_timeout_ms(&self, role: &str, model: &str) -> Result<u64, EngineError> {
+        // ADR-108: stretch for an observed-slow model unless the
+        // operator set the timeout explicitly for this role.
+        let explicit = self.config.call_timeout_ms.is_some()
+            || self.config.role_call_timeout_ms.contains_key(role);
+        let configured = adaptive_call_timeout_ms(
+            self.configured_call_timeout_ms(role),
+            self.observed_latency_ms.get(model).copied(),
+            explicit,
+        );
         let Some(deadline) = self.deadline else {
             return Ok(configured);
         };
@@ -2353,7 +2402,7 @@ impl LiveRouterPlanner {
                 // entry above; re-gating a continuation attempt by a
                 // whole call timeout would throw away a fallback that
                 // could still answer inside the time left.)
-                let mut attempt_timeout_ms = self.attempt_timeout_ms(role)?;
+                let mut attempt_timeout_ms = self.attempt_timeout_ms(role, &model)?;
                 // ADR-091: every attempt after this completion's
                 // first — same-model retry or fallback candidate —
                 // is charged to the step's retry budget and its
@@ -2516,8 +2565,15 @@ impl LiveRouterPlanner {
                         // it and starve the healthy candidate;
                         // quick transient faults (502, reset)
                         // keep their same-model retry.
-                        let timeout_with_fallback =
-                            completion_failure_is_timeout(&e) && candidate + 1 < candidates.len();
+                        // ADR-108: same for a model already
+                        // observed slow even with no fallback —
+                        // one longer attempt (adaptive timeout
+                        // above) instead of a second slow wait.
+                        let timeout_with_fallback = completion_failure_is_timeout(&e)
+                            && (candidate + 1 < candidates.len()
+                                || slow_model_timeout_skips_retry(
+                                    self.observed_latency_ms.get(&model).copied(),
+                                ));
                         if retried || !retryable || timeout_with_fallback {
                             break Err(e);
                         }
@@ -4154,16 +4210,19 @@ impl LiveRouterPlanner {
             };
             let index_section = if large_file {
                 let targeted: BTreeSet<u64> = wanted.iter().map(|b| b.hash).collect();
+                // ADR-107 diet: index caps cut by a third; the
+                // compact index line below fits more blocks per
+                // byte than the old full-hash line did.
                 let index_cap = match tier {
-                    StrengthTier::Weak => 4096,
-                    StrengthTier::Standard => 3072,
-                    StrengthTier::Strong => 2048,
+                    StrengthTier::Weak => 3072,
+                    StrengthTier::Standard => 2048,
+                    StrengthTier::Strong => 1536,
                 };
                 block_index_section_capped(
                     &display_rel_path(file),
                     &content,
                     &format!(
-                        "BLOCK INDEX {} ({} bytes, {} blocks; hash lines signature — read or patch only hashes shown here or below)",
+                        "BLOCK INDEX {} ({} bytes, {} blocks; short-hash range signature — read or patch only hashes shown here or below)",
                         display_rel_path(file),
                         content.len(),
                         blocks.len()
@@ -4376,10 +4435,14 @@ impl LiveRouterPlanner {
         let neighbor_budget = if deadline_tight {
             0
         } else {
+            // ADR-107 diet: neighbour budgets cut by a third —
+            // orientation already rides the block index and
+            // session context; signatures are the repeat cost
+            // on every follow-up prompt.
             match self.role_tier("code") {
-                StrengthTier::Weak => 2048,
-                StrengthTier::Standard => 1536,
-                StrengthTier::Strong => 768,
+                StrengthTier::Weak => 1536,
+                StrengthTier::Standard => 1024,
+                StrengthTier::Strong => 512,
             }
         };
         let neighbor_targets: Vec<(PathBuf, Option<u64>)> = targets
@@ -4401,19 +4464,29 @@ impl LiveRouterPlanner {
             }
             None => String::new(),
         };
+        // ADR-107 cache-prefix ordering: the stable head (TASK +
+        // schema + rules, identical across this task's code/debug
+        // calls) comes first so provider prefix caching can hit;
+        // volatile sections (step scope, recipe, blocks, session,
+        // diagnostics) follow, diagnostics last for recency.
+        // Rules were compressed in the same wave; every
+        // load-bearing rule is kept (hash addressing, never
+        // invent, complete replacement, reference-not-rewrite,
+        // no placeholders, graph-before-read, read bounds).
         Ok(format!(
-            "TASK\n{}\n\n{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}\n\nSESSION CONTEXT\n{}\n{}\
+            "TASK\n{}\n\n\
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
              Rules:\n\
-             - Address the block by the short hash shown above; never by line number. Never invent a block hash: patch or read only hashes shown above (the BLOCK INDEX of a large file lists the valid set). A block marked \"(text in FULL FILE below)\" is patched by its hash exactly like a verbatim block; its current text is the named line range of the FULL FILE section.\n\
-             - `replacement` must be the complete new block text, preserving indentation.\n\
-             - A FULL FILE section marked \"for reference\" shows the whole target file so the patch can reuse its structs, methods, and dispatch code; it is not a rewrite offer — patch the EXACT BLOCKS above.\n\
-             - Author real code. Never emit placeholders such as `todo!()`.\n\
-             - Orient via graph before reading: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2, path takes \"to\" + hop bound; ambiguous claims no target; costs half a read round).\n\
-             - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. The \"file\" field must be a non-empty path. At most {MAX_READ_ROUNDS} read rounds per step; any file inside the workspace may be read, but secret-looking files are refused. A file of at most {REFERENCE_MAX_BYTES} bytes is inlined whole even when you name one block, and everything you read stays inlined in this step's later prompts, so never ask for the same content twice.\n\
-             - If no change is needed, reply {{\"done\":true}}.\n{}",
+             - Address blocks by the short hash shown in this prompt, never by line number; never invent a hash (a large file's BLOCK INDEX lists the valid set). \"(text in FULL FILE below)\" blocks patch by hash like verbatim ones; their text is the named line range of the FULL FILE section.\n\
+             - `replacement` is the complete new block text, indentation preserved. Real code only, never placeholders such as `todo!()`.\n\
+             - A FULL FILE marked \"for reference\" is context to reuse (structs, methods, dispatch), not a rewrite offer — patch the EXACT BLOCKS.\n\
+             - Orient via graph before reading: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2, path takes \"to\" + hop bound; ambiguous claims no target; half a read round).\n\
+             - Need unseen content? {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches; it is inlined and you are asked again. Non-empty workspace path only, secret-looking files refused, at most {MAX_READ_ROUNDS} read rounds per step. Files ≤{REFERENCE_MAX_BYTES} bytes inline whole; reads stay inlined later this step, so never re-ask.\n\
+             - No change needed: {{\"done\":true}}.\n{}\n{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
             self.task_text(),
+            self.patch_schema(),
+            rewrite_rules,
             self.step_scope_line(),
             recipe_section,
             block_sections,
@@ -4422,8 +4495,6 @@ impl LiveRouterPlanner {
             // ADR-053: write prompts omit recorded abort thoughts.
             surface.render_for_write_prompt(&working_set),
             diagnostics,
-            self.patch_schema(),
-            rewrite_rules,
         ))
     }
 
@@ -8511,10 +8582,14 @@ fn block_index_section_capped(
 ) -> String {
     let blocks = segment_blocks(content);
     let line_for = |block: &Block| {
-        let sig: String = block.signature.chars().take(72).collect();
+        // ADR-107 compact index line: short hash (the addressing
+        // form patches/reads use) + bare range + shorter
+        // signature. ~25 B/line saved, so a capped index names
+        // more of the file, not less.
+        let sig: String = block.signature.chars().take(56).collect();
         format!(
-            "  {:016X} lines={}-{} {}{}\n",
-            block.hash,
+            "  {:04X} {}-{} {}{}\n",
+            (block.hash >> 48) as u16,
             block.start_line,
             block.end_line,
             sig,
@@ -10228,6 +10303,41 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_call_timeout_stretches_only_for_observed_slow_models() {
+        // ADR-108 bounds: unobserved / fast models untouched.
+        assert_eq!(adaptive_call_timeout_ms(180_000, None, false), 180_000);
+        assert_eq!(
+            adaptive_call_timeout_ms(180_000, Some(20_000), false),
+            180_000
+        );
+        // Observed at the old ceiling: 180k*3/2+30k = 300k.
+        assert_eq!(
+            adaptive_call_timeout_ms(180_000, Some(180_000), false),
+            300_000
+        );
+        // Observed 120 s (dogfood band): 120k*3/2+30k = 210k.
+        assert_eq!(
+            adaptive_call_timeout_ms(180_000, Some(120_000), false),
+            210_000
+        );
+        // Cap is the ADR-065 validation ceiling, never beyond.
+        assert_eq!(
+            adaptive_call_timeout_ms(180_000, Some(590_000), false),
+            va_core::router_client::MAX_CALL_TIMEOUT_MS
+        );
+        // Explicit operator timeout is never stretched.
+        assert_eq!(
+            adaptive_call_timeout_ms(60_000, Some(180_000), true),
+            60_000
+        );
+        // Retry skip: only observed-slow timeouts.
+        assert!(!slow_model_timeout_skips_retry(None));
+        assert!(!slow_model_timeout_skips_retry(Some(30_000)));
+        assert!(slow_model_timeout_skips_retry(Some(60_000)));
+        assert!(slow_model_timeout_skips_retry(Some(180_000)));
+    }
+
+    #[test]
     fn deadline_clamped_timeout_ms_computation() {
         // No deadline: the configured timeout stands.
         assert_eq!(deadline_clamped_timeout_ms(180_000, None), Some(180_000));
@@ -10266,12 +10376,22 @@ mod tests {
             .insert("code".to_string(), 60_000);
         let mut planner = LiveRouterPlanner::with_config(config);
         // No deadline: full configured timeout.
-        assert_eq!(planner.attempt_timeout_ms("code").unwrap(), 60_000);
+        assert_eq!(
+            planner
+                .attempt_timeout_ms("code", "unobserved-model")
+                .unwrap(),
+            60_000
+        );
         // Ample deadline: still the full configured timeout.
         planner.set_deadline(Some(
             std::time::Instant::now() + std::time::Duration::from_secs(3600),
         ));
-        assert_eq!(planner.attempt_timeout_ms("code").unwrap(), 60_000);
+        assert_eq!(
+            planner
+                .attempt_timeout_ms("code", "unobserved-model")
+                .unwrap(),
+            60_000
+        );
         // 30 s left against a 60 s configured timeout: clamped to
         // ~25 s (30 s minus the 5 s reserve). (Starting a *new*
         // completion here would trip the ADR-036 reserve; this is the
@@ -10279,7 +10399,9 @@ mod tests {
         planner.set_deadline(Some(
             std::time::Instant::now() + std::time::Duration::from_secs(30),
         ));
-        let clamped = planner.attempt_timeout_ms("code").unwrap();
+        let clamped = planner
+            .attempt_timeout_ms("code", "unobserved-model")
+            .unwrap();
         assert!(
             (24_000..=25_000).contains(&clamped),
             "clamped attempt timeout: {clamped}"
@@ -10289,7 +10411,7 @@ mod tests {
         planner.set_deadline(Some(
             std::time::Instant::now() + std::time::Duration::from_secs(4),
         ));
-        match planner.attempt_timeout_ms("code") {
+        match planner.attempt_timeout_ms("code", "unobserved-model") {
             Err(EngineError::DeadlineReserve { remaining_ms, .. }) => {
                 assert!(remaining_ms > 0 && remaining_ms <= 4_000, "{remaining_ms}");
             }
@@ -14839,17 +14961,33 @@ mod tests {
             !prompt.contains("unique_body_marker_0\n"),
             "non-target bodies stay out"
         );
-        assert!(prompt.contains("Never invent a block hash"), "{prompt}");
-        // Index is bounded (Standard tier cap 3072 + header/note).
-        let index_start = prompt.find("BLOCK INDEX").unwrap();
+        assert!(prompt.contains("never invent a hash"), "{prompt}");
+        // Index is bounded (ADR-107 Standard tier cap 2048 +
+        // header/note).
+        // ADR-107: the rules head mentions BLOCK INDEX before
+        // the section itself; measure from the section header.
+        let index_start = prompt.find("BLOCK INDEX src/big.rs").unwrap();
         let index_end = prompt[index_start..]
             .find("BLOCK hash=")
             .map(|at| index_start + at)
             .unwrap_or(prompt.len());
         assert!(
-            index_end - index_start <= 3072 + 256,
+            index_end - index_start <= 2048 + 256,
             "index {} bytes",
             index_end - index_start
+        );
+        // ADR-107 cache-prefix ordering: stable head (schema +
+        // rules) precedes volatile blocks; diagnostics/session
+        // stay after them.
+        let schema_at = prompt.find("Reply with JSON only").unwrap();
+        let blocks_at = prompt.find("EXACT BLOCKS TO EDIT").unwrap();
+        let session_at = prompt.find("SESSION CONTEXT").unwrap();
+        assert!(schema_at < blocks_at && blocks_at < session_at, "{prompt}");
+        // ADR-107 diet pin: schema+rules head stays bounded.
+        assert!(
+            blocks_at - schema_at <= 2048,
+            "stable head {} bytes",
+            blocks_at - schema_at
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -15144,19 +15282,19 @@ mod tests {
             "prompt must advertise the read request: {prompt}"
         );
         assert!(
-            prompt.contains("At most 4 read rounds per step"),
+            prompt.contains("at most 4 read rounds per step"),
             "prompt must state the read bound: {prompt}"
         );
         assert!(
-            prompt.contains("The \"file\" field must be a non-empty path"),
+            prompt.contains("Non-empty workspace path only"),
             "prompt must state a read names a non-empty file (ADR-051): {prompt}"
         );
         assert!(
-            prompt.contains("any file inside the workspace may be read"),
+            prompt.contains("Non-empty workspace path only"),
             "prompt must state the workspace read scope: {prompt}"
         );
         assert!(
-            prompt.contains("secret-looking files are refused"),
+            prompt.contains("secret-looking files refused"),
             "prompt must state the secret-file refusal: {prompt}"
         );
         assert!(
