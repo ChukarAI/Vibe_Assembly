@@ -742,6 +742,23 @@ pub enum StagnationPolicy {
     EscalateTournament,
 }
 
+/// Failing test names from cargo-test output: `test NAME ...
+/// FAILED` lines (ADR-109 baseline gate).
+fn failing_test_names(stdout: &str, stderr: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("test ") {
+            if let Some(name) = rest.strip_suffix(" ... FAILED") {
+                names.push(name.trim().to_string());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub struct Engine {
     repo: PathBuf,
     reviewer: Reviewer,
@@ -793,6 +810,9 @@ pub struct Engine {
     /// from the planner after each `next_action` call. Used for tool
     /// scoping; `None` when the planner reports none.
     current_role: Option<String>,
+    /// Pre-existing failing test names the gate must not blame
+    /// on the change (ADR-109, `limits.known_failing_tests`).
+    known_failing_tests: Vec<String>,
 }
 
 impl Engine {
@@ -822,6 +842,7 @@ impl Engine {
             tool_scopes: BTreeMap::new(),
             cancel_file: None,
             current_role: None,
+            known_failing_tests: Vec::new(),
         }
     }
 
@@ -892,6 +913,11 @@ impl Engine {
 
     pub fn with_max_steps(mut self, n: u32) -> Self {
         self.max_steps = n;
+        self
+    }
+
+    pub fn with_known_failing_tests(mut self, names: Vec<String>) -> Self {
+        self.known_failing_tests = names;
         self
     }
 
@@ -1316,7 +1342,26 @@ impl Engine {
                         .sandbox
                         .execute(&command, None)
                         .map_err(|e| EngineError::Io(std::io::Error::other(e.to_string())))?;
-                    let passed = res.success;
+                    let mut passed = res.success;
+                    // ADR-109 baseline: a cargo-test gate whose
+                    // only failures are operator-declared
+                    // pre-existing tests passes, stated — the
+                    // change is not blamed for failures it did
+                    // not cause (live: sandbox UDP tests burned
+                    // the whole step cap in a debug loop).
+                    if !passed
+                        && command.contains("cargo test")
+                        && !self.known_failing_tests.is_empty()
+                    {
+                        let failing = failing_test_names(&res.stdout, &res.stderr);
+                        if !failing.is_empty()
+                            && failing
+                                .iter()
+                                .all(|name| self.known_failing_tests.iter().any(|k| k == name))
+                        {
+                            passed = true;
+                        }
+                    }
 
                     let (detail, mut err_detail) = if !passed {
                         let pinned = crate::diagnostics::DiagnosticPinpointer::pin_from_output(

@@ -271,6 +271,12 @@ pub struct AgentLimits {
     /// graph. Additive optional, written only when
     /// `always_full`, fail-closed on an unknown slug.
     pub test_selection_always_full: bool,
+    /// Pre-existing failing tests the gate must not blame on
+    /// the change (ADR-109): `limits.known_failing_tests`
+    /// (array of test names). A `cargo test` gate whose only
+    /// failures are these names passes with the fact stated.
+    /// Additive optional, written only when non-empty.
+    pub known_failing_tests: Vec<String>,
 }
 
 impl Default for AgentLimits {
@@ -283,6 +289,7 @@ impl Default for AgentLimits {
             transport_retry_budget_ms: DEFAULT_TRANSPORT_RETRY_BUDGET_MS,
             sandbox_mode: SandboxMode::default(),
             test_selection_always_full: false,
+            known_failing_tests: Vec::new(),
         }
     }
 }
@@ -674,6 +681,29 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                 };
                 continue;
             }
+            if key == "known_failing_tests" {
+                if version != u64::from(AGENT_ROLES_VERSION) {
+                    return Err(format!(
+                        "invalid {AGENT_ROLES_FILE}: `known_failing_tests` needs schema version {AGENT_ROLES_VERSION}"
+                    ));
+                }
+                let arr = v.as_array().ok_or_else(|| {
+                    format!(
+                        "invalid {AGENT_ROLES_FILE}: `known_failing_tests` must be an array of test names"
+                    )
+                })?;
+                let mut names = Vec::new();
+                for item in arr {
+                    let name = item.as_str().filter(|n| !n.trim().is_empty()).ok_or_else(|| {
+                        format!(
+                            "invalid {AGENT_ROLES_FILE}: `known_failing_tests` entries must be non-empty strings"
+                        )
+                    })?;
+                    names.push(name.to_string());
+                }
+                out.limits.known_failing_tests = names;
+                continue;
+            }
             if key == "sandbox_mode" {
                 if version != u64::from(AGENT_ROLES_VERSION) {
                     return Err(format!(
@@ -816,6 +846,19 @@ pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
         limits.insert(
             "test_selection".to_string(),
             Value::String("always_full".to_string()),
+        );
+    }
+    if !roles.limits.known_failing_tests.is_empty() {
+        limits.insert(
+            "known_failing_tests".to_string(),
+            Value::Array(
+                roles
+                    .limits
+                    .known_failing_tests
+                    .iter()
+                    .map(|n| Value::String(n.clone()))
+                    .collect(),
+            ),
         );
     }
     if roles.limits.transport_retry_budget_ms != DEFAULT_TRANSPORT_RETRY_BUDGET_MS {

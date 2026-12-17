@@ -227,3 +227,31 @@ fn finding_display_is_human_readable() {
     assert!(text.starts_with("src/x.rs:12"));
     assert!(text.contains("slop-comment"));
 }
+
+#[test]
+fn unwrap_inside_inline_test_module_is_not_production() {
+    // ADR-109 dogfood: a test added inside `mod tests` in
+    // src/eval.rs was rejected as unsafe-in-production.
+    let diff = vec![
+        added("src/eval.rs", "    #[test]"),
+        added("src/eval.rs", "    fn lists_names() {"),
+        added(
+            "src/eval.rs",
+            "        std::fs::create_dir_all(&dir).unwrap();",
+        ),
+        added("src/eval.rs", "    }"),
+    ];
+    assert_eq!(
+        Judge::with_defaults().review(&diff, &[850, 851, 852, 853]),
+        Verdict::Pass
+    );
+    // The same line without a test marker still rejects.
+    let diff = vec![added(
+        "src/eval.rs",
+        "        std::fs::create_dir_all(&dir).unwrap();",
+    )];
+    assert!(matches!(
+        Judge::with_defaults().review(&diff, &[10]),
+        Verdict::Reject(_)
+    ));
+}

@@ -206,6 +206,19 @@ impl SandboxExecutor {
             }
         }
 
+        // ADR-109: point gate children at a dead Router
+        // endpoint. The gate runs while the real Router is up
+        // (the run needs it), so tests that assert
+        // router-unreachable behaviour failed inside the gate
+        // and the debug loop burned the whole step cap fixing
+        // failures the change never caused (wave-23 dogfood:
+        // check passed, `cargo test` failed on router-online
+        // tests, 37 verifications, step cap). Port 9 (discard)
+        // is closed on any sane host; the values carry no
+        // credential and are set after the scrub.
+        cmd.env("VIBE_ROUTER_HOST", "127.0.0.1");
+        cmd.env("VIBE_ROUTER_PORT", "9");
+
         if confinement.contains("via bwrap") || confinement.contains("via sandbox-exec") {
             // The ambient TMPDIR may point outside the writable
             // set; give the confined child the private tmp. After
@@ -474,18 +487,39 @@ fn cargo_home() -> Option<PathBuf> {
 /// lets the caller detect and report overflow) and discarding the rest so a
 /// chatty child never blocks on a full pipe.
 fn drain_bounded(mut reader: impl Read, max_bytes: usize) -> Vec<u8> {
+    // Head+tail (ADR-109): head-only capture lost the failure
+    // summary at the end of a long `cargo test` run, so the
+    // baseline gate and diagnostics never saw which tests
+    // failed. Memory stays bounded: once the buffer passes
+    // twice the cap, the middle is dropped.
+    let head_cap = max_bytes / 2;
+    let tail_cap = max_bytes - head_cap;
     let mut kept = Vec::new();
+    let mut total = 0usize;
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if kept.len() <= max_bytes {
-                    let take = (max_bytes + 1 - kept.len()).min(n);
-                    kept.extend_from_slice(&chunk[..take]);
+                total += n;
+                kept.extend_from_slice(&chunk[..n]);
+                if kept.len() > max_bytes.saturating_mul(2) {
+                    let tail_start = kept.len() - tail_cap;
+                    kept.drain(head_cap..tail_start);
                 }
             }
         }
+    }
+    if kept.len() > max_bytes {
+        let tail_start = kept.len() - tail_cap;
+        let marker = format!(
+            "\n[... {} bytes elided ...]\n",
+            total.saturating_sub(max_bytes)
+        );
+        let tail: Vec<u8> = kept[tail_start..].to_vec();
+        kept.truncate(head_cap);
+        kept.extend_from_slice(marker.as_bytes());
+        kept.extend_from_slice(&tail);
     }
     kept
 }
@@ -494,8 +528,11 @@ fn truncate_output(bytes: &[u8], max_bytes: usize) -> String {
     if bytes.len() <= max_bytes {
         String::from_utf8_lossy(bytes).into_owned()
     } else {
-        let truncated = String::from_utf8_lossy(&bytes[..max_bytes]);
-        format!("{truncated}\n[... output truncated at {max_bytes} bytes ...]")
+        // Head+tail, matching drain_bounded: the failure
+        // summary lives at the end (ADR-109).
+        let head = String::from_utf8_lossy(&bytes[..max_bytes / 2]);
+        let tail = String::from_utf8_lossy(&bytes[bytes.len() - max_bytes / 2..]);
+        format!("{head}\n[... output truncated at {max_bytes} bytes ...]\n{tail}")
     }
 }
 
@@ -543,8 +580,10 @@ mod tests {
     fn test_bounded_output_truncates() {
         let bytes = b"0123456789abcdefghijklmnopqrstuvwxyz";
         let truncated = truncate_output(bytes, 10);
-        assert!(truncated.starts_with("0123456789"));
+        // ADR-109 head+tail: both ends survive.
+        assert!(truncated.starts_with("01234"), "{truncated}");
         assert!(truncated.contains("output truncated at 10 bytes"));
+        assert!(truncated.ends_with("vwxyz"), "{truncated}");
     }
 
     #[test]

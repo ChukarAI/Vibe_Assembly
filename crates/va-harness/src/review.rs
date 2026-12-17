@@ -66,6 +66,14 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, ReviewError> {
 
 /// A throwaway index file for plumbing that must never touch the repository's
 /// real index, working tree, or branches. Deleted on drop.
+/// Stage everything except the harness's own run artifacts
+/// (ADR-109): `.ai/agent_runs/` holds event logs and snapshots
+/// the run itself writes; judging them rejected a real dogfood
+/// patch for `unwrap()` appearing inside its own event log,
+/// twice, before verification ever ran. The artifacts are not
+/// the change under review.
+const ADD_ALL_EXCLUDING_RUN_ARTIFACTS: [&str; 4] = ["add", "-A", "--", ":(exclude).ai/agent_runs"];
+
 struct TempIndex {
     repo: PathBuf,
     path: PathBuf,
@@ -111,7 +119,7 @@ impl TempIndex {
     /// respecting .gitignore), staged without a base commit.
     fn worktree_tree(&self) -> Result<String, ReviewError> {
         self.git(&["read-tree", "--empty"])?;
-        self.git(&["add", "-A"])?;
+        self.git(&ADD_ALL_EXCLUDING_RUN_ARTIFACTS)?;
         let tree = self.git(&["write-tree"])?;
         Ok(tree.trim().to_string())
     }
@@ -171,7 +179,7 @@ impl Reviewer {
             } else {
                 index.git(&["read-tree", "--empty"])?;
             }
-            index.git(&["add", "-A"])?;
+            index.git(&ADD_ALL_EXCLUDING_RUN_ARTIFACTS)?;
             let tree = index.git(&["write-tree"])?;
             index.git(&["commit-tree", tree.trim(), "-m", "va-harness checkpoint"])
         })();

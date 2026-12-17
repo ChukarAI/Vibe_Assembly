@@ -1329,7 +1329,7 @@ pub fn preview_agent_run(
         let max_tokens = req
             .max_tokens
             .or_else(|| roles.role_max_tokens(role))
-            .unwrap_or(va_core::router_client::DEFAULT_MAX_TOKENS);
+            .unwrap_or_else(|| crate::live_planner::role_default_max_tokens(role));
         // The configured per-call timeout the run would use for this
         // role (ADR-065), same precedence; the deadline clamp applies
         // per attempt at run time and is not previewed.
@@ -2008,6 +2008,7 @@ fn execute_run(
     let mut engine = Engine::new(root)
         .with_sandbox_mode(roles.limits.sandbox_mode)
         .with_max_steps(remaining_steps)
+        .with_known_failing_tests(roles.limits.known_failing_tests.clone())
         .with_profile(mode, LanguageLens::Auto)
         .with_context_window(context)
         .with_stagnation_policy(StagnationPolicy::EscalateTournament)
@@ -2712,8 +2713,8 @@ mod tests {
             .map(|r| (r.role.as_str(), r.max_tokens))
             .collect();
         assert_eq!(by_role["code"], 8192);
-        assert_eq!(by_role["boss"], va_core::router_client::DEFAULT_MAX_TOKENS);
-        assert_eq!(by_role["debug"], va_core::router_client::DEFAULT_MAX_TOKENS);
+        assert_eq!(by_role["boss"], 8_192);
+        assert_eq!(by_role["debug"], 8_192);
         // A per-call override wins over the map for every role.
         let req = AgentRunRequest {
             task: "fix the bug".to_string(),

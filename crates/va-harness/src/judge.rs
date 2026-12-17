@@ -212,7 +212,27 @@ impl Judge {
         }
 
         let mut per_file: BTreeMap<&str, usize> = BTreeMap::new();
+        // ADR-109: test-module awareness. `unwrap()` inside an
+        // inline `#[cfg(test)] mod tests` is test code, but the
+        // path (`src/eval.rs`) contains no "test", so the judge
+        // rejected a real dogfood test twice and verification
+        // never ran. Track per file: once a diff line (context
+        // or added) opens a test module or a `#[test]` fn, later
+        // added lines in that file are test code for the
+        // unsafe/placeholder checks. A production `unwrap()`
+        // after a test in the same diff can slip this heuristic;
+        // the verification gate, not the judge, is the safety
+        // boundary.
+        let mut in_test_module: BTreeMap<&str, bool> = BTreeMap::new();
         for (i, line) in diff.iter().enumerate() {
+            let trimmed = line.text.trim_start();
+            if trimmed.starts_with("#[cfg(test)]")
+                || trimmed.starts_with("#[test]")
+                || trimmed.starts_with("mod tests")
+                || (trimmed.starts_with("mod ") && trimmed.contains("_tests"))
+            {
+                in_test_module.insert(line.path.as_str(), true);
+            }
             if line.marker.is_whitespace() {
                 continue;
             }
@@ -220,7 +240,11 @@ impl Judge {
             let lineno = line_numbers.get(i).copied().unwrap_or(0);
 
             if line.added() {
-                if let Some(f) = self.check_added(line, lineno) {
+                let in_test = in_test_module
+                    .get(line.path.as_str())
+                    .copied()
+                    .unwrap_or(false);
+                if let Some(f) = self.check_added(line, lineno, in_test) {
                     findings.push(f);
                 }
             }
@@ -253,7 +277,7 @@ impl Judge {
         }
     }
 
-    fn check_added(&self, line: &DiffLine, lineno: usize) -> Option<Finding> {
+    fn check_added(&self, line: &DiffLine, lineno: usize, in_test_module: bool) -> Option<Finding> {
         let text = &line.text;
         let trimmed = text.trim_start();
 
@@ -269,7 +293,7 @@ impl Judge {
 
         // Placeholders.
         for marker in PLACEHOLDER_MARKERS {
-            if text.contains(marker) && !self.is_unsafe_allowed(&line.path) {
+            if text.contains(marker) && !in_test_module && !self.is_unsafe_allowed(&line.path) {
                 return Some(Finding {
                     kind: FindingKind::Placeholder,
                     path: line.path.clone(),
@@ -280,7 +304,7 @@ impl Judge {
         }
 
         // Unsafe primitives outside test paths.
-        if !self.is_unsafe_allowed(&line.path) {
+        if !in_test_module && !self.is_unsafe_allowed(&line.path) {
             for token in ["unwrap()", "panic!(", ".expect("] {
                 if text.contains(token) {
                     return Some(Finding {

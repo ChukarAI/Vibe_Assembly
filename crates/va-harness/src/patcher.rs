@@ -263,6 +263,9 @@ pub enum PatchError {
     /// uniqueness is required at every tier, so the occurrence
     /// count is the error, never a guess.
     AmbiguousFallback { tier: &'static str, count: usize },
+    /// The patch would leave the file with unbalanced delimiters
+    /// (ADR-109): the coder opened a block it never closed.
+    UnbalancedDelimiters { detail: String },
 }
 
 impl std::fmt::Display for PatchError {
@@ -306,6 +309,10 @@ impl std::fmt::Display for PatchError {
             PatchError::AmbiguousFallback { tier, count } => write!(
                 f,
                 "edit anchor matches {count} times at the {tier} tier - refusing to guess; add context to disambiguate"
+            ),
+            PatchError::UnbalancedDelimiters { detail } => write!(
+                f,
+                "patch leaves the file with unbalanced delimiters ({detail}) - close every block you open; the patch was not applied"
             ),
         }
     }
@@ -378,6 +385,110 @@ pub enum RecoveryKind {
     SignatureMatch,
 }
 
+/// Net delimiter counts ({}, (), []) outside strings and
+/// comments. Approximate by design: char literals and raw
+/// strings are handled, lifetimes are not mistaken for chars.
+fn delimiter_balance(source: &str) -> [i64; 3] {
+    let chars: Vec<char> = source.chars().collect();
+    let mut balance = [0i64; 3];
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied().unwrap_or('\0');
+        if c == '/' && next == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && next == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\'' {
+            // Char literal ('x', '\n', '\u{..}') vs lifetime ('a).
+            let is_char = next == '\\' || (i + 2 < chars.len() && chars[i + 2] == '\'');
+            if is_char {
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        match c {
+            '{' => balance[0] += 1,
+            '}' => balance[0] -= 1,
+            '(' => balance[1] += 1,
+            ')' => balance[1] -= 1,
+            '[' => balance[2] += 1,
+            ']' => balance[2] -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    balance
+}
+
+/// ADR-109: reject a patch that unbalances a previously
+/// balanced file, before it reaches disk. Live dogfood: the
+/// coder turned a match arm into `{ if list { return ...; }
+/// run_eval_command(...),` and never closed the arm brace —
+/// verification caught it minutes later, the debug model then
+/// timed out, and the run died. The same check at patch time
+/// costs microseconds and re-prompts with the exact problem.
+/// Files that were already unbalanced (mid-edit, non-code)
+/// are left alone: only a balanced-to-unbalanced transition
+/// is rejected.
+fn check_delimiter_balance(before: &str, after: String) -> Result<String, PatchError> {
+    let before_balance = delimiter_balance(before);
+    let balance = delimiter_balance(&after);
+    // Reject when the patch introduces imbalance, or moves an
+    // existing imbalance without reducing it (live: a debug
+    // patch traded a missing `}` in one place for an extra
+    // `}` in another). A patch that strictly reduces total
+    // imbalance is progress and passes.
+    let before_total: i64 = before_balance.iter().map(|n| n.abs()).sum();
+    let after_total: i64 = balance.iter().map(|n| n.abs()).sum();
+    if balance != [0, 0, 0] && after_total >= before_total {
+        {
+            let names = ["{}", "()", "[]"];
+            let detail = balance
+                .iter()
+                .zip(names)
+                .filter(|(n, _)| **n != 0)
+                .map(|(n, name)| format!("{name} net {n:+}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(PatchError::UnbalancedDelimiters { detail });
+        }
+    }
+    Ok(after)
+}
+
 /// Apply `op` to `source`, addressing the target by hash.
 ///
 /// Resolution order:
@@ -422,7 +533,10 @@ pub fn apply_patch_with_tier(source: &str, op: &PatchOp) -> Result<(String, Edit
         1 => {
             let block = matches[0].clone();
             let updated = replace_lines(source, &block, &op.replacement)?;
-            return Ok((updated, EditTier::ExactHash));
+            return Ok((
+                check_delimiter_balance(source, updated)?,
+                EditTier::ExactHash,
+            ));
         }
         0 => {}
         n => {
@@ -440,12 +554,20 @@ pub fn apply_patch_with_tier(source: &str, op: &PatchOp) -> Result<(String, Edit
         .filter(|a| !a.trim().is_empty());
     if let Some(anchor) = anchor {
         if let Some(updated) = anchor_exact(source, anchor, &op.replacement)? {
-            return Ok((updated, EditTier::ExactAnchor));
+            return Ok((
+                check_delimiter_balance(source, updated)?,
+                EditTier::ExactAnchor,
+            ));
         }
     }
 
     match recover_or_fail(source, op) {
-        Ok(updated) => return Ok((updated, EditTier::ExactSignature)),
+        Ok(updated) => {
+            return Ok((
+                check_delimiter_balance(source, updated)?,
+                EditTier::ExactSignature,
+            ))
+        }
         Err(e) => {
             // Ambiguity is a hard rejection at its tier; only a
             // plain miss may fall through to the looser anchor
@@ -462,10 +584,16 @@ pub fn apply_patch_with_tier(source: &str, op: &PatchOp) -> Result<(String, Edit
 
     let anchor = anchor.expect("anchor checked above");
     if let Some(updated) = anchor_typographic(source, anchor, &op.replacement)? {
-        return Ok((updated, EditTier::Typographic));
+        return Ok((
+            check_delimiter_balance(source, updated)?,
+            EditTier::Typographic,
+        ));
     }
     if let Some(updated) = anchor_trailing_whitespace(source, anchor, &op.replacement)? {
-        return Ok((updated, EditTier::TrailingWhitespace));
+        return Ok((
+            check_delimiter_balance(source, updated)?,
+            EditTier::TrailingWhitespace,
+        ));
     }
     Err(PatchError::NotFound {
         hash: op.target_hash,
@@ -775,6 +903,33 @@ mod tests {
 
     const SAMPLE: &str =
         "fn alpha() {\n    let x = 1;\n    x\n}\n\nfn beta() {\n    let y = 2;\n    y\n}\n";
+
+    #[test]
+    fn patch_that_unbalances_delimiters_is_rejected() {
+        // ADR-109 dogfood shape: match arm opened, never closed.
+        let blocks = segment_blocks(SAMPLE);
+        let target = blocks
+            .iter()
+            .find(|b| b.signature == "fn alpha() {")
+            .unwrap()
+            .hash;
+        let op = PatchOp {
+            target_hash: target,
+            replacement: "fn alpha() {\n    if true {\n        return;\n    }".to_string(),
+            expected_file_hash: None,
+            anchor: None,
+        };
+        assert!(matches!(
+            apply_patch(SAMPLE, &op),
+            Err(PatchError::UnbalancedDelimiters { .. })
+        ));
+        // Balanced replacement with braces in strings/comments passes.
+        let op = PatchOp {
+            replacement: "fn alpha() {\n    let s = \"}\"; // }\n}".to_string(),
+            ..op
+        };
+        assert!(apply_patch(SAMPLE, &op).is_ok());
+    }
 
     #[test]
     fn segments_scopes_into_blocks() {
