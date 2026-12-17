@@ -36,6 +36,9 @@ use va_harness::computer_use::{
 use va_harness::engine::{Engine, EngineError, StagnationPolicy};
 use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use va_harness::session::{ContextWindowConfig, NodeKind, Session};
+use va_harness::sync_bundle::{
+    export_bundle, import_bundle, inspect_bundle, ExportOptions, ImportOptions, SyncError,
+};
 
 use render::{queue_lines, role_icon, Palette};
 
@@ -102,6 +105,57 @@ enum ChatAction {
         /// Byte bound for the summary
         #[arg(long, default_value_t = HANDOFF_MAX_BYTES)]
         max_bytes: usize,
+    },
+}
+
+/// Local-first sync bundle (ADR-114, beta): one JSONL file
+/// carrying conversations, run metadata, and a workspace
+/// manifest. Transport is deferred — move the file by any
+/// channel; the phone counterpart (Vibe Chat) is pending.
+#[derive(Subcommand)]
+enum SyncAction {
+    /// Export this workspace to a sync bundle file (refuses
+    /// to overwrite an existing file without --force)
+    Export {
+        /// Bundle file to write, e.g. workspace.va-sync.jsonl
+        path: PathBuf,
+        /// Include workspace file contents (base64); by
+        /// default only paths, sizes, and hashes travel.
+        /// Secret-denied paths are never included either way.
+        #[arg(long)]
+        include_contents: bool,
+        /// Overwrite the bundle file if it already exists
+        #[arg(long)]
+        force: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import a sync bundle: append-only merge, conflicts
+    /// stated, never a silent overwrite; re-importing the
+    /// same bundle changes nothing
+    Import {
+        /// Bundle file to import
+        path: PathBuf,
+        /// Also write bundle file contents to workspace paths
+        /// that do not exist yet (existing files are never
+        /// overwritten). Needs a bundle exported with
+        /// --include-contents; without this flag the manifest
+        /// is informational only.
+        #[arg(long)]
+        apply_contents: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a sync bundle (schema + every checksum) and
+    /// summarize it without importing anything
+    Inspect {
+        /// Bundle file to inspect
+        path: PathBuf,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -283,6 +337,13 @@ enum Command {
         continue_id: Option<String>,
         #[command(subcommand)]
         action: Option<ChatAction>,
+    },
+    /// Local-first sync bundle (beta, ADR-114):
+    /// `sync export|import|inspect` — conversations, run
+    /// metadata, and a workspace manifest in one file
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
     },
     /// Launch the interactive terminal dashboard (alias: top)
     #[command(alias = "top")]
@@ -556,6 +617,11 @@ fn real_main() -> ExitCode {
             list,
         }) => {
             return run_patch(file, target, replacement.as_deref(), *list);
+        }
+        Some(Command::Sync { action }) => {
+            // Inspect needs no workspace; export/import do.
+            let root = Workspace::discover(&start);
+            return run_sync(root.as_deref(), action);
         }
         Some(Command::Session { action }) => {
             let root = match Workspace::discover(&start) {
@@ -2093,6 +2159,264 @@ fn run_prompt(
                 eprintln!(" {}✗ Execution error: {}{}", p.red, e, p.reset);
             }
             ExitCode::from(1)
+        }
+    }
+}
+
+/// Print one sync report as JSON, or one structured sync
+/// error. With `--json` the error is a JSON document on
+/// stdout (`{"error":{"kind":...,"message":...}}`) so a
+/// scripting caller parses one stream; without it, a human
+/// line on stderr. Exit code is 1 either way.
+fn sync_error_exit(error: &SyncError, json: bool) -> ExitCode {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"error": {"kind": error.kind, "message": error.message}})
+        );
+    } else {
+        eprintln!("❌ sync {}: {}", error.kind, error.message);
+    }
+    ExitCode::from(1)
+}
+
+fn print_json_report<T: serde::Serialize>(report: &T) -> ExitCode {
+    match serde_json::to_string_pretty(report) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("❌ Serialization error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn read_bundle_file(path: &Path) -> Result<String, SyncError> {
+    let bytes = std::fs::read(path).map_err(|e| SyncError {
+        kind: "io".to_string(),
+        message: format!("cannot read bundle {}: {e}", path.display()),
+    })?;
+    String::from_utf8(bytes).map_err(|_| SyncError {
+        kind: "corrupt_bundle".to_string(),
+        message: format!(
+            "bundle {} is not UTF-8 text; a sync bundle is JSONL",
+            path.display()
+        ),
+    })
+}
+
+/// `sync export|import|inspect` (ADR-114, beta). Export and
+/// import need a workspace root; inspect works anywhere.
+fn run_sync(root: Option<&Path>, action: &SyncAction) -> ExitCode {
+    match action {
+        SyncAction::Export {
+            path,
+            include_contents,
+            force,
+            json,
+        } => {
+            let Some(root) = root else {
+                return sync_error_exit(
+                    &SyncError {
+                        kind: "no_workspace".to_string(),
+                        message: "no .ai/ directory found at or above the current                                   directory; sync export needs a workspace"
+                            .to_string(),
+                    },
+                    *json,
+                );
+            };
+            if path.exists() && !force {
+                return sync_error_exit(
+                    &SyncError {
+                        kind: "io".to_string(),
+                        message: format!(
+                            "bundle file {} already exists; pass --force to overwrite it",
+                            path.display()
+                        ),
+                    },
+                    *json,
+                );
+            }
+            let (bundle, report) = match export_bundle(
+                root,
+                &ExportOptions {
+                    include_contents: *include_contents,
+                    exported_at_ms: None,
+                },
+            ) {
+                Ok(pair) => pair,
+                Err(error) => return sync_error_exit(&error, *json),
+            };
+            if let Err(e) = std::fs::write(path, &bundle) {
+                return sync_error_exit(
+                    &SyncError {
+                        kind: "io".to_string(),
+                        message: format!("cannot write bundle {}: {e}", path.display()),
+                    },
+                    *json,
+                );
+            }
+            if *json {
+                let mut value = serde_json::to_value(&report).unwrap_or_default();
+                value["bundle_path"] = serde_json::json!(path.display().to_string());
+                return print_json_report(&value);
+            }
+            println!(
+                "Sync bundle (beta) written to {} ({} bytes)",
+                path.display(),
+                report.bundle_bytes
+            );
+            println!(
+                "  {} conversation(s), {} run record(s), {} manifest file(s) ({} bytes)",
+                report.chats, report.runs, report.manifest_files, report.manifest_bytes
+            );
+            if report.includes_contents {
+                println!(
+                    "  contents included for {} file(s) ({} bytes)",
+                    report.content_files, report.content_bytes
+                );
+            } else {
+                println!(
+                    "  contents not included (manifest only);                      re-export with --include-contents to carry file contents"
+                );
+            }
+            for omitted in &report.content_omitted {
+                println!("  ⚠ contents omitted: {omitted}");
+            }
+            if !report.denied_paths.is_empty() {
+                println!(
+                    "  secret-denied paths excluded (ADR-042), never read: {}",
+                    report.denied_paths.join(", ")
+                );
+            }
+            if !report.excluded_dirs.is_empty() {
+                println!(
+                    "  directories excluded by rule: {}",
+                    report.excluded_dirs.join(", ")
+                );
+            }
+            if report.skipped_symlinks > 0 || report.skipped_non_utf8_paths > 0 {
+                println!(
+                    "  skipped: {} symlink(s), {} non-UTF-8 path(s)",
+                    report.skipped_symlinks, report.skipped_non_utf8_paths
+                );
+            }
+            println!("  checksum {}", report.bundle_checksum);
+            println!(
+                "  Move the file to the other device and run `sync import` there.                  Live transport (Vibe Grid) and the phone counterpart (Vibe Chat)                  are pending — this format is beta."
+            );
+            ExitCode::SUCCESS
+        }
+        SyncAction::Import {
+            path,
+            apply_contents,
+            json,
+        } => {
+            let Some(root) = root else {
+                return sync_error_exit(
+                    &SyncError {
+                        kind: "no_workspace".to_string(),
+                        message: "no .ai/ directory found at or above the current                                   directory; sync import needs a workspace"
+                            .to_string(),
+                    },
+                    *json,
+                );
+            };
+            let text = match read_bundle_file(path) {
+                Ok(text) => text,
+                Err(error) => return sync_error_exit(&error, *json),
+            };
+            let report = match import_bundle(
+                root,
+                &text,
+                &ImportOptions {
+                    apply_contents: *apply_contents,
+                },
+            ) {
+                Ok(report) => report,
+                Err(error) => return sync_error_exit(&error, *json),
+            };
+            if *json {
+                return print_json_report(&report);
+            }
+            println!(
+                "Sync import (beta) from {} (origin {})",
+                path.display(),
+                report.origin
+            );
+            println!(
+                "  chats: {} added, {} merged ({} message(s) appended), {} unchanged",
+                report.chats_added,
+                report.chats_merged,
+                report.messages_appended,
+                report.chats_unchanged
+            );
+            println!(
+                "  runs: {} added, {} unchanged",
+                report.runs_added, report.runs_unchanged
+            );
+            println!(
+                "  manifest: {} file(s) — {} matching, {} missing, {} differing",
+                report.manifest_files,
+                report.manifest_matching,
+                report.manifest_missing,
+                report.manifest_differing
+            );
+            if report.contents_written > 0 || report.contents_unchanged > 0 {
+                println!(
+                    "  contents: {} written, {} already identical",
+                    report.contents_written, report.contents_unchanged
+                );
+            }
+            for conflict in &report.conflicts {
+                println!(
+                    "  ⚠ conflict [{}] {}: {}",
+                    conflict.section, conflict.id, conflict.detail
+                );
+            }
+            for note in &report.notes {
+                println!("  {note}");
+            }
+            ExitCode::SUCCESS
+        }
+        SyncAction::Inspect { path, json } => {
+            let text = match read_bundle_file(path) {
+                Ok(text) => text,
+                Err(error) => return sync_error_exit(&error, *json),
+            };
+            let report = match inspect_bundle(&text) {
+                Ok(report) => report,
+                Err(error) => return sync_error_exit(&error, *json),
+            };
+            if *json {
+                return print_json_report(&report);
+            }
+            println!(
+                "Sync bundle {} (beta, schema v{}, origin {}, exported_at_ms {})",
+                path.display(),
+                report.schema_version,
+                report.origin,
+                report.exported_at_ms
+            );
+            println!(
+                "  {} conversation(s), {} run record(s), {} manifest file(s) ({} bytes)",
+                report.chats, report.runs, report.manifest_files, report.manifest_bytes
+            );
+            if report.includes_contents {
+                println!(
+                    "  contents included for {} file(s) ({} bytes)",
+                    report.content_files, report.content_bytes
+                );
+            } else {
+                println!("  contents not included (manifest only)");
+            }
+            println!(
+                "  {} entries, checksums verified, bundle {}",
+                report.entry_count, report.bundle_checksum
+            );
+            ExitCode::SUCCESS
         }
     }
 }

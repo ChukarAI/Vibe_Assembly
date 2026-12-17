@@ -1,0 +1,2032 @@
+//! Local-first sync bundle (ADR-114, Wave 28): one portable
+//! file carrying conversations, run metadata, and a workspace
+//! manifest between devices. Transport is deliberately not
+//! here — the bundle is a file the user moves by any channel
+//! (USB, Drive, a future Vibe Grid transfer); the phone
+//! counterpart (Vibe Chat) implements the same format.
+//!
+//! Format v1 is JSONL, one JSON object per line, LF endings:
+//!
+//! ```text
+//! {"type":"sync_bundle_header","format":"vibe-assembly-sync-bundle",
+//!  "schema_version":1,"exported_at_ms":...,"origin":"<workspace name>",
+//!  "includes_contents":false,
+//!  "counts":{"chats":n,"runs":n,"manifest_files":n}}
+//! {"type":"chat","id":"chat-...","checksum":"sha256:<hex>","payload":{...}}
+//! {"type":"run","id":"run-...","checksum":"sha256:<hex>","payload":{...}}
+//! {"type":"manifest_file","id":"src/main.rs","checksum":"sha256:<hex>",
+//!  "payload":{"path":"src/main.rs","size":123,"sha256":"<hex>"}}
+//! {"type":"sync_bundle_trailer","entry_count":n,
+//!  "bundle_checksum":"sha256:<hex>"}
+//! ```
+//!
+//! Why JSONL and not a tar/zip: zero new dependencies is a
+//! hard rule, and a hand-rolled archive container would be a
+//! new binary format every future reader (phone included)
+//! must reimplement exactly. JSONL reuses the serde_json
+//! stack the chats and runs already persist with, stays
+//! inspectable with `head`/`grep`, and streams entry by
+//! entry. The cost is size (base64 contents when opted in,
+//! no compression) — accepted for v1 and stated, not hidden.
+//!
+//! Checksums are SHA-256, hand-rolled below (FIPS 180-4,
+//! pinned by the standard test vectors) because no hashing
+//! crate may be added. The repo's FNV-1a (`session::fnv1a64`)
+//! is documented there as drift detection, not collision
+//! resistance; a bundle that travels between devices and
+//! gates writes on import needs the stronger digest, and
+//! SHA-256 is the one digest every phone platform ships
+//! built in, so the other side needs no hand-rolled hash.
+//! Each entry checksum covers the canonical JSON of its
+//! payload (object keys sorted recursively, compact), so it
+//! does not depend on any writer's key order. The trailer
+//! checksum covers every preceding line plus its LF, so a
+//! truncated or edited bundle fails closed before anything
+//! is imported.
+//!
+//! Merge semantics (append-only, conflicts stated, never a
+//! silent overwrite):
+//!
+//! * Chats merge by conversation id. A new id is created
+//!   whole. An existing id keeps its local header (a
+//!   differing incoming header is a stated conflict) and
+//!   gains every incoming message not already present
+//!   (exact-match, count-aware, so a legitimately repeated
+//!   "hi" still appends the second copy). Nothing is ever
+//!   removed or rewritten.
+//! * Runs merge by run id. A new id is written; an identical
+//!   record is unchanged; a differing record is a stated
+//!   conflict and the local record wins. Only the run
+//!   *record* travels (metadata) — events, session
+//!   checkpoints, and snapshots stay local in v1, and the
+//!   owner pid/start fields are stripped on export so an
+//!   imported `running` record can never be judged against
+//!   a foreign process; it reads `interrupted` by heartbeat
+//!   age, exactly like a local crashed run.
+//! * The workspace manifest (relative paths, sizes,
+//!   SHA-256) is informational on import: matching /
+//!   missing / differing counts are reported and no
+//!   workspace file is written. File contents travel only
+//!   when export opted in (`--include-contents`, base64),
+//!   and are written only when import also passes the
+//!   explicit apply flag — and even then only to paths
+//!   that do not exist yet. An existing differing file is
+//!   a stated conflict, never overwritten.
+//!
+//! The ADR-042 secret denylist (`crate::is_secret_path`) is
+//! enforced on export (denied paths are never read, never
+//! listed in the manifest, and are named in the local
+//! export report — deliberately not inside the bundle, so
+//! the bundle does not advertise which secret files exist)
+//! and again on import (a crafted bundle naming a denied
+//! path is rejected whole, before any write).
+
+use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::agent_runs::{list_run_ids, load_record, now_ms, record_path, save_record, RunRecord};
+use crate::chat_store::{
+    append_message, chats_dir, create_conversation, list_conversations, load_conversation,
+    valid_conversation_id, ChatMessage, Conversation,
+};
+
+/// Bundle format identifier written in the header line.
+pub const SYNC_BUNDLE_FORMAT: &str = "vibe-assembly-sync-bundle";
+/// The only schema version this build reads or writes.
+pub const SYNC_SCHEMA_VERSION: u64 = 1;
+/// Suggested bundle file suffix (a plain JSONL file).
+pub const SYNC_BUNDLE_SUFFIX: &str = ".va-sync.jsonl";
+
+/// Bounds, fail-closed: a workspace beyond them refuses to
+/// export rather than silently truncating the manifest.
+pub const MAX_MANIFEST_FILES: usize = 100_000;
+pub const MAX_WALK_ENTRIES: usize = 250_000;
+/// Opt-in contents caps: a file beyond the per-file cap, or
+/// past the total cap, exports manifest-only with the
+/// omission stated per file in the entry and the report.
+pub const MAX_CONTENT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_CONTENT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// One structured sync failure. `kind` is stable for
+/// scripting (`corrupt_bundle`, `checksum_mismatch`,
+/// `unsupported_schema`, `invalid_entry`, `io`,
+/// `workspace_too_large`); `message` names the exact line,
+/// entry, or path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncError {
+    pub kind: String,
+    pub message: String,
+}
+
+impl SyncError {
+    fn new(kind: &str, message: impl Into<String>) -> Self {
+        Self {
+            kind: kind.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.kind, self.message)
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+fn io_error(context: &str, error: &std::io::Error) -> SyncError {
+    SyncError::new("io", format!("{context}: {error}"))
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 (FIPS 180-4), hand-rolled: no hashing crate may be
+// added (zero-new-dependencies rule), and every phone platform
+// ships SHA-256 built in for the other side of the sync.
+// ---------------------------------------------------------------------------
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Incremental SHA-256 so manifest hashing streams files
+/// instead of loading them whole.
+pub struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buffer: [0; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffer_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffer_len = data.len();
+        }
+    }
+
+    pub fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buffer_len != 56 {
+            self.update(&[0]);
+        }
+        // Append the length without counting it in total_len:
+        // feed the 8 length bytes through the block buffer
+        // directly (buffer_len is exactly 56 here).
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        self.compress(&block);
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            hex.push_str(&format!("{word:08x}"));
+        }
+        hex
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let temp1 = h
+                .wrapping_add(big_s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = big_s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, value) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// SHA-256 of one byte slice, lowercase hex.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+fn sha256_file(path: &Path) -> Result<(u64, String), SyncError> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| io_error(&format!("cannot open {}", path.display()), &e))?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut chunk)
+            .map_err(|e| io_error(&format!("cannot read {}", path.display()), &e))?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        hasher.update(&chunk[..read]);
+    }
+    Ok((size, hasher.finalize_hex()))
+}
+
+// ---------------------------------------------------------------------------
+// Base64 (RFC 4648, padded), hand-rolled for opt-in contents:
+// the standard encoding every phone platform ships built in.
+// ---------------------------------------------------------------------------
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(BASE64_ALPHABET[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            BASE64_ALPHABET[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            BASE64_ALPHABET[triple as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Strict decode: length a multiple of 4, alphabet only,
+/// padding only as the final one or two characters.
+pub fn base64_decode(text: &str) -> Result<Vec<u8>, SyncError> {
+    let invalid = || SyncError::new("invalid_entry", "content_base64 is not valid base64");
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(invalid());
+    }
+    let value_of = |byte: u8| -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let last = index == bytes.len() / 4 - 1;
+        let padding = chunk.iter().filter(|&&b| b == b'=').count();
+        if padding > 0 && (!last || padding > 2 || chunk[4 - padding..].iter().any(|&b| b != b'='))
+        {
+            return Err(invalid());
+        }
+        let mut triple = 0u32;
+        for &byte in chunk {
+            triple = (triple << 6)
+                | if byte == b'=' {
+                    0
+                } else {
+                    value_of(byte).ok_or_else(invalid)?
+                };
+        }
+        out.push((triple >> 16) as u8);
+        if padding < 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if padding < 1 {
+            out.push(triple as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Canonical JSON: object keys sorted recursively, compact.
+/// Entry checksums cover this form, so they never depend on
+/// a writer's key order or whitespace.
+pub fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (index, key) in keys.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String((*key).clone()).to_string());
+                out.push(':');
+                out.push_str(&canonical_json(&map[*key]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => other.to_string(),
+    }
+}
+
+fn entry_checksum(payload: &Value) -> String {
+    format!("sha256:{}", sha256_hex(canonical_json(payload).as_bytes()))
+}
+
+// ---------------------------------------------------------------------------
+// Reports (serialized verbatim by the CLI `--json` surface).
+// ---------------------------------------------------------------------------
+
+/// What one export put in the bundle and what it held back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportReport {
+    pub schema_version: u64,
+    pub exported_at_ms: u64,
+    pub origin: String,
+    pub chats: usize,
+    pub runs: usize,
+    pub manifest_files: usize,
+    pub manifest_bytes: u64,
+    pub includes_contents: bool,
+    pub content_files: usize,
+    pub content_bytes: u64,
+    /// Files whose contents were requested but omitted by a
+    /// cap, each with its reason (`path: reason`).
+    pub content_omitted: Vec<String>,
+    /// ADR-042-denied paths, named here (local report only)
+    /// and never inside the bundle. Directories are pruned
+    /// whole and listed once with a trailing `/`.
+    pub denied_paths: Vec<String>,
+    /// Directories excluded by rule (`.ai/`, `target/`,
+    /// `node_modules/`), listed once each, pruned whole.
+    pub excluded_dirs: Vec<String>,
+    pub skipped_symlinks: usize,
+    pub skipped_non_utf8_paths: usize,
+    pub bundle_bytes: usize,
+    pub bundle_checksum: String,
+}
+
+/// What `inspect` verified about a bundle without importing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectReport {
+    pub schema_version: u64,
+    pub exported_at_ms: u64,
+    pub origin: String,
+    pub includes_contents: bool,
+    pub chats: usize,
+    pub runs: usize,
+    pub manifest_files: usize,
+    pub manifest_bytes: u64,
+    pub content_files: usize,
+    pub content_bytes: u64,
+    pub entry_count: usize,
+    pub bundle_checksum: String,
+    /// Every entry checksum and the trailer checksum matched.
+    pub checksums_verified: bool,
+}
+
+/// One stated merge conflict: the local side won, nothing
+/// was overwritten, and the user can resolve it by hand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncConflict {
+    /// `chat`, `run`, or `workspace_file`.
+    pub section: String,
+    pub id: String,
+    pub detail: String,
+}
+
+/// What one import changed, kept, and refused to overwrite.
+/// `changed == false` is the idempotent re-import statement:
+/// importing the same bundle again changed nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub schema_version: u64,
+    pub origin: String,
+    pub chats_added: usize,
+    pub chats_merged: usize,
+    pub messages_appended: usize,
+    pub chats_unchanged: usize,
+    pub runs_added: usize,
+    pub runs_unchanged: usize,
+    pub manifest_files: usize,
+    pub manifest_matching: usize,
+    pub manifest_missing: usize,
+    pub manifest_differing: usize,
+    pub contents_written: usize,
+    pub contents_unchanged: usize,
+    pub conflicts: Vec<SyncConflict>,
+    pub notes: Vec<String>,
+    pub changed: bool,
+}
+
+/// Export switches. Contents are opt-in; the timestamp is
+/// injectable so round-trip tests can demand byte stability.
+#[derive(Debug, Clone, Default)]
+pub struct ExportOptions {
+    pub include_contents: bool,
+    pub exported_at_ms: Option<u64>,
+}
+
+/// Import switches. Writing workspace files needs this
+/// explicit flag on top of a contents-carrying bundle.
+#[derive(Debug, Clone, Default)]
+pub struct ImportOptions {
+    pub apply_contents: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+
+struct ManifestWalk {
+    files: Vec<(String, PathBuf)>,
+    denied_paths: Vec<String>,
+    excluded_dirs: Vec<String>,
+    skipped_symlinks: usize,
+    skipped_non_utf8_paths: usize,
+    visited: usize,
+}
+
+/// Recursive manifest walk. Deterministic (entries sorted by
+/// name at every level), symlink-free (links are counted,
+/// never followed), denylist-pruned before any denied path
+/// is read. `.ai/` is excluded at the root only — chats and
+/// runs travel as their own sections, and the rest of `.ai/`
+/// is workspace-local state in v1; `target/` and
+/// `node_modules/` are excluded at any depth as build output.
+fn walk_manifest(root: &Path, rel_dir: &Path, walk: &mut ManifestWalk) -> Result<(), SyncError> {
+    let dir = root.join(rel_dir);
+    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&dir)
+        .map_err(|e| io_error(&format!("cannot list {}", dir.display()), &e))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| io_error(&format!("cannot list {}", dir.display()), &e))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        walk.visited += 1;
+        if walk.visited > MAX_WALK_ENTRIES {
+            return Err(SyncError::new(
+                "workspace_too_large",
+                format!(
+                    "workspace walk exceeded {MAX_WALK_ENTRIES} entries; \
+                     refusing a silently truncated manifest"
+                ),
+            ));
+        }
+        let name = entry.file_name();
+        let Some(name_text) = name.to_str() else {
+            walk.skipped_non_utf8_paths += 1;
+            continue;
+        };
+        let rel = rel_dir.join(name_text);
+        let rel_text = crate::display_rel_path(&rel);
+        let file_type = entry
+            .file_type()
+            .map_err(|e| io_error(&format!("cannot stat {}", rel_text), &e))?;
+        if file_type.is_symlink() {
+            walk.skipped_symlinks += 1;
+            continue;
+        }
+        if file_type.is_dir() {
+            let excluded = name_text == "target"
+                || name_text == "node_modules"
+                || (rel_dir.as_os_str().is_empty() && name_text == ".ai");
+            if excluded {
+                walk.excluded_dirs.push(format!("{rel_text}/"));
+                continue;
+            }
+            if crate::is_secret_path(&rel) {
+                walk.denied_paths.push(format!("{rel_text}/"));
+                continue;
+            }
+            walk_manifest(root, &rel, walk)?;
+        } else if file_type.is_file() {
+            if crate::is_secret_path(&rel) {
+                walk.denied_paths.push(rel_text);
+                continue;
+            }
+            if walk.files.len() >= MAX_MANIFEST_FILES {
+                return Err(SyncError::new(
+                    "workspace_too_large",
+                    format!(
+                        "workspace manifest exceeded {MAX_MANIFEST_FILES} files; \
+                         refusing a silently truncated manifest"
+                    ),
+                ));
+            }
+            walk.files.push((rel_text, entry.path()));
+        }
+        // Sockets/FIFOs/devices are not workspace files; they
+        // are neither listed nor counted as skipped content.
+    }
+    Ok(())
+}
+
+fn chat_payload(conversation: &Conversation) -> Result<Value, SyncError> {
+    let messages = serde_json::to_value(&conversation.messages)
+        .map_err(|e| SyncError::new("io", format!("cannot serialize chat messages: {e}")))?;
+    let mut payload = Map::new();
+    payload.insert("id".into(), Value::String(conversation.id.clone()));
+    payload.insert("title".into(), Value::String(conversation.title.clone()));
+    payload.insert("created_ms".into(), Value::from(conversation.created_ms));
+    if let Some(workspace_id) = &conversation.workspace_id {
+        payload.insert("workspace_id".into(), Value::String(workspace_id.clone()));
+    }
+    payload.insert("messages".into(), messages);
+    Ok(Value::Object(payload))
+}
+
+fn run_payload(record: &RunRecord) -> Result<Value, SyncError> {
+    let mut payload = serde_json::to_value(record)
+        .map_err(|e| SyncError::new("io", format!("cannot serialize run record: {e}")))?;
+    if let Value::Object(map) = &mut payload {
+        // The owner process belongs to the exporting device;
+        // an imported record must never be judged against it.
+        map.remove("owner_pid");
+        map.remove("owner_started_at_ms");
+    }
+    Ok(payload)
+}
+
+/// Build one bundle for the workspace at `root`. Returns the
+/// bundle text and the export report; writing the file (and
+/// refusing to overwrite one) is the caller's surface call.
+/// A corrupt chat or run record aborts the export naming the
+/// file — an incomplete bundle is never produced silently.
+pub fn export_bundle(
+    root: &Path,
+    options: &ExportOptions,
+) -> Result<(String, ExportReport), SyncError> {
+    let exported_at_ms = options.exported_at_ms.unwrap_or_else(now_ms);
+    let origin = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "workspace".to_string());
+
+    // Chats, sorted by id for a deterministic bundle.
+    let chat_list = list_conversations(root);
+    if let Some(first) = chat_list.errors.first() {
+        return Err(SyncError::new(
+            "corrupt_workspace",
+            format!(
+                "{} corrupt conversation file(s) under {}; first: {first}. \
+                 Fix or remove it before exporting — an incomplete bundle \
+                 is never produced silently",
+                chat_list.errors.len(),
+                chats_dir(root).display()
+            ),
+        ));
+    }
+    let mut conversations = chat_list.conversations;
+    conversations.sort_by(|a, b| a.id.cmp(&b.id));
+
+    // Run records (metadata only), sorted by id.
+    let mut records: Vec<RunRecord> = Vec::new();
+    for run_id in list_run_ids(root) {
+        let record = load_record(root, &run_id).map_err(|e| {
+            SyncError::new(
+                "corrupt_workspace",
+                format!(
+                    "run record {run_id} cannot be exported: {}. \
+                     Fix or remove it before exporting",
+                    e.message
+                ),
+            )
+        })?;
+        if record.run_id != run_id {
+            return Err(SyncError::new(
+                "corrupt_workspace",
+                format!(
+                    "run record file {run_id}.json carries run_id {}; \
+                     refusing to export a mismatched record",
+                    record.run_id
+                ),
+            ));
+        }
+        records.push(record);
+    }
+
+    // Workspace manifest (+ opt-in contents).
+    let mut walk = ManifestWalk {
+        files: Vec::new(),
+        denied_paths: Vec::new(),
+        excluded_dirs: Vec::new(),
+        skipped_symlinks: 0,
+        skipped_non_utf8_paths: 0,
+        visited: 0,
+    };
+    walk_manifest(root, Path::new(""), &mut walk)?;
+    walk.files.sort_by(|a, b| a.0.cmp(&b.0));
+    walk.denied_paths.sort();
+    walk.excluded_dirs.sort();
+
+    let mut manifest_entries: Vec<Value> = Vec::new();
+    let mut manifest_bytes = 0u64;
+    let mut content_files = 0usize;
+    let mut content_bytes = 0u64;
+    let mut content_omitted: Vec<String> = Vec::new();
+    for (rel_text, path) in &walk.files {
+        let (size, digest) = sha256_file(path)?;
+        manifest_bytes += size;
+        let mut payload = Map::new();
+        payload.insert("path".into(), Value::String(rel_text.clone()));
+        payload.insert("size".into(), Value::from(size));
+        payload.insert("sha256".into(), Value::String(digest));
+        if options.include_contents {
+            if size > MAX_CONTENT_FILE_BYTES {
+                let reason = format!(
+                    "file is {size} bytes, over the {MAX_CONTENT_FILE_BYTES}-byte \
+                     per-file contents cap"
+                );
+                content_omitted.push(format!("{rel_text}: {reason}"));
+                payload.insert("content_omitted".into(), Value::String(reason));
+            } else if content_bytes + size > MAX_CONTENT_TOTAL_BYTES {
+                let reason =
+                    format!("contents total would exceed the {MAX_CONTENT_TOTAL_BYTES}-byte cap");
+                content_omitted.push(format!("{rel_text}: {reason}"));
+                payload.insert("content_omitted".into(), Value::String(reason));
+            } else {
+                let bytes = std::fs::read(path)
+                    .map_err(|e| io_error(&format!("cannot read {rel_text}"), &e))?;
+                if bytes.len() as u64 != size || sha256_hex(&bytes) != payload["sha256"] {
+                    return Err(SyncError::new(
+                        "corrupt_workspace",
+                        format!(
+                            "{rel_text} changed while exporting; \
+                             re-run the export on a quiet workspace"
+                        ),
+                    ));
+                }
+                content_files += 1;
+                content_bytes += size;
+                payload.insert(
+                    "content_base64".into(),
+                    Value::String(base64_encode(&bytes)),
+                );
+            }
+        }
+        manifest_entries.push(Value::Object(payload));
+    }
+
+    // Assemble lines: header, chats, runs, manifest, trailer.
+    let header = serde_json::json!({
+        "type": "sync_bundle_header",
+        "format": SYNC_BUNDLE_FORMAT,
+        "schema_version": SYNC_SCHEMA_VERSION,
+        "exported_at_ms": exported_at_ms,
+        "origin": origin,
+        "includes_contents": options.include_contents,
+        "counts": {
+            "chats": conversations.len(),
+            "runs": records.len(),
+            "manifest_files": manifest_entries.len(),
+        },
+    });
+    let mut lines: Vec<String> = vec![canonical_json(&header)];
+    for conversation in &conversations {
+        let payload = chat_payload(conversation)?;
+        lines.push(canonical_json(&serde_json::json!({
+            "type": "chat",
+            "id": conversation.id,
+            "checksum": entry_checksum(&payload),
+            "payload": payload,
+        })));
+    }
+    for record in &records {
+        let payload = run_payload(record)?;
+        lines.push(canonical_json(&serde_json::json!({
+            "type": "run",
+            "id": record.run_id,
+            "checksum": entry_checksum(&payload),
+            "payload": payload,
+        })));
+    }
+    for payload in &manifest_entries {
+        lines.push(canonical_json(&serde_json::json!({
+            "type": "manifest_file",
+            "id": payload["path"],
+            "checksum": entry_checksum(payload),
+            "payload": payload,
+        })));
+    }
+    let entry_count = lines.len() - 1;
+    let mut body = String::new();
+    for line in &lines {
+        body.push_str(line);
+        body.push('\n');
+    }
+    let bundle_checksum = format!("sha256:{}", sha256_hex(body.as_bytes()));
+    let trailer = serde_json::json!({
+        "type": "sync_bundle_trailer",
+        "entry_count": entry_count,
+        "bundle_checksum": bundle_checksum,
+    });
+    body.push_str(&canonical_json(&trailer));
+    body.push('\n');
+
+    let report = ExportReport {
+        schema_version: SYNC_SCHEMA_VERSION,
+        exported_at_ms,
+        origin,
+        chats: conversations.len(),
+        runs: records.len(),
+        manifest_files: manifest_entries.len(),
+        manifest_bytes,
+        includes_contents: options.include_contents,
+        content_files,
+        content_bytes,
+        content_omitted,
+        denied_paths: walk.denied_paths,
+        excluded_dirs: walk.excluded_dirs,
+        skipped_symlinks: walk.skipped_symlinks,
+        skipped_non_utf8_paths: walk.skipped_non_utf8_paths,
+        bundle_bytes: body.len(),
+        bundle_checksum,
+    };
+    Ok((body, report))
+}
+
+// ---------------------------------------------------------------------------
+// Parse + verify (shared by inspect and import; nothing is
+// written until the whole bundle verifies, fail-closed).
+// ---------------------------------------------------------------------------
+
+/// One verified manifest entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleManifestFile {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub content: Option<Vec<u8>>,
+    pub content_omitted: Option<String>,
+}
+
+/// A bundle that passed every structural, checksum, and
+/// semantic check. Import applies exactly this, nothing else.
+#[derive(Debug, Clone)]
+pub struct ParsedBundle {
+    pub schema_version: u64,
+    pub exported_at_ms: u64,
+    pub origin: String,
+    pub includes_contents: bool,
+    pub chats: Vec<Conversation>,
+    pub runs: Vec<RunRecord>,
+    pub manifest: Vec<BundleManifestFile>,
+    pub entry_count: usize,
+    pub bundle_checksum: String,
+}
+
+fn corrupt(message: impl Into<String>) -> SyncError {
+    SyncError::new("corrupt_bundle", message)
+}
+
+fn invalid(message: impl Into<String>) -> SyncError {
+    SyncError::new("invalid_entry", message)
+}
+
+fn parse_line(line: &str, line_number: usize) -> Result<Value, SyncError> {
+    if line.trim().is_empty() {
+        return Err(corrupt(format!(
+            "line {line_number} is empty; a sync bundle is one JSON object per line"
+        )));
+    }
+    serde_json::from_str(line).map_err(|e| {
+        corrupt(format!(
+            "line {line_number} is not valid JSON ({e}); the bundle is corrupt or truncated"
+        ))
+    })
+}
+
+fn field<'a>(value: &'a Value, key: &str, context: &str) -> Result<&'a Value, SyncError> {
+    value
+        .get(key)
+        .ok_or_else(|| corrupt(format!("{context} is missing `{key}`")))
+}
+
+fn field_str<'a>(value: &'a Value, key: &str, context: &str) -> Result<&'a str, SyncError> {
+    field(value, key, context)?
+        .as_str()
+        .ok_or_else(|| corrupt(format!("{context} field `{key}` is not a string")))
+}
+
+fn field_u64(value: &Value, key: &str, context: &str) -> Result<u64, SyncError> {
+    field(value, key, context)?.as_u64().ok_or_else(|| {
+        corrupt(format!(
+            "{context} field `{key}` is not a non-negative integer"
+        ))
+    })
+}
+
+/// A manifest path is safe to state and (with contents +
+/// explicit flag) to write: relative, forward-slash, no
+/// empty/`.`/`..` component, never inside an excluded or
+/// ADR-042-denied location. Anything else rejects the whole
+/// bundle — a crafted bundle must not aim writes outside the
+/// workspace or at secret files.
+pub fn validate_manifest_path(path: &str) -> Result<(), SyncError> {
+    let reject = |why: &str| invalid(format!("manifest path `{path}` is not importable: {why}"));
+    if path.is_empty() {
+        return Err(reject("empty path"));
+    }
+    if path.contains('\\') || path.contains('\0') {
+        return Err(reject("backslashes and NUL are not allowed; paths use `/`"));
+    }
+    if path.starts_with('/') || path.chars().nth(1) == Some(':') {
+        return Err(reject("absolute paths are not allowed"));
+    }
+    let components: Vec<&str> = path.split('/').collect();
+    for component in &components {
+        if component.is_empty() || *component == "." || *component == ".." {
+            return Err(reject("empty, `.`, and `..` components are not allowed"));
+        }
+    }
+    match components[0] {
+        ".ai" | "target" | "node_modules" => {
+            return Err(reject(
+                "the top-level `.ai/`, `target/`, and `node_modules/` \
+                 directories are never synced as workspace files",
+            ));
+        }
+        _ => {}
+    }
+    if components
+        .iter()
+        .any(|component| *component == "target" || *component == "node_modules")
+    {
+        return Err(reject(
+            "`target/` and `node_modules/` are build output and never synced",
+        ));
+    }
+    if crate::is_secret_path(Path::new(path)) {
+        return Err(reject(
+            "the path matches the ADR-042 secret denylist and is never synced",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_chat_payload(id: &str, payload: &Value) -> Result<Conversation, SyncError> {
+    if !valid_conversation_id(id) {
+        return Err(invalid(format!(
+            "chat id `{id}` is not a valid conversation id"
+        )));
+    }
+    let context = format!("chat {id}");
+    if field_str(payload, "id", &context)? != id {
+        return Err(invalid(format!(
+            "{context} payload id does not match its entry id"
+        )));
+    }
+    let title = field_str(payload, "title", &context)?.to_string();
+    let created_ms = field_u64(payload, "created_ms", &context)?;
+    let workspace_id = match payload.get("workspace_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(invalid(format!(
+                "{context} field `workspace_id` is not a string"
+            )))
+        }
+    };
+    let messages_value = field(payload, "messages", &context)?;
+    let messages: Vec<ChatMessage> = serde_json::from_value(messages_value.clone())
+        .map_err(|e| invalid(format!("{context} messages do not parse: {e}")))?;
+    Ok(Conversation {
+        id: id.to_string(),
+        title,
+        created_ms,
+        workspace_id,
+        messages,
+    })
+}
+
+fn parse_run_payload(id: &str, payload: &Value) -> Result<RunRecord, SyncError> {
+    let context = format!("run {id}");
+    if payload.get("owner_pid").is_some() || payload.get("owner_started_at_ms").is_some() {
+        return Err(invalid(format!(
+            "{context} carries owner process fields; schema v1 strips them on export"
+        )));
+    }
+    let record: RunRecord = serde_json::from_value(payload.clone())
+        .map_err(|e| invalid(format!("{context} record does not parse: {e}")))?;
+    if record.run_id != id {
+        return Err(invalid(format!(
+            "{context} payload run_id {} does not match its entry id",
+            record.run_id
+        )));
+    }
+    // A run id becomes a file name on import; hold it to the
+    // same allowlist shape as conversation ids.
+    if !valid_conversation_id(&record.run_id) {
+        return Err(invalid(format!(
+            "run id `{}` is not a safe file name",
+            record.run_id
+        )));
+    }
+    Ok(record)
+}
+
+fn parse_manifest_payload(
+    id: &str,
+    payload: &Value,
+    includes_contents: bool,
+) -> Result<BundleManifestFile, SyncError> {
+    let context = format!("manifest file {id}");
+    let path = field_str(payload, "path", &context)?.to_string();
+    if path != id {
+        return Err(invalid(format!(
+            "{context} payload path does not match its entry id"
+        )));
+    }
+    validate_manifest_path(&path)?;
+    let size = field_u64(payload, "size", &context)?;
+    let digest = field_str(payload, "sha256", &context)?.to_string();
+    if digest.len() != 64
+        || !digest
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(invalid(format!(
+            "{context} sha256 is not 64 lowercase hex characters"
+        )));
+    }
+    let content = match payload.get("content_base64") {
+        None => None,
+        Some(Value::String(text)) => {
+            if !includes_contents {
+                return Err(invalid(format!(
+                    "{context} carries contents but the header says \
+                     includes_contents is false"
+                )));
+            }
+            let bytes =
+                base64_decode(text).map_err(|e| invalid(format!("{context}: {}", e.message)))?;
+            if bytes.len() as u64 != size {
+                return Err(invalid(format!(
+                    "{context} content is {} bytes, manifest size is {size}",
+                    bytes.len()
+                )));
+            }
+            if sha256_hex(&bytes) != digest {
+                return Err(SyncError::new(
+                    "checksum_mismatch",
+                    format!("{context} content does not match its manifest sha256"),
+                ));
+            }
+            Some(bytes)
+        }
+        Some(_) => {
+            return Err(invalid(format!(
+                "{context} field `content_base64` is not a string"
+            )))
+        }
+    };
+    let content_omitted = match payload.get("content_omitted") {
+        None => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(invalid(format!(
+                "{context} field `content_omitted` is not a string"
+            )))
+        }
+    };
+    if content.is_some() && content_omitted.is_some() {
+        return Err(invalid(format!(
+            "{context} carries both content and a content-omitted reason"
+        )));
+    }
+    Ok(BundleManifestFile {
+        path,
+        size,
+        sha256: digest,
+        content,
+        content_omitted,
+    })
+}
+
+/// Parse and fully verify one bundle: header, schema
+/// version, every entry checksum, the trailer count and
+/// bundle checksum, header counts, and every payload's
+/// semantics. Any failure is a structured error and nothing
+/// has been written anywhere.
+pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 2 {
+        return Err(corrupt(
+            "bundle has fewer than 2 lines; expected a header, entries, and a trailer \
+             (the file is empty or truncated)",
+        ));
+    }
+    let header = parse_line(lines[0], 1)?;
+    if field_str(&header, "type", "bundle header")? != "sync_bundle_header" {
+        return Err(corrupt(
+            "line 1 is not a sync_bundle_header; this is not a sync bundle",
+        ));
+    }
+    if field_str(&header, "format", "bundle header")? != SYNC_BUNDLE_FORMAT {
+        return Err(corrupt(format!(
+            "bundle format is not `{SYNC_BUNDLE_FORMAT}`"
+        )));
+    }
+    let schema_version = field_u64(&header, "schema_version", "bundle header")?;
+    if schema_version != SYNC_SCHEMA_VERSION {
+        return Err(SyncError::new(
+            "unsupported_schema",
+            format!(
+                "bundle schema_version is {schema_version}; this build reads \
+                 version {SYNC_SCHEMA_VERSION} only — upgrade Vibe Assembly \
+                 or re-export from a compatible version"
+            ),
+        ));
+    }
+    let exported_at_ms = field_u64(&header, "exported_at_ms", "bundle header")?;
+    let origin = field_str(&header, "origin", "bundle header")?.to_string();
+    let includes_contents = field(&header, "includes_contents", "bundle header")?
+        .as_bool()
+        .ok_or_else(|| corrupt("bundle header field `includes_contents` is not a boolean"))?;
+    let counts = field(&header, "counts", "bundle header")?.clone();
+    let expected_chats = field_u64(&counts, "chats", "bundle header counts")? as usize;
+    let expected_runs = field_u64(&counts, "runs", "bundle header counts")? as usize;
+    let expected_manifest = field_u64(&counts, "manifest_files", "bundle header counts")? as usize;
+
+    // Trailer last; everything before it is checksummed.
+    let trailer = parse_line(lines[lines.len() - 1], lines.len())?;
+    if trailer.get("type").and_then(Value::as_str) != Some("sync_bundle_trailer") {
+        return Err(corrupt(
+            "last line is not a sync_bundle_trailer; the bundle is truncated",
+        ));
+    }
+    let entry_count = field_u64(&trailer, "entry_count", "bundle trailer")? as usize;
+    let bundle_checksum = field_str(&trailer, "bundle_checksum", "bundle trailer")?.to_string();
+    let entry_lines = &lines[1..lines.len() - 1];
+    if entry_count != entry_lines.len() {
+        return Err(corrupt(format!(
+            "trailer entry_count is {entry_count} but the bundle carries {} entry lines",
+            entry_lines.len()
+        )));
+    }
+    let mut body = String::new();
+    for line in &lines[..lines.len() - 1] {
+        body.push_str(line);
+        body.push('\n');
+    }
+    let actual_checksum = format!("sha256:{}", sha256_hex(body.as_bytes()));
+    if actual_checksum != bundle_checksum {
+        return Err(SyncError::new(
+            "checksum_mismatch",
+            "bundle checksum mismatch: the bundle was edited or corrupted \
+             after export; refusing to import any of it",
+        ));
+    }
+
+    let mut chats: Vec<Conversation> = Vec::new();
+    let mut runs: Vec<RunRecord> = Vec::new();
+    let mut manifest: Vec<BundleManifestFile> = Vec::new();
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (index, line) in entry_lines.iter().enumerate() {
+        let line_number = index + 2;
+        let entry = parse_line(line, line_number)?;
+        let context = format!("bundle line {line_number}");
+        let kind = field_str(&entry, "type", &context)?.to_string();
+        let id = field_str(&entry, "id", &context)?.to_string();
+        let checksum = field_str(&entry, "checksum", &context)?.to_string();
+        let payload = field(&entry, "payload", &context)?.clone();
+        if !payload.is_object() {
+            return Err(corrupt(format!("{context} payload is not an object")));
+        }
+        if entry_checksum(&payload) != checksum {
+            return Err(SyncError::new(
+                "checksum_mismatch",
+                format!(
+                    "{context} ({kind} {id}) checksum mismatch; \
+                     refusing to import any of the bundle"
+                ),
+            ));
+        }
+        if seen
+            .insert((kind.clone(), id.clone()), line_number)
+            .is_some()
+        {
+            return Err(corrupt(format!(
+                "{context} duplicates {kind} {id}; a bundle carries each id once"
+            )));
+        }
+        match kind.as_str() {
+            "chat" => chats.push(parse_chat_payload(&id, &payload)?),
+            "run" => runs.push(parse_run_payload(&id, &payload)?),
+            "manifest_file" => {
+                manifest.push(parse_manifest_payload(&id, &payload, includes_contents)?)
+            }
+            other => {
+                return Err(corrupt(format!(
+                    "{context} has unknown entry type `{other}`"
+                )))
+            }
+        }
+    }
+    if chats.len() != expected_chats
+        || runs.len() != expected_runs
+        || manifest.len() != expected_manifest
+    {
+        return Err(corrupt(format!(
+            "header counts ({} chats, {} runs, {} manifest files) do not match \
+             the entries carried ({} chats, {} runs, {} manifest files)",
+            expected_chats,
+            expected_runs,
+            expected_manifest,
+            chats.len(),
+            runs.len(),
+            manifest.len()
+        )));
+    }
+    chats.sort_by(|a, b| a.id.cmp(&b.id));
+    runs.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+    manifest.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(ParsedBundle {
+        schema_version,
+        exported_at_ms,
+        origin,
+        includes_contents,
+        chats,
+        runs,
+        manifest,
+        entry_count,
+        bundle_checksum,
+    })
+}
+
+/// Verify a bundle and summarize it without importing.
+pub fn inspect_bundle(text: &str) -> Result<InspectReport, SyncError> {
+    let bundle = parse_bundle(text)?;
+    Ok(InspectReport {
+        schema_version: bundle.schema_version,
+        exported_at_ms: bundle.exported_at_ms,
+        origin: bundle.origin.clone(),
+        includes_contents: bundle.includes_contents,
+        chats: bundle.chats.len(),
+        runs: bundle.runs.len(),
+        manifest_files: bundle.manifest.len(),
+        manifest_bytes: bundle.manifest.iter().map(|file| file.size).sum(),
+        content_files: bundle
+            .manifest
+            .iter()
+            .filter(|file| file.content.is_some())
+            .count(),
+        content_bytes: bundle
+            .manifest
+            .iter()
+            .filter(|file| file.content.is_some())
+            .map(|file| file.size)
+            .sum(),
+        entry_count: bundle.entry_count,
+        bundle_checksum: bundle.bundle_checksum.clone(),
+        checksums_verified: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Import (append-only merge; see module docs for semantics).
+// ---------------------------------------------------------------------------
+
+fn local_manifest_state(root: &Path, file: &BundleManifestFile) -> &'static str {
+    let path = root.join(&file.path);
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return "missing";
+    };
+    if !metadata.is_file() {
+        // A directory, symlink, or special file where the
+        // manifest expects a regular file: differing, and
+        // contents are never written through it.
+        return "differing";
+    }
+    match sha256_file(&path) {
+        Ok((size, digest)) if size == file.size && digest == file.sha256 => "matching",
+        _ => "differing",
+    }
+}
+
+/// True when any existing ancestor of `root/rel` (below the
+/// root itself) is a symlink — writing through it could
+/// escape the workspace, so contents refuse that path.
+fn ancestor_is_symlink(root: &Path, rel: &str) -> bool {
+    let mut current = root.to_path_buf();
+    let components: Vec<&str> = rel.split('/').collect();
+    for component in &components[..components.len().saturating_sub(1)] {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Import one bundle into the workspace at `root`. The whole
+/// bundle verifies first (`parse_bundle`), and every local
+/// chat/run the bundle touches is loaded before the first
+/// write, so a corrupt local file also fails closed with
+/// nothing applied. Append-only throughout: the only writes
+/// are new chat files, appended chat messages, new run
+/// records, and — only with `apply_contents` on a
+/// contents-carrying bundle — workspace files that do not
+/// exist yet. Re-importing the same bundle is a stated
+/// no-change (`changed: false`).
+pub fn import_bundle(
+    root: &Path,
+    text: &str,
+    options: &ImportOptions,
+) -> Result<ImportReport, SyncError> {
+    let bundle = parse_bundle(text)?;
+
+    // Pre-load local state the merge will touch.
+    let mut local_chats: BTreeMap<String, Option<Conversation>> = BTreeMap::new();
+    for chat in &bundle.chats {
+        let path = crate::chat_store::conversation_path(root, &chat.id).map_err(invalid)?;
+        let local = if path.exists() {
+            Some(load_conversation(root, &chat.id).map_err(|e| {
+                SyncError::new(
+                    "corrupt_workspace",
+                    format!(
+                        "local conversation {} cannot be merged into: {e}. \
+                         Nothing was imported",
+                        chat.id
+                    ),
+                )
+            })?)
+        } else {
+            None
+        };
+        local_chats.insert(chat.id.clone(), local);
+    }
+    let mut local_runs: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for run in &bundle.runs {
+        let local = if record_path(root, &run.run_id).exists() {
+            let record = load_record(root, &run.run_id).map_err(|e| {
+                SyncError::new(
+                    "corrupt_workspace",
+                    format!(
+                        "local run record {} cannot be merged with: {}. \
+                         Nothing was imported",
+                        run.run_id, e.message
+                    ),
+                )
+            })?;
+            Some(canonical_json(&run_payload(&record)?))
+        } else {
+            None
+        };
+        local_runs.insert(run.run_id.clone(), local);
+    }
+
+    let mut report = ImportReport {
+        schema_version: bundle.schema_version,
+        origin: bundle.origin.clone(),
+        chats_added: 0,
+        chats_merged: 0,
+        messages_appended: 0,
+        chats_unchanged: 0,
+        runs_added: 0,
+        runs_unchanged: 0,
+        manifest_files: bundle.manifest.len(),
+        manifest_matching: 0,
+        manifest_missing: 0,
+        manifest_differing: 0,
+        contents_written: 0,
+        contents_unchanged: 0,
+        conflicts: Vec::new(),
+        notes: Vec::new(),
+        changed: false,
+    };
+
+    // Chats: create new, append missing messages to existing.
+    for chat in &bundle.chats {
+        match &local_chats[&chat.id] {
+            None => {
+                let header = Conversation {
+                    messages: Vec::new(),
+                    ..chat.clone()
+                };
+                create_conversation(root, &header).map_err(|e| SyncError::new("io", e))?;
+                for message in &chat.messages {
+                    append_message(root, &chat.id, message).map_err(|e| SyncError::new("io", e))?;
+                }
+                report.chats_added += 1;
+                report.messages_appended += chat.messages.len();
+            }
+            Some(local) => {
+                if local.title != chat.title
+                    || local.created_ms != chat.created_ms
+                    || local.workspace_id != chat.workspace_id
+                {
+                    report.conflicts.push(SyncConflict {
+                        section: "chat".to_string(),
+                        id: chat.id.clone(),
+                        detail: format!(
+                            "header differs (local title {:?} created {} workspace {:?}; \
+                             bundle title {:?} created {} workspace {:?}); \
+                             local header kept, messages still merged",
+                            local.title,
+                            local.created_ms,
+                            local.workspace_id,
+                            chat.title,
+                            chat.created_ms,
+                            chat.workspace_id
+                        ),
+                    });
+                }
+                // Count-aware exact match: each local message
+                // can absorb one identical incoming message.
+                let mut unmatched: Vec<&ChatMessage> = local.messages.iter().collect();
+                let mut appended = 0usize;
+                for message in &chat.messages {
+                    if let Some(position) =
+                        unmatched.iter().position(|candidate| *candidate == message)
+                    {
+                        unmatched.remove(position);
+                    } else {
+                        append_message(root, &chat.id, message)
+                            .map_err(|e| SyncError::new("io", e))?;
+                        appended += 1;
+                    }
+                }
+                if appended > 0 {
+                    report.chats_merged += 1;
+                    report.messages_appended += appended;
+                } else {
+                    report.chats_unchanged += 1;
+                }
+            }
+        }
+    }
+
+    // Runs: write new, keep local on any difference.
+    for run in &bundle.runs {
+        match &local_runs[&run.run_id] {
+            None => {
+                save_record(root, run).map_err(|e| SyncError::new("io", e))?;
+                report.runs_added += 1;
+            }
+            Some(local_canonical) => {
+                if *local_canonical == canonical_json(&run_payload(run)?) {
+                    report.runs_unchanged += 1;
+                } else {
+                    report.conflicts.push(SyncConflict {
+                        section: "run".to_string(),
+                        id: run.run_id.clone(),
+                        detail: "run record differs from the local record; local record kept, \
+                             bundle record not applied"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Manifest: informational comparison always; contents
+    // written only under the explicit flag, only to missing
+    // paths, never over an existing file.
+    let bundle_has_contents = bundle.manifest.iter().any(|file| file.content.is_some());
+    for file in &bundle.manifest {
+        match local_manifest_state(root, file) {
+            "matching" => {
+                report.manifest_matching += 1;
+                if file.content.is_some() {
+                    report.contents_unchanged += 1;
+                }
+            }
+            "missing" => {
+                report.manifest_missing += 1;
+                if options.apply_contents {
+                    if let Some(content) = &file.content {
+                        if ancestor_is_symlink(root, &file.path) {
+                            report.conflicts.push(SyncConflict {
+                                section: "workspace_file".to_string(),
+                                id: file.path.clone(),
+                                detail: "a parent directory is a symlink; contents not \
+                                     written through it"
+                                    .to_string(),
+                            });
+                        } else {
+                            let target = root.join(&file.path);
+                            if let Some(parent) = target.parent() {
+                                std::fs::create_dir_all(parent).map_err(|e| {
+                                    io_error(&format!("cannot create {}", parent.display()), &e)
+                                })?;
+                            }
+                            // create_new: a file that appeared
+                            // since the state check is never
+                            // overwritten either.
+                            let mut handle = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&target)
+                                .map_err(|e| {
+                                    io_error(&format!("cannot create {}", target.display()), &e)
+                                })?;
+                            use std::io::Write as _;
+                            handle.write_all(content).map_err(|e| {
+                                io_error(&format!("cannot write {}", target.display()), &e)
+                            })?;
+                            report.contents_written += 1;
+                        }
+                    }
+                }
+            }
+            _ => {
+                report.manifest_differing += 1;
+                if options.apply_contents && file.content.is_some() {
+                    report.conflicts.push(SyncConflict {
+                        section: "workspace_file".to_string(),
+                        id: file.path.clone(),
+                        detail: "local file differs from the bundle content; local file \
+                             kept, bundle content not applied"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+    }
+    if bundle_has_contents && !options.apply_contents {
+        report.notes.push(
+            "bundle carries file contents; none were written (import with \
+             --apply-contents to write missing files; existing files are \
+             never overwritten)"
+                .to_string(),
+        );
+    }
+    if options.apply_contents && !bundle_has_contents {
+        report.notes.push(
+            "--apply-contents was given but the bundle carries no file \
+             contents (export with --include-contents to include them); \
+             no workspace files were written"
+                .to_string(),
+        );
+    }
+    let omitted = bundle
+        .manifest
+        .iter()
+        .filter(|file| file.content_omitted.is_some())
+        .count();
+    if omitted > 0 {
+        report.notes.push(format!(
+            "{omitted} manifest file(s) had contents omitted at export by a cap; \
+             see the bundle entries for the per-file reasons"
+        ));
+    }
+
+    report.changed = report.chats_added > 0
+        || report.messages_appended > 0
+        || report.runs_added > 0
+        || report.contents_written > 0;
+    if !report.changed && report.conflicts.is_empty() {
+        report.notes.push(
+            "no changes: everything in the bundle was already present \
+             (idempotent re-import)"
+                .to_string(),
+        );
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_runs::{save_record, RunStatus};
+    use crate::chat_store::ChatRole;
+
+    fn temp_root(name: &str) -> PathBuf {
+        // Both roots in a round-trip test share the leaf name
+        // `ws` (under different parents) so `origin` matches
+        // and byte stability can be demanded exactly.
+        let dir = std::env::temp_dir()
+            .join(format!("va_sync_{name}_{}", std::process::id()))
+            .join("ws");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        std::fs::create_dir_all(dir.join(".ai")).unwrap();
+        dir
+    }
+
+    fn cleanup(root: &Path) {
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    fn message(role: ChatRole, text: &str, at_ms: u64) -> ChatMessage {
+        ChatMessage {
+            role,
+            text: text.to_string(),
+            at_ms,
+            call: None,
+        }
+    }
+
+    fn seed_workspace(root: &Path) {
+        let mut conversation =
+            Conversation::new("chat-alpha".to_string(), "Alpha".to_string(), None);
+        conversation.created_ms = 1_000;
+        create_conversation(root, &conversation).unwrap();
+        append_message(root, "chat-alpha", &message(ChatRole::User, "hi", 1_100)).unwrap();
+        append_message(
+            root,
+            "chat-alpha",
+            &message(ChatRole::Assistant, "hello", 1_200),
+        )
+        .unwrap();
+        // A legitimately repeated message: count-aware merge
+        // must keep both copies.
+        append_message(root, "chat-alpha", &message(ChatRole::User, "hi", 1_300)).unwrap();
+
+        let mut record = RunRecord::new("run-alpha", "build the thing", "code");
+        record.status = RunStatus::Ok;
+        record.created_at_ms = 2_000;
+        record.started_at_ms = 2_000;
+        record.finished_at_ms = Some(3_000);
+        record.last_heartbeat_ms = 3_000;
+        record.steps = 4;
+        save_record(root, &record).unwrap();
+
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("README.md"), "# ws\n").unwrap();
+    }
+
+    fn export_at(root: &Path, include_contents: bool) -> (String, ExportReport) {
+        export_bundle(
+            root,
+            &ExportOptions {
+                include_contents,
+                exported_at_ms: Some(42_000),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sha256_matches_fips_test_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Streaming in odd-sized chunks equals one shot, and
+        // the million-'a' vector pins multi-block padding.
+        let mut hasher = Sha256::new();
+        for chunk in vec![b'a'; 1_000_000].chunks(9_999) {
+            hasher.update(chunk);
+        }
+        assert_eq!(
+            hasher.finalize_hex(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn base64_round_trips_and_rejects_junk() {
+        for data in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"] {
+            assert_eq!(base64_decode(&base64_encode(data)).unwrap(), data);
+        }
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert!(base64_decode("Zm9v YmFy").is_err());
+        assert!(base64_decode("Zm9").is_err());
+        assert!(base64_decode("Z===").is_err());
+        assert!(base64_decode("Zm=v").is_err());
+    }
+
+    #[test]
+    fn export_import_export_is_byte_stable() {
+        let source = temp_root("stable_src");
+        let target = temp_root("stable_dst");
+        seed_workspace(&source);
+
+        let (bundle, report) = export_at(&source, false);
+        assert_eq!(report.chats, 1);
+        assert_eq!(report.runs, 1);
+        assert_eq!(report.manifest_files, 2);
+        assert!(!report.includes_contents);
+        // No file contents by default.
+        assert!(!bundle.contains("fn main"));
+        assert!(!bundle.contains("content_base64"));
+
+        let imported = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap();
+        assert!(imported.changed);
+        assert_eq!(imported.chats_added, 1);
+        assert_eq!(imported.messages_appended, 3);
+        assert_eq!(imported.runs_added, 1);
+        assert_eq!(imported.manifest_missing, 2);
+        assert!(imported.conflicts.is_empty());
+        // Default import writes no workspace files.
+        assert!(!target.join("src/main.rs").exists());
+        assert!(!target.join("README.md").exists());
+
+        // Give the target the same workspace files, then
+        // re-export: identical origin, identical timestamp,
+        // deterministic ordering — byte-identical bundle.
+        std::fs::create_dir_all(target.join("src")).unwrap();
+        std::fs::write(target.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(target.join("README.md"), "# ws\n").unwrap();
+        let (rebundle, _) = export_at(&target, false);
+        assert_eq!(bundle, rebundle);
+        cleanup(&source);
+        cleanup(&target);
+    }
+
+    #[test]
+    fn reimport_is_idempotent_and_stated() {
+        let source = temp_root("idem_src");
+        let target = temp_root("idem_dst");
+        seed_workspace(&source);
+        let (bundle, _) = export_at(&source, true);
+
+        let first = import_bundle(
+            &target,
+            &bundle,
+            &ImportOptions {
+                apply_contents: true,
+            },
+        )
+        .unwrap();
+        assert!(first.changed);
+        assert_eq!(first.contents_written, 2);
+
+        let second = import_bundle(
+            &target,
+            &bundle,
+            &ImportOptions {
+                apply_contents: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            !second.changed,
+            "second import must change nothing: {second:?}"
+        );
+        assert_eq!(second.chats_added, 0);
+        assert_eq!(second.messages_appended, 0);
+        assert_eq!(second.chats_unchanged, 1);
+        assert_eq!(second.runs_added, 0);
+        assert_eq!(second.runs_unchanged, 1);
+        assert_eq!(second.contents_written, 0);
+        assert_eq!(second.contents_unchanged, 2);
+        assert!(second.conflicts.is_empty());
+        assert!(second.notes.iter().any(|note| note.contains("no changes")));
+        // The repeated "hi" survived exactly twice.
+        let chat = load_conversation(&target, "chat-alpha").unwrap();
+        assert_eq!(chat.messages.len(), 3);
+        cleanup(&source);
+        cleanup(&target);
+    }
+
+    #[test]
+    fn secret_denied_files_are_excluded_and_stated() {
+        let source = temp_root("secret_src");
+        seed_workspace(&source);
+        std::fs::write(source.join(".env"), "TOKEN=never-export-me\n").unwrap();
+        std::fs::create_dir_all(source.join(".ssh")).unwrap();
+        std::fs::write(source.join(".ssh/id_rsa"), "never-export-me\n").unwrap();
+        std::fs::write(source.join("cert.pem"), "never-export-me\n").unwrap();
+
+        let (bundle, report) = export_at(&source, true);
+        assert!(!bundle.contains("never-export-me"));
+        assert!(!bundle.contains(".env"));
+        assert!(!bundle.contains("id_rsa"));
+        assert!(!bundle.contains("cert.pem"));
+        assert_eq!(report.manifest_files, 2);
+        assert!(report.denied_paths.contains(&".env".to_string()));
+        assert!(report.denied_paths.contains(&".ssh/".to_string()));
+        assert!(report.denied_paths.contains(&"cert.pem".to_string()));
+        cleanup(&source);
+    }
+
+    #[test]
+    fn corrupt_bundles_fail_closed_with_structured_errors() {
+        let source = temp_root("corrupt_src");
+        let target = temp_root("corrupt_dst");
+        seed_workspace(&source);
+        let (bundle, _) = export_at(&source, false);
+
+        // Edited payload: bundle checksum catches it.
+        let edited = bundle.replacen("hello", "hallo", 1);
+        let error = import_bundle(&target, &edited, &ImportOptions::default()).unwrap_err();
+        assert_eq!(error.kind, "checksum_mismatch");
+
+        // Truncated: trailer gone.
+        let truncated: String = bundle.lines().take(2).collect::<Vec<_>>().join("\n");
+        let error = import_bundle(&target, &truncated, &ImportOptions::default()).unwrap_err();
+        assert_eq!(error.kind, "corrupt_bundle");
+
+        // Truncated mid-line.
+        let error = import_bundle(
+            &target,
+            &bundle[..bundle.len() / 2],
+            &ImportOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, "corrupt_bundle");
+
+        // Wrong schema version (checksums recomputed so the
+        // schema check itself is what fires).
+        let mut lines: Vec<String> = bundle.lines().map(str::to_string).collect();
+        lines[0] = lines[0].replace("\"schema_version\":1", "\"schema_version\":99");
+        let body: String = lines[..lines.len() - 1]
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let trailer = serde_json::json!({
+            "type": "sync_bundle_trailer",
+            "entry_count": lines.len() - 2,
+            "bundle_checksum": format!("sha256:{}", sha256_hex(body.as_bytes())),
+        });
+        let future = format!("{body}{}\n", canonical_json(&trailer));
+        let error = import_bundle(&target, &future, &ImportOptions::default()).unwrap_err();
+        assert_eq!(error.kind, "unsupported_schema");
+        assert!(error.message.contains("99"));
+
+        // Nothing was imported by any of the failures.
+        assert!(list_conversations(&target).conversations.is_empty());
+        assert!(list_run_ids(&target).is_empty());
+        cleanup(&source);
+        cleanup(&target);
+    }
+
+    #[test]
+    fn entry_checksum_is_checked_independently_of_bundle_checksum() {
+        // A bundle whose trailer checksum was recomputed over
+        // an edited entry still fails the per-entry checksum.
+        let source = temp_root("entry_src");
+        seed_workspace(&source);
+        let (bundle, _) = export_at(&source, false);
+        let mut lines: Vec<String> = bundle.lines().map(str::to_string).collect();
+        lines[1] = lines[1].replacen("hello", "hallo", 1);
+        let body: String = lines[..lines.len() - 1]
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let trailer = serde_json::json!({
+            "type": "sync_bundle_trailer",
+            "entry_count": lines.len() - 2,
+            "bundle_checksum": format!("sha256:{}", sha256_hex(body.as_bytes())),
+        });
+        let forged = format!("{body}{}\n", canonical_json(&trailer));
+        let error = parse_bundle(&forged).unwrap_err();
+        assert_eq!(error.kind, "checksum_mismatch");
+        assert!(error.message.contains("chat-alpha"));
+        cleanup(&source);
+    }
+
+    #[test]
+    fn conflicts_are_stated_and_local_wins() {
+        let source = temp_root("conflict_src");
+        let target = temp_root("conflict_dst");
+        seed_workspace(&source);
+        let (bundle, _) = export_at(&source, true);
+
+        // Target already has a divergent chat header, a
+        // divergent run record, and a differing workspace file.
+        let mut local_chat =
+            Conversation::new("chat-alpha".to_string(), "Local title".to_string(), None);
+        local_chat.created_ms = 500;
+        create_conversation(&target, &local_chat).unwrap();
+        append_message(&target, "chat-alpha", &message(ChatRole::User, "mine", 600)).unwrap();
+        let mut local_run = RunRecord::new("run-alpha", "different task", "code");
+        local_run.status = RunStatus::Error;
+        save_record(&target, &local_run).unwrap();
+        std::fs::create_dir_all(target.join("src")).unwrap();
+        std::fs::write(target.join("src/main.rs"), "fn other() {}\n").unwrap();
+
+        let report = import_bundle(
+            &target,
+            &bundle,
+            &ImportOptions {
+                apply_contents: true,
+            },
+        )
+        .unwrap();
+        let sections: Vec<&str> = report
+            .conflicts
+            .iter()
+            .map(|conflict| conflict.section.as_str())
+            .collect();
+        assert!(sections.contains(&"chat"), "conflicts: {sections:?}");
+        assert!(sections.contains(&"run"), "conflicts: {sections:?}");
+        assert!(
+            sections.contains(&"workspace_file"),
+            "conflicts: {sections:?}"
+        );
+        // Local header, run record, and file all kept.
+        let chat = load_conversation(&target, "chat-alpha").unwrap();
+        assert_eq!(chat.title, "Local title");
+        // Messages still merged append-only (mine + 3 incoming).
+        assert_eq!(chat.messages.len(), 4);
+        assert_eq!(
+            load_record(&target, "run-alpha").unwrap().task,
+            "different task"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("src/main.rs")).unwrap(),
+            "fn other() {}\n"
+        );
+        // The missing README content was written.
+        assert_eq!(report.contents_written, 1);
+        assert_eq!(
+            std::fs::read_to_string(target.join("README.md")).unwrap(),
+            "# ws\n"
+        );
+        cleanup(&source);
+        cleanup(&target);
+    }
+
+    #[test]
+    fn contents_need_both_opt_ins() {
+        let source = temp_root("optin_src");
+        let target = temp_root("optin_dst");
+        seed_workspace(&source);
+
+        // Contents in bundle, no apply flag: nothing written.
+        let (bundle, _) = export_at(&source, true);
+        let report = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap();
+        assert_eq!(report.contents_written, 0);
+        assert!(!target.join("README.md").exists());
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("--apply-contents")));
+
+        // Apply flag, no contents in bundle: stated, no writes.
+        let (plain, _) = export_at(&source, false);
+        let report = import_bundle(
+            &target,
+            &plain,
+            &ImportOptions {
+                apply_contents: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.contents_written, 0);
+        assert!(!target.join("README.md").exists());
+        assert!(report.notes.iter().any(|note| note.contains("no file")));
+        cleanup(&source);
+        cleanup(&target);
+    }
+
+    #[test]
+    fn crafted_bundle_cannot_aim_writes_at_secrets_or_outside() {
+        for path in [
+            ".env",
+            "src/../../escape.txt",
+            "/etc/passwd",
+            ".ai/chats/chat-x.jsonl",
+            "credentials/prod.json",
+            "src\\windows.txt",
+        ] {
+            assert!(
+                validate_manifest_path(path).is_err(),
+                "path {path} must reject"
+            );
+        }
+        assert!(validate_manifest_path("src/main.rs").is_ok());
+        assert!(validate_manifest_path("docs/deep/note.md").is_ok());
+    }
+
+    #[test]
+    fn inspect_verifies_without_importing() {
+        let source = temp_root("inspect_src");
+        seed_workspace(&source);
+        let (bundle, export_report) = export_at(&source, true);
+        let report = inspect_bundle(&bundle).unwrap();
+        assert_eq!(report.chats, 1);
+        assert_eq!(report.runs, 1);
+        assert_eq!(report.manifest_files, 2);
+        assert_eq!(report.content_files, 2);
+        assert!(report.checksums_verified);
+        assert_eq!(report.bundle_checksum, export_report.bundle_checksum);
+        cleanup(&source);
+    }
+
+    #[test]
+    fn corrupt_local_chat_aborts_import_before_any_write() {
+        let source = temp_root("local_src");
+        let target = temp_root("local_dst");
+        seed_workspace(&source);
+        let (bundle, _) = export_at(&source, false);
+        // Corrupt the target's copy of the same conversation.
+        let mut local = Conversation::new("chat-alpha".to_string(), "A".to_string(), None);
+        local.created_ms = 1;
+        create_conversation(&target, &local).unwrap();
+        let path = crate::chat_store::conversation_path(&target, "chat-alpha").unwrap();
+        std::fs::write(&path, "{not json\n").unwrap();
+
+        let error = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap_err();
+        assert_eq!(error.kind, "corrupt_workspace");
+        // The run was not imported either: fail before writes.
+        assert!(list_run_ids(&target).is_empty());
+        cleanup(&source);
+        cleanup(&target);
+    }
+
+    #[test]
+    fn empty_workspace_exports_and_imports_cleanly() {
+        let source = temp_root("empty_src");
+        let target = temp_root("empty_dst");
+        let (bundle, report) = export_at(&source, false);
+        assert_eq!(report.chats, 0);
+        assert_eq!(report.runs, 0);
+        assert_eq!(report.manifest_files, 0);
+        let imported = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap();
+        assert!(!imported.changed);
+        cleanup(&source);
+        cleanup(&target);
+    }
+}
