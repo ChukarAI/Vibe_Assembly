@@ -224,6 +224,14 @@ pub struct EvalRunReport {
     /// the definition+sites mechanism at all.
     #[serde(default)]
     pub atomic_steps: u32,
+    /// Graph test selection (ADR-099): selected of total
+    /// known tests on the last gate decision, with reason.
+    #[serde(default)]
+    pub test_selected: usize,
+    #[serde(default)]
+    pub test_total: usize,
+    #[serde(default)]
+    pub test_selection_reason: String,
     /// Wire attempts sent, retries and fallbacks included.
     pub model_calls: u64,
     /// Prompt bytes sent (system + user, every attempt).
@@ -450,6 +458,7 @@ fn run_attempt_in(
     config.task_prompt = Some(fixture.task.clone());
     config.max_cost_micros = roles.limits.max_cost_micros;
     config.transport_retry_budget_ms = roles.limits.transport_retry_budget_ms;
+    config.test_selection_always_full = roles.limits.test_selection_always_full;
     for (role, entry) in &roles.roles {
         config.role_models.insert(role.clone(), entry.model.clone());
         if !entry.fallbacks.is_empty() {
@@ -548,6 +557,12 @@ fn run_attempt_in(
         graph_queries: planner.orientation_counts().0,
         code_reads: planner.orientation_counts().1,
         atomic_steps: planner.atomic_step_count(),
+        test_selected: planner.last_test_selection().map(|d| d.0).unwrap_or(0),
+        test_total: planner.last_test_selection().map(|d| d.1).unwrap_or(0),
+        test_selection_reason: planner
+            .last_test_selection()
+            .map(|d| d.2.clone())
+            .unwrap_or_default(),
         model_calls: total.calls,
         prompt_bytes: total.prompt_bytes(),
         system_bytes: total.system_bytes,

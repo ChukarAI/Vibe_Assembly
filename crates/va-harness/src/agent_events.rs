@@ -301,6 +301,17 @@ pub enum AgentEventKind {
         source: String,
         note: String,
     },
+    /// Graph test selection decided one gate pass (ADR-099):
+    /// `selected` of `total` known tests run first because the
+    /// graph connects them to the changed files, or selection
+    /// was uncertain / opted out and the full suite carries
+    /// the gate alone. `reason` states which, never silent.
+    /// The full suite still runs before completion review.
+    TestSelection {
+        selected: usize,
+        total: usize,
+        reason: String,
+    },
     /// A code/debug reply asked to read a file but named none — the
     /// `read` object's `file` was missing, empty, or whitespace
     /// only — so the run re-prompted the same role once, stating a

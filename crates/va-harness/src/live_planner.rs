@@ -206,6 +206,10 @@ pub struct LivePlannerConfig {
     /// the role map's `limits.transport_retry_budget_ms` by the
     /// run/eval layers; the default is one default call timeout.
     pub transport_retry_budget_ms: u64,
+    /// Graph test-selection opt-out (ADR-099): true = always
+    /// run the full suite alone, never a selected-first pass.
+    /// Filled from `limits.test_selection` by run/eval layers.
+    pub test_selection_always_full: bool,
     /// Operator-pinned strength tiers from `.ai/agent_roles.json`
     /// (role slug -> tier, ADR-081). A pin beats derivation for
     /// that role entirely: step sizing and harness weight follow
@@ -279,6 +283,7 @@ impl LivePlannerConfig {
             call_timeout_ms: None,
             role_call_timeout_ms: BTreeMap::new(),
             transport_retry_budget_ms: va_core::agent_roles::DEFAULT_TRANSPORT_RETRY_BUDGET_MS,
+            test_selection_always_full: false,
             role_tier_overrides: BTreeMap::new(),
             model_signals: BTreeMap::new(),
             role_model_hints: BTreeMap::new(),
@@ -515,6 +520,19 @@ pub struct LiveRouterPlanner {
     /// wherever the check flags are reset. A lens with no test
     /// command never sets this; the check alone stands.
     canonical_test_emitted: bool,
+    /// ADR-099: graph-selected tests already ran since the
+    /// last patch. Reset wherever the gate flags reset.
+    selected_test_emitted: bool,
+    /// Files patched in this task (ADR-099): the changed set
+    /// test selection connects tests to. Reset by begin_task.
+    changed_files: BTreeSet<PathBuf>,
+    /// A selected-test pass failed (ADR-099): the next gate
+    /// skips selection and runs the full suite, so the full
+    /// evidence lands after the fix, before review.
+    test_selection_force_full: bool,
+    /// Last selection decision (selected, total, reason) for
+    /// eval/summary reporting; never silent.
+    last_test_selection: Option<(usize, usize, String)>,
     /// Boss completion reviews run in this segment (ADR-050): the
     /// `attempt` number on the `CompletionReview` event. Reset by
     /// `begin_task`; a resumed segment starts a fresh count, like
@@ -773,6 +791,10 @@ impl LiveRouterPlanner {
             verification_emitted: false,
             canonical_verification_emitted: false,
             canonical_test_emitted: false,
+            selected_test_emitted: false,
+            changed_files: BTreeSet::new(),
+            test_selection_force_full: false,
+            last_test_selection: None,
             completion_reviews: 0,
             completion_review_rejections: 0,
             pending_completion_missing: Vec::new(),
@@ -1084,6 +1106,12 @@ impl LiveRouterPlanner {
         self.atomic_step_count
     }
 
+    /// Last graph test-selection decision (ADR-099):
+    /// (selected, total, reason).
+    pub fn last_test_selection(&self) -> Option<&(usize, usize, String)> {
+        self.last_test_selection.as_ref()
+    }
+
     /// Resolved role → model map for the roles actually used so far.
     /// Only roles the run resolved appear here — never a guess.
     pub fn models_used(&self) -> &BTreeMap<String, String> {
@@ -1173,6 +1201,10 @@ impl LiveRouterPlanner {
         self.verification_emitted = false;
         self.canonical_verification_emitted = false;
         self.canonical_test_emitted = false;
+        self.selected_test_emitted = false;
+        self.changed_files.clear();
+        self.test_selection_force_full = false;
+        self.last_test_selection = None;
         self.completion_reviews = 0;
         self.completion_review_rejections = 0;
         self.pending_completion_missing.clear();
@@ -1358,22 +1390,24 @@ impl LiveRouterPlanner {
         answer
     }
 
-    /// ADR-082: dependency edges near the task for the Boss
-    /// prompt, byte-budgeted. Empty when nothing is near: the
-    /// Boss prompt then carries no edge section at all.
+    /// ADR-099: blast-radius section for the Boss prompt —
+    /// graph-decided scope replacing the ADR-082 edge list.
+    /// Byte-bounded; empty when no unique seed is near.
     fn boss_edge_section(&mut self, session: &Session) -> String {
         self.ensure_resolved_edges(session);
         let Some(map) = &self.repomap_map else {
             return String::new();
         };
         let task = self.task_text();
-        let rendered = map.render_edges_near(&task, &[], 1024, &self.resolved_edges);
+        let tier = self.role_tier("code");
+        let (_, tier_files) = tier.step_caps();
+        let (_, atomic_files) = tier.atomic_step_caps();
+        let rendered =
+            map.render_blast_radius(&task, &self.resolved_edges, 1024, tier_files, atomic_files);
         if rendered.is_empty() {
             String::new()
         } else {
-            format!(
-                "DEPENDENCY EDGES NEAR THE TASK (exact/resolved = known target; ambiguous = several same-name definitions, target not claimed)\n{rendered}\n"
-            )
+            format!("{rendered}\n")
         }
     }
 
@@ -2705,8 +2739,9 @@ impl LiveRouterPlanner {
             ),
             None => String::new(),
         };
-        // ADR-082: dependency edges near the task (<=1 KiB, empty
-        // when nothing is near) so related files land in one step.
+        // ADR-099: blast radius near the task (<=1 KiB, empty
+        // when nothing is near): graph-decided scope so related
+        // files land in one step, atomic set pre-filled.
         let edge_section = self.boss_edge_section(session);
         // ADR-086: the recipe catalog (name+description lines
         // only, byte-bounded at discovery) rides the Boss prompt;
@@ -2729,7 +2764,7 @@ impl LiveRouterPlanner {
              - Plan steps only for work the WORKSPACE FILES inventory shows is missing or stub-sized. Do not plan steps for a file that already looks complete unless the TASK demands changing it.\n\
              - If a still-missing section is present above, the plan must target exactly those items.\n\
              - Step size: at most {max_targets} targets across at most {max_files} file(s) in one step (coder tier: {code_tier}). Plan finer steps than that when the work allows; targets past the cap are deferred to later steps, not executed now.\n\
-             - When DEPENDENCY EDGES are present, keep edge-adjacent files in the same step when the cap allows; an ambiguous edge names no target file, so do not guess one.\n\
+             - When BLAST RADIUS is present, its must-consider files are the graph-decided scope: keep them in the same step when the cap allows, follow its ATOMIC SUGGESTION when present, and never guess an ambiguous target.\n\
              - Orient via graph first: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries); plan from the bounded answer. Ambiguous claims no target.\n\
              - Atomic change: if the TASK changes a function signature or an enum variant (definition + sites must compile together), declare \"atomic\":{{\"symbol\":\"<defined function/type name>\",\"files\":[definition file + EVERY caller/match-site file]}} and target every atomic file in this one plan; caps raise for this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Every atomic file must be linked to the symbol (graph edge or reference); an unrelated or over-cap atomic declaration is rejected. Otherwise reply \"atomic\":null. Graph_query first only if you do not know the sites. A partial signature/variant change does not compile, so never plan only some of the sites.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
@@ -4273,6 +4308,13 @@ impl LiveRouterPlanner {
                 self.verification_emitted = false;
                 self.canonical_verification_emitted = false;
                 self.canonical_test_emitted = false;
+                self.selected_test_emitted = false;
+                self.selected_test_emitted = false;
+                for action in &patches {
+                    if let Action::Patch { path, .. } | Action::Rewrite { path, .. } = action {
+                        self.changed_files.insert(path.clone());
+                    }
+                }
                 // ADR-098: track progress through the atomic
                 // set. A partial reply that patched at least
                 // one new declared file is expected progress:
@@ -5131,6 +5173,78 @@ impl LiveRouterPlanner {
         self.language().test_command(&self.config.repo_root)
     }
 
+    /// ADR-099 selection decision: (selected, total, reason,
+    /// command). Command is `Some` only for a certain,
+    /// proper-subset selection on a `cargo test` gate.
+    fn test_selection_decision(
+        &mut self,
+        canonical_test: &str,
+    ) -> (usize, usize, String, Option<String>) {
+        if self.config.test_selection_always_full {
+            return (
+                0,
+                0,
+                "always_full opt-out; full suite alone".to_string(),
+                None,
+            );
+        }
+        if self.test_selection_force_full {
+            return (
+                0,
+                0,
+                "selected pass failed; full suite carries the gate".to_string(),
+                None,
+            );
+        }
+        if canonical_test != "cargo test" {
+            return (
+                0,
+                0,
+                format!("test command `{canonical_test}` has no name filter; full suite alone"),
+                None,
+            );
+        }
+        // Refresh the live graph so selection sees final files.
+        self.repomap_dirty = true;
+        self.ensure_repomap();
+        let Some(map) = &self.repomap_map else {
+            return (
+                0,
+                0,
+                "no repository map; full suite alone".to_string(),
+                None,
+            );
+        };
+        let changed: Vec<PathBuf> = self.changed_files.iter().cloned().collect();
+        let selection = map.select_tests(&changed, &self.resolved_edges);
+        if let Some(reason) = selection.uncertain_reason {
+            return (
+                0,
+                selection.total,
+                format!("uncertain: {reason}; full suite alone"),
+                None,
+            );
+        }
+        if selection.selected.len() >= selection.total {
+            return (
+                selection.selected.len(),
+                selection.total,
+                "selection is the whole suite; full run stands".to_string(),
+                None,
+            );
+        }
+        let command = format!("cargo test -- {}", selection.selected.join(" "));
+        (
+            selection.selected.len(),
+            selection.total,
+            format!(
+                "graph-connected to {} changed file(s); full suite still runs before review",
+                changed.len()
+            ),
+            Some(command),
+        )
+    }
+
     /// The ADR-028/039 terminal gate alone: the next verification
     /// that must still run before `Done` may be considered, or
     /// `None` when the gate has passed on the current file state
@@ -5143,7 +5257,15 @@ impl LiveRouterPlanner {
     /// review, not straight to `Done`. Production callers must go
     /// through `next_terminal_action`; this seam exists so the gate
     /// sequence itself stays unit-testable without a model call.
+    #[cfg(test)]
     fn next_gate_action(&mut self) -> Result<Option<Action>, EngineError> {
+        self.next_gate_action_in(None)
+    }
+
+    fn next_gate_action_in(
+        &mut self,
+        session: Option<&Session>,
+    ) -> Result<Option<Action>, EngineError> {
         // The terminal verification is Debug's job; Done uses no tool.
         self.action_role = Some("debug".to_string());
         let canonical = self.canonical_verification_command();
@@ -5191,6 +5313,32 @@ impl LiveRouterPlanner {
             return Ok(Some(Action::Verify {
                 command: canonical.clone(),
             }));
+        }
+        // ADR-099: graph-selected tests run first when the
+        // graph can decide; the full canonical test below
+        // still runs before completion review, so selection
+        // only orders the gate and catches connected failures
+        // early. Uncertain/opted-out/forced-full selection is
+        // stated in the event + summary, never silent.
+        if !self.selected_test_emitted {
+            self.selected_test_emitted = true;
+            if let Some(test) = self.canonical_test_command() {
+                let decision = self.test_selection_decision(&test);
+                self.last_test_selection = Some((decision.0, decision.1, decision.2.clone()));
+                if let Some(session) = session {
+                    self.emit(
+                        AgentEventKind::TestSelection {
+                            selected: decision.0,
+                            total: decision.1,
+                            reason: decision.2.clone(),
+                        },
+                        session,
+                    );
+                }
+                if let Some(command) = decision.3 {
+                    return Ok(Some(Action::Verify { command }));
+                }
+            }
         }
         // The second half of the ADR-039 gate: the canonical test
         // command runs after the check, on the same final file
@@ -5260,7 +5408,7 @@ impl LiveRouterPlanner {
     /// fallback exhaustion) aborts naming the review failure —
     /// `Done` is never accepted on a review that did not happen.
     fn next_terminal_action(&mut self, session: &Session) -> Result<Action, EngineError> {
-        if let Some(action) = self.next_gate_action()? {
+        if let Some(action) = self.next_gate_action_in(Some(session))? {
             return Ok(action);
         }
         // ADR-098: the gate passed on the full atomic set —
@@ -5835,6 +5983,12 @@ impl Planner for LiveRouterPlanner {
         // Mock/offline runs keep deterministic fail-fast semantics.
         if !self.is_live() {
             return false;
+        }
+        // ADR-099: a selected-test failure forces the full
+        // suite on the next gate pass (after the fix), so the
+        // full evidence lands before completion review.
+        if failure.command.starts_with("cargo test -- ") {
+            self.test_selection_force_full = true;
         }
         // A patch may have landed before verification failed.
         self.repomap_dirty = true;
@@ -13976,8 +14130,8 @@ mod tests {
     }
 
     #[test]
-    fn boss_edge_section_names_adjacent_files_bounded() {
-        // ADR-082: edges near the task reach the Boss prompt,
+    fn boss_blast_radius_section_names_radius_files_bounded() {
+        // ADR-099: blast radius near the task reaches the Boss prompt,
         // byte-budgeted; rust-analyzer absence falls back to text
         // edges (this machine may or may not have it — either way
         // the section renders and the attempt is once per
@@ -13995,7 +14149,8 @@ mod tests {
         let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
         let session = Session::new();
         let section = planner.boss_edge_section(&session);
-        assert!(section.contains("DEPENDENCY EDGES"), "{section}");
+        assert!(section.contains("BLAST RADIUS"), "{section}");
+        assert!(section.contains("src/lib.rs"), "{section}");
         assert!(section.contains("parse"), "{section}");
         assert!(section.len() <= 1024 + 256, "{}", section.len());
         assert!(planner.graph_attempted_fingerprint.is_some());
@@ -14345,6 +14500,44 @@ mod tests {
             }
             other => panic!("expected Verify({command}), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn terminal_gate_runs_selected_tests_first_then_full_suite() {
+        // ADR-099: graph-connected tests first, full suite
+        // still before Done/review; decision stated.
+        let root = temp_root("terminal-gate-selected");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn format_price(c: i64) -> String { c.to_string() }\n#[cfg(test)]\nmod tests { #[test] fn price_formats() { super::format_price(1); } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/other.rs"),
+            "pub fn other() {}\n#[test] fn other_test() { other(); }\n",
+        )
+        .unwrap();
+        let mut planner = terminal_planner(&root, None);
+        planner.changed_files.insert(PathBuf::from("src/lib.rs"));
+        expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        expect_terminal_verify(&mut planner, "cargo test -- price_formats");
+        expect_terminal_verify(&mut planner, "cargo test");
+        assert!(matches!(planner.next_gate_action(), Ok(None)));
+        let decision = planner.last_test_selection().expect("decision stated");
+        assert_eq!((decision.0, decision.1), (1, 2));
+        // Opt-out: full suite alone.
+        let mut planner = terminal_planner(&root, None);
+        planner.config.test_selection_always_full = true;
+        planner.changed_files.insert(PathBuf::from("src/lib.rs"));
+        expect_terminal_verify(&mut planner, "cargo check --all-targets");
+        expect_terminal_verify(&mut planner, "cargo test");
+        assert!(planner
+            .last_test_selection()
+            .unwrap()
+            .2
+            .contains("always_full"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

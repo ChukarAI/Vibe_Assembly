@@ -1774,6 +1774,7 @@ fn execute_run(
     config.reasoning_effort = req.effort;
     config.max_cost_micros = roles.limits.max_cost_micros;
     config.transport_retry_budget_ms = roles.limits.transport_retry_budget_ms;
+    config.test_selection_always_full = roles.limits.test_selection_always_full;
     config.initial_cost_micros = base.cost_micros;
     // Sticky fallbacks from the previous segment (ADR-049): the
     // record carries each role's current model; the planner seeds

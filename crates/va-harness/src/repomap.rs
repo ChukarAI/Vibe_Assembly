@@ -95,6 +95,11 @@ pub struct FileMapEntry {
     pub imports: Vec<ImportRef>,
     #[serde(skip)]
     pub calls: Vec<CallRef>,
+    /// `#[test]` function names observed in this file
+    /// (ADR-099 test selection). Not serialized, like the
+    /// other raw observations.
+    #[serde(skip)]
+    pub test_names: Vec<String>,
     /// Live-graph file stamp (ADR-096): byte length + mtime at
     /// scan time. A refresh stats every indexable file and only
     /// reads/rescans files whose stamp moved (then hash-checks
@@ -329,6 +334,7 @@ impl RepoMap {
         let blocks = segment_blocks(content);
         let symbols = extract_symbols(rel_path, content, &blocks);
         let (imports, calls) = extract_references(rel_path, content, &symbols);
+        let test_names = extract_test_names(content);
         if self.generation == 0 {
             self.generation = 1;
             self.updated_at_ms = graph_now_ms();
@@ -344,6 +350,7 @@ impl RepoMap {
                 symbols,
                 imports,
                 calls,
+                test_names,
                 file_len: stamp.0,
                 modified_nanos: stamp.1,
             },
@@ -597,6 +604,50 @@ fn is_indexable_source(path: &Path) -> bool {
 }
 
 /// Extract structural symbols from source code and bind them to code blocks.
+/// `#[test]` / `#[tokio::test]` function names, in source
+/// order (ADR-099). Attribute on one line, `fn name` within
+/// the next three lines (other attributes may intervene).
+fn extract_test_names(content: &str) -> Vec<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut names = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if !(t.contains("#[test") || t.contains("::test]") || t.contains("::test(")) {
+            continue;
+        }
+        // Same-line `#[test] fn name()` counts too.
+        if let Some(pos) = t.find("fn ") {
+            let rest = &t[pos + 3..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+            continue;
+        }
+        for next in lines.iter().skip(i + 1).take(4) {
+            let n = next.trim();
+            if n.starts_with("#[") {
+                continue;
+            }
+            if let Some(pos) = n.find("fn ") {
+                let rest = &n[pos + 3..];
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            break;
+        }
+    }
+    names
+}
+
 pub fn extract_symbols(file_path: &Path, content: &str, blocks: &[Block]) -> Vec<SymbolEntry> {
     let ext = file_path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let lines: Vec<&str> = content.lines().collect();
@@ -1323,6 +1374,363 @@ impl RepoMap {
             updated_at_ms: self.updated_at_ms,
             checked_at_ms: self.checked_at_ms,
             stale_reason: self.stale_reason.clone(),
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Graph decision engine I (ADR-099): blast radius + test selection
+//
+// The graph makes deterministic decisions, the model makes
+// content decisions. Blast radius decides scope (which files
+// a change reaches), test selection decides which tests run
+// first. Only Exact/Resolved edges decide; ambiguous edges
+// are counted and reported, never traversed and never given
+// a target — the ADR-082 honesty rule. The check+test gate
+// still has the final word: selection only orders the gate,
+// the full suite always runs before completion review.
+
+/// One file inside a blast radius.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlastFile {
+    pub path: PathBuf,
+    /// 0 = seed definition file, 1 = direct dependent,
+    /// 2 = dependent of a dependent.
+    pub depth: usize,
+    /// Strongest confidence that reached this file.
+    pub confidence: EdgeConfidence,
+    /// Symbols through which the radius reached this file.
+    pub via: Vec<String>,
+}
+
+/// Deterministic change scope from the graph (ADR-099).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlastRadius {
+    /// Unique-definition symbols the radius was seeded from.
+    pub seed_symbols: Vec<String>,
+    pub files: Vec<BlastFile>,
+    /// Ambiguous edges touching the seeds: reported, never
+    /// traversed, never deciding.
+    pub ambiguous_edges: usize,
+    /// Seed names with several definitions: identity not
+    /// claimed, so they seeded nothing.
+    pub ambiguous_seeds: Vec<String>,
+}
+
+impl BlastRadius {
+    pub fn file_paths(&self) -> Vec<PathBuf> {
+        self.files.iter().map(|f| f.path.clone()).collect()
+    }
+}
+
+/// Graph-selected tests for one gate pass (ADR-099).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestSelection {
+    /// Selected test names, sorted, deduplicated.
+    pub selected: Vec<String>,
+    /// Every `#[test]` name the graph knows.
+    pub total: usize,
+    /// Why selection cannot decide and the full suite must
+    /// carry the gate alone. `None` = selection is certain
+    /// enough to run first (full suite still runs after).
+    pub uncertain_reason: Option<String>,
+    /// Ambiguous links from test files toward changed
+    /// symbols: counted, never deciding.
+    pub ambiguous_links: usize,
+}
+
+fn confidence_rank(c: EdgeConfidence) -> u8 {
+    match c {
+        EdgeConfidence::Resolved => 0,
+        EdgeConfidence::Exact => 1,
+        EdgeConfidence::Ambiguous => 2,
+    }
+}
+
+impl RepoMap {
+    /// Blast radius for task-mentioned symbols plus priority
+    /// files, reverse-traversing Exact/Resolved dependents
+    /// to `max_depth` (clamped 1..=2). Ambiguous seeds and
+    /// edges are counted, never traversed.
+    pub fn blast_radius(
+        &self,
+        task: &str,
+        priority_files: &[PathBuf],
+        resolved: &[RepoEdge],
+        max_depth: usize,
+    ) -> BlastRadius {
+        let max_depth = max_depth.clamp(1, 2);
+        // Seed symbols: mentioned in the task, unique def only.
+        let mut mentioned: BTreeSet<String> = BTreeSet::new();
+        for entry in self.files.values() {
+            for sym in &entry.symbols {
+                if sym.name.len() >= 3 && contains_word(task, &sym.name) {
+                    mentioned.insert(sym.name.clone());
+                }
+            }
+        }
+        let mut seed_symbols: Vec<String> = Vec::new();
+        let mut ambiguous_seeds: Vec<String> = Vec::new();
+        let mut seed_files: BTreeSet<PathBuf> = priority_files
+            .iter()
+            .map(|p| normalize_rel_path(p))
+            .filter(|p| self.files.contains_key(p))
+            .collect();
+        for name in mentioned {
+            let defs: Vec<&PathBuf> = self
+                .files
+                .iter()
+                .filter(|(_, e)| e.symbols.iter().any(|s| s.name == name))
+                .map(|(p, _)| p)
+                .collect();
+            if defs.len() == 1 {
+                seed_symbols.push(name);
+                seed_files.insert(defs[0].clone());
+            } else if defs.len() > 1 {
+                ambiguous_seeds.push(name);
+            }
+        }
+
+        let edges = self.edges_with_resolved(resolved);
+        let ambiguous_edges = edges
+            .iter()
+            .filter(|e| {
+                e.confidence == EdgeConfidence::Ambiguous
+                    && (seed_symbols.contains(&e.to_symbol)
+                        || ambiguous_seeds.contains(&e.to_symbol))
+            })
+            .count();
+
+        // Reverse BFS over files+symbols. Frontier symbols are
+        // the seeds, then caller symbols of dependents.
+        let mut reached: BTreeMap<PathBuf, BlastFile> = BTreeMap::new();
+        for file in &seed_files {
+            reached.insert(
+                file.clone(),
+                BlastFile {
+                    path: file.clone(),
+                    depth: 0,
+                    confidence: EdgeConfidence::Exact,
+                    via: seed_symbols.clone(),
+                },
+            );
+        }
+        let mut frontier_symbols: BTreeSet<String> = seed_symbols.iter().cloned().collect();
+        let mut frontier_files: BTreeSet<PathBuf> = seed_files.clone();
+        for depth in 1..=max_depth {
+            let mut next_symbols: BTreeSet<String> = BTreeSet::new();
+            let mut next_files: BTreeSet<PathBuf> = BTreeSet::new();
+            for edge in &edges {
+                if edge.confidence == EdgeConfidence::Ambiguous {
+                    continue; // never decides, never traversed
+                }
+                let touches = frontier_symbols.contains(&edge.to_symbol)
+                    || edge
+                        .to_file
+                        .as_ref()
+                        .is_some_and(|f| frontier_files.contains(f));
+                if !touches || reached.contains_key(&edge.from_file) {
+                    continue;
+                }
+                let entry = reached
+                    .entry(edge.from_file.clone())
+                    .or_insert_with(|| BlastFile {
+                        path: edge.from_file.clone(),
+                        depth,
+                        confidence: edge.confidence,
+                        via: Vec::new(),
+                    });
+                if confidence_rank(edge.confidence) < confidence_rank(entry.confidence) {
+                    entry.confidence = edge.confidence;
+                }
+                if !entry.via.contains(&edge.to_symbol) {
+                    entry.via.push(edge.to_symbol.clone());
+                }
+                next_files.insert(edge.from_file.clone());
+                if let Some(caller) = &edge.from_symbol {
+                    next_symbols.insert(caller.clone());
+                }
+            }
+            frontier_symbols = next_symbols;
+            frontier_files = next_files;
+            if frontier_files.is_empty() {
+                break;
+            }
+        }
+        let mut files: Vec<BlastFile> = reached.into_values().collect();
+        files.sort_by(|a, b| a.depth.cmp(&b.depth).then(a.path.cmp(&b.path)));
+        BlastRadius {
+            seed_symbols,
+            files,
+            ambiguous_edges,
+            ambiguous_seeds,
+        }
+    }
+
+    /// Boss-prompt blast-radius section (ADR-099), byte
+    /// bounded. Empty when no unique seed is near the task.
+    /// When the radius spans more files than the ordinary
+    /// tier cap but fits the atomic cap, the section carries
+    /// a deterministic atomic suggestion with the file set
+    /// pre-filled; the Boss still declares, validation is
+    /// unchanged.
+    pub fn render_blast_radius(
+        &self,
+        task: &str,
+        resolved: &[RepoEdge],
+        max_bytes: usize,
+        tier_file_cap: usize,
+        atomic_file_cap: usize,
+    ) -> String {
+        let radius = self.blast_radius(task, &[], resolved, 2);
+        if radius.seed_symbols.is_empty() {
+            return String::new();
+        }
+        let mut out = format!(
+            "BLAST RADIUS for {} (graph-decided scope; exact/resolved dependents only, ambiguous counted not claimed):\n",
+            radius.seed_symbols.join(", ")
+        );
+        let mut shown = 0usize;
+        for file in &radius.files {
+            let line = format!(
+                "- {} depth {} via {} ({}) must-consider\n",
+                crate::display_rel_path(&file.path),
+                file.depth,
+                file.via.join(","),
+                file.confidence.as_str()
+            );
+            if out.len() + line.len() > max_bytes {
+                break;
+            }
+            out.push_str(&line);
+            shown += 1;
+        }
+        if shown < radius.files.len() {
+            out.push_str(&format!(
+                "[... {} more radius files omitted ...]\n",
+                radius.files.len() - shown
+            ));
+        }
+        if radius.ambiguous_edges > 0 || !radius.ambiguous_seeds.is_empty() {
+            out.push_str(&format!(
+                "ambiguous: {} edge(s) not claimed{}; do not guess their targets\n",
+                radius.ambiguous_edges,
+                if radius.ambiguous_seeds.is_empty() {
+                    String::new()
+                } else {
+                    format!("; ambiguous seed(s): {}", radius.ambiguous_seeds.join(", "))
+                }
+            ));
+        }
+        // Atomic set = definition + direct dependents only
+        // (depth <= 1): ADR-098 validation requires every
+        // atomic file linked to the symbol, so a depth-2
+        // radius file in the suggestion would be rejected —
+        // the suggestion must never pre-fill a set its own
+        // validator refuses (live wave-17 finding).
+        let atomic_files: Vec<&BlastFile> = radius.files.iter().filter(|f| f.depth <= 1).collect();
+        let n = atomic_files.len();
+        if n > tier_file_cap && n <= atomic_file_cap && radius.seed_symbols.len() == 1 {
+            let files: Vec<String> = atomic_files
+                .iter()
+                .map(|f| format!("\"{}\"", crate::display_rel_path(&f.path)))
+                .collect();
+            out.push_str(&format!(
+                "ATOMIC SUGGESTION (graph): radius spans {n} files, over the {tier_file_cap}-file step cap; declare \"atomic\":{{\"symbol\":\"{}\",\"files\":[{}]}} and target every file in this plan\n",
+                radius.seed_symbols[0],
+                files.join(",")
+            ));
+        }
+        out
+    }
+
+    /// Tests connected to changed files via Exact/Resolved
+    /// edges (ADR-099): tests in changed files, tests whose
+    /// caller edge targets a changed symbol, and every test
+    /// in a file importing a changed file/symbol. Uncertain
+    /// (full suite alone) when: config/build files changed,
+    /// no tests known/found, or only ambiguous links exist.
+    pub fn select_tests(&self, changed_files: &[PathBuf], resolved: &[RepoEdge]) -> TestSelection {
+        let total: usize = self.files.values().map(|f| f.test_names.len()).sum();
+        let changed: BTreeSet<PathBuf> = changed_files
+            .iter()
+            .map(|p| normalize_rel_path(p))
+            .collect();
+        let uncertain = |reason: &str, ambiguous_links: usize| TestSelection {
+            selected: Vec::new(),
+            total,
+            uncertain_reason: Some(reason.to_string()),
+            ambiguous_links,
+        };
+        if changed.iter().any(|p| {
+            let s = crate::display_rel_path(p);
+            s.ends_with("Cargo.toml")
+                || s.ends_with("Cargo.lock")
+                || s.ends_with("build.rs")
+                || s.ends_with(".toml")
+                || s.ends_with(".json")
+                || s.ends_with(".yaml")
+                || s.ends_with(".yml")
+        }) {
+            return uncertain("config/build file changed", 0);
+        }
+        if total == 0 {
+            return uncertain("no tests known to the graph", 0);
+        }
+        let changed_symbols: BTreeSet<String> = changed
+            .iter()
+            .filter_map(|p| self.files.get(p))
+            .flat_map(|e| e.symbols.iter().map(|s| s.name.clone()))
+            .collect();
+        let edges = self.edges_with_resolved(resolved);
+        let mut selected: BTreeSet<String> = BTreeSet::new();
+        // Tests living in changed files always run first.
+        for path in &changed {
+            if let Some(entry) = self.files.get(path) {
+                selected.extend(entry.test_names.iter().cloned());
+            }
+        }
+        let mut ambiguous_links = 0usize;
+        for edge in &edges {
+            let from_tests = self.files.get(&edge.from_file).map(|e| &e.test_names);
+            let Some(test_names) = from_tests.filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            let touches = changed_symbols.contains(&edge.to_symbol)
+                || edge.to_file.as_ref().is_some_and(|f| changed.contains(f));
+            if !touches {
+                continue;
+            }
+            match edge.confidence {
+                EdgeConfidence::Ambiguous => ambiguous_links += 1,
+                _ => {
+                    // Caller is a test itself: that test. Import
+                    // (no caller): every test in the file.
+                    match &edge.from_symbol {
+                        Some(caller) if test_names.contains(caller) => {
+                            selected.insert(caller.clone());
+                        }
+                        Some(_) => {}
+                        None => selected.extend(test_names.iter().cloned()),
+                    }
+                }
+            }
+        }
+        if selected.is_empty() {
+            return uncertain(
+                if ambiguous_links > 0 {
+                    "only ambiguous links from tests to changed symbols"
+                } else {
+                    "no graph-connected tests found"
+                },
+                ambiguous_links,
+            );
+        }
+        TestSelection {
+            selected: selected.into_iter().collect(),
+            total,
+            uncertain_reason: None,
+            ambiguous_links,
         }
     }
 }
@@ -2704,5 +3112,84 @@ mod edge_tests {
         assert_eq!(edges[0].to_file.as_deref(), Some(Path::new("src/b.rs")));
         // Malformed bytes error, never panic.
         assert!(parse_scip_edges(&[0xff, 0xff, 0xff], &map).is_err());
+    }
+
+    fn radius_map() -> RepoMap {
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(Path::new("src/price.rs"), "pub fn format_price(c: i64) -> String { c.to_string() }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn price_formats() { super::format_price(1); }\n}\n");
+        map.add_file(
+            Path::new("src/cart.rs"),
+            "use crate::price::format_price;\npub fn cart_total() -> String { format_price(2) }\n",
+        );
+        map.add_file(
+            Path::new("src/report.rs"),
+            "pub fn report() -> String { crate::cart::cart_total() }\n",
+        );
+        map.add_file(
+            Path::new("src/other.rs"),
+            "pub fn shared() {}\n#[test]\nfn other_test() { shared(); }\n",
+        );
+        map.add_file(Path::new("src/dup.rs"), "pub fn shared() {}\n");
+        map
+    }
+
+    #[test]
+    fn blast_radius_traverses_exact_dependents_and_counts_ambiguous() {
+        let map = radius_map();
+        let radius = map.blast_radius("change format_price signature", &[], &[], 2);
+        let paths: Vec<String> = radius
+            .files
+            .iter()
+            .map(|f| crate::display_rel_path(&f.path))
+            .collect();
+        assert!(paths.contains(&"src/price.rs".to_string()), "{paths:?}");
+        assert!(paths.contains(&"src/cart.rs".to_string()), "{paths:?}");
+        assert!(paths.contains(&"src/report.rs".to_string()), "{paths:?}");
+        assert_eq!(
+            radius
+                .files
+                .iter()
+                .find(|f| f.path == Path::new("src/report.rs"))
+                .unwrap()
+                .depth,
+            2
+        );
+        // Ambiguous seed seeds nothing and is reported.
+        let amb = map.blast_radius("change shared", &[], &[], 2);
+        assert!(amb.seed_symbols.is_empty());
+        assert_eq!(amb.ambiguous_seeds, vec!["shared".to_string()]);
+        // Render: bounded, suggestion when over tier cap.
+        let rendered = map.render_blast_radius("change format_price", &[], 1024, 1, 6);
+        assert!(rendered.contains("BLAST RADIUS"), "{rendered}");
+        assert!(rendered.contains("ATOMIC SUGGESTION"), "{rendered}");
+        assert!(rendered.contains("\"src/cart.rs\""), "{rendered}");
+        // Depth-2 report.rs is must-consider, never in the
+        // atomic suggestion (validator would reject it).
+        let suggestion = rendered.split("ATOMIC SUGGESTION").nth(1).unwrap();
+        assert!(!suggestion.contains("report.rs"), "{rendered}");
+        assert!(rendered.len() <= 1024 + 256);
+        assert!(map
+            .render_blast_radius("write prose", &[], 1024, 2, 6)
+            .is_empty());
+    }
+
+    #[test]
+    fn test_selection_connected_first_and_fallbacks() {
+        let map = radius_map();
+        let sel = map.select_tests(&[PathBuf::from("src/price.rs")], &[]);
+        assert_eq!(sel.uncertain_reason, None, "{sel:?}");
+        assert!(
+            sel.selected.contains(&"price_formats".to_string()),
+            "{sel:?}"
+        );
+        assert!(!sel.selected.contains(&"other_test".to_string()), "{sel:?}");
+        assert_eq!(sel.total, 2);
+        // Config change: uncertain, full suite alone.
+        let cfg = map.select_tests(&[PathBuf::from("Cargo.toml")], &[]);
+        assert!(cfg.uncertain_reason.is_some());
+        assert!(cfg.selected.is_empty());
+        // No connected tests: uncertain.
+        let none = map.select_tests(&[PathBuf::from("src/report.rs")], &[]);
+        assert!(none.uncertain_reason.is_some(), "{none:?}");
     }
 }

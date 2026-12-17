@@ -266,6 +266,11 @@ pub struct AgentLimits {
     /// workspace-write. Additive optional, written only when
     /// non-default, fail-closed on an unknown slug.
     pub sandbox_mode: SandboxMode,
+    /// Graph test selection opt-out (ADR-099):
+    /// `limits.test_selection` (`graph|always_full`), default
+    /// graph. Additive optional, written only when
+    /// `always_full`, fail-closed on an unknown slug.
+    pub test_selection_always_full: bool,
 }
 
 impl Default for AgentLimits {
@@ -277,6 +282,7 @@ impl Default for AgentLimits {
             max_depth: DEFAULT_MAX_DEPTH,
             transport_retry_budget_ms: DEFAULT_TRANSPORT_RETRY_BUDGET_MS,
             sandbox_mode: SandboxMode::default(),
+            test_selection_always_full: false,
         }
     }
 }
@@ -648,6 +654,26 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
             .as_object()
             .ok_or_else(|| format!("invalid {AGENT_ROLES_FILE}: `limits` must be an object"))?;
         for (key, v) in limits_obj {
+            if key == "test_selection" {
+                if version != u64::from(AGENT_ROLES_VERSION) {
+                    return Err(format!(
+                        "invalid {AGENT_ROLES_FILE}: `test_selection` needs schema version {AGENT_ROLES_VERSION}"
+                    ));
+                }
+                let s = v.as_str().ok_or_else(|| {
+                    format!("invalid {AGENT_ROLES_FILE}: `test_selection` must be a string")
+                })?;
+                out.limits.test_selection_always_full = match s {
+                    "graph" => false,
+                    "always_full" => true,
+                    other => {
+                        return Err(format!(
+                            "invalid {AGENT_ROLES_FILE}: unknown test_selection `{other}` (expected graph|always_full)"
+                        ))
+                    }
+                };
+                continue;
+            }
             if key == "sandbox_mode" {
                 if version != u64::from(AGENT_ROLES_VERSION) {
                     return Err(format!(
@@ -784,6 +810,12 @@ pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
         limits.insert(
             "sandbox_mode".to_string(),
             Value::String(roles.limits.sandbox_mode.as_str().to_string()),
+        );
+    }
+    if roles.limits.test_selection_always_full {
+        limits.insert(
+            "test_selection".to_string(),
+            Value::String("always_full".to_string()),
         );
     }
     if roles.limits.transport_retry_budget_ms != DEFAULT_TRANSPORT_RETRY_BUDGET_MS {
@@ -1285,6 +1317,30 @@ mod tests {
             r#"{"version": 3, "roles": {}, "limits": {"sandbox_mode": "full"}}"#,
             r#"{"version": 3, "roles": {}, "limits": {"sandbox_mode": 1}}"#,
             r#"{"version": 2, "roles": {}, "limits": {"sandbox_mode": "read-only"}}"#,
+        ] {
+            assert!(parse_agent_roles(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn limits_test_selection_parses_round_trips_and_fails_closed() {
+        let doc = r#"{"version": 3, "roles": {},
+            "limits": {"test_selection": "always_full"}}"#;
+        let roles = parse_agent_roles(doc).unwrap();
+        assert!(roles.limits.test_selection_always_full);
+        let serialized = serialize_agent_roles(&roles);
+        assert!(
+            serialized.contains("\"test_selection\": \"always_full\""),
+            "{serialized}"
+        );
+        assert_eq!(parse_agent_roles(&serialized).unwrap(), roles);
+        let plain = parse_agent_roles(r#"{"version": 3, "roles": {}}"#).unwrap();
+        assert!(!plain.limits.test_selection_always_full);
+        assert!(!serialize_agent_roles(&plain).contains("test_selection"));
+        for bad in [
+            r#"{"version": 3, "roles": {}, "limits": {"test_selection": "some"}}"#,
+            r#"{"version": 3, "roles": {}, "limits": {"test_selection": 1}}"#,
+            r#"{"version": 2, "roles": {}, "limits": {"test_selection": "graph"}}"#,
         ] {
             assert!(parse_agent_roles(bad).is_err(), "{bad}");
         }

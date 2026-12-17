@@ -1327,6 +1327,11 @@ pub struct RunSummary {
     /// the event log. The cheaper alternative to code reads.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub graph_queries: u32,
+    /// Last graph test-selection decision (ADR-099), e.g.
+    /// `selected 3 of 40 tests first; full suite still runs
+    /// before review`. Empty when no gate selection happened.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub test_selection: String,
     /// Deadline-reserve trips, counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub deadline_warnings: u32,
@@ -1378,6 +1383,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut malformed_reads = 0u32;
     let mut code_reads = 0u32;
     let mut graph_queries = 0u32;
+    let mut test_selection = String::new();
     let mut deadline_warnings = 0u32;
     let mut completion_reviews = 0u32;
     let mut budget_downgrades = 0u32;
@@ -1405,6 +1411,11 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             AgentEventKind::MalformedRead { .. } => malformed_reads += 1,
             AgentEventKind::CodeRead { .. } => code_reads += 1,
             AgentEventKind::GraphQuery { .. } => graph_queries += 1,
+            AgentEventKind::TestSelection {
+                selected,
+                total,
+                reason,
+            } => test_selection = format!("selected {selected} of {total} tests first ({reason})"),
             AgentEventKind::DeadlineWarning { .. } => deadline_warnings += 1,
             AgentEventKind::CompletionReview { .. } => completion_reviews += 1,
             AgentEventKind::BudgetDowngrade {
@@ -1603,6 +1614,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if graph_queries > 0 {
         lines.push(format!("graph queries: {graph_queries}"));
     }
+    if !test_selection.is_empty() {
+        lines.push(format!("test selection: {test_selection}"));
+    }
     if deadline_warnings > 0 {
         lines.push(format!("deadline warnings: {deadline_warnings}"));
     }
@@ -1691,6 +1705,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         malformed_reads,
         code_reads,
         graph_queries,
+        test_selection,
         deadline_warnings,
         completion_reviews,
         budget_downgrades,
