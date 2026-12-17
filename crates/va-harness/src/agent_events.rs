@@ -102,6 +102,44 @@ pub enum AgentEventKind {
     Verification {
         command: String,
         passed: bool,
+        /// Failing tests the gate baseline excluded to reach a
+        /// pass (ADR-118). Empty on an outright pass or a real
+        /// failure; absent in old logs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        excluded_baseline_failures: Vec<String>,
+    },
+    /// The gate baseline decision for this segment (ADR-118),
+    /// emitted once before the first patch: `source` is
+    /// `captured` (the canonical gate ran on the untouched
+    /// workspace), `cache` (fingerprint-matching reuse),
+    /// `config` (`limits.known_failing_tests` reused), `off`
+    /// (`limits.baseline: "off"`), `resumed` (the first
+    /// segment's recorded baseline), or `skipped` (with the
+    /// reason in `detail`). Never silent: every agent-run
+    /// segment states which and why, what it cost
+    /// (`duration_ms` this segment; the original capture cost
+    /// rides in `detail` on reuse), and which pre-existing
+    /// failures are excluded from gate verdicts.
+    GateBaseline {
+        source: String,
+        commands: Vec<String>,
+        failing_tests: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_signature: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test_signature: Option<String>,
+        duration_ms: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        fingerprint: String,
+        detail: String,
+    },
+    /// Baseline failing tests stopped failing (ADR-118): a
+    /// full canonical test gate no longer reports them, so
+    /// the change fixed, removed, or renamed them. Noted,
+    /// never an error; emitted once per newly-fixed set.
+    GateBaselineUpdate {
+        fixed_tests: Vec<String>,
+        detail: String,
     },
     Completion {
         role: String,

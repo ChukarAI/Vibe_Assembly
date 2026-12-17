@@ -58,6 +58,7 @@ use crate::agent_runs::{
     now_ms, record_path, save_checkpoint_session, save_record, summarize_run, touch_lock_file,
     FileLockGuard, RunCheckpoint, RunRecord, RunStatus, SnapshotStore,
 };
+use crate::baseline::{BaselineSource, GateBaseline, GateBaselineSetting};
 use crate::engine::{
     BudgetKind, Engine, EngineError, NextAction, SnapshotSink, StagnationPolicy, StopReason,
 };
@@ -1050,6 +1051,39 @@ fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &S
                 let record = s.record.clone();
                 let _ = save_record(&s.root, &record);
             }
+            AgentEventKind::GateBaseline {
+                source,
+                commands,
+                failing_tests,
+                check_signature,
+                test_signature,
+                duration_ms,
+                fingerprint,
+                detail,
+            } if source == "captured" || source == "cache" => {
+                // Persist the baseline on the record the moment
+                // it is decided (ADR-118), not at the next
+                // checkpoint: a segment that dies in its first
+                // model call still resumes with the same
+                // exclusions instead of recapturing on a
+                // possibly patched workspace.
+                s.record.gate_baseline = Some(GateBaseline {
+                    source: if source == "captured" {
+                        BaselineSource::Captured
+                    } else {
+                        BaselineSource::Cache
+                    },
+                    commands: commands.clone(),
+                    failing_tests: failing_tests.clone(),
+                    check_signature: check_signature.clone(),
+                    test_signature: test_signature.clone(),
+                    duration_ms: *duration_ms,
+                    fingerprint: fingerprint.clone(),
+                    detail: detail.clone(),
+                });
+                let record = s.record.clone();
+                let _ = save_record(&s.root, &record);
+            }
             AgentEventKind::BudgetDowngrade { role, to_model, .. } => {
                 // Same persistence as a fallback (ADR-064): the
                 // downgraded model is the role's sticky head, so a
@@ -1785,6 +1819,45 @@ pub fn preview_agent_run(
     })
 }
 
+/// Resolve how this segment obtains its gate baseline
+/// (ADR-118) from the role-map limits and the segment shape.
+/// Order is deliberate: a declared `known_failing_tests` list
+/// always wins (no capture gate runs, even with
+/// `baseline: "off"` — off disables auto-detection, not the
+/// operator's explicit list); `baseline: "off"` next; a resume
+/// reuses the recorded baseline and never captures on a
+/// possibly patched workspace; an offline-mock fresh run
+/// skips the capture cost, stated; otherwise capture/cache.
+fn gate_baseline_setting(
+    roles: &AgentRoles,
+    resumed: bool,
+    recorded: Option<&GateBaseline>,
+    offline_mock: bool,
+) -> GateBaselineSetting {
+    if !roles.limits.known_failing_tests.is_empty() {
+        return GateBaselineSetting::Config;
+    }
+    if roles.limits.baseline_off {
+        return GateBaselineSetting::Off;
+    }
+    if resumed {
+        return match recorded {
+            Some(baseline) => GateBaselineSetting::Resumed(Box::new(baseline.clone())),
+            None => GateBaselineSetting::Skipped(
+                "resume segment without a recorded baseline; not capturing on a                  workspace that may already carry this run's patches"
+                    .to_string(),
+            ),
+        };
+    }
+    if offline_mock {
+        return GateBaselineSetting::Skipped(
+            "offline mock run; the baseline gate is not run for a scripted              plumbing check"
+                .to_string(),
+        );
+    }
+    GateBaselineSetting::Auto
+}
+
 /// The shared execution core behind fresh runs and resumes: pre-flight,
 /// estimate, planner + engine with the run's sinks, result assembly, and
 /// the terminal record write. `base` carries the previous segment's
@@ -2326,6 +2399,21 @@ fn execute_run(
 
     // Chat mode: one read-only ask.
     if mode == ExecutionMode::Chat {
+        // No gate, no patches: the baseline decision is still
+        // stated, never silent (ADR-118).
+        emit(
+            AgentEventKind::GateBaseline {
+                source: "skipped".to_string(),
+                commands: Vec::new(),
+                failing_tests: Vec::new(),
+                check_signature: None,
+                test_signature: None,
+                duration_ms: 0,
+                fingerprint: String::new(),
+                detail: "baseline skipped: chat mode is read-only and runs no gate".to_string(),
+            },
+            &session,
+        );
         let result = match planner.ask(&req.task, &session) {
             Ok(answer) => {
                 let mut r = empty_result(mode.as_str(), &run_id, estimate, Some(basis.clone()));
@@ -2368,10 +2456,17 @@ fn execute_run(
     for role in va_core::knowledge::Role::all() {
         scopes.insert(role.as_str().to_string(), roles.role_scope(role.as_str()));
     }
+    let recorded_baseline = state.borrow().record.gate_baseline.clone();
     let mut engine = Engine::new(root)
         .with_sandbox_mode(roles.limits.sandbox_mode)
         .with_max_steps(remaining_steps)
         .with_known_failing_tests(roles.limits.known_failing_tests.clone())
+        .with_gate_baseline(gate_baseline_setting(
+            &roles,
+            resumed,
+            recorded_baseline.as_ref(),
+            req.offline_mock,
+        ))
         .with_profile(mode, LanguageLens::Auto)
         .with_context_window(context)
         .with_stagnation_policy(StagnationPolicy::EscalateTournament)
@@ -2713,6 +2808,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ai")).unwrap();
         dir
+    }
+
+    #[test]
+    fn gate_baseline_setting_precedence_is_stated_and_fail_closed() {
+        use va_core::agent_roles::AgentRoles;
+        let recorded = GateBaseline {
+            source: BaselineSource::Captured,
+            commands: vec!["cargo test".to_string()],
+            failing_tests: vec!["tests::old".to_string()],
+            check_signature: None,
+            test_signature: None,
+            duration_ms: 1,
+            fingerprint: "fp".to_string(),
+            detail: "recorded".to_string(),
+        };
+        let mut roles = AgentRoles::default();
+        assert_eq!(
+            gate_baseline_setting(&roles, false, None, false),
+            GateBaselineSetting::Auto
+        );
+        assert!(matches!(
+            gate_baseline_setting(&roles, false, None, true),
+            GateBaselineSetting::Skipped(_)
+        ));
+        assert!(matches!(
+            gate_baseline_setting(&roles, true, Some(&recorded), false),
+            GateBaselineSetting::Resumed(_)
+        ));
+        // Resume without a recorded baseline never captures
+        // mid-run.
+        assert!(matches!(
+            gate_baseline_setting(&roles, true, None, false),
+            GateBaselineSetting::Skipped(_)
+        ));
+        roles.limits.baseline_off = true;
+        assert_eq!(
+            gate_baseline_setting(&roles, true, Some(&recorded), false),
+            GateBaselineSetting::Off
+        );
+        // A declared list wins over off and resume alike.
+        roles.limits.known_failing_tests = vec!["old".to_string()];
+        assert_eq!(
+            gate_baseline_setting(&roles, true, Some(&recorded), false),
+            GateBaselineSetting::Config
+        );
     }
 
     #[test]

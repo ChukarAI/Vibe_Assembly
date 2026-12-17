@@ -14,6 +14,9 @@
 //!   prompt-byte accounting (ADR-075).
 //! * [`computer_use`] - cross-platform Computer Use action protocol and
 //!   fail-closed safety policy core (dry-run only, no OS input injection).
+//! * [`baseline`] - gate baseline auto-detection (ADR-118): the canonical
+//!   check+test gate runs once before the first patch; pre-existing
+//!   failures are stated and excluded, new failures still fail.
 //! * [`sync_bundle`] - local-first sync bundle (ADR-114): versioned JSONL
 //!   export/import of conversations, run metadata, and a workspace
 //!   manifest; append-only merge, checksummed, secret denylist enforced.
@@ -22,6 +25,7 @@ pub mod agent_events;
 pub mod agent_plan;
 pub mod agent_run;
 pub mod agent_runs;
+pub mod baseline;
 pub mod chat_store;
 pub mod components;
 pub mod computer_use;

@@ -18,6 +18,11 @@ use va_core::agent_roles::RoleScope;
 use va_core::modes::{ExecutionMode, LanguageLens};
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
+use crate::baseline::{
+    capture_baseline, failing_test_names, fixed_baseline_tests, judge_gate, load_baseline_cache,
+    store_baseline_cache, workspace_fingerprint, BaselineCommandOutcome, BaselineSource,
+    GateBaseline, GateBaselineSetting,
+};
 use crate::display_rel_path;
 use crate::experience::StepFailure;
 use crate::judge::{Judge, JudgeConfig, Verdict};
@@ -758,6 +763,11 @@ pub struct EngineStats {
     pub context_tokens: usize,
     /// Identical-failure streaks detected.
     pub stagnation_events: u32,
+    /// Wall-clock milliseconds this segment spent capturing
+    /// the gate baseline (ADR-118). Zero when the baseline
+    /// was reused, declared, off, or skipped — the stated
+    /// cost of auto-detection, never hidden in step time.
+    pub baseline_duration_ms: u64,
 }
 
 /// One run of identical failures. A successful file write does not
@@ -791,38 +801,6 @@ pub enum StagnationPolicy {
     Fail,
     /// Stop and ask the caller to run a speculative tournament.
     EscalateTournament,
-}
-
-/// Failing test names from cargo-test output: `test NAME ...
-/// FAILED` lines (ADR-109 baseline gate).
-fn failing_test_names(stdout: &str, stderr: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for line in stdout.lines().chain(stderr.lines()) {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("test ") {
-            if let Some(name) = rest.strip_suffix(" ... FAILED") {
-                names.push(name.trim().to_string());
-            }
-        }
-    }
-    names.sort();
-    names.dedup();
-    names
-}
-
-/// Whether an operator-declared known-failing name covers one
-/// failing test from cargo output. Cargo prints unit tests with
-/// their module path (`commands::tests::foo`) while operators
-/// declare bare test names, so a declaration matches the full
-/// path or any `::`-suffixed tail of it (`foo`, `tests::foo`).
-/// Exact-only matching made the ADR-109 baseline unusable for
-/// unit tests: the gate kept failing on declared environment
-/// failures and the debug loop burned the step cap (wave 24).
-fn known_failing_covers(declared: &str, failing: &str) -> bool {
-    failing == declared
-        || failing
-            .strip_suffix(declared)
-            .is_some_and(|head| head.ends_with("::"))
 }
 
 pub struct Engine {
@@ -879,6 +857,17 @@ pub struct Engine {
     /// Pre-existing failing test names the gate must not blame
     /// on the change (ADR-109, `limits.known_failing_tests`).
     known_failing_tests: Vec<String>,
+    /// How this segment obtains its gate baseline (ADR-118).
+    /// `Disabled` (the default) keeps eval/desktop/human gate
+    /// behaviour byte-identical and emits no baseline event;
+    /// agent runs always set an explicit setting.
+    baseline_setting: GateBaselineSetting,
+    /// The resolved baseline for this segment, once
+    /// `resolve_gate_baseline` has run.
+    baseline: Option<GateBaseline>,
+    /// Baseline tests already noted as fixed this segment, so
+    /// the note fires once per newly-fixed set.
+    baseline_fixed_noted: Vec<String>,
 }
 
 impl Engine {
@@ -909,6 +898,9 @@ impl Engine {
             cancel_file: None,
             current_role: None,
             known_failing_tests: Vec::new(),
+            baseline_setting: GateBaselineSetting::Disabled,
+            baseline: None,
+            baseline_fixed_noted: Vec::new(),
         }
     }
 
@@ -985,6 +977,256 @@ impl Engine {
     pub fn with_known_failing_tests(mut self, names: Vec<String>) -> Self {
         self.known_failing_tests = names;
         self
+    }
+
+    /// Set how this segment obtains its gate baseline
+    /// (ADR-118). Agent runs resolve the setting from the
+    /// role-map limits and the run record; every other caller
+    /// leaves the `Disabled` default.
+    pub fn with_gate_baseline(mut self, setting: GateBaselineSetting) -> Self {
+        self.baseline_setting = setting;
+        self
+    }
+
+    /// The resolved gate baseline for this segment, after
+    /// `run` has started. `None` before resolution or when
+    /// baseline handling is disabled.
+    pub fn gate_baseline(&self) -> Option<&GateBaseline> {
+        self.baseline.as_ref()
+    }
+
+    /// The canonical gate commands for this workspace, check
+    /// first and test second when the language has one — the
+    /// same pair the planner's terminal gate runs.
+    fn canonical_gate_commands(&self) -> Vec<String> {
+        let mut commands = vec![self.language.verification_command(&self.repo)];
+        if let Some(test) = self.language.test_command(&self.repo) {
+            commands.push(test);
+        }
+        commands
+    }
+
+    /// Whether the workspace carries the manifest the
+    /// canonical gate commands need. Without one (an empty or
+    /// scratch directory), `cargo check` failing with "could
+    /// not find Cargo.toml" is not a baseline worth excluding
+    /// anything for — capture is skipped, stated.
+    fn gate_manifest_present(&self) -> bool {
+        match self.language.resolve(&self.repo) {
+            LanguageLens::Rust => self.repo.join("Cargo.toml").exists(),
+            LanguageLens::Go => self.repo.join("go.mod").exists(),
+            LanguageLens::TypeScript => {
+                self.repo.join("package.json").exists() || self.repo.join("tsconfig.json").exists()
+            }
+            LanguageLens::C => {
+                self.repo.join("CMakeLists.txt").exists() || self.repo.join("Makefile").exists()
+            }
+            // compileall/unittest run without a manifest.
+            LanguageLens::Python | LanguageLens::Auto => true,
+        }
+    }
+
+    /// Resolve the gate baseline before the first planner
+    /// step — hence before the first patch — and state the
+    /// decision as a `GateBaseline` event (ADR-118). Capture
+    /// cost counts against the run deadline like any other
+    /// gate run; the event states it.
+    fn resolve_gate_baseline(&mut self, session: &Session) {
+        if self.baseline_setting == GateBaselineSetting::Disabled {
+            return;
+        }
+        let commands = self.canonical_gate_commands();
+        let baseline = match &self.baseline_setting {
+            GateBaselineSetting::Disabled => return,
+            GateBaselineSetting::Off => GateBaseline {
+                source: BaselineSource::Off,
+                commands: commands.clone(),
+                failing_tests: Vec::new(),
+                check_signature: None,
+                test_signature: None,
+                duration_ms: 0,
+                fingerprint: String::new(),
+                detail: "limits.baseline is \"off\": no baseline captured, so                          pre-existing gate failures will fail the gate"
+                    .to_string(),
+            },
+            GateBaselineSetting::Config => GateBaseline {
+                source: BaselineSource::Config,
+                commands: commands.clone(),
+                failing_tests: self.known_failing_tests.clone(),
+                check_signature: None,
+                test_signature: None,
+                duration_ms: 0,
+                fingerprint: String::new(),
+                detail: format!(
+                    "reused limits.known_failing_tests ({} declared name(s): {});                      the gate was not run for a baseline",
+                    self.known_failing_tests.len(),
+                    self.known_failing_tests.join(", ")
+                ),
+            },
+            GateBaselineSetting::Resumed(recorded) => {
+                let mut baseline = (**recorded).clone();
+                let capture_ms = baseline.duration_ms;
+                baseline.source = BaselineSource::Resumed;
+                baseline.duration_ms = 0;
+                baseline.detail = format!(
+                    "reused the baseline recorded by this run's first segment                      ({} pre-existing failing test(s) excluded; capture cost                      {capture_ms} ms when taken, not recaptured on a possibly                      patched workspace)",
+                    baseline.failing_tests.len()
+                );
+                if !baseline.failing_tests.is_empty() {
+                    baseline
+                        .detail
+                        .push_str(&format!(": {}", baseline.failing_tests.join(", ")));
+                }
+                baseline
+            }
+            GateBaselineSetting::Skipped(reason) => GateBaseline {
+                source: BaselineSource::Skipped,
+                commands: commands.clone(),
+                failing_tests: Vec::new(),
+                check_signature: None,
+                test_signature: None,
+                duration_ms: 0,
+                fingerprint: String::new(),
+                detail: format!("baseline skipped: {reason}"),
+            },
+            GateBaselineSetting::Auto => {
+                if !self.gate_manifest_present() {
+                    GateBaseline {
+                        source: BaselineSource::Skipped,
+                        commands: commands.clone(),
+                        failing_tests: Vec::new(),
+                        check_signature: None,
+                        test_signature: None,
+                        duration_ms: 0,
+                        fingerprint: String::new(),
+                        detail: format!(
+                            "baseline skipped: no manifest for the canonical gate                              commands ({}) in this workspace, so there is no gate                              to baseline",
+                            commands.join(" + ")
+                        ),
+                    }
+                } else if self.cancel_requested() {
+                    GateBaseline {
+                        source: BaselineSource::Skipped,
+                        commands: commands.clone(),
+                        failing_tests: Vec::new(),
+                        check_signature: None,
+                        test_signature: None,
+                        duration_ms: 0,
+                        fingerprint: String::new(),
+                        detail: "baseline skipped: cancellation was already                                  requested, so the gate was not run for a baseline"
+                            .to_string(),
+                    }
+                } else if self
+                    .deadline
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    GateBaseline {
+                        source: BaselineSource::Skipped,
+                        commands: commands.clone(),
+                        failing_tests: Vec::new(),
+                        check_signature: None,
+                        test_signature: None,
+                        duration_ms: 0,
+                        fingerprint: String::new(),
+                        detail: "baseline skipped: the run deadline is already                                  spent, so the gate was not run for a baseline"
+                            .to_string(),
+                    }
+                } else {
+                    let fingerprint = workspace_fingerprint(&self.repo, &commands);
+                    match load_baseline_cache(&self.repo, &fingerprint, &commands) {
+                        Ok(cached) => cached,
+                        Err(reason) => {
+                            let sandbox = &self.sandbox;
+                            let captured =
+                                capture_baseline(&commands, fingerprint, |command| {
+                                    sandbox.execute(command, None).map(|res| {
+                                        BaselineCommandOutcome {
+                                            success: res.success,
+                                            stdout: res.stdout,
+                                            stderr: res.stderr,
+                                            timed_out: res.timed_out,
+                                            duration_ms: res.duration.as_millis() as u64,
+                                        }
+                                    }).map_err(|e| e.to_string())
+                                });
+                            let mut captured = captured;
+                            // The capture gate itself can create
+                            // files the fingerprint hashes (a
+                            // first `cargo test` writes
+                            // Cargo.lock); key the cache by the
+                            // workspace as capture left it, or
+                            // the next run would recapture once
+                            // for no real change.
+                            captured.fingerprint =
+                                workspace_fingerprint(&self.repo, &commands);
+                            store_baseline_cache(&self.repo, &captured);
+                            captured.detail =
+                                format!("{reason}; {}", captured.detail);
+                            captured
+                        }
+                    }
+                }
+            }
+        };
+        self.stats.baseline_duration_ms = baseline.duration_ms;
+        self.emit(
+            AgentEventKind::GateBaseline {
+                source: baseline.source.as_str().to_string(),
+                commands: baseline.commands.clone(),
+                failing_tests: baseline.failing_tests.clone(),
+                check_signature: baseline.check_signature.clone(),
+                test_signature: baseline.test_signature.clone(),
+                duration_ms: baseline.duration_ms,
+                fingerprint: baseline.fingerprint.clone(),
+                detail: baseline.detail.clone(),
+            },
+            0,
+            session,
+        );
+        self.baseline = Some(baseline);
+    }
+
+    /// Note baseline tests a full canonical test gate no
+    /// longer reports failing (ADR-118): fixed, removed, or
+    /// renamed by the change. Noted once per newly-fixed set,
+    /// never an error. Returns the newly-fixed names so the
+    /// verification detail can state them to the planner.
+    fn note_fixed_baseline_tests(
+        &mut self,
+        command: &str,
+        stdout: &str,
+        stderr: &str,
+        session: &Session,
+    ) -> Vec<String> {
+        let Some(baseline) = &self.baseline else {
+            return Vec::new();
+        };
+        if baseline.test_command() != Some(command) || baseline.failing_tests.is_empty() {
+            return Vec::new();
+        }
+        let current = failing_test_names(stdout, stderr);
+        let newly_fixed: Vec<String> = fixed_baseline_tests(baseline, &current)
+            .into_iter()
+            .filter(|name| !self.baseline_fixed_noted.contains(name))
+            .collect();
+        if newly_fixed.is_empty() {
+            return Vec::new();
+        }
+        self.baseline_fixed_noted
+            .extend(newly_fixed.iter().cloned());
+        self.emit(
+            AgentEventKind::GateBaselineUpdate {
+                fixed_tests: newly_fixed.clone(),
+                detail: format!(
+                    "{} baseline failing test(s) no longer failing (fixed, removed, or renamed): {}",
+                    newly_fixed.len(),
+                    newly_fixed.join(", ")
+                ),
+            },
+            self.stats.steps,
+            session,
+        );
+        newly_fixed
     }
 
     /// Bound the whole run by wall-clock time. The deadline is checked at
@@ -1124,6 +1366,11 @@ impl Engine {
         // it via the trait default.
         planner.set_deadline(self.deadline);
 
+        // Gate baseline (ADR-118): resolved before the first
+        // step, hence before the first patch, so pre-existing
+        // failures are never blamed on the change.
+        self.resolve_gate_baseline(session);
+
         while self.stats.steps < self.max_steps {
             if let Some(deadline) = self.deadline {
                 if std::time::Instant::now() >= deadline {
@@ -1229,13 +1476,23 @@ impl Engine {
                     }
 
                     // Run configured verification commands through sandboxed executor
-                    for cmd in &self.verification_commands {
+                    for cmd in &self.verification_commands.clone() {
                         self.stats.verifications_run += 1;
                         let res = self
                             .sandbox
                             .execute(cmd, None)
                             .map_err(|e| EngineError::Io(std::io::Error::other(e.to_string())))?;
-                        if !res.success {
+                        // ADR-118: the Done gate judges baseline
+                        // exclusions exactly like a Verify step.
+                        let judgement = judge_gate(
+                            cmd,
+                            res.success,
+                            &res.stdout,
+                            &res.stderr,
+                            &self.known_failing_tests,
+                            self.baseline.as_ref(),
+                        );
+                        if !judgement.passed {
                             let pinned = crate::diagnostics::DiagnosticPinpointer::pin_from_output(
                                 &self.repo,
                                 &format!("{}\n{}", res.stdout, res.stderr),
@@ -1408,28 +1665,38 @@ impl Engine {
                         .sandbox
                         .execute(&command, None)
                         .map_err(|e| EngineError::Io(std::io::Error::other(e.to_string())))?;
-                    let mut passed = res.success;
-                    // ADR-109 baseline: a cargo-test gate whose
-                    // only failures are operator-declared
-                    // pre-existing tests passes, stated — the
-                    // change is not blamed for failures it did
-                    // not cause (live: sandbox UDP tests burned
-                    // the whole step cap in a debug loop).
-                    if !passed
-                        && command.contains("cargo test")
-                        && !self.known_failing_tests.is_empty()
+                    // ADR-109/118 baseline: a gate whose only
+                    // failures were already present before the
+                    // first patch (declared known-failing tests
+                    // or the auto-detected baseline) passes,
+                    // stated — the change is not blamed for
+                    // failures it did not cause. Any new failure
+                    // still fails.
+                    let judgement = judge_gate(
+                        &command,
+                        res.success,
+                        &res.stdout,
+                        &res.stderr,
+                        &self.known_failing_tests,
+                        self.baseline.as_ref(),
+                    );
+                    let passed = judgement.passed;
+                    let excluded = judgement.excluded.clone();
+                    let baseline_note = judgement.note.clone();
+                    // A full test gate that no longer reports a
+                    // baseline failure notes it fixed (ADR-118),
+                    // pass or fail.
+                    // Reliable only when the test binary
+                    // actually ran: a pass, or a failure with
+                    // named failing tests. A compile failure
+                    // reports no names and proves nothing.
+                    let fixed = if passed
+                        || !failing_test_names(&res.stdout, &res.stderr).is_empty()
                     {
-                        let failing = failing_test_names(&res.stdout, &res.stderr);
-                        if !failing.is_empty()
-                            && failing.iter().all(|name| {
-                                self.known_failing_tests
-                                    .iter()
-                                    .any(|k| known_failing_covers(k, name))
-                            })
-                        {
-                            passed = true;
-                        }
-                    }
+                        self.note_fixed_baseline_tests(&command, &res.stdout, &res.stderr, session)
+                    } else {
+                        Vec::new()
+                    };
 
                     let (detail, mut err_detail) = if !passed {
                         let pinned = crate::diagnostics::DiagnosticPinpointer::pin_from_output(
@@ -1447,10 +1714,18 @@ impl Engine {
                             (format!("{command} → exit {:?}", res.exit_code), res.stderr)
                         }
                     } else {
-                        (
-                            format!("{command} → exit {:?}", res.exit_code),
-                            String::new(),
-                        )
+                        let mut detail = format!("{command} → exit {:?}", res.exit_code);
+                        if !baseline_note.is_empty() {
+                            detail.push_str(&format!("; {baseline_note}"));
+                        }
+                        if !fixed.is_empty() {
+                            detail.push_str(&format!(
+                                "; {} baseline failing test(s) no longer failing (fixed, removed, or renamed): {}",
+                                fixed.len(),
+                                fixed.join(", ")
+                            ));
+                        }
+                        (detail, String::new())
                     };
                     // ADR-039: a failing test gate reports on stdout,
                     // not stderr — `cargo test`, `go test`, `pytest`
@@ -1480,6 +1755,7 @@ impl Engine {
                         AgentEventKind::Verification {
                             command: command.clone(),
                             passed,
+                            excluded_baseline_failures: excluded.clone(),
                         },
                         self.stats.steps,
                         session,
@@ -2562,6 +2838,7 @@ mod tests {
 
     #[test]
     fn known_failing_baseline_matches_bare_and_partial_names() {
+        use crate::baseline::{failing_test_names, known_failing_covers};
         // Cargo prints unit tests with module paths; operators
         // declare bare names (wave 24).
         assert!(known_failing_covers(
@@ -2591,6 +2868,231 @@ mod tests {
             names,
             vec!["baz".to_string(), "mcp::tests::foo".to_string()]
         );
+    }
+
+    /// A tiny real cargo crate for gate-baseline tests
+    /// (ADR-118): capture runs the actual canonical gate.
+    fn temp_crate(tag: &str, lib_rs: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("va-engine-baseline-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"va_baseline_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), lib_rs).unwrap();
+        dir
+    }
+
+    fn collect_events() -> (
+        std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+        EventSink,
+    ) {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink_events = events.clone();
+        let sink: EventSink = Box::new(move |event, _session| {
+            sink_events.borrow_mut().push(event.kind.clone());
+        });
+        (events, sink)
+    }
+
+    fn baseline_sources(events: &[AgentEventKind]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|kind| match kind {
+                AgentEventKind::GateBaseline { source, .. } => Some(source.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const FAILING_CRATE: &str = "pub fn ok() -> u32 { 1 }\n\
+        #[cfg(test)]\nmod tests {\n\
+        #[test] fn pre_existing_failure() { assert_eq!(1, 2); }\n\
+        #[test] fn passing() { assert_eq!(super::ok(), 1); }\n}\n";
+
+    #[test]
+    fn gate_baseline_captures_pre_existing_failure_then_reuses_cache() {
+        let repo = temp_crate("capture", FAILING_CRATE);
+        let script = || ScriptedPlanner {
+            script: vec![
+                Action::Verify {
+                    command: "cargo test".to_string(),
+                },
+                Action::Done,
+            ],
+            index: 0,
+        };
+        // First segment: capture runs the gate before the
+        // first step; the pre-existing failure is excluded
+        // from the Verify verdict, stated in the event.
+        let (events, sink) = collect_events();
+        let mut engine = Engine::new(&repo)
+            .with_gate_baseline(GateBaselineSetting::Auto)
+            .with_event_sink(sink)
+            .with_run_id("run-baseline-capture");
+        let mut session = Session::new();
+        let records = engine
+            .run(&mut session, &mut script())
+            .expect("baseline failure must not fail the gate");
+        assert!(records[0].verified);
+        assert_eq!(baseline_sources(&events.borrow()), vec!["captured"]);
+        let captured = engine.gate_baseline().expect("baseline resolved");
+        assert_eq!(
+            captured.failing_tests,
+            vec!["tests::pre_existing_failure".to_string()]
+        );
+        assert!(captured.duration_ms > 0, "capture cost stated");
+        assert!(repo.join(".ai/agent_runs/gate-baseline.json").exists());
+        let excluded: Vec<String> = events
+            .borrow()
+            .iter()
+            .filter_map(|kind| match kind {
+                AgentEventKind::Verification {
+                    excluded_baseline_failures,
+                    ..
+                } => Some(excluded_baseline_failures.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(excluded, vec!["tests::pre_existing_failure".to_string()]);
+
+        // Second run, same workspace shape: cache reuse, no
+        // capture cost, same exclusion.
+        let (events, sink) = collect_events();
+        let mut engine = Engine::new(&repo)
+            .with_gate_baseline(GateBaselineSetting::Auto)
+            .with_event_sink(sink)
+            .with_run_id("run-baseline-cache");
+        let mut session = Session::new();
+        engine
+            .run(&mut session, &mut script())
+            .expect("cached baseline still excludes");
+        assert_eq!(baseline_sources(&events.borrow()), vec!["cache"]);
+        assert_eq!(engine.stats().baseline_duration_ms, 0);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn gate_baseline_new_failure_still_fails_and_fixed_is_noted() {
+        // A baseline naming a different test does not cover
+        // this crate's failing test: the gate fails.
+        let repo = temp_crate("new-failure", FAILING_CRATE);
+        let recorded = GateBaseline {
+            source: BaselineSource::Captured,
+            commands: vec![
+                "cargo check --all-targets".to_string(),
+                "cargo test".to_string(),
+            ],
+            failing_tests: vec!["tests::some_other_failure".to_string()],
+            check_signature: None,
+            test_signature: None,
+            duration_ms: 42,
+            fingerprint: "fp".to_string(),
+            detail: "recorded".to_string(),
+        };
+        let (events, sink) = collect_events();
+        let mut engine = Engine::new(&repo)
+            .with_gate_baseline(GateBaselineSetting::Resumed(Box::new(recorded.clone())))
+            .with_event_sink(sink)
+            .with_run_id("run-baseline-new");
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![Action::Verify {
+                command: "cargo test".to_string(),
+            }],
+            index: 0,
+        };
+        assert!(matches!(
+            engine.run(&mut session, &mut planner),
+            Err(EngineError::Verify { .. })
+        ));
+        assert_eq!(baseline_sources(&events.borrow()), vec!["resumed"]);
+        let _ = std::fs::remove_dir_all(&repo);
+
+        // The recorded baseline failure now passes: noted as
+        // fixed, not an error.
+        let repo = temp_crate(
+            "fixed",
+            "pub fn ok() -> u32 { 1 }\n#[cfg(test)]\nmod tests {\n\
+             #[test] fn some_other_failure() { assert_eq!(1, 1); }\n}\n",
+        );
+        let (events, sink) = collect_events();
+        let mut engine = Engine::new(&repo)
+            .with_gate_baseline(GateBaselineSetting::Resumed(Box::new(recorded)))
+            .with_event_sink(sink)
+            .with_run_id("run-baseline-fixed");
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![
+                Action::Verify {
+                    command: "cargo test".to_string(),
+                },
+                Action::Done,
+            ],
+            index: 0,
+        };
+        engine.run(&mut session, &mut planner).unwrap();
+        let fixed: Vec<String> = events
+            .borrow()
+            .iter()
+            .filter_map(|kind| match kind {
+                AgentEventKind::GateBaselineUpdate { fixed_tests, .. } => Some(fixed_tests.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(fixed, vec!["tests::some_other_failure".to_string()]);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn gate_baseline_off_config_and_skipped_are_stated_never_silent() {
+        for (tag, setting, known, expected) in [
+            ("off", GateBaselineSetting::Off, Vec::new(), "off"),
+            (
+                "config",
+                GateBaselineSetting::Config,
+                vec!["pre_existing_failure".to_string()],
+                "config",
+            ),
+            (
+                "skipped",
+                GateBaselineSetting::Skipped("test reason".to_string()),
+                Vec::new(),
+                "skipped",
+            ),
+            // Auto in a manifest-less directory skips capture,
+            // stated, instead of baselining a cargo error.
+            (
+                "auto-no-manifest",
+                GateBaselineSetting::Auto,
+                Vec::new(),
+                "skipped",
+            ),
+        ] {
+            let repo = temp_repo(&format!("baseline-{tag}"));
+            let (events, sink) = collect_events();
+            let mut engine = Engine::new(&repo)
+                .with_known_failing_tests(known)
+                .with_gate_baseline(setting)
+                .with_event_sink(sink)
+                .with_run_id("run-baseline-stated");
+            let mut session = Session::new();
+            let mut planner = ScriptedPlanner {
+                script: vec![Action::Done],
+                index: 0,
+            };
+            engine.run(&mut session, &mut planner).unwrap();
+            assert_eq!(
+                baseline_sources(&events.borrow()),
+                vec![expected.to_string()],
+                "{tag}"
+            );
+            let _ = std::fs::remove_dir_all(&repo);
+        }
     }
 
     #[test]

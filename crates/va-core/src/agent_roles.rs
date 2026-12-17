@@ -297,6 +297,14 @@ pub struct AgentLimits {
     /// failures are these names passes with the fact stated.
     /// Additive optional, written only when non-empty.
     pub known_failing_tests: Vec<String>,
+    /// Gate baseline auto-detection opt-out (ADR-118):
+    /// `limits.baseline` (`auto|off`), default auto. When auto
+    /// and no `known_failing_tests` are declared, an agent run
+    /// runs the canonical check+test gate once before its first
+    /// patch and excludes the failures already present. Additive
+    /// optional, written only when `off`, fail-closed on an
+    /// unknown slug.
+    pub baseline_off: bool,
 }
 
 impl Default for AgentLimits {
@@ -310,6 +318,7 @@ impl Default for AgentLimits {
             sandbox_mode: SandboxMode::default(),
             test_selection_always_full: false,
             known_failing_tests: Vec::new(),
+            baseline_off: false,
         }
     }
 }
@@ -722,6 +731,26 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                 };
                 continue;
             }
+            if key == "baseline" {
+                if version != u64::from(AGENT_ROLES_VERSION) {
+                    return Err(format!(
+                        "invalid {AGENT_ROLES_FILE}: `baseline` needs schema version {AGENT_ROLES_VERSION}"
+                    ));
+                }
+                let s = v.as_str().ok_or_else(|| {
+                    format!("invalid {AGENT_ROLES_FILE}: `baseline` must be a string")
+                })?;
+                out.limits.baseline_off = match s {
+                    "auto" => false,
+                    "off" => true,
+                    other => {
+                        return Err(format!(
+                            "invalid {AGENT_ROLES_FILE}: unknown baseline `{other}` (expected auto|off)"
+                        ))
+                    }
+                };
+                continue;
+            }
             if key == "known_failing_tests" {
                 if version != u64::from(AGENT_ROLES_VERSION) {
                     return Err(format!(
@@ -888,6 +917,9 @@ pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
             "test_selection".to_string(),
             Value::String("always_full".to_string()),
         );
+    }
+    if roles.limits.baseline_off {
+        limits.insert("baseline".to_string(), Value::String("off".to_string()));
     }
     if !roles.limits.known_failing_tests.is_empty() {
         limits.insert(
@@ -1517,6 +1549,31 @@ mod tests {
             r#"{"version": 3, "roles": {}, "limits": {"test_selection": "some"}}"#,
             r#"{"version": 3, "roles": {}, "limits": {"test_selection": 1}}"#,
             r#"{"version": 2, "roles": {}, "limits": {"test_selection": "graph"}}"#,
+        ] {
+            assert!(parse_agent_roles(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn limits_baseline_parses_round_trips_and_fails_closed() {
+        let doc = r#"{"version": 3, "roles": {},
+            "limits": {"baseline": "off"}}"#;
+        let roles = parse_agent_roles(doc).unwrap();
+        assert!(roles.limits.baseline_off);
+        let serialized = serialize_agent_roles(&roles);
+        assert!(serialized.contains("\"baseline\": \"off\""), "{serialized}");
+        assert_eq!(parse_agent_roles(&serialized).unwrap(), roles);
+        let plain = parse_agent_roles(r#"{"version": 3, "roles": {}}"#).unwrap();
+        assert!(!plain.limits.baseline_off);
+        assert!(!serialize_agent_roles(&plain).contains("baseline"));
+        let auto =
+            parse_agent_roles(r#"{"version": 3, "roles": {}, "limits": {"baseline": "auto"}}"#)
+                .unwrap();
+        assert!(!auto.limits.baseline_off);
+        for bad in [
+            r#"{"version": 3, "roles": {}, "limits": {"baseline": "some"}}"#,
+            r#"{"version": 3, "roles": {}, "limits": {"baseline": 1}}"#,
+            r#"{"version": 2, "roles": {}, "limits": {"baseline": "off"}}"#,
         ] {
             assert!(parse_agent_roles(bad).is_err(), "{bad}");
         }

@@ -30,6 +30,7 @@ use va_core::agent_errors::AgentError;
 use va_core::agent_roles::AgentLimits;
 
 use crate::agent_events::{AgentEvent, AgentEventKind};
+use crate::baseline::GateBaseline;
 use crate::engine::{BudgetKind, NextAction, StopReason};
 use crate::live_planner::RolePromptUsage;
 use crate::session::Session;
@@ -175,6 +176,15 @@ pub struct RunRecord {
     /// provably sent no wire attempt (offline mock / refusal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_by_role: Option<BTreeMap<String, RolePromptUsage>>,
+    /// The gate baseline captured (or cache-reused) by this
+    /// run's first segment (ADR-118). Resume segments reuse it
+    /// verbatim instead of recapturing on a possibly patched
+    /// workspace. `None` for runs that declared
+    /// `known_failing_tests`, turned the baseline off, skipped
+    /// capture, or predate ADR-118 — those resumes re-derive
+    /// the decision and never capture mid-run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_baseline: Option<GateBaseline>,
 }
 
 impl RunRecord {
@@ -221,6 +231,7 @@ impl RunRecord {
             owner_pid: Some(std::process::id()),
             owner_started_at_ms: va_core::lock::process_start_ms(std::process::id()),
             usage_by_role: None,
+            gate_baseline: None,
         }
     }
 
@@ -1450,6 +1461,17 @@ pub struct RunSummary {
     /// Stale-running recoveries (ADR-103), counted from the log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stale_recoveries: u32,
+    /// Last gate-baseline decision (ADR-118), e.g. `captured:
+    /// ran ... before the first patch in 1234 ms; 7
+    /// pre-existing failing test(s) excluded ...`. Empty when
+    /// no segment stated one (pre-ADR-118 runs, refusals
+    /// before the engine started).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gate_baseline: String,
+    /// Baseline failing tests later observed no longer
+    /// failing (ADR-118), from `GateBaselineUpdate` events.
+    #[serde(default, skip_serializing_if = "is_empty_vec")]
+    pub baseline_fixed_tests: Vec<String>,
     /// Last graph test-selection decision (ADR-099), e.g.
     /// `selected 3 of 40 tests first; full suite still runs
     /// before review`. Empty when no gate selection happened.
@@ -1534,6 +1556,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut duplicate_orientation = 0u32;
     let mut stale_recoveries = 0u32;
     let mut test_selection = String::new();
+    let mut gate_baseline = String::new();
+    let mut baseline_fixed_tests: Vec<String> = Vec::new();
     let mut deadline_warnings = 0u32;
     let mut completion_reviews = 0u32;
     let mut budget_downgrades = 0u32;
@@ -1600,6 +1624,16 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                 total,
                 reason,
             } => test_selection = format!("selected {selected} of {total} tests first ({reason})"),
+            AgentEventKind::GateBaseline { source, detail, .. } => {
+                gate_baseline = format!("{source}: {detail}")
+            }
+            AgentEventKind::GateBaselineUpdate { fixed_tests, .. } => {
+                for name in fixed_tests {
+                    if !baseline_fixed_tests.contains(name) {
+                        baseline_fixed_tests.push(name.clone());
+                    }
+                }
+            }
             AgentEventKind::DeadlineWarning { .. } => deadline_warnings += 1,
             AgentEventKind::CompletionReview { .. } => completion_reviews += 1,
             AgentEventKind::BudgetDowngrade {
@@ -1852,6 +1886,15 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             "duplicate orientation (cached, uncharged): {duplicate_orientation}"
         ));
     }
+    if !gate_baseline.is_empty() {
+        lines.push(format!("gate baseline: {gate_baseline}"));
+    }
+    if !baseline_fixed_tests.is_empty() {
+        lines.push(format!(
+            "baseline tests no longer failing: {}",
+            baseline_fixed_tests.join(", ")
+        ));
+    }
     if !test_selection.is_empty() {
         lines.push(format!("test selection: {test_selection}"));
     }
@@ -1946,6 +1989,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         duplicate_orientation,
         stale_recoveries,
         test_selection,
+        gate_baseline,
+        baseline_fixed_tests,
         deadline_warnings,
         completion_reviews,
         budget_downgrades,
@@ -2422,6 +2467,64 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("no event log")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_states_gate_baseline_and_fixed_tests() {
+        let root = temp_root("summary-baseline");
+        let mut record = RunRecord::new("run-base", "do a thing", "code");
+        record.status = RunStatus::Ok;
+        save_record(&root, &record).unwrap();
+        append_event(
+            &root,
+            "run-base",
+            &AgentEvent::new(
+                "run-base",
+                0,
+                5,
+                AgentEventKind::GateBaseline {
+                    source: "captured".to_string(),
+                    commands: vec!["cargo test".to_string()],
+                    failing_tests: vec!["tests::old".to_string()],
+                    check_signature: None,
+                    test_signature: None,
+                    duration_ms: 1234,
+                    fingerprint: "fp".to_string(),
+                    detail: "ran `cargo test` before the first patch in 1234 ms; \
+                             1 pre-existing failing test(s) excluded"
+                        .to_string(),
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-base",
+            &AgentEvent::new(
+                "run-base",
+                3,
+                50,
+                AgentEventKind::GateBaselineUpdate {
+                    fixed_tests: vec!["tests::old".to_string()],
+                    detail: "fixed".to_string(),
+                },
+            ),
+        );
+        let summary = summarize_run(&root, "run-base").unwrap();
+        assert!(
+            summary.gate_baseline.starts_with("captured: ran"),
+            "{}",
+            summary.gate_baseline
+        );
+        assert_eq!(summary.baseline_fixed_tests, vec!["tests::old".to_string()]);
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.starts_with("gate baseline: captured:")));
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.contains("baseline tests no longer failing: tests::old")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
