@@ -57,6 +57,75 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Process start time in unix milliseconds, where the platform
+/// exposes it (Linux `/proc`). Used to tell a live owner from a
+/// reused pid: same pid, different start time = the owner died
+/// and the pid was recycled (ADR-103). The tick rate is assumed
+/// 100 Hz — the value only has to be computed the same way when
+/// recorded and when checked, so a wrong rate still compares
+/// equal for the same process and different for a recycled pid.
+/// `None` where unknown (non-Linux, unreadable `/proc`): callers
+/// fall back to pid liveness alone, never to assuming death.
+#[cfg(target_os = "linux")]
+pub fn process_start_ms(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 2 (comm) may contain spaces/parens; fields after the
+    // last ')' start at field 3, so starttime (field 22) is
+    // index 19 of the remainder.
+    let rest = stat.rsplit(')').next()?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    if fields.first() == Some(&"Z") {
+        return None; // zombie: dead, awaiting reap
+    }
+    let start_ticks: u64 = fields.get(19)?.parse().ok()?;
+    let proc_stat = fs::read_to_string("/proc/stat").ok()?;
+    let btime_secs: u64 = proc_stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(btime_secs * 1000 + start_ticks * 10)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_start_ms(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Whether a recorded owner process is provably dead (ADR-103):
+/// the pid no longer exists, or it exists but started at a
+/// different time than recorded (pid reuse — the owner died and
+/// an unrelated process inherited the number). A live pid whose
+/// start time cannot be read is NOT declared dead: fail-closed
+/// means never stealing from a possibly-live owner.
+pub fn owner_is_dead(pid: u32, recorded_start_ms: Option<u64>) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    if !is_pid_alive(pid) {
+        return true;
+    }
+    match (recorded_start_ms, process_start_ms(pid)) {
+        (Some(recorded), Some(current)) => recorded.abs_diff(current) > 2_000,
+        // Zombie on Linux: alive to kill(pid,0), no start time.
+        (Some(_), None) if cfg!(target_os = "linux") => {
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|stat| {
+                    stat.rsplit(')')
+                        .next()
+                        .and_then(|rest| rest.split_whitespace().next())
+                        == Some("Z")
+                })
+                .unwrap_or(true)
+        }
+        _ => false,
+    }
+}
+
 pub fn lock_path(root: &Path) -> PathBuf {
     root.join(".ai").join(".task.lock")
 }

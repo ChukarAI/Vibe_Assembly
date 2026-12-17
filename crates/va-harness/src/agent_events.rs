@@ -63,6 +63,17 @@ pub enum AgentEventKind {
         from_step: u32,
         reason: String,
     },
+    /// A stale `running` record was recovered without manual
+    /// state edits (ADR-103): the recorded owner process is
+    /// provably dead (pid gone, or pid reused by a process with
+    /// a different start time), so resume/cancel proceeded
+    /// immediately instead of waiting out the heartbeat window.
+    /// `detail` names the evidence; `previous_owner_pid` is the
+    /// dead owner when known.
+    StaleRunRecovered {
+        previous_owner_pid: Option<u32>,
+        detail: String,
+    },
     CostEstimate {
         estimated_cost_micros: Option<u64>,
         basis: String,

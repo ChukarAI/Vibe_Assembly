@@ -11,10 +11,14 @@
 //!   `agent cancel <id>` writes and what a running run polls.
 //!
 //! A run whose process dies without writing a terminal state keeps
-//! `status: "running"` on disk with a stale heartbeat. Readers compute
-//! the *effective* status: `running` + no heartbeat for
-//! [`RUN_STALE_MS`] reads as `interrupted` — the run died mid-flight
-//! and is resumable. Nothing ever rewrites history on read.
+//! `status: "running"` on disk. Readers compute the *effective*
+//! status: `running` + no heartbeat for [`RUN_STALE_MS`], or a
+//! recorded owner process that is provably dead (ADR-103: pid
+//! gone or reused, checked against its recorded start time),
+//! reads as `interrupted` — the run died mid-flight and is
+//! resumable immediately, with no manual state edit and no
+//! waiting out the heartbeat window. Nothing ever rewrites
+//! history on read; recovery is recorded when resume/cancel acts.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -148,6 +152,20 @@ pub struct RunRecord {
     /// How many times this run has been resumed.
     #[serde(default)]
     pub resumes: u32,
+    /// Pid of the process executing this segment (ADR-103),
+    /// recorded at start and refreshed on resume. With
+    /// `owner_started_at_ms` it lets a reader prove the owner
+    /// died (or its pid was reused) instead of waiting for the
+    /// heartbeat to go stale. Absent in records written before
+    /// ADR-103 — those fall back to the heartbeat rule, plus the
+    /// workspace lock's owner when it names this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    /// Owner process start time, unix ms where the platform
+    /// exposes it (Linux `/proc`); `None` elsewhere, where pid
+    /// liveness alone decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_started_at_ms: Option<u64>,
 }
 
 impl RunRecord {
@@ -191,6 +209,29 @@ impl RunRecord {
             max_depth: AgentLimits::default().max_depth,
             offline_mock: false,
             resumes: 0,
+            owner_pid: Some(std::process::id()),
+            owner_started_at_ms: va_core::lock::process_start_ms(std::process::id()),
+        }
+    }
+
+    /// Why this record's owner is provably dead (ADR-103), when
+    /// it is: the recorded pid is gone, or alive with a
+    /// different start time (pid reuse). `None` when the owner
+    /// may be alive or no owner was recorded — never a guess.
+    pub fn dead_owner_reason(&self) -> Option<String> {
+        let pid = self.owner_pid?;
+        if va_core::lock::owner_is_dead(pid, self.owner_started_at_ms) {
+            Some(format!(
+                "owner process {pid} is dead{} (recorded start {:?}); the run was killed or crashed without a terminal state",
+                if va_core::lock::is_pid_alive(pid) {
+                    " or its pid was reused"
+                } else {
+                    ""
+                },
+                self.owner_started_at_ms
+            ))
+        } else {
+            None
         }
     }
 
@@ -198,7 +239,8 @@ impl RunRecord {
     /// as `interrupted` (the process died without a terminal state).
     pub fn effective_status(&self, now: u64) -> RunStatus {
         if self.status == RunStatus::Running
-            && now.saturating_sub(self.last_heartbeat_ms) > RUN_STALE_MS
+            && (now.saturating_sub(self.last_heartbeat_ms) > RUN_STALE_MS
+                || self.dead_owner_reason().is_some())
         {
             RunStatus::Interrupted
         } else {
@@ -990,10 +1032,20 @@ pub fn request_cancel(root: &Path, run_id: &str) -> Result<CancelOutcome, AgentE
             "use `agent status` to inspect the run, or `agent resume` to continue a resumable one",
         ));
     }
-    if record.effective_status(now) == RunStatus::Interrupted {
+    // ADR-103: a provably dead owner (record or workspace lock)
+    // finalizes immediately, fresh heartbeat or not — cancel
+    // must not write a marker no process will ever poll.
+    let dead_owner = record
+        .dead_owner_reason()
+        .map(|reason| (record.owner_pid, reason))
+        .or_else(|| dead_lock_owner_reason(root, run_id).map(|(pid, reason)| (Some(pid), reason)));
+    if record.effective_status(now) == RunStatus::Interrupted || dead_owner.is_some() {
         record.status = RunStatus::Cancelled;
         record.finished_at_ms = Some(now);
-        record.error = Some("cancelled by operator (process presumed dead)".to_string());
+        record.error = Some(match &dead_owner {
+            Some((_, reason)) => format!("cancelled by operator (stale run recovered: {reason})"),
+            None => "cancelled by operator (process presumed dead)".to_string(),
+        });
         record.error_kind = Some("cancelled".to_string());
         save_record(root, &record).map_err(|e| {
             AgentError::new(
@@ -1002,6 +1054,26 @@ pub fn request_cancel(root: &Path, run_id: &str) -> Result<CancelOutcome, AgentE
                 "check the workspace .ai directory is writable",
             )
         })?;
+        if let Some((pid, reason)) = dead_owner {
+            // The dead holder's lock goes with it, and the
+            // recovery is structured in the event log.
+            if read_run_lock(root).is_some_and(|info| info.run_id == run_id) {
+                let _ = std::fs::remove_file(run_lock_path(root));
+            }
+            append_event(
+                root,
+                run_id,
+                &AgentEvent::new(
+                    run_id,
+                    record.current_step,
+                    now.saturating_sub(record.started_at_ms),
+                    AgentEventKind::StaleRunRecovered {
+                        previous_owner_pid: pid,
+                        detail: format!("cancel finalized a stale run: {reason}"),
+                    },
+                ),
+            );
+        }
         return Ok(CancelOutcome::FinalizedCancelled);
     }
     let dir = runs_dir(root);
@@ -1051,6 +1123,10 @@ pub struct RunLockInfo {
     pub holder: String,
     pub acquired_at_ms: u64,
     pub heartbeat_ms: u64,
+    /// Holder process start time (ADR-103), so a reused pid is
+    /// not mistaken for the live holder. Absent in old locks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_started_at_ms: Option<u64>,
 }
 
 /// The lock file path for the workspace run lock.
@@ -1118,7 +1194,36 @@ pub fn touch_lock_file(path: &Path) {
 /// [`RUN_STALE_MS`], or the pid no longer exists (a crashed holder
 /// leaves a fresh heartbeat behind).
 fn lock_is_stale(info: &RunLockInfo, now: u64) -> bool {
-    now.saturating_sub(info.heartbeat_ms) > RUN_STALE_MS || !va_core::lock::is_pid_alive(info.pid)
+    now.saturating_sub(info.heartbeat_ms) > RUN_STALE_MS
+        || va_core::lock::owner_is_dead(info.pid, info.proc_started_at_ms)
+}
+
+/// Why a run whose record carries no (or a live) owner is still
+/// provably ownerless (ADR-103): the workspace lock names this
+/// run and its holder is dead. Covers records written before
+/// owner fields existed — the wave-19 dogfood shape, where the
+/// `.lock` knew the pid but resume/cancel never consulted it.
+pub fn dead_lock_owner_reason(root: &Path, run_id: &str) -> Option<(u32, String)> {
+    let info = read_run_lock(root)?;
+    if info.run_id != run_id {
+        return None;
+    }
+    if va_core::lock::owner_is_dead(info.pid, info.proc_started_at_ms) {
+        Some((
+            info.pid,
+            format!(
+                "workspace lock holder process {} for run `{run_id}` is dead{}; the run was killed or crashed without a terminal state",
+                info.pid,
+                if va_core::lock::is_pid_alive(info.pid) {
+                    " or its pid was reused"
+                } else {
+                    ""
+                }
+            ),
+        ))
+    } else {
+        None
+    }
 }
 
 /// Acquire a lock file at `path`, waiting up to `wait_ms` for a live
@@ -1151,6 +1256,7 @@ fn acquire_lock_file(
                     "holder": holder,
                     "acquired_at_ms": now,
                     "heartbeat_ms": now,
+                    "proc_started_at_ms": va_core::lock::process_start_ms(std::process::id()),
                 });
                 let _ = file.write_all(payload.to_string().as_bytes());
                 return Ok(FileLockGuard {
@@ -1331,6 +1437,9 @@ pub struct RunSummary {
     /// a budget charge (ADR-102), counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub duplicate_orientation: u32,
+    /// Stale-running recoveries (ADR-103), counted from the log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stale_recoveries: u32,
     /// Last graph test-selection decision (ADR-099), e.g.
     /// `selected 3 of 40 tests first; full suite still runs
     /// before review`. Empty when no gate selection happened.
@@ -1371,7 +1480,14 @@ fn is_empty_vec<T>(v: &[T]) -> bool {
 pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError> {
     let now = now_ms();
     let record = load_record(root, run_id)?;
-    let status = record.effective_status(now);
+    // ADR-103: a dead lock owner (pre-owner-field records) also
+    // reads interrupted, so the digest agrees with resume.
+    let status =
+        if record.status == RunStatus::Running && dead_lock_owner_reason(root, run_id).is_some() {
+            RunStatus::Interrupted
+        } else {
+            record.effective_status(now)
+        };
     let (events, skipped) = match read_events(root, run_id) {
         Ok((events, skipped)) => (events, skipped),
         Err(_) => (Vec::new(), 0),
@@ -1388,6 +1504,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut code_reads = 0u32;
     let mut graph_queries = 0u32;
     let mut duplicate_orientation = 0u32;
+    let mut stale_recoveries = 0u32;
     let mut test_selection = String::new();
     let mut deadline_warnings = 0u32;
     let mut completion_reviews = 0u32;
@@ -1428,6 +1545,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                     graph_queries += 1;
                 }
             }
+            AgentEventKind::StaleRunRecovered { .. } => stale_recoveries += 1,
             AgentEventKind::TestSelection {
                 selected,
                 total,
@@ -1458,7 +1576,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     // status but nothing to resume from, and `resume` refuses on the
     // missing session file. The claim must match resume's own
     // predicate: a resumable status AND a session file that loads.
-    let status_resumable = record.is_resumable(now);
+    let status_resumable = status.is_resumable();
     let resumable = status_resumable && has_usable_checkpoint(root, run_id);
     // What the operator does after fixing the cause: resume when a
     // usable checkpoint exists, start a fresh run when it does not.
@@ -1631,6 +1749,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if graph_queries > 0 {
         lines.push(format!("graph queries: {graph_queries}"));
     }
+    if stale_recoveries > 0 {
+        lines.push(format!("stale-run recoveries: {stale_recoveries}"));
+    }
     if duplicate_orientation > 0 {
         lines.push(format!(
             "duplicate orientation (cached, uncharged): {duplicate_orientation}"
@@ -1728,6 +1849,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         code_reads,
         graph_queries,
         duplicate_orientation,
+        stale_recoveries,
         test_selection,
         deadline_warnings,
         completion_reviews,
@@ -1906,6 +2028,158 @@ mod tests {
         // Terminal: refused.
         let err = request_cancel(&root, "run-stale").unwrap_err();
         assert_eq!(err.code, "run_not_running");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn dead_pid() -> u32 {
+        // A child that has exited and been reaped: its pid is
+        // dead (immediate reuse is possible in principle, but
+        // the recorded start time below also mismatches then).
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) {
+                vec!["/C", "exit", "0"]
+            } else {
+                vec![]
+            })
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
+    #[test]
+    fn dead_owner_with_fresh_heartbeat_recovers_without_manual_edit() {
+        // ADR-103 (wave-19 dogfood): a killed process left
+        // `running` + `.lock` with a fresh heartbeat; resume
+        // refused and cancel wrote a marker nobody polled, so a
+        // manual state edit was required. A provably dead owner
+        // now reads interrupted at once and cancel finalizes,
+        // removes the lock, and logs the structured recovery.
+        let root = temp_root("dead-owner");
+        let pid = dead_pid();
+        let mut record = RunRecord::new("run-killed", "do a thing", "code");
+        record.owner_pid = Some(pid);
+        record.owner_started_at_ms = Some(1);
+        record.last_heartbeat_ms = now_ms();
+        save_record(&root, &record).unwrap();
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        std::fs::write(
+            run_lock_path(&root),
+            serde_json::json!({
+                "pid": pid,
+                "run_id": "run-killed",
+                "holder": "agent-run",
+                "acquired_at_ms": now_ms(),
+                "heartbeat_ms": now_ms(),
+                "proc_started_at_ms": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded = load_record(&root, "run-killed").unwrap();
+        assert_eq!(loaded.effective_status(now_ms()), RunStatus::Interrupted);
+        assert!(loaded.is_resumable(now_ms()));
+        assert!(loaded.dead_owner_reason().is_some());
+        assert_eq!(
+            request_cancel(&root, "run-killed").unwrap(),
+            CancelOutcome::FinalizedCancelled
+        );
+        let after = load_record(&root, "run-killed").unwrap();
+        assert_eq!(after.status, RunStatus::Cancelled);
+        assert!(
+            after
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("stale run recovered")),
+            "{:?}",
+            after.error
+        );
+        assert!(!run_lock_path(&root).exists(), "dead holder's lock removed");
+        let (events, _) = read_events(&root, "run-killed").unwrap();
+        assert!(events.iter().any(|e| matches!(
+            &e.kind,
+            AgentEventKind::StaleRunRecovered {
+                previous_owner_pid: Some(p),
+                ..
+            } if *p == pid
+        )));
+        let summary = summarize_run(&root, "run-killed").unwrap();
+        assert_eq!(summary.stale_recoveries, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_record_without_owner_recovers_via_dead_lock_holder() {
+        // ADR-103: pre-owner-field records carry no pid, but the
+        // workspace lock does. Summary reads interrupted and
+        // cancel finalizes instead of marking a dead run.
+        let root = temp_root("dead-lock-owner");
+        let pid = dead_pid();
+        let mut record = RunRecord::new("run-legacy-killed", "do a thing", "code");
+        record.owner_pid = None;
+        record.owner_started_at_ms = None;
+        record.last_heartbeat_ms = now_ms();
+        save_record(&root, &record).unwrap();
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        std::fs::write(
+            run_lock_path(&root),
+            serde_json::json!({
+                "pid": pid,
+                "run_id": "run-legacy-killed",
+                "holder": "agent-run",
+                "acquired_at_ms": now_ms(),
+                "heartbeat_ms": now_ms(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(dead_lock_owner_reason(&root, "run-legacy-killed").is_some());
+        assert!(dead_lock_owner_reason(&root, "run-other").is_none());
+        let summary = summarize_run(&root, "run-legacy-killed").unwrap();
+        assert_eq!(summary.status, "interrupted");
+        assert_eq!(
+            request_cancel(&root, "run-legacy-killed").unwrap(),
+            CancelOutcome::FinalizedCancelled
+        );
+        assert!(!run_lock_path(&root).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reused_pid_is_not_mistaken_for_the_live_owner() {
+        // ADR-103: same pid, different recorded start time =
+        // the owner died and the pid was recycled. The lock is
+        // stealable and the record reads interrupted even though
+        // the pid is alive (it is this test process).
+        let root = temp_root("pid-reuse");
+        let mut record = RunRecord::new("run-reused", "do a thing", "code");
+        record.owner_pid = Some(std::process::id());
+        record.owner_started_at_ms = Some(1);
+        record.last_heartbeat_ms = now_ms();
+        save_record(&root, &record).unwrap();
+        assert_eq!(record.effective_status(now_ms()), RunStatus::Interrupted);
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        std::fs::write(
+            run_lock_path(&root),
+            serde_json::json!({
+                "pid": std::process::id(),
+                "run_id": "run-reused",
+                "holder": "agent-run",
+                "acquired_at_ms": now_ms(),
+                "heartbeat_ms": now_ms(),
+                "proc_started_at_ms": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let guard = acquire_run_lock(&root, "run-next", 0).expect("reused-pid lock is stolen");
+        guard.release();
+        // A live owner with its real start time is untouched.
+        let live = RunRecord::new("run-live-owner", "do a thing", "code");
+        assert_eq!(live.effective_status(now_ms()), RunStatus::Running);
+        assert!(live.dead_owner_reason().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -47,9 +47,9 @@ use va_core::runtime::AtomicStateSync;
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::agent_runs::{
-    acquire_run_lock, append_event, cancel_path, load_record, new_run_id, now_ms, record_path,
-    save_checkpoint_session, save_record, summarize_run, touch_lock_file, FileLockGuard,
-    RunCheckpoint, RunRecord, RunStatus, SnapshotStore,
+    acquire_run_lock, append_event, cancel_path, dead_lock_owner_reason, load_record, new_run_id,
+    now_ms, record_path, save_checkpoint_session, save_record, summarize_run, touch_lock_file,
+    FileLockGuard, RunCheckpoint, RunRecord, RunStatus, SnapshotStore,
 };
 use crate::engine::{
     BudgetKind, Engine, EngineError, NextAction, SnapshotSink, StagnationPolicy, StopReason,
@@ -614,6 +614,7 @@ pub fn run_agent_task_with_sink(
         depth_guard,
         Some(lock_guard),
         false,
+        None,
     )
 }
 
@@ -669,7 +670,21 @@ pub fn resume_agent_run(
         return r;
     }
     let now = now_ms();
-    if !record.is_resumable(now) {
+    // ADR-103: a provably dead owner makes a `running` record
+    // resumable immediately — via the record's owner fields, or
+    // (pre-ADR-103 records) via the workspace lock naming this
+    // run. No heartbeat wait, no manual state edit.
+    let stale_recovery: Option<(Option<u32>, String)> = if record.status == RunStatus::Running {
+        record
+            .dead_owner_reason()
+            .map(|reason| (record.owner_pid, reason))
+            .or_else(|| {
+                dead_lock_owner_reason(root, run_id).map(|(pid, reason)| (Some(pid), reason))
+            })
+    } else {
+        None
+    };
+    if !record.is_resumable(now) && stale_recovery.is_none() {
         let status = record.effective_status(now);
         let mut r = AgentRunResult::refused_err(
             mode.as_str(),
@@ -838,6 +853,9 @@ pub fn resume_agent_run(
     record.status = RunStatus::Running;
     record.resumes += 1;
     record.last_heartbeat_ms = now;
+    // This segment's owner is this process (ADR-103).
+    record.owner_pid = Some(std::process::id());
+    record.owner_started_at_ms = va_core::lock::process_start_ms(std::process::id());
     record.finished_at_ms = None;
     record.error = None;
     record.error_kind = None;
@@ -895,6 +913,7 @@ pub fn resume_agent_run(
         depth_guard,
         Some(lock_guard),
         true,
+        stale_recovery,
     )
 }
 
@@ -1521,6 +1540,7 @@ fn execute_run(
     _depth_guard: EnvDepthGuard,
     lock_guard: Option<FileLockGuard>,
     resumed: bool,
+    stale_recovery: Option<(Option<u32>, String)>,
 ) -> AgentRunResult {
     let mode = req.mode;
     let run_id = record.run_id.clone();
@@ -1554,10 +1574,25 @@ fn execute_run(
         forward_event(&emit_state, &event, session);
     };
     if resumed {
+        if let Some((previous_owner_pid, detail)) = &stale_recovery {
+            emit(
+                AgentEventKind::StaleRunRecovered {
+                    previous_owner_pid: *previous_owner_pid,
+                    detail: detail.clone(),
+                },
+                &session,
+            );
+        }
         emit(
             AgentEventKind::RunResumed {
                 from_step: base.steps,
-                reason: format!("resuming from checkpoint at step {}", base.steps),
+                reason: match &stale_recovery {
+                    Some((_, detail)) => format!(
+                        "resuming from checkpoint at step {} after stale-run recovery: {detail}",
+                        base.steps
+                    ),
+                    None => format!("resuming from checkpoint at step {}", base.steps),
+                },
             },
             &session,
         );
@@ -2963,6 +2998,81 @@ mod tests {
         let record = crate::agent_runs::load_record(&root, &run_id).unwrap();
         assert_eq!(record.resumes, 1);
         assert_eq!(record.status, crate::agent_runs::RunStatus::Ok);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_recovers_a_killed_run_without_manual_state_edit() {
+        // ADR-103: segment 1 is rewritten to the exact dogfood
+        // shape — stored `running`, fresh heartbeat, dead owner,
+        // stale `.lock` — and resume proceeds at once, logging
+        // the structured recovery. Before ADR-103 this refused
+        // as "running" for ten minutes.
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("resume-killed");
+        std::fs::write(root.join("README.md"), "# Title\n\nSome text.\n").unwrap();
+        let first = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "add nothing".to_string(),
+                mode: ExecutionMode::Code,
+                offline_mock: true,
+                max_steps: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(first.status, "error", "error: {:?}", first.error);
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn short-lived child");
+        let dead_pid = child.id();
+        let _ = child.wait();
+        let mut record = crate::agent_runs::load_record(&root, &first.run_id).unwrap();
+        record.status = RunStatus::Running;
+        record.error = None;
+        record.error_kind = None;
+        record.last_heartbeat_ms = now_ms();
+        record.owner_pid = Some(dead_pid);
+        record.owner_started_at_ms = Some(1);
+        crate::agent_runs::save_record(&root, &record).unwrap();
+        std::fs::write(
+            crate::agent_runs::run_lock_path(&root),
+            serde_json::json!({
+                "pid": dead_pid,
+                "run_id": first.run_id,
+                "holder": "agent-run",
+                "acquired_at_ms": now_ms(),
+                "heartbeat_ms": now_ms(),
+                "proc_started_at_ms": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resumed = resume_agent_run(
+            &root,
+            &first.run_id,
+            ResumeRequest {
+                max_steps: Some(5),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(resumed.status, "ok", "error: {:?}", resumed.error);
+        let (events, _) = crate::agent_runs::read_events(&root, &first.run_id).unwrap();
+        assert!(events.iter().any(|e| matches!(
+            &e.kind,
+            AgentEventKind::StaleRunRecovered {
+                previous_owner_pid: Some(p),
+                ..
+            } if *p == dead_pid
+        )));
+        assert!(events.iter().any(|e| matches!(
+            &e.kind,
+            AgentEventKind::RunResumed { reason, .. }
+                if reason.contains("stale-run recovery")
+        )));
+        let record = crate::agent_runs::load_record(&root, &first.run_id).unwrap();
+        assert_eq!(record.owner_pid, Some(std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
     }
 
