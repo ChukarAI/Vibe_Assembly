@@ -744,6 +744,11 @@ enum GraphCacheHit {
 }
 
 struct SeenGraphQuery {
+    /// Answering model that was shown the answer. Dedupe is
+    /// per model: a fallback that never saw the content asks
+    /// on its own fresh budget (ADR-046), it is not repeating
+    /// itself.
+    model: String,
     kind: GraphQueryKind,
     target: String,
     to: Option<String>,
@@ -765,16 +770,22 @@ struct SeenGraphQuery {
 #[derive(Default)]
 struct OrientationCache {
     graph: Vec<SeenGraphQuery>,
-    reads: Vec<(String, String)>,
-    free_duplicates: u32,
+    /// (answering model, canonical read key, section).
+    reads: Vec<(String, String, String)>,
+    /// Free duplicate re-prompts spent, per answering model.
+    free_duplicates: Vec<(String, u32)>,
 }
 
 impl OrientationCache {
-    fn graph_lookup(&self, query: &GraphQuery) -> GraphCacheHit {
+    fn graph_lookup(&self, model: &str, query: &GraphQuery) -> GraphCacheHit {
         let target = canonical_graph_target(&query.target);
         let to = query.to.as_deref().map(canonical_graph_target);
         for seen in &self.graph {
-            if seen.kind == query.kind && seen.target == target && seen.to == to {
+            if seen.model == model
+                && seen.kind == query.kind
+                && seen.target == target
+                && seen.to == to
+            {
                 return if query.depth <= seen.max_depth {
                     GraphCacheHit::Duplicate(seen.answer.clone())
                 } else {
@@ -785,27 +796,28 @@ impl OrientationCache {
         GraphCacheHit::Miss
     }
 
-    fn graph_cached_answer(&self, query: &GraphQuery) -> Option<String> {
+    fn graph_cached_answer(&self, model: &str, query: &GraphQuery) -> Option<String> {
         let target = canonical_graph_target(&query.target);
         let to = query.to.as_deref().map(canonical_graph_target);
         self.graph
             .iter()
-            .find(|s| s.kind == query.kind && s.target == target && s.to == to)
+            .find(|s| s.model == model && s.kind == query.kind && s.target == target && s.to == to)
             .map(|s| s.answer.clone())
     }
 
-    fn graph_store(&mut self, query: &GraphQuery, answer: String) {
+    fn graph_store(&mut self, model: &str, query: &GraphQuery, answer: String) {
         let target = canonical_graph_target(&query.target);
         let to = query.to.as_deref().map(canonical_graph_target);
         if let Some(seen) = self
             .graph
             .iter_mut()
-            .find(|s| s.kind == query.kind && s.target == target && s.to == to)
+            .find(|s| s.model == model && s.kind == query.kind && s.target == target && s.to == to)
         {
             seen.max_depth = seen.max_depth.max(query.depth);
             seen.answer = answer;
         } else {
             self.graph.push(SeenGraphQuery {
+                model: model.to_string(),
                 kind: query.kind,
                 target,
                 to,
@@ -815,24 +827,33 @@ impl OrientationCache {
         }
     }
 
-    fn read_lookup(&self, key: &str) -> Option<String> {
+    fn read_lookup(&self, model: &str, key: &str) -> Option<String> {
         self.reads
             .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, section)| section.clone())
+            .find(|(m, k, _)| m == model && k == key)
+            .map(|(_, _, section)| section.clone())
     }
 
-    fn read_store(&mut self, key: String, section: String) {
-        if !self.reads.iter().any(|(k, _)| *k == key) {
-            self.reads.push((key, section));
+    fn read_store(&mut self, model: &str, key: String, section: String) {
+        if !self.reads.iter().any(|(m, k, _)| m == model && *k == key) {
+            self.reads.push((model.to_string(), key, section));
         }
     }
 
     /// Charge one free duplicate re-prompt against the loop
     /// bound. `what` names the repeated request for the abort.
-    fn note_duplicate(&mut self, what: &str) -> Result<(), EngineError> {
-        self.free_duplicates += 1;
-        if self.free_duplicates > MAX_FREE_DUPLICATE_ORIENTATION {
+    fn note_duplicate(&mut self, model: &str, what: &str) -> Result<(), EngineError> {
+        let spent = match self.free_duplicates.iter_mut().find(|(m, _)| m == model) {
+            Some((_, count)) => {
+                *count += 1;
+                *count
+            }
+            None => {
+                self.free_duplicates.push((model.to_string(), 1));
+                1
+            }
+        };
+        if spent > MAX_FREE_DUPLICATE_ORIENTATION {
             return Err(EngineError::Aborted(format!(
                 "orientation loop: {what} was requested again after {MAX_FREE_DUPLICATE_ORIENTATION} duplicate answers from cache in one step — the answer is already in the prompt; patch, reply done:true, or abort with a reason instead of asking again"
             )));
@@ -3048,15 +3069,22 @@ impl LiveRouterPlanner {
                     // deeper repeat re-answers once at max depth,
                     // still one charge in total.
                     Ok(Some(query))
-                        if !matches!(graph_cache.graph_lookup(&query), GraphCacheHit::Miss) =>
+                        if !matches!(
+                            graph_cache.graph_lookup(&self.resolve_model("boss"), &query),
+                            GraphCacheHit::Miss
+                        ) =>
                     {
-                        let note = match graph_cache.graph_lookup(&query) {
+                        let boss_model = self.resolve_model("boss");
+                        let note = match graph_cache.graph_lookup(&boss_model, &query) {
                             GraphCacheHit::Duplicate(answer) => {
-                                graph_cache.note_duplicate(&format!(
-                                    "graph query {} {}",
-                                    query.kind.as_str(),
-                                    query.target
-                                ))?;
+                                graph_cache.note_duplicate(
+                                    &boss_model,
+                                    &format!(
+                                        "graph query {} {}",
+                                        query.kind.as_str(),
+                                        query.target
+                                    ),
+                                )?;
                                 self.emit_duplicate_graph_query(
                                     "boss",
                                     session,
@@ -3074,7 +3102,7 @@ impl LiveRouterPlanner {
                                 )
                             }
                             GraphCacheHit::Upgrade => {
-                                let old = graph_cache.graph_cached_answer(&query);
+                                let old = graph_cache.graph_cached_answer(&boss_model, &query);
                                 let answer = self.graph_query_answer(
                                     "boss",
                                     session,
@@ -3093,7 +3121,7 @@ impl LiveRouterPlanner {
                                         *slot = answer.clone();
                                     }
                                 }
-                                graph_cache.graph_store(&query, answer);
+                                graph_cache.graph_store(&boss_model, &query, answer);
                                 format!(
                                     "Graph query {} {} deepened to depth {}: re-answered above at max depth, still charged once in total ({} of {} used).",
                                     query.kind.as_str(),
@@ -3126,7 +3154,11 @@ impl LiveRouterPlanner {
                             2048,
                             true,
                         );
-                        graph_cache.graph_store(&query, answer.clone());
+                        graph_cache.graph_store(
+                            &self.resolve_model("boss"),
+                            &query,
+                            answer.clone(),
+                        );
                         if !graph_answers.contains(&answer) {
                             graph_answers.push(answer);
                         }
@@ -5353,8 +5385,12 @@ impl LiveRouterPlanner {
                     // over-cap whole) still aborts exactly as
                     // before, charged or not.
                     let inline = self.read_inline(&file, block_hash.as_deref())?;
-                    if let Some(cached) = cache.read_lookup(&inline.key) {
-                        cache.note_duplicate(&format!("read of {}", inline.file))?;
+                    if let Some(cached) = cache.read_lookup(&self.resolve_model(role), &inline.key)
+                    {
+                        cache.note_duplicate(
+                            &self.resolve_model(role),
+                            &format!("read of {}", inline.file),
+                        )?;
                         self.duplicate_orientation_count += 1;
                         let round = rounds
                             .iter()
@@ -5381,7 +5417,7 @@ impl LiveRouterPlanner {
                         let budget = match rounds.iter_mut().find(|(m, _)| *m == model) {
                             Some((_, budget)) => budget,
                             None => {
-                                rounds.push((model, OrientationBudget::default()));
+                                rounds.push((model.clone(), OrientationBudget::default()));
                                 &mut rounds.last_mut().expect("just pushed").1
                             }
                         };
@@ -5393,7 +5429,7 @@ impl LiveRouterPlanner {
                                 "code asked for read round {round} in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per model in one step (graph queries cost half a round); patch with what has been shown, reply done:true, or abort with a reason"
                             )));
                         }
-                        cache.read_store(inline.key.clone(), inline.section.clone());
+                        cache.read_store(&model, inline.key.clone(), inline.section.clone());
                         self.code_read_count += 1;
                         self.emit(
                             AgentEventKind::CodeRead {
@@ -5415,13 +5451,12 @@ impl LiveRouterPlanner {
                 }
                 CodeOutcome::GraphQuery(query) => {
                     let query = query.clone();
-                    match cache.graph_lookup(&query) {
+                    match cache.graph_lookup(&self.resolve_model(role), &query) {
                         GraphCacheHit::Duplicate(answer) => {
-                            cache.note_duplicate(&format!(
-                                "graph query {} {}",
-                                query.kind.as_str(),
-                                query.target
-                            ))?;
+                            cache.note_duplicate(
+                                &self.resolve_model(role),
+                                &format!("graph query {} {}", query.kind.as_str(), query.target),
+                            )?;
                             let round = rounds
                                 .iter()
                                 .find(|(m, _)| *m == self.resolve_model(role))
@@ -5447,7 +5482,7 @@ impl LiveRouterPlanner {
                             // max depth, charged once in total —
                             // no new budget unit, and the deeper
                             // answer replaces the shallower one.
-                            let old = cache.graph_cached_answer(&query);
+                            let old = cache.graph_cached_answer(&self.resolve_model(role), &query);
                             let round = rounds
                                 .iter()
                                 .find(|(m, _)| *m == self.resolve_model(role))
@@ -5460,7 +5495,7 @@ impl LiveRouterPlanner {
                                     *slot = answer.clone();
                                 }
                             }
-                            cache.graph_store(&query, answer.clone());
+                            cache.graph_store(&self.resolve_model(role), &query, answer.clone());
                             duplicate_note = Some(format!(
                                 "Graph query {} {} deepened to depth {}: re-answered below at max depth, still charged once in total.",
                                 query.kind.as_str(),
@@ -5474,7 +5509,7 @@ impl LiveRouterPlanner {
                             let budget = match rounds.iter_mut().find(|(m, _)| *m == model) {
                                 Some((_, budget)) => budget,
                                 None => {
-                                    rounds.push((model, OrientationBudget::default()));
+                                    rounds.push((model.clone(), OrientationBudget::default()));
                                     &mut rounds.last_mut().expect("just pushed").1
                                 }
                             };
@@ -5488,7 +5523,7 @@ impl LiveRouterPlanner {
                             }
                             let answer =
                                 self.graph_query_answer(role, session, &query, round, 1536, true);
-                            cache.graph_store(&query, answer.clone());
+                            cache.graph_store(&model, &query, answer.clone());
                             (answer, "Here is the graph answer you asked for:")
                         }
                     }
@@ -11191,7 +11226,7 @@ mod tests {
             depth: 2,
             to: None,
         };
-        cache.graph_store(&query, "answer".to_string());
+        cache.graph_store("m", &query, "answer".to_string());
         let variant = GraphQuery {
             kind: GraphQueryKind::Neighbors,
             target: "./src/lib.rs/".to_string(),
@@ -11199,7 +11234,7 @@ mod tests {
             to: None,
         };
         assert!(matches!(
-            cache.graph_lookup(&variant),
+            cache.graph_lookup("m", &variant),
             GraphCacheHit::Duplicate(_)
         ));
         let other_case = GraphQuery {
@@ -11209,7 +11244,7 @@ mod tests {
             to: None,
         };
         assert!(matches!(
-            cache.graph_lookup(&other_case),
+            cache.graph_lookup("m", &other_case),
             GraphCacheHit::Miss
         ));
         let deeper = GraphQuery {
@@ -11217,7 +11252,7 @@ mod tests {
             ..variant
         };
         assert!(matches!(
-            cache.graph_lookup(&deeper),
+            cache.graph_lookup("m", &deeper),
             GraphCacheHit::Duplicate(_)
         ));
     }
@@ -12819,12 +12854,14 @@ mod tests {
     #[test]
     fn refusal_fallback_gets_a_fresh_read_round_budget() {
         // Per-candidate read budget (ADR-046, flipping ADR-044's
-        // shared budget): the primary spends two read rounds,
-        // then refuses twice; the fallback starts blind — it never
-        // saw the content the primary read — so its read request
-        // is its own round 1, not the step's third, and the patch
-        // lands. Expense-cli run 7 died in exactly the inherited-
-        // budget shape this replaces.
+        // shared budget): the primary reads once, repeats the
+        // same read (a free duplicate since ADR-102 — round
+        // stays 1), then refuses twice; the fallback starts
+        // blind — it never saw the content the primary read, so
+        // dedupe is per answering model — and its read request
+        // is its own charged round 1, not the step's third, and
+        // the patch lands. Expense-cli run 7 died in exactly the
+        // inherited-budget shape this replaces.
         let (root, _short, valid) = patch_lib_root("refusal-fresh-reads");
         let read = read_reply("src/lib.rs", None);
         let (port, server, bodies) = run_fake_router_capturing(vec![
@@ -12862,8 +12899,8 @@ mod tests {
         assert_eq!(reads.len(), 3, "events: {:?}", events.borrow());
         assert_eq!(
             reads.iter().map(|r| r.1).collect::<Vec<_>>(),
-            vec![1, 2, 1],
-            "round numbering restarts per candidate: {reads:?}"
+            vec![1, 1, 1],
+            "primary repeat is a free duplicate (ADR-102); fallback round restarts per candidate: {reads:?}"
         );
         assert_eq!(
             fallback_events(&events).len(),
@@ -12981,19 +13018,25 @@ mod tests {
     fn fallback_fifth_read_still_aborts_naming_the_limit() {
         // The per-candidate bound still binds (ADR-046, raised to
         // four by ADR-048): the primary reads once and refuses
-        // twice, the fallback reads four times on its own budget,
-        // and its fifth read in the same step aborts naming the
-        // limit — a fresh budget is four rounds, not an open one.
+        // twice, the fallback reads four distinct files on its
+        // own budget, and its fifth distinct read in the same
+        // step aborts naming the limit — a fresh budget is four
+        // rounds, not an open one. (Distinct files: repeats are
+        // free duplicates since ADR-102.)
         let (root, _short, _valid) = patch_lib_root("fallback-fifth-read");
+        std::fs::write(root.join("src/model.rs"), "pub struct Expense;\n").unwrap();
+        std::fs::write(root.join("src/store.rs"), "pub struct Store;\n").unwrap();
+        std::fs::write(root.join("src/report.rs"), "pub fn total() {}\n").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"expense\"\n").unwrap();
         let read = read_reply("src/lib.rs", None);
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(&read)),
             (200, chat_body(MISSING_CONTEXT_ABORT_6)),
             (200, chat_body(MISSING_CONTEXT_ABORT_6)),
-            (200, chat_body(&read)),
-            (200, chat_body(&read)),
-            (200, chat_body(&read)),
-            (200, chat_body(&read)),
+            (200, chat_body(&read_reply("src/model.rs", None))),
+            (200, chat_body(&read_reply("src/store.rs", None))),
+            (200, chat_body(&read_reply("src/report.rs", None))),
+            (200, chat_body(&read_reply("Cargo.toml", None))),
             (200, chat_body(&read)),
         ]);
         let (mut planner, events) = patch_lib_planner(&root, port);
