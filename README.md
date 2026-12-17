@@ -161,6 +161,19 @@ the nav blade — which expands into a full ring with a percentage label on
 hover — shows the used window at a glance. Router `daily-free` and
 `free` combos appear first as Daily Free with honest `$0` chain labels.
 
+The conversation header carries an **Agent | Chat** switch. Agent mode is
+the proven surface: sends run tasks, edit, and verify. **Chat mode (beta)**
+is a read-only conversation surface — ask, explore, plan; nothing is
+changed. Conversations persist locally as JSONL under `.ai/chats/` (next
+to the agent runs), so the rail list survives a relaunch and selecting a
+conversation continues it. Each reply states its measured model, latency,
+and prompt bytes when a model call produced it. **Turn into task** hands
+the conversation to Agent mode as a bounded summary prefilled in the
+composer for review — nothing runs until you send it. The CLI mirrors the
+store: `chat list`, `chat show <id>`, `chat handoff <id>`, and
+`chat --continue <id>`. Chat mode stays labelled beta until its Windows
+visual verdict lands.
+
 The rail also carries **Workspaces**: named project containers, each bound to
 one or more source folders with a colour from an eight-colour palette, created
 from the New Workspace sheet (name, folders, colour, optional file index).
