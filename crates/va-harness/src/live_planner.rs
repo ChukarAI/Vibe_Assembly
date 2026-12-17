@@ -3867,11 +3867,81 @@ impl LiveRouterPlanner {
             })?;
             let file_hash = hash_file(&content);
             let blocks = segment_blocks(&content);
-            let wanted: Vec<&Block> = blocks
-                .iter()
-                .filter(|b| hashes.iter().any(|h| h.is_none() || *h == Some(b.hash)))
-                .take(24)
-                .collect();
+            // ADR-105 large-file slice: over the reference cap
+            // there is no whole-file form, so the slice is the
+            // targeted blocks verbatim plus a bounded block
+            // index of the whole file (tier-aware cap: weak
+            // coders get the most orientation). With no block
+            // targeted, never dump the first 24 blocks — show
+            // the task-relevant blocks (signature names a task
+            // word) up to a tier count, else the first two, and
+            // let the index + read rounds reach the rest. Live,
+            // a coder in a 136 KB file invented block hashes
+            // because nothing showed it the valid set.
+            let large_file = content.len() > REFERENCE_MAX_BYTES;
+            let tier = self.role_tier("code");
+            let specific: Vec<u64> = hashes.iter().flatten().copied().collect();
+            let mut large_note = String::new();
+            let wanted: Vec<&Block> = if large_file && specific.is_empty() {
+                let task = self.task_text().to_lowercase();
+                let task_words: BTreeSet<String> = task
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .filter(|w| w.len() >= 3)
+                    .map(str::to_string)
+                    .collect();
+                let cap = match tier {
+                    StrengthTier::Weak => 6,
+                    StrengthTier::Standard => 4,
+                    StrengthTier::Strong => 3,
+                };
+                let relevant: Vec<&Block> = blocks
+                    .iter()
+                    .filter(|b| {
+                        let sig = b.signature.to_lowercase();
+                        task_words.iter().any(|w| sig.contains(w.as_str()))
+                    })
+                    .take(cap)
+                    .collect();
+                let chosen: Vec<&Block> = if relevant.is_empty() {
+                    blocks.iter().take(2).collect()
+                } else {
+                    relevant
+                };
+                large_note = format!(
+                    "[large file ({} bytes): no block was targeted, so {} task-relevant block(s) are shown verbatim with the block index below — read any other block by its index hash; never invent a hash]\n",
+                    content.len(),
+                    chosen.len()
+                );
+                chosen
+            } else {
+                blocks
+                    .iter()
+                    .filter(|b| hashes.iter().any(|h| h.is_none() || *h == Some(b.hash)))
+                    .take(24)
+                    .collect()
+            };
+            let index_section = if large_file {
+                let targeted: BTreeSet<u64> = wanted.iter().map(|b| b.hash).collect();
+                let index_cap = match tier {
+                    StrengthTier::Weak => 4096,
+                    StrengthTier::Standard => 3072,
+                    StrengthTier::Strong => 2048,
+                };
+                block_index_section_capped(
+                    &display_rel_path(file),
+                    &content,
+                    &format!(
+                        "BLOCK INDEX {} ({} bytes, {} blocks; hash lines signature — read or patch only hashes shown here or below)",
+                        display_rel_path(file),
+                        content.len(),
+                        blocks.len()
+                    ),
+                    index_cap,
+                    &targeted,
+                )
+            } else {
+                String::new()
+            };
             let lines: Vec<&str> = content.lines().collect();
             let block_body = |block: &Block| lines[block.start_line - 1..block.end_line].join("\n");
             // Verbatim form, built once so its size can be weighed
@@ -3880,8 +3950,14 @@ impl LiveRouterPlanner {
                 "\nFILE {}\nfile_hash={file_hash:016X}\n",
                 display_rel_path(file)
             );
+            verbatim.push_str(&large_note);
+            verbatim.push_str(&index_section);
             if wanted.is_empty() {
-                verbatim.push_str("[no matching block - re-read the file map]\n");
+                verbatim.push_str(if large_file {
+                    "[no matching block - pick a real hash from the block index above and read it]\n"
+                } else {
+                    "[no matching block - re-read the file map]\n"
+                });
             }
             for block in &wanted {
                 verbatim.push_str(&format!(
@@ -3956,6 +4032,8 @@ impl LiveRouterPlanner {
                     "\nFILE {}\nfile_hash={file_hash:016X}\n",
                     display_rel_path(file)
                 );
+                emitted.push_str(&large_note);
+                emitted.push_str(&index_section);
                 let mut elided = 0usize;
                 for block in &wanted {
                     let piece = format!(
@@ -4060,7 +4138,7 @@ impl LiveRouterPlanner {
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
              Rules:\n\
-             - Address the block by the short hash shown above; never by line number. A block marked \"(text in FULL FILE below)\" is patched by its hash exactly like a verbatim block; its current text is the named line range of the FULL FILE section.\n\
+             - Address the block by the short hash shown above; never by line number. Never invent a block hash: patch or read only hashes shown above (the BLOCK INDEX of a large file lists the valid set). A block marked \"(text in FULL FILE below)\" is patched by its hash exactly like a verbatim block; its current text is the named line range of the FULL FILE section.\n\
              - `replacement` must be the complete new block text, preserving indentation.\n\
              - A FULL FILE section marked \"for reference\" shows the whole target file so the patch can reuse its structs, methods, and dispatch code; it is not a rewrite offer — patch the EXACT BLOCKS above.\n\
              - Author real code. Never emit placeholders such as `todo!()`.\n\
@@ -8022,25 +8100,66 @@ fn resolve_hash(file: &Path, hash_text: &str, root: &Path) -> Option<u64> {
 /// signature per block, capped so orientation never becomes
 /// the whole file by another name (wave-19 dogfood).
 fn block_index_section(label: &str, content: &str, header: &str) -> String {
+    block_index_section_capped(label, content, header, 4096, &BTreeSet::new())
+}
+
+/// Block index with an explicit byte cap and targeted blocks
+/// marked (ADR-105). Targeted blocks are always shown, even
+/// past the cap's file-order fill; the rest fill in file order
+/// and the omitted count is stated. Rendered in file order.
+fn block_index_section_capped(
+    label: &str,
+    content: &str,
+    header: &str,
+    max_bytes: usize,
+    targeted: &BTreeSet<u64>,
+) -> String {
     let blocks = segment_blocks(content);
-    let mut out = format!("{header}\n");
-    let mut shown = 0usize;
-    for block in &blocks {
+    let line_for = |block: &Block| {
         let sig: String = block.signature.chars().take(72).collect();
-        let line = format!(
-            "  {:016X} lines={}-{} {}\n",
-            block.hash, block.start_line, block.end_line, sig
-        );
-        if out.len() + line.len() > 4096 {
-            break;
+        format!(
+            "  {:016X} lines={}-{} {}{}\n",
+            block.hash,
+            block.start_line,
+            block.end_line,
+            sig,
+            if targeted.contains(&block.hash) {
+                "  <- targeted below"
+            } else {
+                ""
+            }
+        )
+    };
+    let mut shown: BTreeSet<usize> = BTreeSet::new();
+    let mut used = header.len() + 1;
+    // Targeted first for selection (rendered in file order).
+    for (i, block) in blocks.iter().enumerate() {
+        if targeted.contains(&block.hash) {
+            used += line_for(block).len();
+            shown.insert(i);
         }
-        out.push_str(&line);
-        shown += 1;
     }
-    if shown < blocks.len() {
+    for (i, block) in blocks.iter().enumerate() {
+        if shown.contains(&i) {
+            continue;
+        }
+        let line = line_for(block);
+        if used + line.len() > max_bytes {
+            continue;
+        }
+        used += line.len();
+        shown.insert(i);
+    }
+    let mut out = format!("{header}\n");
+    for (i, block) in blocks.iter().enumerate() {
+        if shown.contains(&i) {
+            out.push_str(&line_for(block));
+        }
+    }
+    if shown.len() < blocks.len() {
         out.push_str(&format!(
             "  … {} more blocks in {label} not shown\n",
-            blocks.len() - shown
+            blocks.len() - shown.len()
         ));
     }
     out
@@ -14254,6 +14373,105 @@ mod tests {
             Action::Patch { path, .. } => assert_eq!(path, PathBuf::from("src/lib.rs")),
             other => panic!("expected a Patch action, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_file_slice_carries_block_index_and_targeted_blocks_only() {
+        // ADR-105 (wave-19 dogfood): a coder in a 136 KB file
+        // invented block hashes because the slice showed neither
+        // the valid hash set nor targeted-only content. The
+        // slice now carries a bounded block index (targeted
+        // marked) plus the targeted block verbatim — and no
+        // other block bodies.
+        let root = temp_root("large-slice");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut big = String::new();
+        for n in 0..220 {
+            big.push_str(&format!(
+                "pub fn handler_{n}(value: u64) -> u64 {{\n    // unique_body_marker_{n}\n    value + {n}\n}}\n\n"
+            ));
+        }
+        assert!(big.len() > REFERENCE_MAX_BYTES);
+        std::fs::write(root.join("src/big.rs"), &big).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Change handler_200.").unwrap();
+        let blocks = segment_blocks(&big);
+        let target = blocks
+            .iter()
+            .find(|b| b.signature.contains("handler_200"))
+            .expect("target block")
+            .hash;
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig {
+            task_prompt: Some("Change handler_200 to double its input".to_string()),
+            ..LivePlannerConfig::default_for(&root)
+        });
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/big.rs"),
+            block_hash: Some(target),
+        }];
+        let session = Session::new();
+        let prompt = planner.code_prompt(&session).expect("code prompt");
+        assert!(prompt.contains("BLOCK INDEX src/big.rs"), "{prompt}");
+        assert!(prompt.contains("handler_200"), "{prompt}");
+        assert!(prompt.contains("<- targeted below"), "{prompt}");
+        assert!(prompt.contains("unique_body_marker_200"), "{prompt}");
+        assert!(
+            !prompt.contains("unique_body_marker_199"),
+            "non-target bodies stay out: {prompt}"
+        );
+        assert!(
+            !prompt.contains("unique_body_marker_0\n"),
+            "non-target bodies stay out"
+        );
+        assert!(prompt.contains("Never invent a block hash"), "{prompt}");
+        // Index is bounded (Standard tier cap 3072 + header/note).
+        let index_start = prompt.find("BLOCK INDEX").unwrap();
+        let index_end = prompt[index_start..]
+            .find("BLOCK hash=")
+            .map(|at| index_start + at)
+            .unwrap_or(prompt.len());
+        assert!(
+            index_end - index_start <= 3072 + 256,
+            "index {} bytes",
+            index_end - index_start
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_file_without_target_shows_relevant_blocks_not_first_24() {
+        // ADR-105: no targeted block in a large file shows the
+        // task-relevant blocks (tier-capped) + index, never a
+        // first-24 dump the model then guesses beyond.
+        let root = temp_root("large-slice-untargeted");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut big = String::new();
+        for n in 0..400 {
+            big.push_str(&format!(
+                "pub fn handler_{n}(value: u64) -> u64 {{\n    value + {n}\n}}\n\n"
+            ));
+        }
+        big.push_str("pub fn eval_list() -> Vec<String> {\n    Vec::new()\n}\n");
+        std::fs::write(root.join("src/big.rs"), &big).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Add eval list.").unwrap();
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig {
+            task_prompt: Some("Add an eval --list flag".to_string()),
+            ..LivePlannerConfig::default_for(&root)
+        });
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/big.rs"),
+            block_hash: None,
+        }];
+        let session = Session::new();
+        let prompt = planner.code_prompt(&session).expect("code prompt");
+        assert!(prompt.contains("BLOCK INDEX src/big.rs"), "{prompt}");
+        assert!(prompt.contains("no block was targeted"), "{prompt}");
+        assert!(prompt.contains("pub fn eval_list"), "{prompt}");
+        let verbatim_blocks = prompt.matches("BLOCK hash=").count();
+        assert!(
+            verbatim_blocks <= 4,
+            "{verbatim_blocks} verbatim blocks, want tier-capped relevant only"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
