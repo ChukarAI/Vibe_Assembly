@@ -360,7 +360,7 @@ fn run_doctor_checks_with(
             checks.push(DoctorCheck::warn(
                 "models_resolvable",
                 "cannot validate mapped models while the Router is unreachable",
-                "fix router_reachable first, then re-run `agent doctor`",
+                "fix router_reachable first, then re-run `vibe-assembly-agent doctor`",
             ));
         }
     }

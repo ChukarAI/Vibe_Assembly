@@ -8898,6 +8898,95 @@ fn signature_tokens(signature: &str) -> BTreeSet<String> {
     tokens
 }
 
+/// Names defined in a block body: the identifier after a
+/// definition keyword on any line. The block signature is
+/// only its first line, so a definition under a doc comment
+/// or `#[derive(...)]` is invisible to signature scoring —
+/// `pub enum RunsCommand` sits inside a block whose signature
+/// is `#[derive(Subcommand)]` (wave-29 dogfood).
+fn defined_names(lines: &[&str]) -> Vec<String> {
+    const KEYWORDS: [&str; 8] = [
+        "fn", "struct", "enum", "trait", "type", "const", "static", "impl",
+    ];
+    let mut names = Vec::new();
+    for line in lines {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
+            .collect();
+        for pair in tokens.windows(2) {
+            let name = pair[1];
+            if KEYWORDS.contains(&pair[0])
+                && name.len() >= 3
+                && !KEYWORDS.contains(&name)
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || c == '_')
+            {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Explicit line-range hints in the task ("the if-let chain
+/// at lines 2256-2326"). Narrow on purpose: the word "line"
+/// must precede the range, so version spans and date ranges
+/// in a task never boost arbitrary blocks. Before this, the
+/// numbers became task words that matched no signature and
+/// the hint was silently ignored (wave-29 dogfood).
+fn task_line_ranges(task_text: &str) -> Vec<(usize, usize)> {
+    let lower = task_text.to_lowercase();
+    let bytes = lower.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j] == b' ' {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'-' {
+            continue;
+        }
+        let mut k = j + 1;
+        while k < bytes.len() && bytes[k] == b' ' {
+            k += 1;
+        }
+        let digits_start = k;
+        while k < bytes.len() && bytes[k].is_ascii_digit() {
+            k += 1;
+        }
+        if k == digits_start {
+            continue;
+        }
+        let lo: usize = lower[start..i].parse().unwrap_or(0);
+        let hi: usize = lower[digits_start..k].parse().unwrap_or(0);
+        let mut context_start = start.saturating_sub(16);
+        while context_start < start && !lower.is_char_boundary(context_start) {
+            context_start += 1;
+        }
+        if lower[context_start..start].contains("line") && lo >= 1 && hi > lo && hi - lo <= 2000 {
+            ranges.push((lo, hi));
+        }
+        i = k;
+    }
+    ranges
+}
+
 /// Ranked task-relevant blocks (ADR-109): score by distinct
 /// task words matched in the signature, weighted by rarity
 /// across the file (a word in 200 signatures locates nothing;
@@ -8908,12 +8997,47 @@ fn signature_tokens(signature: &str) -> BTreeSet<String> {
 /// file header, never the `Eval` variant it had to edit, and
 /// patch-or-abort forcing then killed a coder that was right
 /// to orient (wave-23 dogfood, 56 s, 0 patches).
+///
+/// Wave-29 dogfood (`runs count` in a 3,701-line file): the
+/// slice showed the subcommand enum and the list tail but not
+/// the if-let dispatch chain between them, ~270 blocks from
+/// either, so adjacency could not reach it; the supplement
+/// slots went to incidental rare-word matches (`run_count`,
+/// `.count()`) that outscored the dispatch signatures, and an
+/// explicit line-range hint in the task matched nothing. Two
+/// signals close that gap: a block defining a task-named
+/// identifier (`RunsCommand` for "runs") and blocks using it
+/// (`RunsCommand::Show` — the dispatch sites a new variant
+/// must join) score above incidental word matches, and an
+/// explicit line-range hint boosts the blocks it names.
 fn ranked_task_relevant_blocks(content: &str, task_text: &str) -> Vec<u64> {
     let words = task_words(task_text);
     if words.is_empty() {
         return Vec::new();
     }
     let blocks = segment_blocks(content);
+    let lines: Vec<&str> = content.lines().collect();
+    let block_lines = |block: &Block| -> &[&str] {
+        let start = block.start_line.saturating_sub(1).min(lines.len());
+        let end = block.end_line.min(lines.len());
+        &lines[start..end.max(start)]
+    };
+    // Task-named definitions and the blocks defining them.
+    let mut task_named: BTreeSet<String> = BTreeSet::new();
+    let mut defining: BTreeSet<usize> = BTreeSet::new();
+    for (i, block) in blocks.iter().enumerate() {
+        for name in defined_names(block_lines(block)) {
+            if signature_tokens(&name).iter().any(|t| words.contains(t)) {
+                task_named.insert(name);
+                defining.insert(i);
+            }
+        }
+    }
+    let usage_needles: Vec<(String, String)> = task_named
+        .iter()
+        .map(|name| (format!("{name}::"), format!("{name}(")))
+        .collect();
+    let line_ranges = task_line_ranges(task_text);
     let token_sets: Vec<BTreeSet<String>> = blocks
         .iter()
         .map(|b| signature_tokens(&b.signature))
@@ -8927,9 +9051,6 @@ fn ranked_task_relevant_blocks(content: &str, task_text: &str) -> Vec<u64> {
                 let df = token_sets.iter().filter(|t| t.contains(word)).count();
                 score += (1.0 + total / (df as f64 + 1.0)).ln();
             }
-        }
-        if score <= 0.0 {
-            continue;
         }
         let sig = block.signature.trim_start();
         let is_definition = [
@@ -8954,15 +9075,38 @@ fn ranked_task_relevant_blocks(content: &str, task_text: &str) -> Vec<u64> {
         .iter()
         .any(|prefix| sig.starts_with(prefix))
             || sig.contains(" fn ");
-        if is_definition {
+        if score > 0.0 && is_definition {
             score += 2.0;
         }
-        if sig.starts_with("use ")
-            || sig.starts_with("//")
-            || sig.starts_with("#[derive")
-            || sig.starts_with("pub use ")
+        if score > 0.0
+            && (sig.starts_with("use ")
+                || sig.starts_with("//")
+                || sig.starts_with("#[derive")
+                || sig.starts_with("pub use "))
         {
             score -= 3.0;
+        }
+        // Wave-29: defining or using a task-named identifier
+        // outranks an incidental rare-word signature match.
+        // The defining block may score nothing on its
+        // signature (derive/doc first line); a usage site is
+        // where a new variant/case must be wired in.
+        if defining.contains(&i) {
+            score += 6.0;
+        } else if !usage_needles.is_empty()
+            && block_lines(block).iter().any(|line| {
+                usage_needles
+                    .iter()
+                    .any(|(path, call)| line.contains(path) || line.contains(call))
+            })
+        {
+            score += 5.0;
+        }
+        if line_ranges
+            .iter()
+            .any(|(lo, hi)| block.start_line <= *hi && block.end_line >= *lo)
+        {
+            score += 6.0;
         }
         if score > 0.0 {
             scored.push((i, score, block.hash));
@@ -10792,6 +10936,37 @@ mod tests {
             first.signature.contains("run_eval_command"),
             "first ranked: {}",
             first.signature
+        );
+    }
+
+    #[test]
+    fn ranked_relevance_line_range_hint_boosts_named_blocks() {
+        // Wave-29 dogfood: an explicit "lines N-M" hint in the
+        // task became task words matching no signature, so the
+        // named dispatch chain never entered the slice. The
+        // hint now boosts the blocks it overlaps; a bare
+        // number span without "line" boosts nothing.
+        let mut content = String::new();
+        for n in 0..10 {
+            content.push_str(&format!("pub fn filler_{n}() -> u64 {{\n    {n}\n}}\n\n"));
+        }
+        // The chain head lands on line 41.
+        content.push_str("pub fn route_action() -> u64 {\n    // chain_marker\n    0\n}\n");
+        let ranked = ranked_task_relevant_blocks(
+            &content,
+            "Wire the new case into the chain at lines 41-44",
+        );
+        let blocks = segment_blocks(&content);
+        let first = blocks.iter().find(|b| b.hash == ranked[0]).unwrap();
+        assert!(
+            first.signature.contains("route_action"),
+            "first ranked: {}",
+            first.signature
+        );
+        let unhinted = ranked_task_relevant_blocks(&content, "Wire the new case in 41-44");
+        assert!(
+            !unhinted.contains(&first.hash),
+            "bare span must not boost: {unhinted:?}"
         );
     }
 
@@ -15603,6 +15778,86 @@ mod tests {
         assert!(prompt.contains("task-relevant block(s) shown"), "{prompt}");
         assert!(prompt.contains("eval_body_marker"), "{prompt}");
         assert!(prompt.contains("run_eval_command"), "{prompt}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_file_slice_includes_dispatch_chain_for_new_subcommand() {
+        // Wave-29 dogfood shape: adding `runs count` to a
+        // 3,701-line commands.rs. The slice showed the
+        // subcommand enum (Boss-targeted) and the list tail,
+        // but not the if-let dispatch chain hundreds of blocks
+        // away; adjacency could not reach it and the
+        // supplement slots went to incidental `count` matches.
+        // Usage sites of the task-named enum must ride the
+        // slice within the tier budget.
+        let root = temp_root("large-slice-dispatch");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut big = String::from(
+            "#[derive(Subcommand)]\npub enum RunsCommand {\n    Summary {\n        run_id: String,\n    },\n    Show {\n        run_id: String,\n    },\n    Diff {\n        run_id: String,\n    },\n}\n\n",
+        );
+        // Incidental rare-word matches competing for the
+        // supplement slots: `count`/`subcommand` in a
+        // signature, defining nothing task-named — the
+        // `report.run_count` shape from the dogfood file.
+        for name in ["check_a", "check_b", "check_c"] {
+            big.push_str(&format!(
+                "pub fn {name}(report: Report) -> u64 {{\n    match report.kind {{\n        Kind::A => {{\n            report.total\n        }}\n        _ if report.subcommand_count > 0 => {{\n            // noise_marker_{name}\n            1\n        }}\n        _ => 0,\n    }}\n}}\n\n"
+            ));
+        }
+        for n in 0..400 {
+            big.push_str(&format!(
+                "pub fn handler_{n}(value: u64) -> u64 {{\n    value + {n}\n}}\n\n"
+            ));
+        }
+        big.push_str(
+            // The dispatch head's signature names no task word
+            // and the list tail matches none either: only the
+            // `RunsCommand::` usage sites can pull the chain
+            // into the slice, as in the dogfood file.
+            "pub fn route_action(action: Option<Cmd>) -> i32 {\n    if let Some(RunsCommand::Show { run_id }) = action {\n        // dispatch_show_marker\n        return show_run(run_id);\n    }\n    if let Some(RunsCommand::Diff { run_id }) = action {\n        // dispatch_diff_marker\n        return diff_run(run_id);\n    }\n    print_list_tail()\n}\n\nfn print_list_tail() -> i32 {\n    // list_tail_marker\n    0\n}\n",
+        );
+        assert!(big.len() > REFERENCE_MAX_BYTES);
+        std::fs::write(root.join("src/big.rs"), &big).unwrap();
+        let task = "Add a `runs count` subcommand: new variant on the runs \
+                    enum and handling in the existing chain, \
+                    printing how many runs exist";
+        std::fs::write(root.join(".ai/active_task.md"), task).unwrap();
+        // The Boss targeted the enum block, as in the dogfood.
+        let target = segment_blocks(&big)
+            .iter()
+            .find(|b| b.signature.contains("#[derive"))
+            .expect("enum block")
+            .hash;
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig {
+            task_prompt: Some(task.to_string()),
+            ..LivePlannerConfig::default_for(&root)
+        });
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/big.rs"),
+            block_hash: Some(target),
+        }];
+        let session = Session::new();
+        let prompt = planner.code_prompt(&session).expect("code prompt");
+        assert!(
+            prompt.contains("dispatch_show_marker"),
+            "dispatch chain must be in the slice: {prompt}"
+        );
+        assert!(
+            prompt.contains("dispatch_diff_marker"),
+            "dispatch chain must be in the slice: {prompt}"
+        );
+        assert!(
+            !prompt.contains("elided by the"),
+            "dispatch must fit the slice budget, not elide: {prompt}"
+        );
+        let blocks_start = prompt.find("EXACT BLOCKS TO EDIT").unwrap();
+        let blocks_end = prompt.find("SESSION CONTEXT").unwrap();
+        assert!(
+            blocks_end - blocks_start <= StrengthTier::Standard.slice_budget_bytes(),
+            "slice section {} bytes exceeds the Standard budget",
+            blocks_end - blocks_start
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
