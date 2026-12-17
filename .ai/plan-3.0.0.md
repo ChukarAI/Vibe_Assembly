@@ -1,0 +1,84 @@
+# Plan: Vibe Assembly 3.0.0 — launch 1 Jan 2027
+
+Owner decision 2026-12-17 (Mentor chat): Assembly becomes **3.0.0** at the
+1 Jan 2027 introduction, with real change, not an empty bump. Versioning rule:
+apps stay 0.x.x until 1.0.0 in 2027; Assembly is the exception (2.9.0 shipped
+2026-12-17) and goes to 3.0.0 — never downgraded.
+
+Surface map (agreed direction): PC/Linux/Mac **Vibe Assembly** = agent/code-first
+with chat as a visible mode; phone = Vibe Chat; server = Assembly CLI/Agent
+headless; PC Vibe Local = engine CLI / light control panel, no chat. Assembly
+is free-API-first and must work fully without local models; Vibe Local is its
+optional local endpoint. Conversations/workspace sync between phone Chat and
+PC Assembly, local-first (Grid/user server, no forced cloud account).
+
+## Pillar status (honest, inspected 2026-12-17 at ef5b3a7)
+
+### 1. Desktop chat mode — PARTIAL
+Exists: GPUI 0.2.2 desktop (Liquid Glass + Paper & Ink), assistant composer,
+command palette, graph view (ADR-093), Editor/Changes/History drawers, merged
+Router/Vibe Local/LAN model catalogue, **direct local chat when the router is
+offline**, telemetry. CLI has `chat` too.
+Missing: chat as a first-class observable *mode* next to agent runs (mode
+switch, conversation list, chat→agent-task handoff, run observation inside the
+chat surface). Today chat is a fallback path, not a mode. Desktop ships
+Windows-only; Linux is headless CLI/agent only, no macOS asset.
+
+### 2. Optional Vibe Local connection — MOSTLY EXISTS
+Exists: `va-core::local_node` — probe `GET /v1/models` on 127.0.0.1:20129,
+LAN UDP discovery with token auth, `available_model_pool` includes Vibe Local
+when Router offline, desktop catalogue merges it, direct local chat works.
+Assembly already runs fully without it (free APIs via Router/gateways).
+Missing: auto-discovery *offer* flow (detect → offer install/connect only when
+user chooses a local model), local endpoint as a first-class role-map target
+with stated tier, health/quality surfacing in desktop. Small.
+
+### 3. Conversation/workspace sync with Vibe Chat phone — MISSING
+Exists: durable run registry (record + JSONL events + checkpoint + resume),
+session DAG with JSONL persistence and compaction, snapshots + `runs diff`.
+All local files, no sync protocol, no export/import bundle, no phone
+counterpart format agreed. This is the largest pillar and depends on Vibe
+Chat (phone) existing — Grid node mode is the transport candidate
+(`crates/vibe-local-cluster` lives in Vibe Local, not here).
+
+## Wave sequence to 1 Jan 2027 (14 days)
+
+- **Wave 25 (running):** observability / Router consumption / eval hardening.
+- **Wave 26 — Chat mode I:** desktop mode switch (Agent | Chat), conversation
+  list persisted as JSONL next to runs, chat uses same model pool/roles;
+  chat→task handoff (send conversation as Boss task context). Windows-first.
+- **Wave 27 — Local endpoint polish:** auto-detect Vibe Local, offer connect,
+  role-map local target + tier statement, desktop health badge. No install
+  bundling.
+- **Wave 28 — Sync format + export/import:** versioned conversation/workspace
+  bundle (JSONL + manifest), CLI `sync export|import`, conflict rule
+  (append-only, last-writer per conversation, never silent overwrite).
+  Transport deferred to Grid; bundle works over any file channel day one.
+- **Wave 29 — Launch hardening:** 3.0.0 bump, release notes, README/site
+  copy, eval baseline repeat 3, dogfood regression, CI green both jobs.
+
+## Scope cuts / labels
+
+- **Linux GUI: not in 3.0.0** (standing "not now" decision). Linux gets
+  CLI/agent + chat in CLI. Label: "Linux desktop — coming soon".
+- **macOS: no asset** without signing/notarization. Label: "macOS — coming
+  soon" (builds from source).
+- **Sync transport: beta.** Bundle export/import ships; live Grid sync
+  labelled beta until phone Vibe Chat proves it end-to-end.
+- **Chat mode: beta label** if wave 26 lands without owner visual verdict on
+  Windows; agent mode stays the proven surface.
+- Computer Use live injection stays out (dry-run only, as today).
+
+## Risks
+
+1. **Owner visual verdict bottleneck:** desktop work can't be judged on the
+   VM (GPUI); chat mode needs Windows checks before launch claims.
+2. **Phone dependency:** pillar 3's other half (Vibe Chat) is another repo's
+   schedule; bundle-first design keeps 3.0.0 shippable without it.
+3. **Upstream latency:** free-model calls 60–180 s; chat mode must stream and
+   state waiting honestly, or it feels broken next to datacenter apps.
+4. **Scope creep vs 14 days:** three pillars, one must be allowed to ship
+   beta. Cut order if time slips: sync transport → chat polish → never the
+   agent core or eval gate.
+5. **Version claim honesty:** 3.0.0 must not claim Linux/macOS desktop or
+   live sync that isn't proven; labels above are the contract.
