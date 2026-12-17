@@ -1,0 +1,10 @@
+{
+  "kind": "multi-file",
+  "task": "Change `normalize_key` in `src/hub.rs` so it also replaces every space with a hyphen, in addition to trimming and lowercasing (for example `normalize_key(\"  Alpha Key \")` returns `alpha-key`). Do not rename the function, do not change its signature, and do not change any caller. When done, `cargo run` must print exactly:\nalpha: alpha-key\nbravo: bravo-key\ncharlie: charlie-key\ndelta: delta-key\necho: echo-key",
+  "check": {
+    "command": "cargo run --quiet",
+    "stdout_exact": "alpha: alpha-key\nbravo: bravo-key\ncharlie: charlie-key\ndelta: delta-key\necho: echo-key"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

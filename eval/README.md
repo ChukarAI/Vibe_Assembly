@@ -73,3 +73,6 @@ without dropping pass rate.
 - 2026-12-17 (ADR-097): `graph-signature-callers` and
   `graph-variant-match-sites` added (14 fixtures); eval attempts
   now report `graph_queries` and `code_reads`.
+
+- 2026-12-17 (ADR-101): `graph-large-workspace` added (15 fixtures):
+  53-file seed, hub behaviour change, repomap truncates.

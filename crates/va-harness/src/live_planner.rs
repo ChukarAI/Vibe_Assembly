@@ -2868,10 +2868,16 @@ impl LiveRouterPlanner {
                             graph_answers.push(answer);
                         }
                         denial_hint = Some(format!(
-                            "Graph answers so far:\n{}\nPlan the next step from these answers, or ask another graph_query ({} of {} used). Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
+                            "Graph answers so far:\n{}\n{} Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
                             graph_answers.join("\n"),
-                            graph_rounds,
-                            MAX_BOSS_GRAPH_QUERIES
+                            if graph_rounds >= MAX_BOSS_GRAPH_QUERIES {
+                                "Graph query budget is now exhausted: do NOT send graph_query again. Reply with a plan carrying non-empty targets now.".to_string()
+                            } else {
+                                format!(
+                                    "Plan the next step from these answers, or ask another graph_query ({} of {} used).",
+                                    graph_rounds, MAX_BOSS_GRAPH_QUERIES
+                                )
+                            }
                         ));
                         continue;
                     }
@@ -2899,7 +2905,8 @@ impl LiveRouterPlanner {
                         }
                         denial_used = true;
                         denial_hint = Some(format!(
-                            "Your previous reply was rejected: {detail}. Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary."
+                            "Your previous reply was rejected: {detail}. Graph answers so far:\n{}\nDo NOT send graph_query again. Reply with a plan carrying non-empty targets now, using ONLY JSON with exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
+                            graph_answers.join("\n")
                         ));
                         continue;
                     }
@@ -4804,7 +4811,7 @@ impl LiveRouterPlanner {
         // pull it into memory just to say no.
         if block_hash.is_none() {
             if let Ok(metadata) = std::fs::metadata(&canonical) {
-                if metadata.len() > REFERENCE_MAX_BYTES as u64 {
+                if metadata.len() > 2 * 1024 * 1024 {
                     return Err(EngineError::Aborted(format!(
                         "code asked to read {label} whole but the file ({} bytes) is over the {}-byte whole-file read cap — ask for one block by hash instead",
                         metadata.len(),
@@ -4852,11 +4859,21 @@ impl LiveRouterPlanner {
                             content
                         )
                     } else {
-                        return Err(EngineError::Aborted(format!(
-                            "code asked to read block hash `{hash_text}` in {label} but no block has that hash, and the file ({} bytes) is over the {}-byte whole-file read cap",
-                            content.len(),
-                            REFERENCE_MAX_BYTES
-                        )));
+                        // Wave-19 dogfood: an invented hash in a
+                        // large file aborted the run. Answer
+                        // with the block index instead — the
+                        // model picks a real hash next round.
+                        return Ok(ReadInline {
+                            section: block_index_section(
+                                &label,
+                                &content,
+                                &format!(
+                                    "READ BLOCK {label} hash={hash_text} was not found; no content was inlined. Valid blocks in this file (ask for one by hash):"
+                                ),
+                            ),
+                            file: label,
+                            found: false,
+                        });
                     }
                 }
             },
@@ -4868,11 +4885,19 @@ impl LiveRouterPlanner {
                         content
                     )
                 } else {
-                    return Err(EngineError::Aborted(format!(
-                        "code asked to read {label} whole but the file ({} bytes) is over the {}-byte whole-file read cap — ask for one block by hash instead",
-                        content.len(),
-                        REFERENCE_MAX_BYTES
-                    )));
+                    return Ok(ReadInline {
+                        section: block_index_section(
+                            &label,
+                            &content,
+                            &format!(
+                                "READ FILE {label} whole ({} bytes) is over the {}-byte whole-file read cap; no content was inlined. Valid blocks in this file (ask for one by hash):",
+                                content.len(),
+                                REFERENCE_MAX_BYTES
+                            ),
+                        ),
+                        file: label,
+                        found: false,
+                    });
                 }
             }
         };
@@ -7381,6 +7406,34 @@ fn first_model_line(raw: &str) -> Option<String> {
 fn resolve_hash(file: &Path, hash_text: &str, root: &Path) -> Option<u64> {
     let content = std::fs::read_to_string(root.join(file)).ok()?;
     lookup_block(&content, hash_text).map(|(hash, _)| hash)
+}
+
+/// Bounded block index for a large file: hash, line range and
+/// signature per block, capped so orientation never becomes
+/// the whole file by another name (wave-19 dogfood).
+fn block_index_section(label: &str, content: &str, header: &str) -> String {
+    let blocks = segment_blocks(content);
+    let mut out = format!("{header}\n");
+    let mut shown = 0usize;
+    for block in &blocks {
+        let sig: String = block.signature.chars().take(72).collect();
+        let line = format!(
+            "  {:016X} lines={}-{} {}\n",
+            block.hash, block.start_line, block.end_line, sig
+        );
+        if out.len() + line.len() > 4096 {
+            break;
+        }
+        out.push_str(&line);
+        shown += 1;
+    }
+    if shown < blocks.len() {
+        out.push_str(&format!(
+            "  … {} more blocks in {label} not shown\n",
+            blocks.len() - shown
+        ));
+    }
+    out
 }
 
 fn lookup_block(content: &str, hash_text: &str) -> Option<(u64, crate::patcher::Block)> {
@@ -10125,6 +10178,42 @@ mod tests {
             k,
             AgentEventKind::GraphQuery { role, kind, .. } if role == "boss" && kind == "callers"
         )));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_graph_query_budget_exhaustion_forces_plan() {
+        // Wave-19 dogfood: Boss burned all four queries on a
+        // real workspace, sent a fifth, and the denial
+        // re-prompt (no answers, no prohibition) failed too.
+        // The exhausted hint must carry the answers and forbid
+        // another query; the plan then lands.
+        let (root, short, _valid) = patch_lib_root("boss-graph-budget");
+        let query = r#"{"graph_query":{"kind":"callers","target":"add","depth":1},"done":false}"#;
+        let plan = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"true\",\"done\":false,\"recipe\":null}}"
+        );
+        let mut replies: Vec<(u16, String)> = (0..5).map(|_| (200, chat_body(query))).collect();
+        replies.push((200, chat_body(&plan)));
+        let (port, server, bodies) = run_fake_router_capturing(replies);
+        let (mut planner, _events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        let session = Session::new();
+        planner.boss_plan(&session).expect("budget then plan");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 6);
+        let after_fourth = user_prompt_of(&bodies[4]);
+        assert!(
+            after_fourth.contains("do NOT send graph_query again"),
+            "{after_fourth}"
+        );
+        let denial = user_prompt_of(&bodies[5]);
+        assert!(denial.contains("GRAPH QUERY callers add"), "{denial}");
+        assert!(denial.contains("Do NOT send graph_query again"), "{denial}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -13331,32 +13420,47 @@ mod tests {
     }
 
     #[test]
-    fn whole_file_read_of_a_large_file_aborts_naming_the_cap() {
-        // ADR-037 edge case (no block asked for): a file over the
-        // 16 KiB whole-file cap cannot be inlined whole, so the read
-        // aborts naming the cap instead of inlining nothing.
+    fn whole_file_read_of_a_large_file_answers_block_index() {
+        // Wave-19 dogfood: a whole-file (or unknown-hash) read
+        // of a large file used to abort the run. It now answers
+        // with a bounded block index so the model can pick a
+        // real hash next round.
         let root = temp_root("read-large-whole");
         let mut large = String::new();
+        let mut n = 0;
         while large.len() <= REFERENCE_MAX_BYTES {
-            large.push_str("pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\n");
+            large.push_str(&format!(
+                "pub fn add_{n}(left: u64, right: u64) -> u64 {{\n    left + right\n}}\n\n"
+            ));
+            n += 1;
         }
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.rs"), &large).unwrap();
         std::fs::write(root.join(".ai/active_task.md"), "Add a greet function.").unwrap();
-        let read = read_reply("src/lib.rs", None);
-        let (port, server, bodies) = run_fake_router_capturing(vec![(200, chat_body(&read))]);
-        let (mut planner, _events) = broken_lib_planner(&root, port);
-        let session = Session::new();
-        match planner.code_action(&session) {
-            Err(EngineError::Aborted(msg)) => {
-                assert!(msg.contains("whole-file read cap"), "message: {msg}");
-                assert!(msg.contains("one block"), "message: {msg}");
-            }
-            other => panic!("expected Aborted(whole-file read cap), got {other:?}"),
-        }
+        let (port, server, _bodies) = run_fake_router_capturing(vec![]);
+        let (planner, _events) = broken_lib_planner(&root, port);
+        let whole = planner
+            .read_inline(Path::new("src/lib.rs"), None)
+            .expect("index answer, not abort");
+        assert!(!whole.found);
+        assert!(
+            whole.section.contains("whole-file read cap"),
+            "{}",
+            whole.section
+        );
+        assert!(whole.section.contains("Valid blocks"), "{}", whole.section);
+        assert!(whole.section.len() <= 4096 + 256, "{}", whole.section.len());
+        let unknown = planner
+            .read_inline(Path::new("src/lib.rs"), Some("6019FB51D4CE0609"))
+            .expect("index answer, not abort");
+        assert!(!unknown.found);
+        assert!(
+            unknown.section.contains("was not found"),
+            "{}",
+            unknown.section
+        );
+        assert!(unknown.section.contains("add_0"), "{}", unknown.section);
         server.join().expect("fake Router thread");
-        let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
