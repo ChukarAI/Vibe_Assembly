@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 913 tests in the workspace (911 passing locally; the 2
+**Current status:** 929 tests in the workspace (927 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -173,6 +173,22 @@ composer for review — nothing runs until you send it. The CLI mirrors the
 store: `chat list`, `chat show <id>`, `chat handoff <id>`, and
 `chat --continue <id>`. Chat mode stays labelled beta until its Windows
 visual verdict lands.
+
+**Sync bundle (beta).** `sync export <file>` writes one portable JSONL
+bundle (`.va-sync.jsonl`) carrying your conversations, run metadata, and a
+workspace manifest (paths, sizes, SHA-256 hashes — no file contents unless
+you pass `--include-contents`; secret-denied paths like `.env` are never
+included and are named in the export report). Move the file to another
+device by any channel and `sync import <file>` merges it append-only:
+new conversations and runs are added, existing ones gain only what they
+lack, conflicts are stated and the local copy always wins, and importing
+the same bundle twice changes nothing. `sync inspect <file>` verifies a
+bundle's schema and checksums without importing. Workspace files are
+written only when the bundle carries contents *and* you pass
+`--apply-contents`, and only to paths that do not exist yet. Live
+transport (Vibe Grid) and the phone counterpart (Vibe Chat) are pending,
+so sync is labelled beta; the bundle format is the contract both sides
+will speak.
 
 The rail also carries **Workspaces**: named project containers, each bound to
 one or more source folders with a colour from an eight-colour palette, created
@@ -858,7 +874,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **869 tests (867 passing locally; 2 pre-existing sandbox
+Current workspace: **929 tests (927 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

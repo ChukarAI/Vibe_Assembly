@@ -34,13 +34,17 @@ offer connect, decline remembered, doctor reset re-offers; never silent),
 `local:<model-id>` role-map target with stated tier (unknown = Weak
 fail-closed), health badge in desktop + doctor. No install bundling.
 
-### 3. Conversation/workspace sync with Vibe Chat phone — MISSING
+### 3. Conversation/workspace sync with Vibe Chat phone — BUNDLE IMPLEMENTED (Wave 28, ADR-114; transport + phone pending, beta)
 Exists: durable run registry (record + JSONL events + checkpoint + resume),
 session DAG with JSONL persistence and compaction, snapshots + `runs diff`.
-All local files, no sync protocol, no export/import bundle, no phone
-counterpart format agreed. This is the largest pillar and depends on Vibe
-Chat (phone) existing — Grid node mode is the transport candidate
-(`crates/vibe-local-cluster` lives in Vibe Local, not here).
+Wave 28 landed the sync bundle format v1: one checksummed JSONL file
+(conversations + run metadata + workspace manifest, contents opt-in,
+ADR-042 denylist enforced), CLI `sync export|import|inspect`, append-only
+merge with stated conflicts and idempotent re-import. Still missing: live
+transport (Grid node mode is the candidate; `crates/vibe-local-cluster`
+lives in Vibe Local, not here) and the Vibe Chat phone counterpart
+implementing the format — until a real two-device round trip is proven,
+sync stays labelled beta and the bundle moves as a file.
 
 ## Wave sequence to 1 Jan 2027 (14 days)
 
@@ -51,10 +55,12 @@ Chat (phone) existing — Grid node mode is the transport candidate
 - **Wave 27 — Local endpoint polish:** auto-detect Vibe Local, offer connect,
   role-map local target + tier statement, desktop health badge. No install
   bundling.
-- **Wave 28 — Sync format + export/import:** versioned conversation/workspace
-  bundle (JSONL + manifest), CLI `sync export|import`, conflict rule
-  (append-only, last-writer per conversation, never silent overwrite).
-  Transport deferred to Grid; bundle works over any file channel day one.
+- **Wave 28 — Sync format + export/import: DONE (ADR-114, beta).** Versioned
+  conversation/workspace bundle (JSONL + manifest, schema v1, per-entry +
+  whole-bundle SHA-256), CLI `sync export|import|inspect`, conflict rule
+  (append-only merge, conflicts stated, never silent overwrite, idempotent
+  re-import). Transport deferred to Grid; bundle works over any file
+  channel day one.
 - **Wave 29 — Launch hardening:** 3.0.0 bump, release notes, README/site
   copy, eval baseline repeat 3, dogfood regression, CI green both jobs.
 
