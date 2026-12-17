@@ -862,6 +862,16 @@ impl OrientationCache {
     }
 }
 
+/// Per-`code_action` orientation state (ADR-037/046/055/102):
+/// per-model budgets, accumulated sections, and the dedupe
+/// cache, threaded through every re-prompt of the call.
+#[derive(Default)]
+struct OrientationSession {
+    rounds: Vec<(String, OrientationBudget)>,
+    sections: Vec<String>,
+    cache: OrientationCache,
+}
+
 /// What one read round resolved to: the workspace-relative label the
 /// event log and re-prompt carry, the section inlined into the
 /// re-prompt, and whether real file content was inlined (`false` for
@@ -4216,7 +4226,7 @@ impl LiveRouterPlanner {
         // the initial reply and every re-prompt below, so a later
         // step gets its own rounds and a fallback model is not
         // charged for the refusing model's reads.
-        let mut read_rounds: Vec<(String, OrientationBudget)> = Vec::new();
+        let mut orientation = OrientationSession::default();
         // Every read section inlined so far in this call, in the
         // order first asked for (ADR-055). Completions are
         // stateless, so a follow-up that carries only the latest
@@ -4230,22 +4240,11 @@ impl LiveRouterPlanner {
         // *budget* still starts fresh, ADR-046 — inheriting
         // content is context for free, inheriting spent rounds
         // was the starvation).
-        let mut read_sections: Vec<String> = Vec::new();
         // ADR-102: orientation already shown in this call;
-        // repeats are served from cache, uncharged. Shared
-        // across candidates like `read_sections` — the fallback
-        // inherits the content, so its repeat is a duplicate too.
-        let mut orientation_cache = OrientationCache::default();
+        // repeats by the same model are served from cache,
+        // uncharged (see `OrientationSession`).
         let mut outcome = self.interpret_code_value(&value, session)?;
-        outcome = self.handle_read_rounds(
-            role,
-            session,
-            &prompt,
-            outcome,
-            &mut read_rounds,
-            &mut read_sections,
-            &mut orientation_cache,
-        )?;
+        outcome = self.handle_read_rounds(role, session, &prompt, outcome, &mut orientation)?;
         // The three one-shot re-prompts — empty-action (ADR-030),
         // missing-context abort (ADR-041), and malformed read
         // (ADR-051) — compose in any order (ADR-043). The loop
@@ -4310,7 +4309,7 @@ impl LiveRouterPlanner {
                 let mut follow_up = format!(
                     "Your previous graph query was rejected: {detail}. A graph query is {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with depth 1 or 2 (path also needs \"to\" and depth is the hop bound, 1-6). "
                 );
-                follow_up.push_str(&reads_reminder(&read_sections));
+                follow_up.push_str(&reads_reminder(&orientation.sections));
                 follow_up.push_str(&format!(
                     "Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
@@ -4326,15 +4325,8 @@ impl LiveRouterPlanner {
                     EnvelopeKind::CodePatch,
                 )?;
                 outcome = self.interpret_code_value(&value, session)?;
-                outcome = self.handle_read_rounds(
-                    role,
-                    session,
-                    &prompt,
-                    outcome,
-                    &mut read_rounds,
-                    &mut read_sections,
-                    &mut orientation_cache,
-                )?;
+                outcome =
+                    self.handle_read_rounds(role, session, &prompt, outcome, &mut orientation)?;
                 continue;
             }
             if matches!(outcome, CodeOutcome::MalformedRead) && !malformed_read_reprompt_used {
@@ -4361,7 +4353,7 @@ impl LiveRouterPlanner {
                 let mut follow_up = format!(
                     "Your previous reply asked to read a file but named none ({detail}), so nothing can be inlined. A read request must carry a non-empty \"file\" naming a path inside the workspace. "
                 );
-                follow_up.push_str(&reads_reminder(&read_sections));
+                follow_up.push_str(&reads_reminder(&orientation.sections));
                 follow_up.push_str(&format!(
                     "Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
@@ -4394,15 +4386,8 @@ impl LiveRouterPlanner {
                 // A well-formed read on the re-prompt reply spends
                 // the answering model's own read budget (ADR-046),
                 // not a fresh one.
-                outcome = self.handle_read_rounds(
-                    role,
-                    session,
-                    &prompt,
-                    outcome,
-                    &mut read_rounds,
-                    &mut read_sections,
-                    &mut orientation_cache,
-                )?;
+                outcome =
+                    self.handle_read_rounds(role, session, &prompt, outcome, &mut orientation)?;
                 self.emit(
                     AgentEventKind::MalformedRead {
                         role: role.to_string(),
@@ -4432,7 +4417,7 @@ impl LiveRouterPlanner {
                 let mut follow_up = format!(
                     "Your previous reply contained no patches, no rewrite, and done was not true ({detail}), so the run cannot proceed. "
                 );
-                follow_up.push_str(&reads_reminder(&read_sections));
+                follow_up.push_str(&reads_reminder(&orientation.sections));
                 follow_up.push_str(&format!(
                     "Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
@@ -4451,15 +4436,8 @@ impl LiveRouterPlanner {
                 // A read request may also arrive on the re-prompt
                 // reply; it spends the answering model's own read
                 // budget (ADR-046), not a fresh one.
-                outcome = self.handle_read_rounds(
-                    role,
-                    session,
-                    &prompt,
-                    outcome,
-                    &mut read_rounds,
-                    &mut read_sections,
-                    &mut orientation_cache,
-                )?;
+                outcome =
+                    self.handle_read_rounds(role, session, &prompt, outcome, &mut orientation)?;
                 self.emit(
                     AgentEventKind::EmptyAction {
                         role: role.to_string(),
@@ -4537,9 +4515,7 @@ impl LiveRouterPlanner {
                             session,
                             &prompt,
                             outcome,
-                            &mut read_rounds,
-                            &mut read_sections,
-                            &mut orientation_cache,
+                            &mut orientation,
                         )?;
                         continue;
                     }
@@ -4590,7 +4566,7 @@ impl LiveRouterPlanner {
             // far rides along too.
             let mut follow_up = "Your previous reply aborted claiming the task/ticket context is missing, but the TASK section IS inlined in the prompt above, together with the exact blocks to edit and their hashes. There is no ticket file to read and no further context to provide. "
                 .to_string();
-            follow_up.push_str(&reads_reminder(&read_sections));
+            follow_up.push_str(&reads_reminder(&orientation.sections));
             follow_up.push_str(&format!(
                 "Reply with ONLY JSON using exactly this schema:\n\
                  {}\n\
@@ -4611,15 +4587,7 @@ impl LiveRouterPlanner {
             // (ADR-046), not a fresh one. An empty reply loops back
             // to the empty-action budget above when that is still
             // unspent (ADR-043).
-            outcome = self.handle_read_rounds(
-                role,
-                session,
-                &prompt,
-                outcome,
-                &mut read_rounds,
-                &mut read_sections,
-                &mut orientation_cache,
-            )?;
+            outcome = self.handle_read_rounds(role, session, &prompt, outcome, &mut orientation)?;
             let detail = truncate_chars(&claim, 200);
             self.emit(
                 AgentEventKind::AbortReprompt {
@@ -5359,10 +5327,11 @@ impl LiveRouterPlanner {
         session: &Session,
         prompt: &str,
         mut outcome: CodeOutcome,
-        rounds: &mut Vec<(String, OrientationBudget)>,
-        read_sections: &mut Vec<String>,
-        cache: &mut OrientationCache,
+        orientation: &mut OrientationSession,
     ) -> Result<CodeOutcome, EngineError> {
+        let rounds = &mut orientation.rounds;
+        let read_sections = &mut orientation.sections;
+        let cache = &mut orientation.cache;
         // ADR-096: reads and graph queries share one
         // orientation budget per answering model — read 2
         // units, graph query 1, cap 8 (the old four-read
