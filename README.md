@@ -9,14 +9,14 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](LICENSE)
 
 
-**v2.9.0 - the harness release: Vibe Assembly learns to spend weak models well — model-aware task sizing and harness weight by coder strength tier, a live dependency graph that makes deterministic decisions (blast radius, test selection, ranked repomap), atomic multi-file steps, a fixed-fixture eval with prompt-byte accounting, and a recovery stack hardened against every live failure shape found since v2.8.0 (format budget, strict envelopes, tolerant extraction, transport-retry budget, sandbox-probed gate execution, timeout-adaptive retry for slow upstreams). The agent binary (`vibe-assembly-agent`, MCP-first) still ships alongside the human desktop GUI and CLI under one shared version. Pure Rust, zero new dependencies. Computer Use remains dry-run only: no mouse or keyboard input injection exists yet.**
+**v2.9.0 is the current release — the harness release: model-aware task sizing by coder strength tier, a live dependency graph that makes deterministic decisions (blast radius, test selection, ranked repomap), atomic multi-file steps, and a fixed-fixture eval with prompt-byte accounting. On `main`, unreleased, the 3.0.0 surface work is landing for the 1 Jan 2027 launch: desktop Chat mode (beta) beside Agent mode, an optional Vibe Local endpoint that is offered, never silently added (Assembly works fully without it, free APIs first), and a local-first sync bundle (beta) for moving conversations between devices — on top of a harness now dogfood-proven on real tasks. The agent binary (`vibe-assembly-agent`, MCP-first) ships alongside the human desktop GUI and CLI under one shared version. Pure Rust, zero new dependencies. Computer Use remains dry-run only: no mouse or keyboard input injection exists yet. Draft notes: [`.ai/release-notes-v3.0.0.md`](.ai/release-notes-v3.0.0.md).**
 
 Vibe Assembly lets small, focused agents build and maintain large software
 projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 929 tests in the workspace (927 passing locally; the 2
+**Current status:** 931 tests in the workspace (929 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -90,14 +90,25 @@ cargo build --release
 cargo install --path crates/va-cli
 ```
 
-The release binaries are:
+Release assets per platform (one shared version; download from the
+[releases page](https://github.com/ChukarAI/Vibe_Assembly/releases) or
+build from source as above):
 
-- Windows desktop — **Vibe Assembly**: `Vibe Assembly.exe`
-- Windows CLI — **Vibe Assembly CLI**: `vibe-assembly.exe`
-- Linux CLI (x86_64, headless) — **Vibe Assembly CLI**: `Vibe Assembly CLI`
+| Platform | Desktop GUI | CLI | Agent (MCP) |
+|---|---|---|---|
+| Windows x64 | `vibe-assembly-windows-x64.exe` | `vibe-assembly-cli-windows-x64.exe` | `vibe-assembly-agent-windows-x64.exe` |
+| Linux x86_64 | coming soon | `vibe-assembly-cli-linux-x64` | `vibe-assembly-agent-linux-x64` |
+| macOS | coming soon | coming soon | coming soon |
 
-Linux currently ships the headless Vibe Assembly CLI only. The GPUI desktop
-(Vibe Assembly) and Win32 computer-use overlay remain Windows-only.
+Honest labels: the GPUI desktop (including Chat mode, beta) and the Win32
+computer-use overlay are Windows-only today; Linux ships the headless CLI
+and agent binary (chat included via `chat list|show|handoff`); macOS has
+no signed/notarized assets yet, so source build only. Every release also
+carries a `SHA256SUMS` checksum file. First run on any platform:
+`vibe-assembly-agent up --json`, `init <name>`, `doctor --json` — doctor
+states the next step for every check that is not green, including when
+no Router and no local node exist yet; a local model is optional and is
+offered, never silently added.
 
 Both CLIs support `--version` and `--help` without starting an interactive
 runtime. Desktop also supports `-V` / `-h`, rejects unknown options, and lists
@@ -874,7 +885,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **929 tests (927 passing locally; 2 pre-existing sandbox
+Current workspace: **931 tests (929 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
