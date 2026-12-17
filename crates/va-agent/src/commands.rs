@@ -561,6 +561,40 @@ fn format_run_story(record: &RunRecord, summary: &RunSummary) -> String {
             .collect();
         lines.push(format!("  cost by role: {}", parts.join(", ")));
     }
+    // ADR-111: calls / prompt bytes / per-role latency, or the
+    // stated unknown for a run recorded before usage existed.
+    match (
+        &summary.usage_by_role,
+        summary.model_calls,
+        summary.prompt_bytes,
+    ) {
+        (Some(by_role), Some(calls), Some(prompt)) => {
+            lines.push(format!(
+                "  model calls: {calls} · prompt {prompt} B · completion {} B",
+                summary.completion_bytes.unwrap_or(0)
+            ));
+            if !by_role.is_empty() {
+                let parts: Vec<String> = by_role
+                    .iter()
+                    .map(|(role, usage)| match usage.mean_latency_ms() {
+                        Some(mean) => format!(
+                            "{role} {} calls, {} B prompt, avg {mean} ms (max {} ms)",
+                            usage.calls,
+                            usage.prompt_bytes(),
+                            usage.latency_ms_max
+                        ),
+                        None => format!(
+                            "{role} {} calls, {} B prompt, latency unknown",
+                            usage.calls,
+                            usage.prompt_bytes()
+                        ),
+                    })
+                    .collect();
+                lines.push(format!("  usage by role: {}", parts.join("; ")));
+            }
+        }
+        _ => lines.push("  model calls: unknown (usage not recorded for this run)".to_string()),
+    }
     if summary.models_used.is_empty() {
         lines.push("  models: none resolved".to_string());
     } else {
@@ -3008,6 +3042,9 @@ mod tests {
             cost_estimate_basis: None,
             escalate_tournament: false,
             auto_resume_attempts: 0,
+            model_calls: None,
+            prompt_bytes: None,
+            usage_by_role: None,
         }
     }
 

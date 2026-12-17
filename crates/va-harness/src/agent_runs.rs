@@ -31,6 +31,7 @@ use va_core::agent_roles::AgentLimits;
 
 use crate::agent_events::{AgentEvent, AgentEventKind};
 use crate::engine::{BudgetKind, NextAction, StopReason};
+use crate::live_planner::RolePromptUsage;
 use crate::session::Session;
 
 /// Directory (inside `.ai/`) holding run records.
@@ -166,6 +167,14 @@ pub struct RunRecord {
     /// liveness alone decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_started_at_ms: Option<u64>,
+    /// Per-role wire usage: calls, prompt/completion bytes,
+    /// latency (ADR-111). `None` = not recorded (a record
+    /// written before ADR-111, or a segment that died before
+    /// any checkpoint/terminal write) — unknown, never zero.
+    /// `Some` (possibly empty) = recorded; empty means the run
+    /// provably sent no wire attempt (offline mock / refusal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_by_role: Option<BTreeMap<String, RolePromptUsage>>,
 }
 
 impl RunRecord {
@@ -211,6 +220,7 @@ impl RunRecord {
             resumes: 0,
             owner_pid: Some(std::process::id()),
             owner_started_at_ms: va_core::lock::process_start_ms(std::process::id()),
+            usage_by_role: None,
         }
     }
 
@@ -1457,6 +1467,24 @@ pub struct RunSummary {
     /// Human detail for the budget downgrades (at most 3).
     #[serde(default, skip_serializing_if = "is_empty_vec")]
     pub budget_downgrade_detail: Vec<String>,
+    /// Wire attempts sent, total (ADR-111). `None` = unknown:
+    /// neither the record nor the event log recorded usage
+    /// (pre-ADR-111 runs). Never invented as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_calls: Option<u64>,
+    /// Prompt bytes sent (system + user), total (ADR-111).
+    /// Same unknown rule as `model_calls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_bytes: Option<u64>,
+    /// Completion bytes received, total (ADR-111). Same
+    /// unknown rule as `model_calls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_bytes: Option<u64>,
+    /// Per-role usage incl. latency total/max (ADR-111).
+    /// `None` = unknown, as above; `Some` empty = recorded
+    /// zero wire attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_by_role: Option<BTreeMap<String, RolePromptUsage>>,
 }
 
 /// `skip_serializing_if` for the new summary counters: a zero count
@@ -1510,6 +1538,11 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut completion_reviews = 0u32;
     let mut budget_downgrades = 0u32;
     let mut budget_downgrade_detail: Vec<String> = Vec::new();
+    // ADR-111: usage rebuilt from ModelCall events. The log is
+    // appended per attempt, so it covers a segment that died
+    // before its terminal record write; the record is the
+    // fallback when the log is missing/older.
+    let mut event_usage: BTreeMap<String, RolePromptUsage> = BTreeMap::new();
     for event in &events {
         match &event.kind {
             AgentEventKind::FallbackUsed {
@@ -1523,6 +1556,22 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                     fallback_detail
                         .push(format!("{role}: {failed_model} → {next_model} ({reason})"));
                 }
+            }
+            AgentEventKind::ModelCall {
+                role,
+                system_bytes,
+                user_bytes,
+                completion_bytes,
+                latency_ms,
+                ..
+            } => {
+                let usage = event_usage.entry(role.clone()).or_default();
+                usage.calls = usage.calls.saturating_add(1);
+                usage.system_bytes = usage.system_bytes.saturating_add(*system_bytes);
+                usage.user_bytes = usage.user_bytes.saturating_add(*user_bytes);
+                usage.completion_bytes = usage.completion_bytes.saturating_add(*completion_bytes);
+                usage.latency_ms_total = usage.latency_ms_total.saturating_add(*latency_ms);
+                usage.latency_ms_max = usage.latency_ms_max.max(*latency_ms);
             }
             AgentEventKind::ScopeDenied { .. } => scope_denials += 1,
             AgentEventKind::CostExceeded { .. } => cost_exceeded_events += 1,
@@ -1571,6 +1620,22 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             _ => {}
         }
     }
+    // ADR-111 usage source, in order: ModelCall events when
+    // any exist (most complete), else the record's recorded
+    // usage, else unknown (`None`) — a pre-ADR-111 run states
+    // unknown, never zero calls.
+    let usage_by_role: Option<BTreeMap<String, RolePromptUsage>> = if !event_usage.is_empty() {
+        Some(event_usage)
+    } else {
+        record.usage_by_role.clone()
+    };
+    let usage_total = usage_by_role.as_ref().map(|by_role| {
+        let mut total = RolePromptUsage::default();
+        for usage in by_role.values() {
+            total.add(usage);
+        }
+        total
+    });
     // Honest resumable (ADR-040): the status alone is not enough — a
     // run that died before its first checkpoint has a resumable
     // status but nothing to resume from, and `resume` refuses on the
@@ -1674,6 +1739,36 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             .map(|(role, spent)| format!("{role} {spent} µ$"))
             .collect();
         lines.push(format!("cost by role: {}", parts.join(", ")));
+    }
+    match (&usage_by_role, &usage_total) {
+        (Some(by_role), Some(total)) => {
+            lines.push(format!(
+                "model calls: {} · prompt {} B · completion {} B",
+                total.calls,
+                total.prompt_bytes(),
+                total.completion_bytes
+            ));
+            if !by_role.is_empty() {
+                let parts: Vec<String> = by_role
+                    .iter()
+                    .map(|(role, usage)| match usage.mean_latency_ms() {
+                        Some(mean) => format!(
+                            "{role} {} calls, {} B prompt, avg {mean} ms (max {} ms)",
+                            usage.calls,
+                            usage.prompt_bytes(),
+                            usage.latency_ms_max
+                        ),
+                        None => format!(
+                            "{role} {} calls, {} B prompt, latency unknown",
+                            usage.calls,
+                            usage.prompt_bytes()
+                        ),
+                    })
+                    .collect();
+                lines.push(format!("usage by role: {}", parts.join("; ")));
+            }
+        }
+        _ => lines.push("model calls: unknown (usage not recorded for this run)".to_string()),
     }
     if record.models_used.is_empty() {
         lines.push("models: none resolved".to_string());
@@ -1855,6 +1950,10 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         completion_reviews,
         budget_downgrades,
         budget_downgrade_detail,
+        model_calls: usage_total.as_ref().map(|t| t.calls),
+        prompt_bytes: usage_total.as_ref().map(|t| t.prompt_bytes()),
+        completion_bytes: usage_total.as_ref().map(|t| t.completion_bytes),
+        usage_by_role,
     })
 }
 
@@ -2323,6 +2422,86 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("no event log")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_usage_from_model_call_events_and_unknown_for_old_runs() {
+        // ADR-111: calls / prompt bytes / per-role latency derive
+        // from ModelCall events; a run with neither events nor
+        // recorded usage states unknown, never zero.
+        let root = temp_root("summary-usage");
+        let mut record = RunRecord::new("run-usage", "do a thing", "code");
+        record.status = RunStatus::Ok;
+        save_record(&root, &record).unwrap();
+        for (role, system, user, completion, latency) in [
+            ("boss", 100u64, 900u64, 50u64, 200u64),
+            ("code", 200, 1800, 300, 1000),
+            ("code", 200, 800, 0, 500),
+        ] {
+            append_event(
+                &root,
+                "run-usage",
+                &AgentEvent::new(
+                    "run-usage",
+                    1,
+                    10,
+                    AgentEventKind::ModelCall {
+                        role: role.to_string(),
+                        model: "m".to_string(),
+                        system_bytes: system,
+                        user_bytes: user,
+                        completion_bytes: completion,
+                        latency_ms: latency,
+                        succeeded: completion > 0,
+                    },
+                ),
+            );
+        }
+        let summary = summarize_run(&root, "run-usage").unwrap();
+        assert_eq!(summary.model_calls, Some(3));
+        assert_eq!(summary.prompt_bytes, Some(4000));
+        assert_eq!(summary.completion_bytes, Some(350));
+        let by_role = summary.usage_by_role.as_ref().expect("usage recorded");
+        assert_eq!(by_role["code"].calls, 2);
+        assert_eq!(by_role["code"].mean_latency_ms(), Some(750));
+        assert_eq!(by_role["code"].latency_ms_max, 1000);
+        assert!(summary.lines.iter().any(|l| l.contains("model calls: 3")));
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.contains("code 2 calls") && l.contains("avg 750 ms")));
+        // Summary JSON carries the fields; an old summary without
+        // them still parses with unknown usage.
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["model_calls"], 3);
+        assert_eq!(json["usage_by_role"]["boss"]["latency_ms_total"], 200);
+
+        // Pre-ADR-111 shape: no usage on the record, no ModelCall
+        // events — unknown, and the line says so.
+        let mut old = RunRecord::new("run-old-usage", "old", "code");
+        old.status = RunStatus::Ok;
+        save_record(&root, &old).unwrap();
+        let old_summary = summarize_run(&root, "run-old-usage").unwrap();
+        assert_eq!(old_summary.model_calls, None);
+        assert_eq!(old_summary.prompt_bytes, None);
+        assert_eq!(old_summary.usage_by_role, None);
+        assert!(old_summary
+            .lines
+            .iter()
+            .any(|l| l.contains("model calls: unknown")));
+        let old_json = serde_json::to_value(&old_summary).unwrap();
+        assert!(old_json.get("model_calls").is_none());
+
+        // Record-only usage (log lost) still reports, and a
+        // recorded empty map is known zero, not unknown.
+        let mut rec_only = RunRecord::new("run-rec-usage", "rec", "code");
+        rec_only.status = RunStatus::Ok;
+        rec_only.usage_by_role = Some(BTreeMap::new());
+        save_record(&root, &rec_only).unwrap();
+        let rec_summary = summarize_run(&root, "run-rec-usage").unwrap();
+        assert_eq!(rec_summary.model_calls, Some(0));
+        assert_eq!(rec_summary.prompt_bytes, Some(0));
         let _ = std::fs::remove_dir_all(&root);
     }
 

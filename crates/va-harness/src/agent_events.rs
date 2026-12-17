@@ -110,6 +110,26 @@ pub enum AgentEventKind {
         total_cost_micros: u64,
         role_total_cost_micros: u64,
     },
+    /// One wire attempt to a model (ADR-111): every attempt that
+    /// was actually sent — first try, transport retry, fallback
+    /// candidate — with the prompt bytes it carried, the
+    /// completion bytes that came back (0 on failure), and its
+    /// measured wall latency. Emitted whether or not the Router
+    /// reported cost telemetry (unlike `Completion`), so run
+    /// summaries can state calls / prompt bytes / per-role
+    /// latency from the log alone, including for a segment that
+    /// died before its terminal record write. Logs written
+    /// before ADR-111 have no such events; summaries read that
+    /// as unknown, never as zero calls.
+    ModelCall {
+        role: String,
+        model: String,
+        system_bytes: u64,
+        user_bytes: u64,
+        completion_bytes: u64,
+        latency_ms: u64,
+        succeeded: bool,
+    },
     /// A role's primary model failed with a rate-limit / unreachable /
     /// 5xx-class error — or repeated a provably-false missing-context
     /// abort after its re-prompt, a refusal loop (ADR-044) — and the

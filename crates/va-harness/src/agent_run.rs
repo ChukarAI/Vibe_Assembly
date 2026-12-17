@@ -54,7 +54,7 @@ use crate::agent_runs::{
 use crate::engine::{
     BudgetKind, Engine, EngineError, NextAction, SnapshotSink, StagnationPolicy, StopReason,
 };
-use crate::live_planner::{LivePlannerConfig, LiveRouterPlanner};
+use crate::live_planner::{LivePlannerConfig, LiveRouterPlanner, RolePromptUsage};
 use crate::session::{ContextWindowConfig, NodeKind, Session};
 
 /// What an agent asks Assembly to do.
@@ -212,6 +212,18 @@ pub struct AgentRunResult {
     /// output is byte-identical to before this field existed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub auto_resume_attempts: u32,
+    /// Wire attempts sent, total (ADR-111). `None` = unknown
+    /// (pre-start refusal, or a record written before ADR-111);
+    /// `Some(0)` = recorded zero (offline mock).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_calls: Option<u64>,
+    /// Prompt bytes sent (system + user), total (ADR-111).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_bytes: Option<u64>,
+    /// Per-role usage incl. latency (ADR-111). Same unknown
+    /// rule as `model_calls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_by_role: Option<BTreeMap<String, RolePromptUsage>>,
 }
 
 /// `skip_serializing_if` for [`AgentRunResult::auto_resume_attempts`].
@@ -319,6 +331,15 @@ pub fn result_from_record(record: &RunRecord) -> AgentRunResult {
         cost_estimate_basis: record.cost_estimate_basis.clone(),
         escalate_tournament: false,
         auto_resume_attempts: 0,
+        model_calls: record
+            .usage_by_role
+            .as_ref()
+            .map(|by_role| by_role.values().map(|u| u.calls).sum()),
+        prompt_bytes: record
+            .usage_by_role
+            .as_ref()
+            .map(|by_role| by_role.values().map(|u| u.prompt_bytes()).sum()),
+        usage_by_role: record.usage_by_role.clone(),
     }
 }
 
@@ -345,6 +366,9 @@ impl AgentRunResult {
             cost_estimate_basis: None,
             escalate_tournament: false,
             auto_resume_attempts: 0,
+            model_calls: None,
+            prompt_bytes: None,
+            usage_by_role: None,
         }
     }
 
@@ -885,6 +909,7 @@ pub fn resume_agent_run(
         cost_by_role: record.cost_by_role.clone(),
         files_touched: record.files_touched.clone(),
         duration_ms: record.duration_ms,
+        usage_by_role: record.usage_by_role.clone(),
     };
     let req = AgentRunRequest {
         task: record.task.clone(),
@@ -929,6 +954,9 @@ struct RunBase {
     cost_by_role: BTreeMap<String, u64>,
     files_touched: Vec<String>,
     duration_ms: u64,
+    /// Usage recorded by previous segments (ADR-111); `None`
+    /// for a fresh run or a pre-ADR-111 record (unknown).
+    usage_by_role: Option<BTreeMap<String, RolePromptUsage>>,
 }
 
 /// Mutable state shared by a run's event sinks: the record being built,
@@ -978,6 +1006,29 @@ fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &S
                 s.last_cost_micros = *total_cost_micros;
                 s.last_cost_by_role
                     .insert(role.clone(), *role_total_cost_micros);
+            }
+            AgentEventKind::ModelCall {
+                role,
+                system_bytes,
+                user_bytes,
+                completion_bytes,
+                latency_ms,
+                ..
+            } => {
+                // ADR-111: accumulate into the record being built
+                // so checkpoint writes carry usage too; a segment
+                // that dies mid-step still leaves the event log,
+                // which the summary prefers. The record starts
+                // from the previous segment's recorded usage on
+                // resume, so this bounds the whole logical run.
+                let by_role = s.record.usage_by_role.get_or_insert_with(BTreeMap::new);
+                let usage = by_role.entry(role.clone()).or_default();
+                usage.calls = usage.calls.saturating_add(1);
+                usage.system_bytes = usage.system_bytes.saturating_add(*system_bytes);
+                usage.user_bytes = usage.user_bytes.saturating_add(*user_bytes);
+                usage.completion_bytes = usage.completion_bytes.saturating_add(*completion_bytes);
+                usage.latency_ms_total = usage.latency_ms_total.saturating_add(*latency_ms);
+                usage.latency_ms_max = usage.latency_ms_max.max(*latency_ms);
             }
             AgentEventKind::FallbackUsed {
                 role, next_model, ..
@@ -1653,6 +1704,15 @@ fn execute_run(
                     cost_estimate_basis: None,
                     escalate_tournament: false,
                     auto_resume_attempts: 0,
+                    model_calls: base
+                        .usage_by_role
+                        .as_ref()
+                        .map(|by_role| by_role.values().map(|u| u.calls).sum()),
+                    prompt_bytes: base
+                        .usage_by_role
+                        .as_ref()
+                        .map(|by_role| by_role.values().map(|u| u.prompt_bytes()).sum()),
+                    usage_by_role: base.usage_by_role.clone(),
                 };
                 return finalize_run(&state, &session, started, result);
             }
@@ -1682,6 +1742,15 @@ fn execute_run(
                     cost_estimate_basis: None,
                     escalate_tournament: false,
                     auto_resume_attempts: 0,
+                    model_calls: base
+                        .usage_by_role
+                        .as_ref()
+                        .map(|by_role| by_role.values().map(|u| u.calls).sum()),
+                    prompt_bytes: base
+                        .usage_by_role
+                        .as_ref()
+                        .map(|by_role| by_role.values().map(|u| u.prompt_bytes()).sum()),
+                    usage_by_role: base.usage_by_role.clone(),
                 };
                 return finalize_run(&state, &session, started, result);
             }
@@ -1736,6 +1805,15 @@ fn execute_run(
                         cost_estimate_basis: None,
                         escalate_tournament: false,
                         auto_resume_attempts: 0,
+                        model_calls: base
+                            .usage_by_role
+                            .as_ref()
+                            .map(|b| b.values().map(|u| u.calls).sum()),
+                        prompt_bytes: base
+                            .usage_by_role
+                            .as_ref()
+                            .map(|b| b.values().map(|u| u.prompt_bytes()).sum()),
+                        usage_by_role: base.usage_by_role.clone(),
                     };
                     return finalize_run(&state, &session, started, result);
                 }
@@ -1764,6 +1842,15 @@ fn execute_run(
                     cost_estimate_basis: None,
                     escalate_tournament: false,
                     auto_resume_attempts: 0,
+                    model_calls: base
+                        .usage_by_role
+                        .as_ref()
+                        .map(|by_role| by_role.values().map(|u| u.calls).sum()),
+                    prompt_bytes: base
+                        .usage_by_role
+                        .as_ref()
+                        .map(|by_role| by_role.values().map(|u| u.prompt_bytes()).sum()),
+                    usage_by_role: base.usage_by_role.clone(),
                 };
                 return finalize_run(&state, &session, started, result);
             }
@@ -1852,6 +1939,7 @@ fn execute_run(
                 family: model.family.clone(),
                 free: model.free,
                 supports_tools: model.supports_tools,
+                latency_p50_ms: model.latency_p50_ms,
                 ..ModelSignals::default()
             });
     }
@@ -1898,6 +1986,7 @@ fn execute_run(
                         family: role.family.clone(),
                         free: role.free,
                         supports_tools: role.supports_tools,
+                        latency_p50_ms: role.latency_p50_ms,
                         ..ModelSignals::default()
                     });
             }
@@ -1930,7 +2019,8 @@ fn execute_run(
         .with_event_sink(make_sink(state.clone()))
         .with_run_id(run_id.clone())
         .with_cancel_file(cancel_path(root, &run_id))
-        .with_role_cost_spent(base.cost_by_role.clone());
+        .with_role_cost_spent(base.cost_by_role.clone())
+        .with_prompt_usage(base.usage_by_role.clone().unwrap_or_default());
     planner.begin_task();
 
     // Models the run used, per role: live resolutions first, the role
@@ -1991,6 +2081,8 @@ fn execute_run(
                 r
             }
         };
+        let mut result = result;
+        stamp_usage(&mut result, &planner);
         // A successful chat answer is a checkpoint too (the session holds
         // the prompt + answer).
         if result.status == "ok" {
@@ -2033,7 +2125,7 @@ fn execute_run(
     r.cost_micros = planner.total_cost_micros();
     r.duration_ms = base.duration_ms + started.elapsed().as_millis() as u64;
     r.files_touched = files_touched;
-    let r = match result {
+    let mut r = match result {
         Ok(_) => {
             r.status = "ok".to_string();
             r.stop_reason = StopReason::Complete;
@@ -2044,6 +2136,7 @@ fn execute_run(
             r
         }
     };
+    stamp_usage(&mut r, &planner);
     finalize_run(&state, &session, started, r)
 }
 
@@ -2189,7 +2282,21 @@ fn empty_result(
         cost_estimate_basis: basis,
         escalate_tournament: false,
         auto_resume_attempts: 0,
+        model_calls: None,
+        prompt_bytes: None,
+        usage_by_role: None,
     }
+}
+
+/// Stamp a result with the planner's recorded usage (ADR-111):
+/// totals plus per-role detail. Always `Some` once a planner
+/// ran — an empty map is recorded zero wire attempts (offline
+/// mock), distinct from unknown.
+fn stamp_usage(result: &mut AgentRunResult, planner: &LiveRouterPlanner) {
+    let total = planner.prompt_usage_total();
+    result.model_calls = Some(total.calls);
+    result.prompt_bytes = Some(total.prompt_bytes());
+    result.usage_by_role = Some(planner.prompt_usage().clone());
 }
 
 /// Write the terminal record, persist the session, emit the terminal
@@ -2228,6 +2335,13 @@ fn finalize_run(
         // terminal event already carries it.
         s.record.stop_reason = Some(result.stop_reason);
         s.record.budget_kind = result.budget_kind;
+        // ADR-111: recorded usage lands on the terminal record.
+        // A result with unknown usage (pre-start refusal) keeps
+        // whatever the sink accumulated / previous segments
+        // recorded — never overwritten with an invented zero.
+        if result.usage_by_role.is_some() {
+            s.record.usage_by_role = result.usage_by_role.clone();
+        }
         let record = s.record.clone();
         let _ = save_record(&s.root, &record);
         persist_session(&s.root, session);

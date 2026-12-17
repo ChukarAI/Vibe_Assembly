@@ -457,6 +457,20 @@ pub struct RolePromptUsage {
     pub user_bytes: u64,
     /// Completion content bytes received on successful attempts.
     pub completion_bytes: u64,
+    /// Wall-clock milliseconds spent in wire attempts for this
+    /// role, summed over attempts (ADR-111). Absent in usage
+    /// serialized before ADR-111, reading as 0 = not recorded,
+    /// never as a measured instant call.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub latency_ms_total: u64,
+    /// Slowest single wire attempt for this role, milliseconds
+    /// (ADR-111). Same absence rule as `latency_ms_total`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub latency_ms_max: u64,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 impl RolePromptUsage {
@@ -471,6 +485,19 @@ impl RolePromptUsage {
         self.system_bytes = self.system_bytes.saturating_add(other.system_bytes);
         self.user_bytes = self.user_bytes.saturating_add(other.user_bytes);
         self.completion_bytes = self.completion_bytes.saturating_add(other.completion_bytes);
+        self.latency_ms_total = self.latency_ms_total.saturating_add(other.latency_ms_total);
+        self.latency_ms_max = self.latency_ms_max.max(other.latency_ms_max);
+    }
+
+    /// Mean wall latency per wire attempt, when latency was
+    /// recorded (ADR-111). `None` when no attempt ran or the
+    /// usage predates latency recording — unknown, not zero.
+    pub fn mean_latency_ms(&self) -> Option<u64> {
+        if self.calls == 0 || self.latency_ms_total == 0 {
+            None
+        } else {
+            Some(self.latency_ms_total / self.calls)
+        }
     }
 }
 
@@ -549,8 +576,9 @@ pub struct LiveRouterPlanner {
     /// for the file-size-scaled orientation budget.
     large_slice_max_bytes: usize,
     /// ADR-106: observed wall latency per model (ms, last
-    /// attempt), for deadline-aware call sizing. Measured here,
-    /// never advertised or guessed.
+    /// attempt), for deadline-aware call sizing. Measured here;
+    /// seeded only from a Router-advertised p50 (ADR-111) until
+    /// the first real attempt overwrites it. Never guessed.
     observed_latency_ms: BTreeMap<String, u64>,
     /// The planner role that produced the last action, for the engine's
     /// per-role tool scoping (see `Planner::acting_role`).
@@ -992,6 +1020,23 @@ impl LiveRouterPlanner {
             })
             .map(|(role, model)| (role.clone(), model.clone()))
             .collect();
+        // ADR-111: seed deadline-sizing latency from the
+        // Router-advertised p50 (`latency_p50_ms`) when stated.
+        // It is the Router's measurement, labelled advertised in
+        // the signals; the first real attempt on a model
+        // overwrites it with this run's own wall latency.
+        // Absent advertisement seeds nothing — unobserved stays
+        // unobserved, exactly as ADR-106.
+        let advertised_latency_ms: BTreeMap<String, u64> = config
+            .model_signals
+            .iter()
+            .filter_map(|(model, signals)| {
+                signals
+                    .latency_p50_ms
+                    .filter(|n| *n > 0)
+                    .map(|n| (model.clone(), n))
+            })
+            .collect();
         Self {
             config,
             step_index: 0,
@@ -1018,7 +1063,7 @@ impl LiveRouterPlanner {
             deadline: None,
             large_slice_summary: None,
             large_slice_max_bytes: 0,
-            observed_latency_ms: BTreeMap::new(),
+            observed_latency_ms: advertised_latency_ms,
             action_role: None,
             plan_targets: Vec::new(),
             plan_remainder_files: Vec::new(),
@@ -1095,6 +1140,14 @@ impl LiveRouterPlanner {
     /// so per-role caps bound a resumed run as a whole.
     pub fn with_role_cost_spent(mut self, spent: BTreeMap<String, u64>) -> Self {
         self.role_cost_spent = spent;
+        self
+    }
+
+    /// Seed per-role usage from a previous segment (ADR-111), so
+    /// a resumed run's totals bound the whole logical run, like
+    /// seeded spend. Empty for a fresh run.
+    pub fn with_prompt_usage(mut self, usage: BTreeMap<String, RolePromptUsage>) -> Self {
+        self.prompt_usage = usage;
         self
     }
 
@@ -2016,8 +2069,14 @@ impl LiveRouterPlanner {
                         family: r.family.clone(),
                         free: r.free,
                         supports_tools: r.supports_tools,
+                        latency_p50_ms: r.latency_p50_ms,
                         ..ModelSignals::default()
                     });
+                if let Some(p50) = r.latency_p50_ms.filter(|n| *n > 0) {
+                    self.observed_latency_ms
+                        .entry(r.model.clone())
+                        .or_insert(p50);
+                }
             }
             if let Some(model) = self.models.get(role) {
                 return model.clone();
@@ -2536,8 +2595,36 @@ impl LiveRouterPlanner {
                 // attempt, success or failure — the seam deadline
                 // sizing reads. Telemetry latency (when present)
                 // still feeds `last_latency_ms` below.
+                let attempt_latency_ms = attempt_started.elapsed().as_millis() as u64;
                 self.observed_latency_ms
-                    .insert(model.clone(), attempt_started.elapsed().as_millis() as u64);
+                    .insert(model.clone(), attempt_latency_ms);
+                // ADR-111: per-role latency accounting + the
+                // ModelCall event, for every wire attempt success
+                // or failure. This is the record `runs show`
+                // derives calls / prompt bytes / latency from;
+                // refused calls never reach here and count
+                // nothing, exactly as ADR-075 usage.
+                {
+                    let usage = self.prompt_usage.entry(role.to_string()).or_default();
+                    usage.latency_ms_total =
+                        usage.latency_ms_total.saturating_add(attempt_latency_ms);
+                    usage.latency_ms_max = usage.latency_ms_max.max(attempt_latency_ms);
+                }
+                self.emit(
+                    AgentEventKind::ModelCall {
+                        role: role.to_string(),
+                        model: model.clone(),
+                        system_bytes: messages[0].content.len() as u64,
+                        user_bytes: messages[1].content.len() as u64,
+                        completion_bytes: match &completion {
+                            Ok(result) => result.content.len() as u64,
+                            Err(_) => 0,
+                        },
+                        latency_ms: attempt_latency_ms,
+                        succeeded: completion.is_ok(),
+                    },
+                    session,
+                );
                 match completion {
                     Ok(result) => {
                         // ADR-075: completion bytes that came back.
@@ -15486,6 +15573,30 @@ mod tests {
         planner.deadline =
             Some(std::time::Instant::now() + std::time::Duration::from_millis(300_000));
         assert!(!planner.deadline_tight_for("code"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn advertised_p50_latency_seeds_deadline_sizing() {
+        // ADR-111: a Router-advertised p50 seeds the latency
+        // deadline sizing reads, before any real attempt; no
+        // advertisement seeds nothing.
+        let root = temp_root("advertised-latency");
+        let mut config = LivePlannerConfig::default_for(&root);
+        config
+            .role_models
+            .insert("code".to_string(), "code-model".to_string());
+        config.model_signals.insert(
+            "code-model".to_string(),
+            ModelSignals {
+                latency_p50_ms: Some(60_000),
+                ..ModelSignals::default()
+            },
+        );
+        let mut planner = LiveRouterPlanner::with_config(config);
+        planner.deadline =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(90_000));
+        assert!(planner.deadline_tight_for("code"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

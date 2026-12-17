@@ -226,6 +226,11 @@ pub struct RouterRole {
     pub stated_tier: Option<StrengthTier>,
     #[serde(default)]
     pub coding_strength_permille: Option<u32>,
+    /// Router-advertised p50 latency for this role's model
+    /// (`latency_p50_ms`, ADR-111). Absent/null = not
+    /// advertised, never zero.
+    #[serde(default)]
+    pub latency_p50_ms: Option<u64>,
 }
 
 /// Parse stated model intelligence (ADR-094) from one advertised
@@ -296,6 +301,16 @@ pub(crate) fn parse_intelligence(item: &serde_json::Value) -> AdvertisedIntellig
         }
     }
     (family, free, supports_tools, stated_tier, permille)
+}
+
+/// Parse a Router-advertised p50 latency (`latency_p50_ms`,
+/// ADR-111) from one advertised object. Only a positive
+/// integer is a stated latency; absent, null, zero, float, or
+/// string shapes are unknown — never coerced.
+pub(crate) fn parse_latency_p50_ms(item: &serde_json::Value) -> Option<u64> {
+    item.get("latency_p50_ms")
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1194,43 +1209,55 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
             continue;
         }
 
-        let (model, class, context_window, status, role_size, intelligence) = match value {
-            serde_json::Value::String(s) => (
-                s.clone(),
-                None,
-                None,
-                None,
-                None,
-                (None, None, None, None, None),
-            ),
-            serde_json::Value::Object(o) => {
-                let m = o
-                    .get("model")
-                    .or_else(|| o.get("name"))
-                    .or_else(|| o.get("id"))
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("role {norm_mode} has no model"))?
-                    .to_string();
-                let c = o.get("class").and_then(|v| v.as_str()).map(String::from);
-                // ADR-081 signals: only stated values are kept — a
-                // non-integer context or a non-string status is
-                // "not advertised", never coerced.
-                let context_window = o
-                    .get("context_window")
-                    .or_else(|| o.get("context_length"))
-                    .and_then(|v| v.as_u64())
-                    .filter(|n| *n > 0);
-                let status = o.get("status").and_then(|v| v.as_str()).map(String::from);
-                let role_size = o
-                    .get("recommended_ticket_size")
-                    .or_else(|| o.get("ticket_size"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let intelligence = parse_intelligence(&serde_json::Value::Object(o.clone()));
-                (m, c, context_window, status, role_size, intelligence)
-            }
-            _ => continue,
-        };
+        let (model, class, context_window, status, role_size, intelligence, latency_p50_ms) =
+            match value {
+                serde_json::Value::String(s) => (
+                    s.clone(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    (None, None, None, None, None),
+                    None,
+                ),
+                serde_json::Value::Object(o) => {
+                    let m = o
+                        .get("model")
+                        .or_else(|| o.get("name"))
+                        .or_else(|| o.get("id"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| format!("role {norm_mode} has no model"))?
+                        .to_string();
+                    let c = o.get("class").and_then(|v| v.as_str()).map(String::from);
+                    // ADR-081 signals: only stated values are kept — a
+                    // non-integer context or a non-string status is
+                    // "not advertised", never coerced.
+                    let context_window = o
+                        .get("context_window")
+                        .or_else(|| o.get("context_length"))
+                        .and_then(|v| v.as_u64())
+                        .filter(|n| *n > 0);
+                    let status = o.get("status").and_then(|v| v.as_str()).map(String::from);
+                    let role_size = o
+                        .get("recommended_ticket_size")
+                        .or_else(|| o.get("ticket_size"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let intelligence = parse_intelligence(&serde_json::Value::Object(o.clone()));
+                    let latency_p50_ms =
+                        parse_latency_p50_ms(&serde_json::Value::Object(o.clone()));
+                    (
+                        m,
+                        c,
+                        context_window,
+                        status,
+                        role_size,
+                        intelligence,
+                        latency_p50_ms,
+                    )
+                }
+                _ => continue,
+            };
         // A per-role ticket size stated on the role itself wins
         // over the top-level map (the current Router states it
         // per role, on `code`).
@@ -1251,6 +1278,7 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
             supports_tools,
             stated_tier,
             coding_strength_permille,
+            latency_p50_ms,
         });
     }
 
@@ -1330,6 +1358,9 @@ pub struct GatewayModel {
     pub supports_tools: Option<bool>,
     pub stated_tier: Option<StrengthTier>,
     pub coding_strength_permille: Option<u32>,
+    /// Router-advertised p50 latency in ms (`latency_p50_ms`,
+    /// ADR-111). Absent/null = not advertised.
+    pub latency_p50_ms: Option<u64>,
 }
 
 fn gateway_model(item: &serde_json::Value, id: String) -> GatewayModel {
@@ -1363,6 +1394,7 @@ fn gateway_model(item: &serde_json::Value, id: String) -> GatewayModel {
         supports_tools,
         stated_tier,
         coding_strength_permille,
+        latency_p50_ms: parse_latency_p50_ms(item),
     }
 }
 
@@ -2289,9 +2321,9 @@ mod tests {
         // absence and junk stay absent, never coerced.
         let models = parse_v1_models_detailed(
             r#"{"data":[
-                {"id":"deepseek/deepseek-v3:free","context_length":131072,"family":"deepseek","free":true,"supports_tools":true,"quality_tier":"strong","coding_strength":0.82},
-                {"id":"qwen/qwen3-1.7b","intelligence":{"coding":24}},
-                {"id":"mystery","tier":"huge","coding_strength":9000,"free":"yes"}
+                {"id":"deepseek/deepseek-v3:free","context_length":131072,"family":"deepseek","free":true,"supports_tools":true,"quality_tier":"strong","coding_strength":0.82,"latency_p50_ms":1234},
+                {"id":"qwen/qwen3-1.7b","intelligence":{"coding":24},"latency_p50_ms":null},
+                {"id":"mystery","tier":"huge","coding_strength":9000,"free":"yes","latency_p50_ms":0}
             ]}"#,
         )
         .unwrap();
@@ -2305,15 +2337,21 @@ mod tests {
         assert_eq!(models[2].stated_tier, None);
         assert_eq!(models[2].coding_strength_permille, None);
         assert_eq!(models[2].free, None);
+        // ADR-111: advertised p50 latency parses; null and zero
+        // are unknown, never a measured instant call.
+        assert_eq!(models[0].latency_p50_ms, Some(1234));
+        assert_eq!(models[1].latency_p50_ms, None);
+        assert_eq!(models[2].latency_p50_ms, None);
 
         let a = parse_assignment(
-            r#"{"roles":{"code":{"model":"deepseek/deepseek-v3:free","family":"deepseek","free":true,"strength_tier":"weak","benchmark_score":61}}}"#,
+            r#"{"roles":{"code":{"model":"deepseek/deepseek-v3:free","family":"deepseek","free":true,"strength_tier":"weak","benchmark_score":61,"latency_p50_ms":2500}}}"#,
         )
         .unwrap();
         let code = &a.roles[0];
         assert_eq!(code.family.as_deref(), Some("deepseek"));
         assert_eq!(code.stated_tier, Some(StrengthTier::Weak));
         assert_eq!(code.coding_strength_permille, Some(610));
+        assert_eq!(code.latency_p50_ms, Some(2500));
     }
 
     #[test]

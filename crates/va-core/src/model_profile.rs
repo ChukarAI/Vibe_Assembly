@@ -183,6 +183,11 @@ pub struct ModelSignals {
     /// Stated tool support (`supports_tools`). Scores nothing;
     /// recorded for placement.
     pub supports_tools: Option<bool>,
+    /// Router-advertised p50 latency in ms (`latency_p50_ms`,
+    /// ADR-111). Scores nothing — latency is not strength —
+    /// but seeds deadline-aware call sizing until the first
+    /// real attempt measures this model.
+    pub latency_p50_ms: Option<u64>,
 }
 
 impl ModelSignals {
@@ -217,6 +222,9 @@ impl ModelSignals {
         }
         if self.supports_tools.is_none() {
             self.supports_tools = other.supports_tools;
+        }
+        if self.latency_p50_ms.is_none() {
+            self.latency_p50_ms = other.latency_p50_ms;
         }
     }
 
@@ -553,6 +561,44 @@ mod tests {
         ] {
             assert_eq!(parse_param_billions(id), expected, "{id}");
         }
+    }
+
+    #[test]
+    fn live_router_assignment_shapes_derive_expected_tiers() {
+        // ADR-111 live proof shape (Router on 127.0.0.1:20140,
+        // 2026-12-17): assignment class/context/ticket are the
+        // only sizing signals stated — tier/quality/latency are
+        // null on every advertised model — and they derive:
+        // boss flagship/1M Strong, code coder/1M/M Strong,
+        // debug reasoner/256k Standard (30b-a3b active params score -2
+        // against reasoner+1/context+2), chat fast/1M Standard.
+        assert_eq!(
+            signals(Some("flagship"), Some(1_048_576), None, None)
+                .derive("cline/z-ai/glm-5.3:free"),
+            Some(StrengthTier::Strong)
+        );
+        assert_eq!(
+            signals(Some("coder"), Some(1_048_576), Some("M"), None)
+                .derive("cline/z-ai/glm-5.3:free"),
+            Some(StrengthTier::Strong)
+        );
+        assert_eq!(
+            signals(Some("reasoner"), Some(262_144), None, None)
+                .derive("kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
+            Some(StrengthTier::Standard)
+        );
+        assert_eq!(
+            signals(Some("fast"), Some(1_048_576), None, None)
+                .derive("bazaarlink/deepseek/deepseek-flash-free:free"),
+            Some(StrengthTier::Standard)
+        );
+        // Latency alone is not a strength source: a p50 with no
+        // other signal derives nothing (absence behaviour).
+        let latency_only = ModelSignals {
+            latency_p50_ms: Some(1_000),
+            ..ModelSignals::default()
+        };
+        assert_eq!(latency_only.derive("some-model"), None);
     }
 
     #[test]

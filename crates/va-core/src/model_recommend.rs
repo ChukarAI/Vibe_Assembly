@@ -85,6 +85,15 @@ pub struct ModelMeta {
     /// Capability class from the knowledge table (`reasoner`, `coder`,
     /// `workhorse`, ...).
     pub class: String,
+    /// Router-stated strength tier (ADR-094), when advertised.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stated_tier: Option<crate::model_profile::StrengthTier>,
+    /// Router-stated coding strength, permille (ADR-094).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coding_strength_permille: Option<u32>,
+    /// Router-advertised p50 latency in ms (ADR-111).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_p50_ms: Option<u64>,
 }
 
 pub fn metadata_for(model: &GatewayModel, advertised: &[GatewayModel]) -> ModelMeta {
@@ -110,6 +119,9 @@ pub fn metadata_for(model: &GatewayModel, advertised: &[GatewayModel]) -> ModelM
         },
         curated: fitness.curated,
         class: fitness.class.clone(),
+        stated_tier: model.stated_tier,
+        coding_strength_permille: model.coding_strength_permille,
+        latency_p50_ms: model.latency_p50_ms,
     }
 }
 
