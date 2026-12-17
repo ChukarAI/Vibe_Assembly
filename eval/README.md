@@ -69,3 +69,7 @@ without dropping pass rate.
   to the task's stated tie-break (count desc, then word asc):
   `cat 2` before `the 2`. Baselines for this fixture from before
   this date are not comparable.
+
+- 2026-12-17 (ADR-097): `graph-signature-callers` and
+  `graph-variant-match-sites` added (14 fixtures); eval attempts
+  now report `graph_queries` and `code_reads`.

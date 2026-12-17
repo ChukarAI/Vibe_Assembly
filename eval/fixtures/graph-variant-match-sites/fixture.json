@@ -1,0 +1,10 @@
+{
+  "kind": "multi-file",
+  "task": "Add a `Triangle { base: f64, height: f64 }` variant to the `Shape` enum and handle it everywhere `Shape` is matched in the workspace: its area is `base * height / 2.0`, its kind name is `\"triangle\"`, and its description is `triangle {base}x{height}` with base and height printed as whole numbers (for example `triangle 4x3`). Also print a `Triangle { base: 4.0, height: 3.0 }` line from `main` after the square line, in the same format. Existing circle and square behaviour must not change. When done, `cargo run` must print exactly:\ncircle area 12.57 kind circle desc circle r2\nsquare area 9.00 kind square desc square s3\ntriangle area 6.00 kind triangle desc triangle 4x3",
+  "check": {
+    "command": "cargo run --quiet",
+    "stdout_exact": "circle area 12.57 kind circle desc circle r2\nsquare area 9.00 kind square desc square s3\ntriangle area 6.00 kind triangle desc triangle 4x3"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

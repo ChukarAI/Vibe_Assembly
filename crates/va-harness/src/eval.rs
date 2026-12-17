@@ -213,6 +213,13 @@ pub struct EvalRunReport {
     pub patches: u32,
     pub verifications: u32,
     pub judge_rejections: u32,
+    /// Graph queries answered (ADR-096/097): orientation via the
+    /// live graph instead of reading files.
+    #[serde(default)]
+    pub graph_queries: u32,
+    /// Code reads inlined (ADR-097): orientation by reading.
+    #[serde(default)]
+    pub code_reads: u32,
     /// Wire attempts sent, retries and fallbacks included.
     pub model_calls: u64,
     /// Prompt bytes sent (system + user, every attempt).
@@ -534,6 +541,8 @@ fn run_attempt_in(
         patches: stats.patches_applied,
         verifications: stats.verifications_run,
         judge_rejections: stats.judge_rejections,
+        graph_queries: planner.orientation_counts().0,
+        code_reads: planner.orientation_counts().1,
         model_calls: total.calls,
         prompt_bytes: total.prompt_bytes(),
         system_bytes: total.system_bytes,

@@ -1,0 +1,10 @@
+{
+  "kind": "multi-file",
+  "task": "Change `format_price` so it takes a currency symbol as a second parameter, `format_price(cents: i64, currency: &str) -> String`, and prefixes the amount with that symbol (for example `format_price(1250, \"EUR \")` returns `EUR 12.50`). Update every caller in the workspace to pass `\"EUR \"`. Do not rename the function and do not change any other formatting. When done, `cargo run` must print exactly:\ncart: EUR 12.50\ninvoice: EUR 30.00\nreceipt: EUR 42.50",
+  "check": {
+    "command": "cargo run --quiet && grep -rq 'format_price([^)]*, \"EUR \")' src/ && ! grep -rqE 'format_price\\([a-z_0-9]+\\)' src/",
+    "stdout_exact": "cart: EUR 12.50\ninvoice: EUR 30.00\nreceipt: EUR 42.50"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

@@ -518,6 +518,11 @@ pub struct LiveRouterPlanner {
     /// not reset it: a resumed segment builds a fresh planner, and
     /// an eval run reads it once after the engine stops.
     prompt_usage: BTreeMap<String, RolePromptUsage>,
+    /// Orientation counters (ADR-097): graph queries answered and
+    /// code reads inlined, across every role. Eval reports these so
+    /// graph-query saving is measured, not assumed.
+    graph_query_count: u32,
+    code_read_count: u32,
     /// Consecutive format failures in the current step (ADR-083):
     /// unparseable/truncated replies counted in `complete_json`,
     /// empty actions and malformed reads counted in
@@ -711,6 +716,8 @@ impl LiveRouterPlanner {
             experience,
             run_experience: None,
             prompt_usage: BTreeMap::new(),
+            graph_query_count: 0,
+            code_read_count: 0,
             format_failure_streak: 0,
             format_failure_step: 0,
             transport_retry_spent_ms: 0,
@@ -994,6 +1001,12 @@ impl LiveRouterPlanner {
         total
     }
 
+    /// Orientation counters: (graph queries answered, code reads
+    /// inlined) across every role (ADR-097).
+    pub fn orientation_counts(&self) -> (u32, u32) {
+        (self.graph_query_count, self.code_read_count)
+    }
+
     /// Resolved role → model map for the roles actually used so far.
     /// Only roles the run resolved appear here — never a guess.
     pub fn models_used(&self) -> &BTreeMap<String, String> {
@@ -1249,6 +1262,7 @@ impl LiveRouterPlanner {
                 0,
             ),
         };
+        self.graph_query_count += 1;
         self.emit(
             AgentEventKind::GraphQuery {
                 role: role.to_string(),
@@ -2624,6 +2638,7 @@ impl LiveRouterPlanner {
              - Step size: at most {max_targets} targets across at most {max_files} file(s) in one step (coder tier: {code_tier}). Plan finer steps than that when the work allows; targets past the cap are deferred to later steps, not executed now.\n\
              - When DEPENDENCY EDGES are present, keep edge-adjacent files in the same step when the cap allows; an ambiguous edge names no target file, so do not guess one.\n\
              - Orient via graph first: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries); plan from the bounded answer. Ambiguous claims no target.\n\
+             - If the TASK changes a function signature or an enum variant, FIRST reply with a graph_query (callers for a function, used_by for a type) and no targets, then plan the definition plus EVERY caller/match site it names in one plan (targets past the cap defer, they are not dropped). A partial signature/variant change does not compile, so never plan only some of the sites.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
@@ -4304,6 +4319,7 @@ impl LiveRouterPlanner {
                         )));
                     }
                     let inline = self.read_inline(file, block_hash.as_deref())?;
+                    self.code_read_count += 1;
                     self.emit(
                         AgentEventKind::CodeRead {
                             role: role.to_string(),
