@@ -9,14 +9,14 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](LICENSE)
 
 
-**v2.8.0 - the agent release: `vibe-assembly-agent`, an MCP-first binary other agents can drive, ships alongside the human desktop GUI and CLI under one shared version, and the harness learns to recover instead of dying — JSON repair, truncation recovery, empty/abort/malformed-read re-prompts, refusal fallback, a canonical check+test verification gate, Boss completion review, structured stop reasons, `runs diff`, `doctor --probe`, and budget downgrade. A production-hardened, pure-Rust multi-agent coding workspace closing the ChukarAI ecosystem triangle: Vibe Local zero-cost inference (127.0.0.1:20129) and LAN Pocket Workers (UDP :20131) are discovered, merged into the Liquid Glass model menu, and driven directly when the router is offline, with live tok/s and backend telemetry. Computer Use Phases 1–2 add a native Win32 click-through yellow cursor overlay with Per-Monitor v2 DPI mapping, eased motion, pre-click ring, click squash, fading ribbon trail, reduced-motion support, zero-idle redraws, and an `Esc` kill-switch. Phases 3–4 add the cross-platform action protocol and fail-closed safety policy core in `va-harness` — dry-run only: no mouse or keyboard input injection exists yet.**
+**v2.9.0 - the harness release: Vibe Assembly learns to spend weak models well — model-aware task sizing and harness weight by coder strength tier, a live dependency graph that makes deterministic decisions (blast radius, test selection, ranked repomap), atomic multi-file steps, a fixed-fixture eval with prompt-byte accounting, and a recovery stack hardened against every live failure shape found since v2.8.0 (format budget, strict envelopes, tolerant extraction, transport-retry budget, sandbox-probed gate execution, timeout-adaptive retry for slow upstreams). The agent binary (`vibe-assembly-agent`, MCP-first) still ships alongside the human desktop GUI and CLI under one shared version. Pure Rust, zero new dependencies. Computer Use remains dry-run only: no mouse or keyboard input injection exists yet.**
 
 Vibe Assembly lets small, focused agents build and maintain large software
 projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 819 tests in the workspace (817 passing locally; the 2
+**Current status:** 869 tests in the workspace (867 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -532,7 +532,7 @@ agent commands as its whole surface, no `agent` prefix (the binary IS the
 agent surface) — reusing the same va-core/va-harness as the human desktop/CLI,
 so the two cannot drift. The human CLI still exposes the same surface as the
 `agent` group (`vibe-assembly agent ...`) and `vibe-assembly mcp`, thin
-delegations into the agent crate. One shared version: v2.8.0 ships the human
+delegations into the agent crate. One shared version: v2.9.0 ships the human
 desktop and the agent binary as separate release assets under the same tag
 (`vibe-assembly-agent-windows-x64.exe` / `vibe-assembly-agent-linux-x64`).
 (ADR-023, ADR-024, ADR-025, ADR-026; the dogfooding critique is
@@ -542,7 +542,7 @@ desktop and the agent binary as separate release assets under the same tag
 put it on `PATH`, and check it answers:
 
 ```bash
-vibe-assembly-agent --version   # vibe-assembly-agent 2.8.0 (or later)
+vibe-assembly-agent --version   # vibe-assembly-agent 2.9.0 (or later)
 ```
 
 **Bootstrap a workspace.** The readiness probe is `up --json`; a fresh
@@ -832,7 +832,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **819 tests (817 passing locally; 2 pre-existing sandbox
+Current workspace: **869 tests (867 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
