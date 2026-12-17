@@ -30,6 +30,7 @@ use va_harness::session::{ContextWindowConfig, NodeId, NodeKind, Session};
 
 use crate::command_palette::PaletteAction;
 use crate::design::icon::icon;
+use crate::graph_view::{layout_graph, layout_graph_stable, GraphLayout};
 use crate::widgets::{self, hash8};
 use crate::{theme, ui_kit};
 
@@ -328,6 +329,9 @@ pub struct WorkbenchState {
     /// RepoMap (nodes grouped by crate/module, import/call edges).
     /// Data surface for the graph view; refreshed with the map.
     pub graph: GraphData,
+    /// ADR-096: cached stable layout for `graph`; surviving
+    /// nodes keep identity-keyed positions across refreshes.
+    pub graph_layout: GraphLayout,
     pub open_buffers: Vec<OpenBuffer>,
     pub active_tab: Option<usize>,
     pub active_block: Option<usize>,
@@ -423,6 +427,7 @@ impl WorkbenchState {
         // ADR-082: graph data from the same scan; text edges only
         // here (resolved edges are a planner/CLI concern, cached).
         let graph = repo_map.graph(&[]);
+        let graph_layout = layout_graph(&graph);
         let session = load_session(&root);
         let experience = ExperienceStore::load(&root);
         let harness = HarnessLayers::base();
@@ -454,6 +459,7 @@ impl WorkbenchState {
             expanded_dirs,
             repo_map,
             graph,
+            graph_layout,
             open_buffers: Vec::new(),
             active_tab: None,
             active_block: None,
@@ -1477,6 +1483,34 @@ impl WorkbenchState {
         if view == EditorView::Diff {
             self.refresh_patch_preview();
         }
+        if view == EditorView::Graph {
+            // ADR-096: entering the graph checks for external
+            // edits immediately; the view timer keeps checking
+            // while it stays open.
+            self.refresh_graph_if_changed();
+        }
+    }
+
+    /// ADR-096 live graph check: stat-sweep + incremental
+    /// rescan of changed files only. Rebuilds graph data and
+    /// the stable layout only when the generation moved (or
+    /// staleness appeared/cleared). Returns whether anything
+    /// visible changed.
+    pub fn refresh_graph_if_changed(&mut self) -> bool {
+        let report = self.repo_map.refresh_incremental();
+        let stale_changed = self.graph.stale_reason != report.stale_reason;
+        self.graph.checked_at_ms = self.repo_map.checked_at_ms;
+        if !report.changed() && !stale_changed {
+            return false;
+        }
+        self.graph = self.repo_map.graph(&[]);
+        self.graph_layout = layout_graph_stable(&self.graph, &self.graph_layout);
+        if let Some(selected) = &self.graph_selected {
+            if !self.graph.nodes.iter().any(|node| &node.id == selected) {
+                self.graph_selected = None;
+            }
+        }
+        true
     }
 
     pub fn execute_palette(&mut self, command: PaletteCommand) {
@@ -1537,13 +1571,11 @@ impl WorkbenchState {
 
     pub fn refresh(&mut self) {
         self.tree = scan_project_tree(&self.root);
-        self.repo_map = RepoMap::scan(&self.root);
-        self.graph = self.repo_map.graph(&[]);
-        if let Some(selected) = &self.graph_selected {
-            if !self.graph.nodes.iter().any(|node| &node.id == selected) {
-                self.graph_selected = None;
-            }
-        }
+        // ADR-096: manual refresh is the same incremental
+        // live-graph check (added/removed/changed files are
+        // picked up; unchanged files are not rescanned), and
+        // the layout stays stable across it.
+        self.refresh_graph_if_changed();
         self.lock = check_task_lock(&self.root);
         self.git_branch = read_git_branch(&self.root);
         self.status_message = format!(
@@ -1834,6 +1866,9 @@ pub struct Workbench {
     pub palette_selection: ui_kit::InputSelection,
     pub palette_scroll: gpui::ScrollHandle,
     pub thread_scroll: gpui::ScrollHandle,
+    /// ADR-096: one graph liveness timer at a time, alive
+    /// only while the Graph view is open.
+    pub graph_timer_active: bool,
 }
 
 impl Workbench {
@@ -1847,7 +1882,38 @@ impl Workbench {
             palette_selection: Default::default(),
             palette_scroll: Default::default(),
             thread_scroll: Default::default(),
+            graph_timer_active: false,
         }
+    }
+
+    /// ADR-096: while the Graph view is open, check for
+    /// external edits every two seconds (cheap stat sweep,
+    /// no watcher thread) and redraw so generation/age stay
+    /// honest. The loop stops itself when the view closes.
+    pub fn ensure_graph_timer(&mut self, cx: &mut Context<Self>) {
+        if self.graph_timer_active {
+            return;
+        }
+        self.graph_timer_active = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let keep_going = this.update(cx, |this, cx| {
+                if this.state.editor_view != EditorView::Graph {
+                    this.graph_timer_active = false;
+                    return false;
+                }
+                this.state.refresh_graph_if_changed();
+                cx.notify();
+                true
+            });
+            match keep_going {
+                Ok(true) => {}
+                _ => break,
+            }
+        })
+        .detach();
     }
 
     fn handle_shortcut(

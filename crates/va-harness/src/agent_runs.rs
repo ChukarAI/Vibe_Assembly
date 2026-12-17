@@ -1323,6 +1323,10 @@ pub struct RunSummary {
     /// Code-read rounds, counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub code_reads: u32,
+    /// Graph-query orientation rounds (ADR-096), counted from
+    /// the event log. The cheaper alternative to code reads.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub graph_queries: u32,
     /// Deadline-reserve trips, counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub deadline_warnings: u32,
@@ -1373,6 +1377,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut empty_actions = 0u32;
     let mut malformed_reads = 0u32;
     let mut code_reads = 0u32;
+    let mut graph_queries = 0u32;
     let mut deadline_warnings = 0u32;
     let mut completion_reviews = 0u32;
     let mut budget_downgrades = 0u32;
@@ -1399,6 +1404,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             AgentEventKind::EmptyAction { .. } => empty_actions += 1,
             AgentEventKind::MalformedRead { .. } => malformed_reads += 1,
             AgentEventKind::CodeRead { .. } => code_reads += 1,
+            AgentEventKind::GraphQuery { .. } => graph_queries += 1,
             AgentEventKind::DeadlineWarning { .. } => deadline_warnings += 1,
             AgentEventKind::CompletionReview { .. } => completion_reviews += 1,
             AgentEventKind::BudgetDowngrade {
@@ -1594,6 +1600,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if code_reads > 0 {
         lines.push(format!("code reads: {code_reads}"));
     }
+    if graph_queries > 0 {
+        lines.push(format!("graph queries: {graph_queries}"));
+    }
     if deadline_warnings > 0 {
         lines.push(format!("deadline warnings: {deadline_warnings}"));
     }
@@ -1681,6 +1690,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         empty_actions,
         malformed_reads,
         code_reads,
+        graph_queries,
         deadline_warnings,
         completion_reviews,
         budget_downgrades,

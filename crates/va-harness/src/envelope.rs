@@ -167,6 +167,16 @@ const TARGET_FIELDS: &[FieldSpec] = &[
     optional_field("hash", FieldKind::Text),
 ];
 
+/// Graph query request (ADR-096): kind/target/depth, shared by
+/// the Boss plan and code envelopes. Depth is the first numeric
+/// envelope field; the ADR-084 numeric-string coercion now has
+/// a live field to serve.
+const GRAPH_QUERY_FIELDS: &[FieldSpec] = &[
+    field("kind", FieldKind::Text),
+    field("target", FieldKind::Text),
+    field("depth", FieldKind::Number),
+];
+
 const BOSS_PLAN_FIELDS: &[FieldSpec] = &[
     field("files", FieldKind::Array),
     nested("targets", FieldKind::Array, TARGET_FIELDS),
@@ -176,6 +186,10 @@ const BOSS_PLAN_FIELDS: &[FieldSpec] = &[
     // null or absent means none chosen. The name itself is
     // validated against the catalog in the planner.
     optional_field("recipe", FieldKind::Any),
+    // Orientation instead of reading (ADR-096): a plan reply
+    // carrying only `graph_query` asks the live graph and is
+    // re-prompted with the bounded answer.
+    optional_nested("graph_query", FieldKind::Object, GRAPH_QUERY_FIELDS),
 ];
 
 /// Code patch fields, including the legacy aliases (`path`,
@@ -221,6 +235,7 @@ const CODE_PATCH_FIELDS: &[FieldSpec] = &[
     nested("patches", FieldKind::Array, PATCH_FIELDS),
     optional_nested("rewrite", FieldKind::Object, REWRITE_FIELDS),
     optional_nested("read", FieldKind::Object, READ_FIELDS),
+    optional_nested("graph_query", FieldKind::Object, GRAPH_QUERY_FIELDS),
     field("done", FieldKind::Bool),
     optional_field("abort", FieldKind::Any),
     field("file", FieldKind::Text),
@@ -755,6 +770,37 @@ fn parse_numeric_string(text: &str) -> Option<serde_json::Number> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn graph_query_envelope_strict_and_numeric_string_depth() {
+        // ADR-096: graph_query is a known nested field on boss
+        // and code envelopes; unknown nested keys reject by
+        // name; depth as a numeric string coerces (ADR-084's
+        // first live numeric field).
+        let mut value: Value = serde_json::from_str(
+            r#"{"graph_query":{"kind":"callers","target":"add","depth":"2"},"done":false}"#,
+        )
+        .unwrap();
+        let repairs = repair_envelope(EnvelopeKind::BossPlan, &mut value);
+        assert_eq!(value["graph_query"]["depth"], Value::from(2));
+        assert!(repairs
+            .iter()
+            .any(|r| r.field == "graph_query.depth" && r.coercion == "numeric_string"));
+        assert!(check_envelope(EnvelopeKind::BossPlan, &value).is_ok());
+        assert!(check_envelope(EnvelopeKind::CodePatch, &value).is_ok());
+
+        let bad: Value = serde_json::from_str(
+            r#"{"graph_query":{"kind":"callers","target":"add","radius":3},"done":false}"#,
+        )
+        .unwrap();
+        let rejection = check_envelope(EnvelopeKind::CodePatch, &bad).unwrap_err();
+        assert_eq!(rejection.field, "graph_query.radius");
+
+        // Empty placeholder graph_query is omitted (ADR-089).
+        let mut empty: Value = serde_json::from_str(r#"{"graph_query":{},"done":false}"#).unwrap();
+        repair_envelope(EnvelopeKind::CodePatch, &mut empty);
+        assert!(empty.get("graph_query").is_none());
+    }
     use super::*;
     use serde_json::json;
 

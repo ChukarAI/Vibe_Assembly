@@ -320,6 +320,21 @@ pub enum AgentEventKind {
         file: String,
         block_hash: Option<String>,
     },
+    /// A Boss/code reply asked the live graph instead of
+    /// reading a file to orient (ADR-096). `round` is the
+    /// 1-based graph-query count for the answering model in
+    /// the step; it spends half a read round of orientation
+    /// budget. `generation`/`answer_bytes` state which graph
+    /// answered and what the answer cost in prompt bytes.
+    GraphQuery {
+        role: String,
+        round: u32,
+        kind: String,
+        target: String,
+        depth: u32,
+        generation: u64,
+        answer_bytes: usize,
+    },
     /// The Boss completion review judged the run before `Done` was
     /// accepted (ADR-050): after the canonical check/test gate
     /// passed, the Boss was asked whether the TASK's stated

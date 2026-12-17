@@ -1,4 +1,5 @@
-//! Desktop dependency graph view (ADR-093): the ADR-082
+//! Desktop dependency graph view (ADR-093, live in ADR-096):
+//! the ADR-082
 //! `GraphData` drawn as a node-link view in the Changes pane.
 //!
 //! Layout is deterministic and cheap by construction: nodes are
@@ -206,6 +207,187 @@ pub fn layout_graph(graph: &GraphData) -> GraphLayout {
     }
 }
 
+/// ADR-096 stable relayout: surviving nodes keep their exact
+/// previous position (identity-keyed), removed nodes leave
+/// gaps, new nodes append in fresh bands below the previous
+/// board in deterministic group/path order. Degree changes
+/// never move a node. The cap keeps previously shown nodes
+/// first, then fills by the usual ranking.
+pub fn layout_graph_stable(graph: &GraphData, previous: &GraphLayout) -> GraphLayout {
+    if previous.nodes.is_empty() {
+        return layout_graph(graph);
+    }
+    let mut degree: HashMap<&str, usize> = HashMap::new();
+    for edge in &graph.edges {
+        *degree.entry(edge.from.as_str()).or_default() += edge.count;
+        *degree.entry(edge.to.as_str()).or_default() += edge.count;
+    }
+    let degree_of = |id: &str| degree.get(id).copied().unwrap_or(0);
+    let by_id: HashMap<&str, &va_harness::repomap::GraphNode> = graph
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let previous_pos: HashMap<&str, &PlacedNode> = previous
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+
+    let mut shown_ids: Vec<&str> = Vec::new();
+    for node in &previous.nodes {
+        if by_id.contains_key(node.id.as_str()) && shown_ids.len() < MAX_NODES {
+            shown_ids.push(node.id.as_str());
+        }
+    }
+    let mut ranked: Vec<&va_harness::repomap::GraphNode> = graph
+        .nodes
+        .iter()
+        .filter(|node| !shown_ids.contains(&node.id.as_str()))
+        .collect();
+    ranked.sort_by(|a, b| {
+        degree_of(&b.id)
+            .cmp(&degree_of(&a.id))
+            .then_with(|| b.symbols.cmp(&a.symbols))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for node in ranked {
+        if shown_ids.len() >= MAX_NODES {
+            break;
+        }
+        shown_ids.push(node.id.as_str());
+    }
+    let hidden_nodes = graph.nodes.len() - shown_ids.len();
+    let shown: HashSet<&str> = shown_ids.iter().copied().collect();
+
+    let mut group_totals: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut group_shown: BTreeMap<&str, usize> = BTreeMap::new();
+    for node in &graph.nodes {
+        *group_totals.entry(node.group.as_str()).or_default() += 1;
+        if shown.contains(node.id.as_str()) {
+            *group_shown.entry(node.group.as_str()).or_default() += 1;
+        }
+    }
+
+    let mut nodes: Vec<PlacedNode> = Vec::new();
+    let mut new_nodes: Vec<&va_harness::repomap::GraphNode> = Vec::new();
+    for id in &shown_ids {
+        let node = by_id[id];
+        match previous_pos.get(id) {
+            Some(prev) => nodes.push(PlacedNode {
+                id: node.id.clone(),
+                group: node.group.clone(),
+                symbols: node.symbols,
+                degree: degree_of(id),
+                x: prev.x,
+                y: prev.y,
+            }),
+            None => new_nodes.push(node),
+        }
+    }
+    // Previous bands stay where they were (counts refreshed);
+    // new nodes append below in their own bands.
+    let mut groups: Vec<GroupBand> = previous
+        .groups
+        .iter()
+        .filter(|band| group_shown.contains_key(band.name.as_str()))
+        .map(|band| GroupBand {
+            name: band.name.clone(),
+            y: band.y,
+            shown: group_shown[band.name.as_str()],
+            total: group_totals[band.name.as_str()],
+        })
+        .collect();
+    let mut height = previous.height;
+    if !new_nodes.is_empty() {
+        new_nodes.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.id.cmp(&b.id)));
+        let mut y = if height > 0.0 {
+            height + GROUP_GAP
+        } else {
+            0.0
+        };
+        let mut index = 0;
+        while index < new_nodes.len() {
+            let group = new_nodes[index].group.clone();
+            let start = index;
+            while index < new_nodes.len() && new_nodes[index].group == group {
+                index += 1;
+            }
+            let members = &new_nodes[start..index];
+            groups.push(GroupBand {
+                name: group.clone(),
+                y,
+                shown: group_shown[group.as_str()],
+                total: group_totals[group.as_str()],
+            });
+            let rows_top = y + GROUP_HEADER_H;
+            for (offset, node) in members.iter().enumerate() {
+                let col = offset % COLS;
+                let row = offset / COLS;
+                nodes.push(PlacedNode {
+                    id: node.id.clone(),
+                    group: node.group.clone(),
+                    symbols: node.symbols,
+                    degree: degree_of(&node.id),
+                    x: col as f32 * (CHIP_W + CHIP_GAP),
+                    y: rows_top + row as f32 * (CHIP_H + ROW_GAP),
+                });
+            }
+            let rows = members.len().div_ceil(COLS) as f32;
+            y = rows_top + rows * CHIP_H + (rows - 1.0).max(0.0) * ROW_GAP + GROUP_GAP;
+        }
+        height = y - GROUP_GAP;
+    }
+
+    let centers: HashMap<&str, (f32, f32)> = nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node.center()))
+        .collect();
+    let mut drawable: Vec<&va_harness::repomap::GraphEdge> = graph
+        .edges
+        .iter()
+        .filter(|edge| {
+            centers.contains_key(edge.from.as_str()) && centers.contains_key(edge.to.as_str())
+        })
+        .collect();
+    drawable.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.from.cmp(&b.from))
+            .then_with(|| a.to.cmp(&b.to))
+            .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+    });
+    let hidden_edges = graph.edges.len() - drawable.len().min(MAX_EDGES);
+    let edges = drawable
+        .into_iter()
+        .take(MAX_EDGES)
+        .map(|edge| {
+            let (x1, y1) = centers[edge.from.as_str()];
+            let (x2, y2) = centers[edge.to.as_str()];
+            PlacedEdge {
+                from: edge.from.clone(),
+                to: edge.to.clone(),
+                kind: edge.kind,
+                confidence: edge.confidence,
+                count: edge.count,
+                x1,
+                y1,
+                x2,
+                y2,
+            }
+        })
+        .collect();
+
+    GraphLayout {
+        groups,
+        nodes,
+        edges,
+        height,
+        hidden_nodes,
+        hidden_edges,
+    }
+}
+
 /// Aggregated neighbours of one node for the detail panel:
 /// `(other file, kind, confidence, count)`, strongest first.
 #[derive(Debug, Clone, PartialEq)]
@@ -254,6 +436,26 @@ fn group_color(group: &str) -> Rgba {
     palette[(hash as usize) % palette.len()]
 }
 
+/// Human age of the graph generation for the header
+/// (ADR-096): freshness is stated, never implied.
+fn graph_age_label(updated_at_ms: u64) -> String {
+    if updated_at_ms == 0 {
+        return "age unknown".to_string();
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(updated_at_ms);
+    let age_s = now_ms.saturating_sub(updated_at_ms) / 1000;
+    if age_s < 5 {
+        "just updated".to_string()
+    } else if age_s < 120 {
+        format!("{age_s}s old")
+    } else {
+        format!("{}m old", age_s / 60)
+    }
+}
+
 pub fn render(workbench: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let state = &workbench.state;
     let graph = &state.graph;
@@ -264,7 +466,7 @@ pub fn render(workbench: &Workbench, cx: &mut Context<Workbench>) -> Div {
             "Open a project or refresh to map its files and edges here.",
         );
     }
-    let layout = layout_graph(graph);
+    let layout = &state.graph_layout;
     let selected = state
         .graph_selected
         .clone()
@@ -280,10 +482,18 @@ pub fn render(workbench: &Workbench, cx: &mut Context<Workbench>) -> Div {
         .text_size(px(theme::MICRO))
         .text_color(theme::text_muted())
         .child(format!(
-            "{} files · {} edges",
+            "{} files · {} edges · generation {} · {}",
             graph.nodes.len(),
-            graph.edges.len()
+            graph.edges.len(),
+            graph.generation,
+            graph_age_label(graph.updated_at_ms)
         ));
+    if let Some(reason) = &graph.stale_reason {
+        header = header.child(ui_kit::TintedBadge::render(
+            format!("stale — {reason}"),
+            theme::warning(),
+        ));
+    }
     if graph.ambiguous_edges > 0 {
         header = header.child(ui_kit::TintedBadge::render(
             format!("{} ambiguous — no target claimed", graph.ambiguous_edges),
@@ -590,6 +800,10 @@ mod tests {
                 edge("crates/b/src/main.rs", "crates/a/src/util.rs", 1),
             ],
             ambiguous_edges: 7,
+            generation: 1,
+            updated_at_ms: 0,
+            checked_at_ms: 0,
+            stale_reason: None,
             fingerprint: 1,
         }
     }
@@ -639,6 +853,10 @@ mod tests {
             nodes,
             edges,
             ambiguous_edges: 0,
+            generation: 1,
+            updated_at_ms: 0,
+            checked_at_ms: 0,
+            stale_reason: None,
             fingerprint: 2,
         };
         let layout = layout_graph(&graph);
@@ -648,6 +866,36 @@ mod tests {
         assert_eq!(layout.edges.len() + layout.hidden_edges, MAX_NODES + 9);
         assert_eq!(layout.groups[0].shown, MAX_NODES);
         assert_eq!(layout.groups[0].total, MAX_NODES + 10);
+    }
+
+    #[test]
+    fn stable_layout_keeps_surviving_nodes_in_place() {
+        // ADR-096: refresh must not make nodes jump — degree
+        // changes, a removal, and an addition leave every
+        // surviving node at its exact previous position; the
+        // new node appends below the old board.
+        let before = layout_graph(&sample());
+        let mut changed = sample();
+        changed.generation = 2;
+        changed.nodes.retain(|n| n.id != "README.md");
+        changed.nodes.push(node("crates/a/src/new.rs", "crates/a"));
+        changed.edges = vec![
+            edge("crates/a/src/util.rs", "crates/a/src/lib.rs", 99),
+            edge("crates/a/src/new.rs", "crates/a/src/util.rs", 1),
+        ];
+        let after = layout_graph_stable(&changed, &before);
+        for placed in &after.nodes {
+            if let Some(prev) = before.nodes.iter().find(|n| n.id == placed.id) {
+                assert_eq!((placed.x, placed.y), (prev.x, prev.y), "{}", placed.id);
+            }
+        }
+        let new_node = after
+            .nodes
+            .iter()
+            .find(|n| n.id == "crates/a/src/new.rs")
+            .expect("new node placed");
+        assert!(new_node.y >= before.height, "appended below");
+        assert!(!after.nodes.iter().any(|n| n.id == "README.md"));
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! wasting context reading whole source trees.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::patcher::{hash_file, segment_blocks, short_hash, Block};
@@ -95,6 +95,16 @@ pub struct FileMapEntry {
     pub imports: Vec<ImportRef>,
     #[serde(skip)]
     pub calls: Vec<CallRef>,
+    /// Live-graph file stamp (ADR-096): byte length + mtime at
+    /// scan time. A refresh stats every indexable file and only
+    /// reads/rescans files whose stamp moved (then hash-checks
+    /// before rescanning symbols). Zero means "not stamped"
+    /// (manually added / deserialized), which forces one
+    /// hash-check on the next refresh, never a blind rescan.
+    #[serde(skip)]
+    pub file_len: u64,
+    #[serde(skip)]
+    pub modified_nanos: u128,
 }
 
 /// The hash-anchored repository map.
@@ -102,6 +112,64 @@ pub struct FileMapEntry {
 pub struct RepoMap {
     pub root: PathBuf,
     pub files: BTreeMap<PathBuf, FileMapEntry>,
+    /// Live-graph generation (ADR-096): starts at 1 on scan and
+    /// increments only when a refresh observes added, removed,
+    /// or content-changed files. Consumers compare generations
+    /// to know whether the graph they hold is current.
+    #[serde(default)]
+    pub generation: u64,
+    /// Wall-clock ms when the current generation was built.
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    /// Wall-clock ms of the last check-on-use stat sweep.
+    #[serde(default)]
+    pub checked_at_ms: u64,
+    /// Why the graph may be stale (sweep cap, unreadable file),
+    /// stated rather than silent. `None` = last sweep complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
+}
+
+/// Outcome of one incremental live-graph refresh (ADR-096).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GraphRefresh {
+    pub generation: u64,
+    pub checked_files: usize,
+    pub unchanged_files: usize,
+    /// Files whose symbols/edges were actually re-extracted.
+    pub rescanned_files: usize,
+    pub changed_files: usize,
+    pub added_files: usize,
+    pub removed_files: usize,
+    pub stale_reason: Option<String>,
+}
+
+impl GraphRefresh {
+    /// Whether the graph content moved (generation bumped).
+    pub fn changed(&self) -> bool {
+        self.changed_files + self.added_files + self.removed_files > 0
+    }
+}
+
+/// Bound on one check-on-use stat sweep. Past this the graph
+/// states itself stale instead of sweeping without bound.
+pub const MAX_GRAPH_FILES: usize = 10_000;
+
+pub(crate) fn graph_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn file_stamp(metadata: &std::fs::Metadata) -> (u64, u128) {
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (metadata.len(), modified)
 }
 
 impl RepoMap {
@@ -109,47 +177,163 @@ impl RepoMap {
         Self {
             root: root.to_path_buf(),
             files: BTreeMap::new(),
+            generation: 0,
+            updated_at_ms: 0,
+            checked_at_ms: 0,
+            stale_reason: None,
         }
     }
 
     /// Scan a workspace root honoring standard exclusions.
+    /// Generation 1 of the live graph (ADR-096); later movement
+    /// is `refresh_incremental`, never a blind full rescan.
     pub fn scan(root: &Path) -> Self {
         let mut map = Self::new(root);
-        let mut exclusions = HashSet::new();
-        exclusions.insert("target".to_string());
-        exclusions.insert(".git".to_string());
-        exclusions.insert("references".to_string());
-        exclusions.insert("portable_data".to_string());
-        exclusions.insert("node_modules".to_string());
-        exclusions.insert(".cargo".to_string());
+        let exclusions = scan_exclusions(root);
+        let (paths, stale) = collect_indexable_files(root, &exclusions);
+        for rel in paths {
+            let full = root.join(&rel);
+            if let Ok(content) = std::fs::read_to_string(&full) {
+                let stamp = std::fs::metadata(&full)
+                    .map(|m| file_stamp(&m))
+                    .unwrap_or((content.len() as u64, 0));
+                map.add_file_with_stamp(&rel, &content, stamp);
+            }
+        }
+        let now = graph_now_ms();
+        map.generation = 1;
+        map.updated_at_ms = now;
+        map.checked_at_ms = now;
+        map.stale_reason = stale;
+        map
+    }
 
-        // Parse root .gitignore if available
-        let gitignore_path = root.join(".gitignore");
-        if let Ok(content) = std::fs::read_to_string(gitignore_path) {
-            for line in content.lines() {
-                let l = line.trim();
-                if l.is_empty() || l.starts_with('#') {
+    /// Live-graph refresh (ADR-096): check-on-use, no watcher
+    /// thread. One bounded stat sweep over indexable files;
+    /// unchanged stamps are not read, moved stamps are
+    /// hash-checked, and only content-changed/added files are
+    /// rescanned for symbols/edges. Removed files drop out.
+    /// External edits (user editing while a run or the desktop
+    /// is open) are picked up here. Generation increments only
+    /// on real content movement; an incomplete sweep states
+    /// itself in `stale_reason` instead of claiming freshness.
+    pub fn refresh_incremental(&mut self) -> GraphRefresh {
+        let now = graph_now_ms();
+        let exclusions = scan_exclusions(&self.root);
+        let (paths, cap_stale) = collect_indexable_files(&self.root, &exclusions);
+        let mut report = GraphRefresh {
+            generation: self.generation,
+            checked_files: paths.len(),
+            ..GraphRefresh::default()
+        };
+        if let Some(reason) = cap_stale {
+            // Partial data must not masquerade as a refresh:
+            // keep the previous graph whole and say why.
+            self.checked_at_ms = now;
+            self.stale_reason = Some(reason.clone());
+            report.stale_reason = Some(reason);
+            return report;
+        }
+        let seen: BTreeSet<PathBuf> = paths.iter().cloned().collect();
+        let mut stale: Option<String> = None;
+        for rel in &paths {
+            let full = self.root.join(rel);
+            let metadata = match std::fs::metadata(&full) {
+                Ok(m) => m,
+                Err(_) => continue, // raced deletion; removal pass handles it
+            };
+            let stamp = file_stamp(&metadata);
+            if let Some(entry) = self.files.get(rel) {
+                if entry.modified_nanos != 0
+                    && entry.file_len == stamp.0
+                    && entry.modified_nanos == stamp.1
+                {
+                    report.unchanged_files += 1;
                     continue;
                 }
-                let clean = l.trim_matches('/').trim_matches('\\');
-                if !clean.is_empty() && !clean.contains('*') {
-                    exclusions.insert(clean.to_string());
+            }
+            let content = match std::fs::read_to_string(&full) {
+                Ok(c) => c,
+                Err(e) => {
+                    stale = Some(format!(
+                        "{} unreadable during graph refresh: {e}",
+                        crate::display_rel_path(rel)
+                    ));
+                    if self.files.remove(rel).is_some() {
+                        report.removed_files += 1;
+                    }
+                    continue;
+                }
+            };
+            let hash = hash_file(&content);
+            match self.files.get_mut(rel) {
+                Some(entry) if entry.file_hash == hash => {
+                    // Touched, not changed: restamp, no rescan.
+                    entry.file_len = stamp.0;
+                    entry.modified_nanos = stamp.1;
+                    report.unchanged_files += 1;
+                }
+                Some(_) => {
+                    self.add_file_with_stamp(rel, &content, stamp);
+                    report.changed_files += 1;
+                    report.rescanned_files += 1;
+                }
+                None => {
+                    self.add_file_with_stamp(rel, &content, stamp);
+                    report.added_files += 1;
+                    report.rescanned_files += 1;
                 }
             }
         }
+        let removed: Vec<PathBuf> = self
+            .files
+            .keys()
+            .filter(|path| !seen.contains(*path))
+            .cloned()
+            .collect();
+        for path in removed {
+            self.files.remove(&path);
+            report.removed_files += 1;
+        }
+        self.checked_at_ms = now;
+        self.stale_reason = stale.clone();
+        report.stale_reason = stale;
+        if report.changed() {
+            self.generation = self.generation.saturating_add(1).max(1);
+            self.updated_at_ms = now;
+        } else if self.generation == 0 {
+            self.generation = 1;
+            self.updated_at_ms = now;
+        }
+        report.generation = self.generation;
+        report
+    }
 
-        walk_dir_recursive(root, root, &exclusions, &mut map);
-        map
+    /// Age of the current generation in ms (0 when unknown).
+    pub fn age_ms(&self) -> u64 {
+        if self.updated_at_ms == 0 {
+            0
+        } else {
+            graph_now_ms().saturating_sub(self.updated_at_ms)
+        }
     }
 
     /// Add a single source file to the map.
     pub fn add_file(&mut self, rel_path: &Path, content: &str) {
+        self.add_file_with_stamp(rel_path, content, (content.len() as u64, 0));
+    }
+
+    fn add_file_with_stamp(&mut self, rel_path: &Path, content: &str, stamp: (u64, u128)) {
         let file_hash = hash_file(content);
         let file_short_hash = short_hash(file_hash);
         let blocks = segment_blocks(content);
         let symbols = extract_symbols(rel_path, content, &blocks);
         let (imports, calls) = extract_references(rel_path, content, &symbols);
-
+        if self.generation == 0 {
+            self.generation = 1;
+            self.updated_at_ms = graph_now_ms();
+            self.checked_at_ms = self.updated_at_ms;
+        }
         self.files.insert(
             rel_path.to_path_buf(),
             FileMapEntry {
@@ -160,6 +344,8 @@ impl RepoMap {
                 symbols,
                 imports,
                 calls,
+                file_len: stamp.0,
+                modified_nanos: stamp.1,
             },
         );
     }
@@ -316,35 +502,87 @@ fn normalize_rel_path(p: &Path) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-fn walk_dir_recursive(
+fn scan_exclusions(root: &Path) -> HashSet<String> {
+    let mut exclusions = HashSet::new();
+    for name in [
+        "target",
+        ".git",
+        "references",
+        "portable_data",
+        "node_modules",
+        ".cargo",
+    ] {
+        exclusions.insert(name.to_string());
+    }
+    // Parse root .gitignore if available (same rule as the
+    // original scan: plain names only, no glob semantics).
+    if let Ok(content) = std::fs::read_to_string(root.join(".gitignore")) {
+        for line in content.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let clean = l.trim_matches('/').trim_matches('\\');
+            if !clean.is_empty() && !clean.contains('*') {
+                exclusions.insert(clean.to_string());
+            }
+        }
+    }
+    exclusions
+}
+
+/// Every indexable file under root, workspace-relative and
+/// sorted, with the sweep bound stated when it trips. The
+/// walk itself is the cheap part; contents are read only for
+/// files whose stamp moved.
+fn collect_indexable_files(
+    root: &Path,
+    exclusions: &HashSet<String>,
+) -> (Vec<PathBuf>, Option<String>) {
+    let mut paths = Vec::new();
+    let mut stale = None;
+    collect_indexable_into(root, root, exclusions, &mut paths, &mut stale);
+    paths.sort();
+    (paths, stale)
+}
+
+fn collect_indexable_into(
     current: &Path,
     root: &Path,
     exclusions: &HashSet<String>,
-    map: &mut RepoMap,
+    paths: &mut Vec<PathBuf>,
+    stale: &mut Option<String>,
 ) {
+    if stale.is_some() {
+        return;
+    }
     let entries = match std::fs::read_dir(current) {
         Ok(e) => e,
         Err(_) => return,
     };
-
     for entry in entries.flatten() {
+        if stale.is_some() {
+            return;
+        }
         let path = entry.path();
         let file_name = entry.file_name().to_string_lossy().to_string();
-
         if exclusions.contains(&file_name) {
             continue;
         }
-
         if path.is_dir() {
             if file_name.starts_with('.') && file_name != ".ai" {
                 continue;
             }
-            walk_dir_recursive(&path, root, exclusions, map);
+            collect_indexable_into(&path, root, exclusions, paths, stale);
         } else if path.is_file() && is_indexable_source(&path) {
+            if paths.len() >= MAX_GRAPH_FILES {
+                *stale = Some(format!(
+                    "graph sweep capped at {MAX_GRAPH_FILES} indexable files; graph may be stale"
+                ));
+                return;
+            }
             if let Ok(rel) = path.strip_prefix(root) {
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    map.add_file(rel, &content);
-                }
+                paths.push(rel.to_path_buf());
             }
         }
     }
@@ -637,6 +875,20 @@ pub struct GraphData {
     /// drawn; they are counted, not hidden.
     pub ambiguous_edges: usize,
     pub fingerprint: u64,
+    /// Live-graph generation this data was derived from
+    /// (ADR-096); a consumer holding an older generation knows
+    /// it is behind instead of guessing.
+    #[serde(default)]
+    pub generation: u64,
+    /// Wall-clock ms when that generation was built.
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    /// Wall-clock ms of the last completeness sweep.
+    #[serde(default)]
+    pub checked_at_ms: u64,
+    /// Stated staleness (sweep cap / unreadable file), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -911,6 +1163,24 @@ impl RepoMap {
         }
     }
 
+    /// Text edges with rust-analyzer resolved edges replacing
+    /// the same (from_file, to_symbol) pairs (ADR-082).
+    pub fn edges_with_resolved(&self, resolved: &[RepoEdge]) -> Vec<RepoEdge> {
+        let mut edges = self.edges();
+        if !resolved.is_empty() {
+            let resolved_keys: HashSet<(String, String)> = resolved
+                .iter()
+                .map(|e| (crate::display_rel_path(&e.from_file), e.to_symbol.clone()))
+                .collect();
+            edges.retain(|e| {
+                !resolved_keys
+                    .contains(&(crate::display_rel_path(&e.from_file), e.to_symbol.clone()))
+            });
+            edges.extend(resolved.iter().cloned());
+        }
+        edges
+    }
+
     /// Compact edge lines near the task, byte-budgeted (ADR-082).
     /// Seeds: symbol names mentioned in `task`, plus `priority_files`.
     /// Only edges touching a seed are rendered — the Boss gets the
@@ -944,20 +1214,7 @@ impl RepoMap {
             return String::new();
         }
 
-        // Resolved edges replace text edges for the same
-        // (from_file, to_symbol) pair; text fills the rest.
-        let mut edges = self.edges();
-        if !resolved.is_empty() {
-            let resolved_keys: HashSet<(String, String)> = resolved
-                .iter()
-                .map(|e| (crate::display_rel_path(&e.from_file), e.to_symbol.clone()))
-                .collect();
-            edges.retain(|e| {
-                !resolved_keys
-                    .contains(&(crate::display_rel_path(&e.from_file), e.to_symbol.clone()))
-            });
-            edges.extend(resolved.iter().cloned());
-        }
+        let edges = self.edges_with_resolved(resolved);
 
         let mut near: Vec<&RepoEdge> = edges
             .iter()
@@ -1026,18 +1283,7 @@ impl RepoMap {
             })
             .collect();
 
-        let mut edges = self.edges();
-        if !resolved.is_empty() {
-            let resolved_keys: HashSet<(String, String)> = resolved
-                .iter()
-                .map(|e| (crate::display_rel_path(&e.from_file), e.to_symbol.clone()))
-                .collect();
-            edges.retain(|e| {
-                !resolved_keys
-                    .contains(&(crate::display_rel_path(&e.from_file), e.to_symbol.clone()))
-            });
-            edges.extend(resolved.iter().cloned());
-        }
+        let edges = self.edges_with_resolved(resolved);
 
         let mut ambiguous_edges = 0usize;
         let mut aggregated: BTreeMap<(String, String, &'static str, &'static str), GraphEdge> =
@@ -1073,7 +1319,486 @@ impl RepoMap {
             edges: aggregated.into_values().collect(),
             ambiguous_edges,
             fingerprint: self.fingerprint(),
+            generation: self.generation,
+            updated_at_ms: self.updated_at_ms,
+            checked_at_ms: self.checked_at_ms,
+            stale_reason: self.stale_reason.clone(),
         }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Graph query (ADR-096)
+//
+// Models ask the graph instead of reading files to orient:
+// callers / callees / depends-on / used-by / neighbors for a
+// symbol or file, depth at most 2, byte-bounded, confidence
+// labelled. Ambiguous edges are shown as counted uncertainty
+// and are never traversed or given a target — the ADR-082
+// honesty rule holds in every answer.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphQueryKind {
+    Callers,
+    Callees,
+    DependsOn,
+    UsedBy,
+    Neighbors,
+}
+
+impl GraphQueryKind {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "callers" => Some(Self::Callers),
+            "callees" => Some(Self::Callees),
+            "depends_on" | "dependson" | "dependencies" => Some(Self::DependsOn),
+            "used_by" | "usedby" | "dependents" => Some(Self::UsedBy),
+            "neighbors" | "neighbours" => Some(Self::Neighbors),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Callers => "callers",
+            Self::Callees => "callees",
+            Self::DependsOn => "depends_on",
+            Self::UsedBy => "used_by",
+            Self::Neighbors => "neighbors",
+        }
+    }
+
+    fn outgoing(&self) -> bool {
+        matches!(self, Self::Callees | Self::DependsOn | Self::Neighbors)
+    }
+
+    fn incoming(&self) -> bool {
+        matches!(self, Self::Callers | Self::UsedBy | Self::Neighbors)
+    }
+
+    fn call_only(&self) -> bool {
+        matches!(self, Self::Callers | Self::Callees)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphQuery {
+    pub kind: GraphQueryKind,
+    /// Exact symbol name or workspace-relative file path.
+    pub target: String,
+    /// 1 or 2; clamped, never unbounded traversal.
+    pub depth: usize,
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn push_bounded(out: &mut String, line: &str, max_bytes: usize, omitted: &mut usize) {
+    if out.len() + line.len() <= max_bytes {
+        out.push_str(line);
+    } else {
+        *omitted += 1;
+    }
+}
+
+impl RepoMap {
+    fn graph_freshness_line(&self) -> String {
+        format!(
+            "generation {}, age {}s{}",
+            self.generation,
+            self.age_ms() / 1000,
+            match &self.stale_reason {
+                Some(reason) => format!(", STALE: {reason}"),
+                None => String::new(),
+            }
+        )
+    }
+
+    fn symbol_signature(&self, file: &Path, name: &str) -> Option<String> {
+        self.files.get(file).and_then(|entry| {
+            entry
+                .symbols
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| truncate_chars(&s.signature, 120))
+        })
+    }
+
+    /// Answer one graph query as bounded prompt text. The
+    /// answer always states generation/freshness and the
+    /// confidence rule, so a model cannot mistake an ambiguous
+    /// name match for a resolved target.
+    pub fn query_graph(
+        &self,
+        query: &GraphQuery,
+        max_bytes: usize,
+        resolved: &[RepoEdge],
+    ) -> String {
+        let depth = query.depth.clamp(1, 2);
+        let target = query.target.trim();
+        let mut out = format!(
+            "GRAPH QUERY {} {} depth={} ({})\nconfidence: resolved/exact = known target; ambiguous = same-name definitions, target not claimed\n",
+            query.kind.as_str(),
+            target,
+            depth,
+            self.graph_freshness_line()
+        );
+        let mut omitted = 0usize;
+        let target_file = {
+            let normalized = normalize_rel_path(Path::new(target));
+            self.files.contains_key(&normalized).then_some(normalized)
+        };
+        let definitions: Vec<&SymbolEntry> = self
+            .files
+            .values()
+            .flat_map(|entry| entry.symbols.iter())
+            .filter(|s| s.name == target)
+            .collect();
+        if target_file.is_none() && definitions.is_empty() {
+            push_bounded(
+                &mut out,
+                "no exact symbol or file with that name in the graph\n",
+                max_bytes,
+                &mut omitted,
+            );
+            for sym in self.find_symbols(target).into_iter().take(8) {
+                push_bounded(
+                    &mut out,
+                    &format!(
+                        "similar: {}:{} {}\n",
+                        crate::display_rel_path(&sym.file_path),
+                        sym.name,
+                        truncate_chars(&sym.signature, 100)
+                    ),
+                    max_bytes,
+                    &mut omitted,
+                );
+            }
+            if omitted > 0 {
+                out.push_str(&format!("[... {omitted} line(s) omitted by budget ...]\n"));
+            }
+            return out;
+        }
+        if target_file.is_none() && definitions.len() > 1 {
+            push_bounded(
+                &mut out,
+                &format!(
+                    "ambiguous identity: {} definitions named {}; edges below are by name, no single definition claimed\n",
+                    definitions.len(),
+                    target
+                ),
+                max_bytes,
+                &mut omitted,
+            );
+            for sym in &definitions {
+                push_bounded(
+                    &mut out,
+                    &format!(
+                        "defined: {}:{} {}\n",
+                        crate::display_rel_path(&sym.file_path),
+                        sym.name,
+                        truncate_chars(&sym.signature, 100)
+                    ),
+                    max_bytes,
+                    &mut omitted,
+                );
+            }
+        } else if let Some(sym) = definitions.first() {
+            if target_file.is_none() {
+                push_bounded(
+                    &mut out,
+                    &format!(
+                        "defined: {}:{} {}\n",
+                        crate::display_rel_path(&sym.file_path),
+                        sym.name,
+                        truncate_chars(&sym.signature, 100)
+                    ),
+                    max_bytes,
+                    &mut omitted,
+                );
+            }
+        }
+
+        let edges = self.edges_with_resolved(resolved);
+        // Frontier states: (file, symbol). Symbol `None` is a
+        // whole-file state. Ambiguous edges never enter it.
+        let mut frontier: Vec<(PathBuf, Option<String>)> = Vec::new();
+        if let Some(file) = &target_file {
+            frontier.push((file.clone(), None));
+        } else {
+            for sym in &definitions {
+                frontier.push((sym.file_path.clone(), Some(sym.name.clone())));
+            }
+            if frontier.is_empty() {
+                frontier.push((PathBuf::new(), Some(target.to_string())));
+            }
+        }
+        let mut found: Vec<(usize, RepoEdge)> = Vec::new();
+        let mut seen_edges: HashSet<String> = HashSet::new();
+        for level in 1..=depth {
+            let mut next: Vec<(PathBuf, Option<String>)> = Vec::new();
+            for edge in &edges {
+                if query.kind.call_only() && edge.kind != EdgeKind::Call {
+                    continue;
+                }
+                let mut touches = false;
+                if query.kind.outgoing() {
+                    touches |= frontier.iter().any(|(file, symbol)| {
+                        if target_file.is_some() && level == 1 {
+                            &edge.from_file == file
+                        } else if file.as_os_str().is_empty() {
+                            edge.from_symbol.as_deref() == symbol.as_deref()
+                        } else {
+                            &edge.from_file == file
+                                && (edge.from_symbol.is_none()
+                                    || edge.from_symbol.as_deref() == symbol.as_deref())
+                        }
+                    });
+                }
+                if query.kind.incoming() {
+                    touches |= frontier.iter().any(|(file, symbol)| {
+                        if target_file.is_some() && level == 1 {
+                            edge.to_file.as_ref() == Some(file)
+                        } else if symbol.is_some() {
+                            edge.to_symbol == symbol.as_deref().unwrap_or_default()
+                                && (edge.to_file.is_none()
+                                    || edge.to_file.as_ref() == Some(file)
+                                    || definitions.len() > 1)
+                        } else {
+                            edge.to_file.as_ref() == Some(file)
+                        }
+                    });
+                }
+                if !touches {
+                    continue;
+                }
+                let key = format!(
+                    "{}|{:?}|{:?}|{}|{}|{}",
+                    crate::display_rel_path(&edge.from_file),
+                    edge.from_symbol,
+                    edge.to_file.as_ref().map(|f| crate::display_rel_path(f)),
+                    edge.to_symbol,
+                    edge.kind.as_str(),
+                    edge.confidence.as_str()
+                );
+                if seen_edges.insert(key) {
+                    found.push((level, edge.clone()));
+                }
+                if edge.confidence != EdgeConfidence::Ambiguous {
+                    if query.kind.outgoing() {
+                        if let Some(to) = &edge.to_file {
+                            let state = (to.clone(), Some(edge.to_symbol.clone()));
+                            if !next.contains(&state) {
+                                next.push(state);
+                            }
+                        }
+                    }
+                    if query.kind.incoming() {
+                        let state = (edge.from_file.clone(), edge.from_symbol.clone());
+                        if !next.contains(&state) {
+                            next.push(state);
+                        }
+                    }
+                }
+            }
+            frontier = next;
+            if frontier.is_empty() {
+                break;
+            }
+        }
+        found.sort_by(|(da, a), (db, b)| {
+            let rank = |e: &RepoEdge| match e.confidence {
+                EdgeConfidence::Resolved => 0,
+                EdgeConfidence::Exact => 1,
+                EdgeConfidence::Ambiguous => 2,
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then(da.cmp(db))
+                .then(
+                    crate::display_rel_path(&a.from_file)
+                        .cmp(&crate::display_rel_path(&b.from_file)),
+                )
+                .then(a.to_symbol.cmp(&b.to_symbol))
+        });
+        if found.is_empty() {
+            push_bounded(
+                &mut out,
+                "no graph edges for this query\n",
+                max_bytes,
+                &mut omitted,
+            );
+        }
+        for (level, edge) in &found {
+            let from = match &edge.from_symbol {
+                Some(sym) => format!("{}:{sym}", crate::display_rel_path(&edge.from_file)),
+                None => crate::display_rel_path(&edge.from_file),
+            };
+            let line = match &edge.to_file {
+                Some(to) => {
+                    let sig = self
+                        .symbol_signature(to, &edge.to_symbol)
+                        .map(|s| format!(" — {s}"))
+                        .unwrap_or_default();
+                    format!(
+                        "d{level} {from} -> {}:{} ({}, {}){sig}\n",
+                        crate::display_rel_path(to),
+                        edge.to_symbol,
+                        edge.kind.as_str(),
+                        edge.confidence.as_str()
+                    )
+                }
+                None => format!(
+                    "d{level} {from} -> {}? ({}, ambiguous x{}, target not claimed)\n",
+                    edge.to_symbol,
+                    edge.kind.as_str(),
+                    edge.candidates
+                ),
+            };
+            push_bounded(&mut out, &line, max_bytes, &mut omitted);
+        }
+        if omitted > 0 {
+            out.push_str(&format!("[... {omitted} line(s) omitted by budget ...]\n"));
+        }
+        out
+    }
+
+    /// Signatures (never bodies) of graph neighbours of the
+    /// Boss-chosen targets, so the coder orients from the
+    /// slice instead of reading whole neighbouring files.
+    /// Empty when no neighbour is known. Ambiguous neighbours
+    /// are counted, never named as targets.
+    pub fn render_neighbor_signatures(
+        &self,
+        targets: &[(PathBuf, Option<u64>)],
+        max_bytes: usize,
+        resolved: &[RepoEdge],
+    ) -> String {
+        if targets.is_empty() || max_bytes == 0 {
+            return String::new();
+        }
+        let seed_files: BTreeSet<PathBuf> = targets
+            .iter()
+            .map(|(file, _)| normalize_rel_path(file))
+            .collect();
+        let mut seed_symbols: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+        for (file, hash) in targets {
+            let file = normalize_rel_path(file);
+            if let Some(entry) = self.files.get(&file) {
+                for sym in &entry.symbols {
+                    if hash.is_none() || *hash == Some(sym.block_hash) {
+                        seed_symbols.insert((file.clone(), sym.name.clone()));
+                    }
+                }
+            }
+        }
+        let edges = self.edges_with_resolved(resolved);
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        struct NeighborKey {
+            rank: u8,
+            file: String,
+            name: String,
+        }
+        let mut neighbors: BTreeMap<NeighborKey, String> = BTreeMap::new();
+        let mut ambiguous = 0usize;
+        let add_neighbor =
+            |file: &Path,
+             name: &str,
+             edge: &RepoEdge,
+             neighbors: &mut BTreeMap<NeighborKey, String>| {
+                if seed_symbols.contains(&(file.to_path_buf(), name.to_string())) {
+                    return;
+                }
+                let rank = match edge.confidence {
+                    EdgeConfidence::Resolved => 0,
+                    EdgeConfidence::Exact => 1,
+                    EdgeConfidence::Ambiguous => 2,
+                };
+                let signature = self
+                    .symbol_signature(file, name)
+                    .unwrap_or_else(|| name.to_string());
+                neighbors
+                    .entry(NeighborKey {
+                        rank,
+                        file: crate::display_rel_path(file),
+                        name: name.to_string(),
+                    })
+                    .or_insert_with(|| {
+                        format!(
+                            "- {}:{} {} ({}, {})\n",
+                            crate::display_rel_path(file),
+                            name,
+                            signature,
+                            edge.kind.as_str(),
+                            edge.confidence.as_str()
+                        )
+                    });
+            };
+        for edge in &edges {
+            let from_seed = seed_files.contains(&edge.from_file)
+                && (edge.from_symbol.is_none()
+                    || seed_symbols.is_empty()
+                    || edge.from_symbol.as_ref().is_some_and(|s| {
+                        seed_symbols.contains(&(edge.from_file.clone(), s.clone()))
+                    }));
+            let to_seed = edge
+                .to_file
+                .as_ref()
+                .is_some_and(|f| seed_files.contains(f))
+                && (seed_symbols.is_empty()
+                    || edge.to_file.as_ref().is_some_and(|f| {
+                        seed_symbols.contains(&(f.clone(), edge.to_symbol.clone()))
+                    }));
+            if !from_seed && !to_seed {
+                continue;
+            }
+            if edge.confidence == EdgeConfidence::Ambiguous {
+                ambiguous += 1;
+                continue;
+            }
+            if from_seed {
+                if let Some(to) = &edge.to_file {
+                    add_neighbor(to, &edge.to_symbol, edge, &mut neighbors);
+                }
+            }
+            if to_seed {
+                if let Some(from_symbol) = &edge.from_symbol {
+                    add_neighbor(&edge.from_file, from_symbol, edge, &mut neighbors);
+                }
+            }
+        }
+        if neighbors.is_empty() && ambiguous == 0 {
+            return String::new();
+        }
+        let mut out = format!(
+            "GRAPH NEIGHBORS (signatures only, {}; ambiguous neighbours counted, target not claimed)\n",
+            self.graph_freshness_line()
+        );
+        let mut omitted = 0usize;
+        for line in neighbors.values() {
+            push_bounded(&mut out, line, max_bytes, &mut omitted);
+        }
+        if ambiguous > 0 {
+            push_bounded(
+                &mut out,
+                &format!("- {ambiguous} ambiguous neighbour edge(s), target not claimed\n"),
+                max_bytes,
+                &mut omitted,
+            );
+        }
+        if omitted > 0 {
+            out.push_str(&format!(
+                "[... {omitted} neighbour(s) omitted by budget ...]\n"
+            ));
+        }
+        out
     }
 }
 
@@ -1117,11 +1842,22 @@ fn contains_word(haystack: &str, word: &str) -> bool {
 
 /// Render graph data as compact text (CLI `graph`).
 pub fn render_graph_text(graph: &GraphData) -> String {
+    let age_s = if graph.updated_at_ms == 0 {
+        0
+    } else {
+        graph_now_ms().saturating_sub(graph.updated_at_ms) / 1000
+    };
     let mut out = format!(
-        "graph: {} files, {} file edges, {} ambiguous symbol edges (no target claimed)\n",
+        "graph: {} files, {} file edges, {} ambiguous symbol edges (no target claimed), generation {}, age {}s{}\n",
         graph.nodes.len(),
         graph.edges.len(),
-        graph.ambiguous_edges
+        graph.ambiguous_edges,
+        graph.generation,
+        age_s,
+        match &graph.stale_reason {
+            Some(reason) => format!(", STALE: {reason}"),
+            None => String::new(),
+        }
     );
     let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
     for node in &graph.nodes {
@@ -1755,6 +2491,139 @@ mod edge_tests {
         let before = map.fingerprint();
         map.add_file(Path::new("src/alpha.rs"), "pub fn parse() {}\n");
         assert_ne!(before, map.fingerprint());
+    }
+
+    #[test]
+    fn incremental_refresh_rescans_only_changed_files() {
+        let root = std::env::temp_dir().join(format!("va-live-graph-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn run() { helper(); }\n").unwrap();
+        std::fs::write(root.join("src/util.rs"), "pub fn helper() {}\n").unwrap();
+        let mut map = RepoMap::scan(&root);
+        assert_eq!(map.generation, 1);
+        assert_eq!(map.total_files(), 2);
+
+        // No movement: stat sweep only, generation stable.
+        let report = map.refresh_incremental();
+        assert_eq!(report.rescanned_files, 0, "{report:?}");
+        assert_eq!(report.unchanged_files, 2);
+        assert_eq!(map.generation, 1);
+
+        // External edit: exactly that file rescans, edges move.
+        std::fs::write(
+            root.join("src/util.rs"),
+            "pub fn helper() {}\npub fn added_later() { helper(); }\n",
+        )
+        .unwrap();
+        let report = map.refresh_incremental();
+        assert_eq!(report.changed_files, 1, "{report:?}");
+        assert_eq!(report.rescanned_files, 1);
+        assert_eq!(map.generation, 2);
+        assert!(map
+            .find_symbols("added_later")
+            .iter()
+            .any(|s| s.file_path == Path::new("src/util.rs")));
+
+        // Added + removed files move the generation once.
+        std::fs::write(root.join("src/new.rs"), "pub fn fresh() {}\n").unwrap();
+        std::fs::remove_file(root.join("src/lib.rs")).unwrap();
+        let report = map.refresh_incremental();
+        assert_eq!(report.added_files, 1, "{report:?}");
+        assert_eq!(report.removed_files, 1);
+        assert_eq!(map.generation, 3);
+        assert!(map.files.contains_key(Path::new("src/new.rs")));
+        assert!(!map.files.contains_key(Path::new("src/lib.rs")));
+        let graph = map.graph(&[]);
+        assert_eq!(graph.generation, 3);
+        assert!(graph.updated_at_ms > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn graph_query_answers_with_confidence_and_bounds() {
+        let map = fixture_map();
+        let callers = map.query_graph(
+            &GraphQuery {
+                kind: GraphQueryKind::Callers,
+                target: "parse".to_string(),
+                depth: 1,
+            },
+            2048,
+            &[],
+        );
+        assert!(callers.contains("GRAPH QUERY callers parse"), "{callers}");
+        assert!(callers.contains("generation 1"), "{callers}");
+        assert!(
+            callers.contains("src/lib.rs:run -> src/alpha.rs:parse"),
+            "{callers}"
+        );
+        assert!(callers.contains("exact"), "{callers}");
+
+        // Ambiguous name: identity and target both unclaimed.
+        let shared = map.query_graph(
+            &GraphQuery {
+                kind: GraphQueryKind::UsedBy,
+                target: "shared".to_string(),
+                depth: 2,
+            },
+            2048,
+            &[],
+        );
+        assert!(
+            shared.contains("ambiguous identity: 2 definitions"),
+            "{shared}"
+        );
+        assert!(shared.contains("target not claimed"), "{shared}");
+        assert!(!shared.contains("-> src/alpha.rs:shared"), "{shared}");
+        assert!(!shared.contains("-> src/beta.rs:shared"), "{shared}");
+
+        // File target + depth traversal + byte bound.
+        let deps = map.query_graph(
+            &GraphQuery {
+                kind: GraphQueryKind::DependsOn,
+                target: "src/lib.rs".to_string(),
+                depth: 2,
+            },
+            512,
+            &[],
+        );
+        assert!(deps.len() <= 512 + 64, "{}", deps.len());
+        assert!(deps.contains("d1"), "{deps}");
+
+        let missing = map.query_graph(
+            &GraphQuery {
+                kind: GraphQueryKind::Neighbors,
+                target: "nope_missing".to_string(),
+                depth: 1,
+            },
+            1024,
+            &[],
+        );
+        assert!(missing.contains("no exact symbol or file"), "{missing}");
+    }
+
+    #[test]
+    fn neighbor_signatures_are_signatures_only_and_honest() {
+        let map = fixture_map();
+        let lib = PathBuf::from("src/lib.rs");
+        let run_hash = map.files[&lib]
+            .symbols
+            .iter()
+            .find(|s| s.name == "run")
+            .unwrap()
+            .block_hash;
+        let rendered = map.render_neighbor_signatures(&[(lib, Some(run_hash))], 2048, &[]);
+        assert!(rendered.contains("GRAPH NEIGHBORS"), "{rendered}");
+        assert!(rendered.contains("src/alpha.rs:parse"), "{rendered}");
+        assert!(rendered.contains("pub fn parse()"), "{rendered}");
+        // Signature only: no neighbour body text rides along.
+        assert!(!rendered.contains("Widget::new"), "{rendered}");
+        assert!(rendered.len() <= 2048 + 64);
+        // Unknown target: no section at all.
+        assert!(map
+            .render_neighbor_signatures(&[(PathBuf::from("src/nope.rs"), None)], 2048, &[])
+            .is_empty());
     }
 
     #[test]

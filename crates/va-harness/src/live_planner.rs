@@ -44,7 +44,8 @@ use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
 use crate::recipes::{discover_recipes, recipe_names, render_catalog, Recipe};
 use crate::repomap::{
-    extract_symbols, load_graph_cache, rust_analyzer_edges, store_graph_cache, RepoEdge, RepoMap,
+    extract_symbols, load_graph_cache, rust_analyzer_edges, store_graph_cache, GraphQuery,
+    GraphQueryKind, RepoEdge, RepoMap,
 };
 use crate::session::{hash_str, ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
 
@@ -592,6 +593,25 @@ enum CodeOutcome {
     /// the pre-ADR-051 error. No read round is spent: nothing was
     /// read.
     MalformedRead,
+    /// Ask the live graph instead of reading to orient
+    /// (ADR-096). Honoured only with no patches, like `Read`;
+    /// spends half a read round of orientation budget.
+    GraphQuery(GraphQuery),
+    /// A graph query with an unknown kind, empty target, or
+    /// depth outside 1..=2: one corrective re-prompt, like
+    /// `MalformedRead`, naming the sanctioned shape.
+    MalformedGraphQuery(String),
+}
+
+/// Orientation budget per answering model in one code call
+/// (ADR-096): a file read costs 2 units, a graph query 1,
+/// cap 8 — exactly the old four-read bound when only reads
+/// are used, cheaper when the graph answers instead.
+#[derive(Debug, Clone, Copy, Default)]
+struct OrientationBudget {
+    units: u32,
+    reads: u32,
+    graph_queries: u32,
 }
 
 /// What one read round resolved to: the workspace-relative label the
@@ -1082,12 +1102,12 @@ impl LiveRouterPlanner {
         // A new task re-reads the run records (ADR-067): runs that
         // finished since the last task are history for this one.
         self.run_experience = None;
-        // A new task never plans on the previous task's map.
-        self.repomap_rendered = None;
-        self.repomap_dirty = false;
-        self.repomap_map = None;
-        self.resolved_edges.clear();
-        self.graph_attempted_fingerprint = None;
+        // ADR-096: the live graph survives task boundaries;
+        // `ensure_repomap` stat-sweeps and incrementally
+        // refreshes before any planning use, so a new task
+        // never plans on stale hashes — and does not pay a
+        // full rescan for an unchanged workspace either.
+        self.repomap_dirty = true;
     }
 
     /// The EXPERIENCE section for the Boss plan prompt (ADR-067):
@@ -1110,88 +1130,145 @@ impl LiveRouterPlanner {
     }
 
     fn ensure_repomap(&mut self) {
-        // ADR-079: rescan after patches land. The map was rendered
-        // once per planner and never refreshed, so Boss planned
-        // later steps against pre-patch hashes and symbols.
-        if self.repomap_rendered.is_none() || self.repomap_dirty {
-            let map = RepoMap::scan(&self.config.repo_root);
-            self.repomap_rendered =
-                Some(map.render_within_budget(self.config.repomap_token_budget, &[]));
-            self.repomap_map = Some(map);
-            self.repomap_dirty = false;
-        }
-    }
-
-    /// ADR-082: dependency edges near the task for the Boss prompt,
-    /// byte-budgeted. Resolved (rust-analyzer) edges replace text
-    /// edges where they exist; the attempt is once per workspace
-    /// fingerprint, cache-first, time-boxed, and any failure falls
-    /// back to text edges with a `GraphSource` note in the run log.
-    /// `VIBE_RUST_ANALYZER_TIMEOUT_MS=0` disables the attempt.
-    /// Empty string when nothing is near the task: the Boss prompt
-    /// then carries no edge section at all.
-    fn boss_edge_section(&mut self, session: &Session) -> String {
-        self.ensure_repomap();
-        let Some(map) = &self.repomap_map else {
-            return String::new();
-        };
-        let fingerprint = map.fingerprint();
-        if self.graph_attempted_fingerprint != Some(fingerprint) {
-            self.graph_attempted_fingerprint = Some(fingerprint);
-            self.resolved_edges.clear();
-            let timeout_ms: u64 = std::env::var("VIBE_RUST_ANALYZER_TIMEOUT_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(15_000);
-            if timeout_ms == 0 {
-                self.emit(
-                    AgentEventKind::GraphSource {
-                        source: "text".to_string(),
-                        note: "rust-analyzer disabled by VIBE_RUST_ANALYZER_TIMEOUT_MS=0"
-                            .to_string(),
-                    },
-                    session,
-                );
-            } else if let Some(cached) = load_graph_cache(&self.config.repo_root, fingerprint) {
-                let count = cached.len();
-                self.resolved_edges = cached;
-                self.emit(
-                    AgentEventKind::GraphSource {
-                        source: "rust-analyzer-cache".to_string(),
-                        note: format!("{count} resolved edges from fingerprint cache"),
-                    },
-                    session,
-                );
-            } else {
-                match rust_analyzer_edges(
-                    &self.config.repo_root,
-                    map,
-                    std::time::Duration::from_millis(timeout_ms),
-                ) {
-                    Ok(edges) => {
-                        store_graph_cache(&self.config.repo_root, fingerprint, &edges);
-                        let count = edges.len();
-                        self.resolved_edges = edges;
-                        self.emit(
-                            AgentEventKind::GraphSource {
-                                source: "rust-analyzer".to_string(),
-                                note: format!("{count} resolved edges via SCIP"),
-                            },
-                            session,
-                        );
-                    }
-                    Err(reason) => {
-                        self.emit(
-                            AgentEventKind::GraphSource {
-                                source: "text".to_string(),
-                                note: format!("{reason}; text edges carry the plan"),
-                            },
-                            session,
-                        );
-                    }
+        // ADR-096 live graph: check-on-use. First use scans;
+        // every later planning round stat-sweeps and rescans
+        // only changed files, so external edits and landed
+        // patches are picked up without a watcher thread and
+        // without the old full rescan. The rendered map is
+        // rebuilt only when the generation moved (or a patch
+        // marked it dirty and the sweep confirms movement).
+        match &mut self.repomap_map {
+            None => {
+                let map = RepoMap::scan(&self.config.repo_root);
+                self.repomap_rendered =
+                    Some(map.render_within_budget(self.config.repomap_token_budget, &[]));
+                self.repomap_map = Some(map);
+            }
+            Some(map) => {
+                let report = map.refresh_incremental();
+                if report.changed() || self.repomap_rendered.is_none() {
+                    self.repomap_rendered =
+                        Some(map.render_within_budget(self.config.repomap_token_budget, &[]));
                 }
             }
         }
+        self.repomap_dirty = false;
+    }
+
+    /// ADR-082 resolved-edge attempt, once per graph
+    /// fingerprint: cache-first, time-boxed, failure falls
+    /// back to text edges with a `GraphSource` note.
+    /// `VIBE_RUST_ANALYZER_TIMEOUT_MS=0` disables it.
+    fn ensure_resolved_edges(&mut self, session: &Session) {
+        self.ensure_repomap();
+        let Some(map) = &self.repomap_map else {
+            return;
+        };
+        let fingerprint = map.fingerprint();
+        if self.graph_attempted_fingerprint == Some(fingerprint) {
+            return;
+        }
+        self.graph_attempted_fingerprint = Some(fingerprint);
+        self.resolved_edges.clear();
+        let timeout_ms: u64 = std::env::var("VIBE_RUST_ANALYZER_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15_000);
+        if timeout_ms == 0 {
+            self.emit(
+                AgentEventKind::GraphSource {
+                    source: "text".to_string(),
+                    note: "rust-analyzer disabled by VIBE_RUST_ANALYZER_TIMEOUT_MS=0".to_string(),
+                },
+                session,
+            );
+        } else if let Some(cached) = load_graph_cache(&self.config.repo_root, fingerprint) {
+            let count = cached.len();
+            self.resolved_edges = cached;
+            self.emit(
+                AgentEventKind::GraphSource {
+                    source: "rust-analyzer-cache".to_string(),
+                    note: format!("{count} resolved edges from fingerprint cache"),
+                },
+                session,
+            );
+        } else {
+            let Some(map) = &self.repomap_map else {
+                return;
+            };
+            match rust_analyzer_edges(
+                &self.config.repo_root,
+                map,
+                std::time::Duration::from_millis(timeout_ms),
+            ) {
+                Ok(edges) => {
+                    store_graph_cache(&self.config.repo_root, fingerprint, &edges);
+                    let count = edges.len();
+                    self.resolved_edges = edges;
+                    self.emit(
+                        AgentEventKind::GraphSource {
+                            source: "rust-analyzer".to_string(),
+                            note: format!("{count} resolved edges via SCIP"),
+                        },
+                        session,
+                    );
+                }
+                Err(reason) => {
+                    self.emit(
+                        AgentEventKind::GraphSource {
+                            source: "text".to_string(),
+                            note: format!("{reason}; text edges carry the plan"),
+                        },
+                        session,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Answer one model graph query from the live graph
+    /// (ADR-096), emitting the `GraphQuery` event. The graph
+    /// is refreshed first, so the answer never describes a
+    /// workspace that has already moved.
+    fn graph_query_answer(
+        &mut self,
+        role: &str,
+        session: &Session,
+        query: &GraphQuery,
+        round: u32,
+        max_bytes: usize,
+    ) -> String {
+        self.ensure_resolved_edges(session);
+        let (answer, generation) = match &self.repomap_map {
+            Some(map) => (
+                map.query_graph(query, max_bytes, &self.resolved_edges),
+                map.generation,
+            ),
+            None => (
+                "GRAPH QUERY unavailable: no repository map\n".to_string(),
+                0,
+            ),
+        };
+        self.emit(
+            AgentEventKind::GraphQuery {
+                role: role.to_string(),
+                round,
+                kind: query.kind.as_str().to_string(),
+                target: query.target.clone(),
+                depth: query.depth as u32,
+                generation,
+                answer_bytes: answer.len(),
+            },
+            session,
+        );
+        answer
+    }
+
+    /// ADR-082: dependency edges near the task for the Boss
+    /// prompt, byte-budgeted. Empty when nothing is near: the
+    /// Boss prompt then carries no edge section at all.
+    fn boss_edge_section(&mut self, session: &Session) -> String {
+        self.ensure_resolved_edges(session);
         let Some(map) = &self.repomap_map else {
             return String::new();
         };
@@ -2546,6 +2623,7 @@ impl LiveRouterPlanner {
              - If a still-missing section is present above, the plan must target exactly those items.\n\
              - Step size: at most {max_targets} targets across at most {max_files} file(s) in one step (coder tier: {code_tier}). Plan finer steps than that when the work allows; targets past the cap are deferred to later steps, not executed now.\n\
              - When DEPENDENCY EDGES are present, keep edge-adjacent files in the same step when the cap allows; an ambiguous edge names no target file, so do not guess one.\n\
+             - Orient via graph first: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries); plan from the bounded answer. Ambiguous claims no target.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
@@ -2583,6 +2661,9 @@ impl LiveRouterPlanner {
         // `envelope_rejected`. Rejections count toward the
         // ADR-083 format budget. A done plan carries no recipe.
         let mut denial_hint: Option<String> = None;
+        let mut denial_used = false;
+        let mut graph_rounds = 0u32;
+        let mut graph_answers: Vec<String> = Vec::new();
         let value = loop {
             let attempt_prompt = match &denial_hint {
                 None => prompt.clone(),
@@ -2598,6 +2679,89 @@ impl LiveRouterPlanner {
             if value.get("done").and_then(Value::as_bool) == Some(true) {
                 self.plan_recipe = None;
                 break value;
+            }
+            // ADR-096: a graph query with no targets is
+            // orientation, not a plan. Answer from the live
+            // graph (bounded, confidence-labelled) and
+            // re-prompt with every answer so far; at most four
+            // queries per planning round. A reply carrying
+            // targets plans — the query is ignored, like a
+            // read combined with patches.
+            let has_targets = value
+                .get("targets")
+                .and_then(Value::as_array)
+                .is_some_and(|list| !list.is_empty());
+            if !has_targets && value.get("graph_query").is_some_and(|q| !q.is_null()) {
+                match parse_graph_query(value.get("graph_query")) {
+                    Ok(Some(query)) if graph_rounds < MAX_BOSS_GRAPH_QUERIES => {
+                        graph_rounds += 1;
+                        let answer =
+                            self.graph_query_answer("boss", session, &query, graph_rounds, 2048);
+                        if !graph_answers.contains(&answer) {
+                            graph_answers.push(answer);
+                        }
+                        denial_hint = Some(format!(
+                            "Graph answers so far:\n{}\nPlan the next step from these answers, or ask another graph_query ({} of {} used). Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
+                            graph_answers.join("\n"),
+                            graph_rounds,
+                            MAX_BOSS_GRAPH_QUERIES
+                        ));
+                        continue;
+                    }
+                    Ok(_) => {
+                        let detail = format!(
+                            "graph query budget exhausted ({MAX_BOSS_GRAPH_QUERIES} per planning round); plan from the answers already given"
+                        );
+                        self.emit(
+                            AgentEventKind::EnvelopeRejected {
+                                role: "boss".to_string(),
+                                field: "graph_query".to_string(),
+                                detail: detail.clone(),
+                            },
+                            session,
+                        );
+                        self.note_format_failure(
+                            "boss",
+                            &format!("envelope rejected ({detail})"),
+                            session,
+                        )?;
+                        if denial_used {
+                            return Err(EngineError::EnvelopeRejected(format!(
+                                "boss envelope rejected after denial re-prompt: {detail}"
+                            )));
+                        }
+                        denial_used = true;
+                        denial_hint = Some(format!(
+                            "Your previous reply was rejected: {detail}. Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary."
+                        ));
+                        continue;
+                    }
+                    Err(detail) => {
+                        self.emit(
+                            AgentEventKind::EnvelopeRejected {
+                                role: "boss".to_string(),
+                                field: "graph_query".to_string(),
+                                detail: detail.clone(),
+                            },
+                            session,
+                        );
+                        self.note_format_failure(
+                            "boss",
+                            &format!("envelope rejected ({detail})"),
+                            session,
+                        )?;
+                        if denial_used {
+                            return Err(EngineError::EnvelopeRejected(format!(
+                                "boss envelope rejected after denial re-prompt: {detail}"
+                            )));
+                        }
+                        denial_used = true;
+                        denial_hint = Some(format!(
+                            "Your previous reply was rejected: {detail}. Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary."
+                        ));
+                        continue;
+                    }
+                }
             }
             let valid = recipe_names(&recipes).join(", ");
             let chosen = match value.get("recipe") {
@@ -2640,11 +2804,12 @@ impl LiveRouterPlanner {
                         &format!("envelope rejected ({detail})"),
                         session,
                     )?;
-                    if denial_hint.is_some() {
+                    if denial_used {
                         return Err(EngineError::EnvelopeRejected(format!(
                             "boss envelope rejected after denial re-prompt: {detail}"
                         )));
                     }
+                    denial_used = true;
                     denial_hint = Some(format!(
                         "Your previous reply was rejected: {detail}. \
                          Reply with ONLY JSON using exactly this schema:\n\
@@ -2868,7 +3033,7 @@ impl LiveRouterPlanner {
         )
     }
 
-    fn code_prompt(&self, session: &Session) -> Result<String, EngineError> {
+    fn code_prompt(&mut self, session: &Session) -> Result<String, EngineError> {
         // ADR-076: one content form per file, never both. When the
         // whole file is shown (reference inline or rewrite offer)
         // the target blocks ride as hash+range references into that
@@ -3071,8 +3236,37 @@ impl LiveRouterPlanner {
             // byte-identical to before ADR-086.
             None => "\n".to_string(),
         };
+        // ADR-096 slice-from-graph: neighbour signatures (not
+        // bodies) ride the slice so the coder orients without
+        // reading neighbouring files whole. Tier-aware: weak
+        // coders get the most orientation, strong the least.
+        self.ensure_resolved_edges(session);
+        let neighbor_budget = match self.role_tier("code") {
+            StrengthTier::Weak => 2048,
+            StrengthTier::Standard => 1536,
+            StrengthTier::Strong => 768,
+        };
+        let neighbor_targets: Vec<(PathBuf, Option<u64>)> = targets
+            .iter()
+            .map(|t| (t.file.clone(), t.block_hash))
+            .collect();
+        let neighbor_section = match &self.repomap_map {
+            Some(map) => {
+                let rendered = map.render_neighbor_signatures(
+                    &neighbor_targets,
+                    neighbor_budget,
+                    &self.resolved_edges,
+                );
+                if rendered.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{rendered}")
+                }
+            }
+            None => String::new(),
+        };
         Ok(format!(
-            "TASK\n{}\n\n{}{}\nEXACT BLOCKS TO EDIT\n{}{}\n\nSESSION CONTEXT\n{}\n{}\
+            "TASK\n{}\n\n{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}\n\nSESSION CONTEXT\n{}\n{}\
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
              Rules:\n\
@@ -3080,6 +3274,7 @@ impl LiveRouterPlanner {
              - `replacement` must be the complete new block text, preserving indentation.\n\
              - A FULL FILE section marked \"for reference\" shows the whole target file so the patch can reuse its structs, methods, and dispatch code; it is not a rewrite offer — patch the EXACT BLOCKS above.\n\
              - Author real code. Never emit placeholders such as `todo!()`.\n\
+             - Orient via graph before reading: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2; ambiguous claims no target; costs half a read round).\n\
              - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. The \"file\" field must be a non-empty path. At most {MAX_READ_ROUNDS} read rounds per step; any file inside the workspace may be read, but secret-looking files are refused. A file of at most {REFERENCE_MAX_BYTES} bytes is inlined whole even when you name one block, and everything you read stays inlined in this step's later prompts, so never ask for the same content twice.\n\
              - If no change is needed, reply {{\"done\":true}}.\n{}",
             self.task_text(),
@@ -3087,6 +3282,7 @@ impl LiveRouterPlanner {
             recipe_section,
             block_sections,
             full_sections,
+            neighbor_section,
             // ADR-053: write prompts omit recorded abort thoughts.
             surface.render_for_write_prompt(&working_set),
             diagnostics,
@@ -3120,7 +3316,7 @@ impl LiveRouterPlanner {
         // the initial reply and every re-prompt below, so a later
         // step gets its own rounds and a fallback model is not
         // charged for the refusing model's reads.
-        let mut read_rounds: Vec<(String, u32)> = Vec::new();
+        let mut read_rounds: Vec<(String, OrientationBudget)> = Vec::new();
         // Every read section inlined so far in this call, in the
         // order first asked for (ADR-055). Completions are
         // stateless, so a follow-up that carries only the latest
@@ -3177,6 +3373,7 @@ impl LiveRouterPlanner {
         // reply contained.
         let mut empty_reprompt_used = false;
         let mut malformed_read_reprompt_used = false;
+        let mut malformed_graph_reprompt_used = false;
         let mut abort_reprompt_spent_for: Vec<String> = Vec::new();
         let mut refused_models: Vec<String> = Vec::new();
         // ADR-061: set when the terminal abort is the last
@@ -3185,6 +3382,54 @@ impl LiveRouterPlanner {
         // and session record stay exactly as before.
         let mut abort_stop_reason: Option<StopReason> = None;
         loop {
+            if matches!(outcome, CodeOutcome::MalformedGraphQuery(_))
+                && !malformed_graph_reprompt_used
+            {
+                // ADR-096: one corrective re-prompt for a
+                // malformed graph query, naming the sanctioned
+                // shape; no orientation budget is spent.
+                malformed_graph_reprompt_used = true;
+                let detail = match &outcome {
+                    CodeOutcome::MalformedGraphQuery(detail) => detail.clone(),
+                    _ => unreachable!(),
+                };
+                self.emit(
+                    AgentEventKind::EnvelopeRejected {
+                        role: role.to_string(),
+                        field: "graph_query".to_string(),
+                        detail: detail.clone(),
+                    },
+                    session,
+                );
+                let mut follow_up = format!(
+                    "Your previous graph query was rejected: {detail}. A graph query is {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with depth 1 or 2. "
+                );
+                follow_up.push_str(&reads_reminder(&read_sections));
+                follow_up.push_str(&format!(
+                    "Reply with ONLY JSON using exactly this schema:\n\
+                     {}\n\
+                     Return either one or more patches (or a whole-file rewrite where one was offered), a graph_query, a \"read\" request naming a non-empty \"file\", or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
+                    self.patch_schema(),
+                ));
+                let reprompt = follow_up_prompt(&prompt, &follow_up);
+                value = self.complete_json(
+                    role,
+                    &reprompt,
+                    self.patch_schema(),
+                    session,
+                    EnvelopeKind::CodePatch,
+                )?;
+                outcome = self.interpret_code_value(&value, session)?;
+                outcome = self.handle_read_rounds(
+                    role,
+                    session,
+                    &prompt,
+                    outcome,
+                    &mut read_rounds,
+                    &mut read_sections,
+                )?;
+                continue;
+            }
             if matches!(outcome, CodeOutcome::MalformedRead) && !malformed_read_reprompt_used {
                 // The reply asked to read a file but named none —
                 // the `read` object's `file` was missing, empty, or
@@ -3234,7 +3479,10 @@ impl LiveRouterPlanner {
                 // later events tell that part of the story.
                 let succeeded = matches!(
                     outcome,
-                    CodeOutcome::Done | CodeOutcome::Actions(_) | CodeOutcome::Read { .. }
+                    CodeOutcome::Done
+                        | CodeOutcome::Actions(_)
+                        | CodeOutcome::Read { .. }
+                        | CodeOutcome::GraphQuery(_)
                 );
                 // A well-formed read on the re-prompt reply spends
                 // the answering model's own read budget (ADR-046),
@@ -3522,6 +3770,19 @@ impl LiveRouterPlanner {
                 ),
                 stop_reason: None,
             }),
+            // A second malformed graph query: the corrective
+            // re-prompt was spent; abort with the detail.
+            CodeOutcome::MalformedGraphQuery(detail) => Err(EngineError::Aborted(format!(
+                "code graph query rejected after corrective re-prompt: {detail}"
+            ))),
+            CodeOutcome::GraphQuery(query) => Ok(Action::Abort {
+                reason: format!(
+                    "unresolved graph query {} {} reached the action match",
+                    query.kind.as_str(),
+                    query.target
+                ),
+                stop_reason: None,
+            }),
         }
     }
 
@@ -3584,6 +3845,31 @@ impl LiveRouterPlanner {
         }
 
         if patches.is_empty() {
+            // ADR-096: graph query before read — orientation
+            // from the graph is cheaper than inlining a file,
+            // so a reply carrying both asks the graph first
+            // and may still read on the follow-up.
+            if value.get("graph_query").is_some_and(|q| !q.is_null()) {
+                let role = self
+                    .action_role
+                    .clone()
+                    .unwrap_or_else(|| "code".to_string());
+                return match parse_graph_query(value.get("graph_query")) {
+                    Ok(Some(query)) => {
+                        self.note_format_success();
+                        Ok(CodeOutcome::GraphQuery(query))
+                    }
+                    Ok(None) => Ok(CodeOutcome::Empty),
+                    Err(detail) => {
+                        self.note_format_failure(
+                            &role,
+                            &format!("malformed graph query ({detail})"),
+                            session,
+                        )?;
+                        Ok(CodeOutcome::MalformedGraphQuery(detail))
+                    }
+                };
+            }
             // A read request is honoured only when the reply carries
             // nothing actionable (ADR-037): a reply that already has
             // patches (or a rewrite) is progress, and the patches
@@ -3989,67 +4275,93 @@ impl LiveRouterPlanner {
         session: &Session,
         prompt: &str,
         mut outcome: CodeOutcome,
-        rounds: &mut Vec<(String, u32)>,
+        rounds: &mut Vec<(String, OrientationBudget)>,
         read_sections: &mut Vec<String>,
     ) -> Result<CodeOutcome, EngineError> {
-        while let CodeOutcome::Read { file, block_hash } = outcome {
-            let model = self.resolve_model(role);
-            let round = match rounds.iter_mut().find(|(m, _)| *m == model) {
-                Some((_, spent)) => {
-                    *spent += 1;
-                    *spent
+        // ADR-096: reads and graph queries share one
+        // orientation budget per answering model — read 2
+        // units, graph query 1, cap 8 (the old four-read
+        // bound). Sections accumulate across both kinds
+        // (ADR-055): every follow-up repeats all orientation
+        // gathered so far, in first-asked order.
+        loop {
+            let (section, intro) = match &outcome {
+                CodeOutcome::Read { file, block_hash } => {
+                    let model = self.resolve_model(role);
+                    let budget = match rounds.iter_mut().find(|(m, _)| *m == model) {
+                        Some((_, budget)) => budget,
+                        None => {
+                            rounds.push((model, OrientationBudget::default()));
+                            &mut rounds.last_mut().expect("just pushed").1
+                        }
+                    };
+                    budget.units += 2;
+                    budget.reads += 1;
+                    let round = budget.reads;
+                    if budget.units > MAX_ORIENTATION_UNITS {
+                        return Err(EngineError::Aborted(format!(
+                            "code asked for read round {round} in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per model in one step (graph queries cost half a round); patch with what has been shown, reply done:true, or abort with a reason"
+                        )));
+                    }
+                    let inline = self.read_inline(file, block_hash.as_deref())?;
+                    self.emit(
+                        AgentEventKind::CodeRead {
+                            role: role.to_string(),
+                            round,
+                            file: inline.file.clone(),
+                            block_hash: block_hash.clone(),
+                        },
+                        session,
+                    );
+                    let intro = if inline.found {
+                        "Here is the content you asked to read:"
+                    } else {
+                        "The read you asked for could not be inlined:"
+                    };
+                    (inline.section, intro)
                 }
-                None => {
-                    rounds.push((model, 1));
-                    1
+                CodeOutcome::GraphQuery(query) => {
+                    let query = query.clone();
+                    let model = self.resolve_model(role);
+                    let budget = match rounds.iter_mut().find(|(m, _)| *m == model) {
+                        Some((_, budget)) => budget,
+                        None => {
+                            rounds.push((model, OrientationBudget::default()));
+                            &mut rounds.last_mut().expect("just pushed").1
+                        }
+                    };
+                    budget.units += 1;
+                    budget.graph_queries += 1;
+                    let round = budget.graph_queries;
+                    if budget.units > MAX_ORIENTATION_UNITS {
+                        return Err(EngineError::Aborted(format!(
+                            "code asked for graph query round {round} in one step — orientation budget exhausted (at most {MAX_READ_ROUNDS} read rounds per model in one step, graph queries cost half); patch with what has been shown, reply done:true, or abort with a reason"
+                        )));
+                    }
+                    let answer = self.graph_query_answer(role, session, &query, round, 1536);
+                    (answer, "Here is the graph answer you asked for:")
                 }
+                _ => break,
             };
-            if round > MAX_READ_ROUNDS {
-                return Err(EngineError::Aborted(format!(
-                    "code asked for read round {round} in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per model in one step; patch with what has been shown, reply done:true, or abort with a reason"
-                )));
-            }
-            let inline = self.read_inline(&file, block_hash.as_deref())?;
-            self.emit(
-                AgentEventKind::CodeRead {
-                    role: role.to_string(),
-                    round,
-                    file: inline.file.clone(),
-                    block_hash: block_hash.clone(),
-                },
-                session,
-            );
-            // ADR-055: accumulate — every follow-up repeats all
-            // sections gathered so far, not just this round's.
-            // A byte-identical re-read is not stored twice.
-            if !read_sections.contains(&inline.section) {
-                read_sections.push(inline.section.clone());
+            if !read_sections.contains(&section) {
+                read_sections.push(section);
             }
             let intro = if read_sections.len() > 1 {
-                "Here is all the content you asked to read so far in this step, in the order you first asked for it:"
-            } else if inline.found {
-                "Here is the content you asked to read:"
+                "Here is all the orientation you asked for so far in this step, in the order you first asked for it:"
             } else {
-                "The read you asked for could not be inlined:"
+                intro
             };
-            // ADR-054: the read result rides on the original code
-            // prompt. Completions are stateless, so sending the
-            // read content alone — as this prompt did — leaves
-            // the model with no TASK, no STEP SCOPE, and no
-            // blocks to edit; live, its refusal ("Only the
-            // existing Expense struct block was supplied, so
-            // there is no authorized edit to implement") was
-            // factually correct for the prompt it received. That
-            // is the refusal family's mechanism: patch-first
-            // models succeed, read-first models face a
-            // context-free follow-up and refuse accurately.
+            // ADR-054: the result rides on the original code
+            // prompt — completions are stateless, so sending
+            // orientation alone leaves the model with no TASK
+            // and no blocks to edit.
             let reprompt = follow_up_prompt(
                 prompt,
                 &format!(
                     "{intro}\n{}\n\
                      Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
-                     Return one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. You may ask to read again (at most {MAX_READ_ROUNDS} read rounds per step), but prefer patching with the content above — everything you already read stays inlined above, so do not ask for it again. No prose, no markdown fences, no commentary.",
+                     Return one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. You may ask the graph again or read again within the orientation budget (at most {MAX_READ_ROUNDS} read rounds per step; graph queries cost half), but prefer patching with the content above — everything you already gathered stays inlined above, so do not ask for it again. No prose, no markdown fences, no commentary.",
                     accumulated_reads(read_sections),
                     self.patch_schema(),
                 ),
@@ -5081,8 +5393,8 @@ pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
 /// is backward-compatible the same way `rewrite` was — old readers
 /// ignore it, old replies without it still parse — so neither variant
 /// needs a version bump; the schema text is the version.
-const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"exact current text of the block (optional)\",\"replacement\":\"complete replacement text for the block\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"done\":false,\"abort\":null}";
-const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"exact current text of the block (optional)\",\"replacement\":\"complete replacement text for the block\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"done\":false,\"abort\":null}";
+const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"exact current text of the block (optional)\",\"replacement\":\"complete replacement text for the block\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
+const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"exact current text of the block (optional)\",\"replacement\":\"complete replacement text for the block\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
 
 /// Maximum model-driven read rounds per model per `code_action`
 /// call (2026-12-11, ADR-037; per candidate since ADR-046; raised
@@ -5095,6 +5407,55 @@ const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative
 /// context instead of patching. The counter resets on every new
 /// `code_action` call, so a later step gets its own four rounds.
 const MAX_READ_ROUNDS: u32 = 4;
+
+/// Orientation budget units per answering model in one code
+/// call (ADR-096): read = 2, graph query = 1, cap 8, so the
+/// old four-read bound is unchanged and graph answers are
+/// the cheaper way to orient.
+const MAX_ORIENTATION_UNITS: u32 = MAX_READ_ROUNDS * 2;
+
+/// Boss graph queries per planning round (ADR-096).
+const MAX_BOSS_GRAPH_QUERIES: u32 = 4;
+
+/// Parse a `graph_query` envelope field. `Ok(None)` = absent
+/// or null; `Err(detail)` names the sanctioned shape for the
+/// denial re-prompt. Depth defaults to 1, range 1..=2
+/// fail-closed (never clamped silently).
+fn parse_graph_query(item: Option<&Value>) -> Result<Option<GraphQuery>, String> {
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    if item.is_null() {
+        return Ok(None);
+    }
+    let kind_text = item.get("kind").and_then(Value::as_str).unwrap_or("");
+    let Some(kind) = GraphQueryKind::parse(kind_text) else {
+        return Err(format!(
+            "graph_query.kind must be one of callers, callees, depends_on, used_by, neighbors (got `{kind_text}`)"
+        ));
+    };
+    let target = item
+        .get("target")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            "graph_query.target must name a symbol or workspace-relative file".to_string()
+        })?;
+    let depth = match item.get("depth") {
+        None | Some(Value::Null) => 1usize,
+        Some(value) => value
+            .as_u64()
+            .filter(|d| (1..=2).contains(d))
+            .map(|d| d as usize)
+            .ok_or_else(|| "graph_query.depth must be 1 or 2".to_string())?,
+    };
+    Ok(Some(GraphQuery {
+        kind,
+        target: target.to_string(),
+        depth,
+    }))
+}
 
 /// Consecutive format failures allowed in one step (ADR-083, the
 /// mini-swe-agent format-error budget): the third failure in a
@@ -5123,7 +5484,7 @@ const MAX_CONSECUTIVE_FORMAT_FAILURES: u32 = 3;
 /// repair asks for the same shape the first call asked for. The
 /// text is the schema the plan prompt always carried inline,
 /// extracted unchanged.
-const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\"}";
+const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\",\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}";
 
 /// The Boss completion-review reply schema (ADR-050), shared by the
 /// review prompt and its JSON-repair re-prompt like the patch schema.
@@ -8763,6 +9124,142 @@ mod tests {
     }
 
     #[test]
+    fn boss_graph_query_answers_then_plan_lands() {
+        // ADR-096: Boss orients from the graph before planning;
+        // the bounded answer rides the follow-up prompt and a
+        // GraphQuery event is emitted.
+        let (root, short, _valid) = patch_lib_root("boss-graph-query");
+        let query = r#"{"graph_query":{"kind":"callers","target":"add","depth":1},"done":false}"#;
+        let plan = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"true\",\"done\":false,\"recipe\":null}}"
+        );
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(query)), (200, chat_body(&plan))]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        let session = Session::new();
+        planner.boss_plan(&session).expect("query then plan");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2);
+        let follow_up = user_prompt_of(&bodies[1]);
+        assert!(follow_up.contains("GRAPH QUERY callers add"), "{follow_up}");
+        assert!(follow_up.contains("it_works"), "{follow_up}");
+        assert!(events.borrow().iter().any(|k| matches!(
+            k,
+            AgentEventKind::GraphQuery { role, kind, .. } if role == "boss" && kind == "callers"
+        )));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn coder_graph_query_costs_half_a_read_round() {
+        // ADR-096: eight graph queries fit the orientation
+        // budget that allows four reads; the ninth is refused.
+        let (root, _short, valid) = patch_lib_root("coder-graph-budget");
+        let query = r#"{"graph_query":{"kind":"neighbors","target":"add","depth":1},"done":false}"#;
+        let mut replies: Vec<(u16, String)> = (0..8).map(|_| (200, chat_body(query))).collect();
+        replies.push((200, chat_body(&valid)));
+        let (port, server, bodies) = run_fake_router_capturing(replies);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        planner.plan_targets[0].block_hash = segment_blocks(&lib).first().map(|block| block.hash);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("eight queries then patch");
+        server.join().expect("fake Router thread");
+        assert_eq!(bodies.lock().expect("request recorder").len(), 9);
+        assert!(matches!(action, Action::Patch { .. }), "{action:?}");
+        let queries = events
+            .borrow()
+            .iter()
+            .filter(|k| matches!(k, AgentEventKind::GraphQuery { role, .. } if role == "code"))
+            .count();
+        assert_eq!(queries, 8);
+        // First prompt carries neighbour signatures, not bodies.
+        let bodies = bodies.lock().expect("request recorder");
+        let first = user_prompt_of(&bodies[0]);
+        assert!(first.contains("GRAPH NEIGHBORS"), "{first}");
+        assert!(first.contains("it_works"), "{first}");
+        drop(bodies);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (root, _short, _valid) = patch_lib_root("coder-graph-over-budget");
+        let replies: Vec<(u16, String)> = (0..9).map(|_| (200, chat_body(query))).collect();
+        let (port, server, _bodies) = run_fake_router_capturing(replies);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let error = planner
+            .code_action(&session)
+            .expect_err("ninth query exceeds budget");
+        server.join().expect("fake Router thread");
+        assert!(
+            error.to_string().contains("orientation budget exhausted"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_graph_query_gets_one_corrective_reprompt() {
+        let (root, _short, valid) = patch_lib_root("coder-graph-malformed");
+        let bad = r#"{"graph_query":{"kind":"sideways","target":"add","depth":9},"done":false}"#;
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(bad)), (200, chat_body(&valid))]);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("corrective re-prompt yields patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2);
+        let follow_up = user_prompt_of(&bodies[1]);
+        assert!(
+            follow_up.contains("graph query was rejected"),
+            "{follow_up}"
+        );
+        assert!(matches!(action, Action::Patch { .. }), "{action:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_edit_is_picked_up_without_restart() {
+        // ADR-096 live graph: a file edited outside the run is
+        // rescanned on the next planning check; generation
+        // moves and the new symbol is visible.
+        let root = temp_root("live-graph-external");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn run() {}\n").unwrap();
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "fix run").unwrap();
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        planner.ensure_repomap();
+        let generation = planner.repomap_map.as_ref().unwrap().generation;
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn run() {}\npub fn brand_new_symbol() {}\n",
+        )
+        .unwrap();
+        planner.ensure_repomap();
+        let map = planner.repomap_map.as_ref().unwrap();
+        assert_eq!(map.generation, generation + 1);
+        assert!(
+            planner
+                .repomap_rendered
+                .as_deref()
+                .unwrap_or("")
+                .contains("brand_new_symbol"),
+            "rendered map refreshed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn code_action_repairs_malformed_patch_json_and_applies_the_patch() {
         let root = temp_root("json-repair-e2e");
         let lib = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq!(result, 4);\n    }\n}\n";
@@ -10936,7 +11433,7 @@ mod tests {
         // Round 2's follow-up: rounds 1+2, in ask order.
         let second = user_prompt_of(&bodies[2]);
         assert!(
-            second.contains("all the content you asked to read so far"),
+            second.contains("all the orientation you asked for so far"),
             "second follow-up must say it accumulates: {second}"
         );
         let model_at = second.find("ModelMarker").expect("round 1 content kept");
@@ -12658,8 +13155,9 @@ mod tests {
 
     #[test]
     fn repomap_refreshes_after_patches_land() {
-        // ADR-079: the cached map rescans once dirty, so Boss
-        // never plans on pre-patch symbols/hashes.
+        // ADR-079 + ADR-096: the live graph refreshes
+        // incrementally on every check, so Boss never plans on
+        // pre-patch symbols/hashes — dirty flag or not.
         let root = temp_root("repomap-refresh");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
@@ -12676,19 +13174,24 @@ mod tests {
         .unwrap();
         planner.ensure_repomap();
         assert!(
-            !planner.repomap().unwrap_or("").contains("beta_new_symbol"),
-            "clean cache is reused"
-        );
-        planner.repomap_dirty = true;
-        planner.ensure_repomap();
-        assert!(
             planner.repomap().unwrap_or("").contains("beta_new_symbol"),
-            "dirty map rescans: {:?}",
+            "live refresh picks the edit up: {:?}",
             planner.repomap()
         );
-        // A new task drops the cache entirely.
+        // A new task keeps the live graph; the next check
+        // refreshes it instead of paying a full rescan.
         planner.begin_task();
-        assert!(planner.repomap().is_none());
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn alpha() {}\n\npub fn gamma_new_symbol() {}\n",
+        )
+        .unwrap();
+        planner.ensure_repomap();
+        assert!(
+            planner.repomap().unwrap_or("").contains("gamma_new_symbol"),
+            "new task plans on the refreshed graph: {:?}",
+            planner.repomap()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

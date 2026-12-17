@@ -143,6 +143,7 @@ pub fn render(
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.set_editor_view(EditorView::Graph);
+                this.ensure_graph_timer(cx);
                 cx.notify();
             })),
         )
