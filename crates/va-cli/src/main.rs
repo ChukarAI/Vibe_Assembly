@@ -55,6 +55,22 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum GraphAction {
+    /// Shortest exact/resolved path between two symbols/files
+    /// (ADR-100); exit 0 when found, 1 when no path within the
+    /// hop bound
+    Path {
+        /// Source symbol name or workspace-relative file
+        from: String,
+        /// Destination symbol name or workspace-relative file
+        to: String,
+        /// Hop bound (1..=8)
+        #[arg(long, default_value_t = 6)]
+        max_hops: usize,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Show the ticket queue and resume point (default)
     Status,
@@ -106,15 +122,19 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Output the dependency graph (import/call edges, ADR-082)
+    /// Output the dependency graph (import/call edges, ADR-082;
+    /// cycles + dead-code candidates, ADR-100)
     Graph {
-        /// Emit machine-readable JSON (nodes, edges, groups)
+        /// Emit machine-readable JSON (nodes, edges, groups,
+        /// dead_candidates, cycles)
         #[arg(long)]
         json: bool,
         /// Try rust-analyzer SCIP for type-resolved edges first
         /// (time-boxed; falls back to text edges with the reason)
         #[arg(long)]
         resolved: bool,
+        #[command(subcommand)]
+        action: Option<GraphAction>,
     },
     /// Run compiler checks and pinpoint errors to exact code block hashes
     Diagnose {
@@ -417,9 +437,13 @@ fn real_main() -> ExitCode {
             let root = Workspace::discover(&start).unwrap_or(start);
             return run_repomap(&root, *max_tokens, priority, *json);
         }
-        Some(Command::Graph { json, resolved }) => {
+        Some(Command::Graph {
+            json,
+            resolved,
+            action,
+        }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
-            return run_graph(&root, *json, *resolved);
+            return run_graph(&root, *json, *resolved, action.as_ref());
         }
         Some(Command::Diagnose { command, json }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
@@ -2103,7 +2127,7 @@ fn run_repomap(root: &Path, max_tokens: usize, priority: &[PathBuf], json: bool)
     }
 }
 
-fn run_graph(root: &Path, json: bool, resolved: bool) -> ExitCode {
+fn run_graph(root: &Path, json: bool, resolved: bool, action: Option<&GraphAction>) -> ExitCode {
     use va_harness::repomap::{
         load_graph_cache, render_graph_text, rust_analyzer_edges, store_graph_cache, RepoMap,
     };
@@ -2132,6 +2156,15 @@ fn run_graph(root: &Path, json: bool, resolved: bool) -> ExitCode {
                 }
             }
         }
+    }
+    if let Some(GraphAction::Path { from, to, max_hops }) = action {
+        let path = repomap.symbol_path(from, to, *max_hops, &resolved_edges);
+        print!("{}", repomap.render_symbol_path(&path, 8192));
+        return if path.found {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
     }
     let graph = repomap.graph(&resolved_edges);
     if json {

@@ -437,6 +437,10 @@ pub struct LiveRouterPlanner {
     config: LivePlannerConfig,
     step_index: usize,
     repomap_rendered: Option<String>,
+    /// ADR-100: (generation, task hash, resolved-edge count) the
+    /// cached ranked render was built for; a mismatch re-renders
+    /// so task-mentioned symbols rank first for the current task.
+    repomap_render_key: Option<(u64, u64, usize)>,
     /// ADR-079: a patch/rewrite was emitted (or a failure observed
     /// after one) since the map was rendered, so the cached map may
     /// name stale hashes/symbols. `ensure_repomap` rescans.
@@ -765,6 +769,7 @@ impl LiveRouterPlanner {
             config,
             step_index: 0,
             repomap_rendered: None,
+            repomap_render_key: None,
             repomap_dirty: false,
             repomap_map: None,
             resolved_edges: Vec::new(),
@@ -1262,20 +1267,31 @@ impl LiveRouterPlanner {
         // without the old full rescan. The rendered map is
         // rebuilt only when the generation moved (or a patch
         // marked it dirty and the sweep confirms movement).
-        match &mut self.repomap_map {
-            None => {
-                let map = RepoMap::scan(&self.config.repo_root);
-                self.repomap_rendered =
-                    Some(map.render_within_budget(self.config.repomap_token_budget, &[]));
-                self.repomap_map = Some(map);
+        if self.repomap_map.is_none() {
+            self.repomap_map = Some(RepoMap::scan(&self.config.repo_root));
+        } else if let Some(map) = &mut self.repomap_map {
+            map.refresh_incremental();
+        }
+        // ADR-100 ranked render: over budget the graph decides
+        // what survives (task-mentioned first, then hubs by
+        // exact/resolved degree). Re-render only when the
+        // generation, the task, or the resolved-edge set moved.
+        let task = self.task_text();
+        let key = (
+            self.repomap_map.as_ref().map(|m| m.generation).unwrap_or(0),
+            hash_str(&task),
+            self.resolved_edges.len(),
+        );
+        if self.repomap_rendered.is_none() || self.repomap_render_key != Some(key) {
+            if let Some(map) = &self.repomap_map {
+                self.repomap_rendered = Some(map.render_ranked(
+                    self.config.repomap_token_budget,
+                    &[],
+                    Some(&task),
+                    &self.resolved_edges,
+                ));
             }
-            Some(map) => {
-                let report = map.refresh_incremental();
-                if report.changed() || self.repomap_rendered.is_none() {
-                    self.repomap_rendered =
-                        Some(map.render_within_budget(self.config.repomap_token_budget, &[]));
-                }
-            }
+            self.repomap_render_key = Some(key);
         }
         self.repomap_dirty = false;
     }
@@ -1404,10 +1420,14 @@ impl LiveRouterPlanner {
         let (_, atomic_files) = tier.atomic_step_caps();
         let rendered =
             map.render_blast_radius(&task, &self.resolved_edges, 1024, tier_files, atomic_files);
-        if rendered.is_empty() {
+        // ADR-100: dependency cycles ride along only when the
+        // task touches a cycle member (bounded, else empty).
+        let cycles = map.render_cycles_near(&task, &self.resolved_edges, 512);
+        let combined = format!("{rendered}{cycles}");
+        if combined.is_empty() {
             String::new()
         } else {
-            format!("{rendered}\n")
+            format!("{combined}\n")
         }
     }
 
@@ -2765,7 +2785,7 @@ impl LiveRouterPlanner {
              - If a still-missing section is present above, the plan must target exactly those items.\n\
              - Step size: at most {max_targets} targets across at most {max_files} file(s) in one step (coder tier: {code_tier}). Plan finer steps than that when the work allows; targets past the cap are deferred to later steps, not executed now.\n\
              - When BLAST RADIUS is present, its must-consider files are the graph-decided scope: keep them in the same step when the cap allows, follow its ATOMIC SUGGESTION when present, and never guess an ambiguous target.\n\
-             - Orient via graph first: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries); plan from the bounded answer. Ambiguous claims no target.\n\
+             - Orient via graph first: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries); plan from the bounded answer. Ambiguous claims no target. For flow questions (how A reaches B) use {{\"kind\":\"path\",\"target\":\"A\",\"to\":\"B\",\"depth\":4}} (exact/resolved hops only).\n\
              - Atomic change: if the TASK changes a function signature or an enum variant (definition + sites must compile together), declare \"atomic\":{{\"symbol\":\"<defined function/type name>\",\"files\":[definition file + EVERY caller/match-site file]}} and target every atomic file in this one plan; caps raise for this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Every atomic file must be linked to the symbol (graph edge or reference); an unrelated or over-cap atomic declaration is rejected. Otherwise reply \"atomic\":null. Graph_query first only if you do not know the sites. A partial signature/variant change does not compile, so never plan only some of the sites.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
@@ -3774,7 +3794,7 @@ impl LiveRouterPlanner {
              - `replacement` must be the complete new block text, preserving indentation.\n\
              - A FULL FILE section marked \"for reference\" shows the whole target file so the patch can reuse its structs, methods, and dispatch code; it is not a rewrite offer — patch the EXACT BLOCKS above.\n\
              - Author real code. Never emit placeholders such as `todo!()`.\n\
-             - Orient via graph before reading: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2; ambiguous claims no target; costs half a read round).\n\
+             - Orient via graph before reading: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2, path takes \"to\" + hop bound; ambiguous claims no target; costs half a read round).\n\
              - If you need to see a file (or one block of it) that is not already shown above, reply with {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches — the requested content will be inlined and you will be asked again. The \"file\" field must be a non-empty path. At most {MAX_READ_ROUNDS} read rounds per step; any file inside the workspace may be read, but secret-looking files are refused. A file of at most {REFERENCE_MAX_BYTES} bytes is inlined whole even when you name one block, and everything you read stays inlined in this step's later prompts, so never ask for the same content twice.\n\
              - If no change is needed, reply {{\"done\":true}}.\n{}",
             self.task_text(),
@@ -3902,7 +3922,7 @@ impl LiveRouterPlanner {
                     session,
                 );
                 let mut follow_up = format!(
-                    "Your previous graph query was rejected: {detail}. A graph query is {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with depth 1 or 2. "
+                    "Your previous graph query was rejected: {detail}. A graph query is {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with depth 1 or 2 (path also needs \"to\" and depth is the hop bound, 1-6). "
                 );
                 follow_up.push_str(&reads_reminder(&read_sections));
                 follow_up.push_str(&format!(
@@ -6365,7 +6385,7 @@ fn parse_graph_query(item: Option<&Value>) -> Result<Option<GraphQuery>, String>
     let kind_text = item.get("kind").and_then(Value::as_str).unwrap_or("");
     let Some(kind) = GraphQueryKind::parse(kind_text) else {
         return Err(format!(
-            "graph_query.kind must be one of callers, callees, depends_on, used_by, neighbors (got `{kind_text}`)"
+            "graph_query.kind must be one of callers, callees, depends_on, used_by, neighbors, path (got `{kind_text}`)"
         ));
     };
     let target = item
@@ -6376,18 +6396,37 @@ fn parse_graph_query(item: Option<&Value>) -> Result<Option<GraphQuery>, String>
         .ok_or_else(|| {
             "graph_query.target must name a symbol or workspace-relative file".to_string()
         })?;
+    // ADR-100: `path` needs a destination and its depth is a
+    // hop bound (1..=6, default 4); other kinds keep depth 1|2.
+    let to = item
+        .get("to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    if kind == GraphQueryKind::Path && to.is_none() {
+        return Err(
+            "graph_query.to must name the destination symbol or file for kind path".to_string(),
+        );
+    }
+    let (default_depth, max_depth) = if kind == GraphQueryKind::Path {
+        (4usize, 6u64)
+    } else {
+        (1usize, 2u64)
+    };
     let depth = match item.get("depth") {
-        None | Some(Value::Null) => 1usize,
+        None | Some(Value::Null) => default_depth,
         Some(value) => value
             .as_u64()
-            .filter(|d| (1..=2).contains(d))
+            .filter(|d| (1..=max_depth).contains(d))
             .map(|d| d as usize)
-            .ok_or_else(|| "graph_query.depth must be 1 or 2".to_string())?,
+            .ok_or_else(|| format!("graph_query.depth must be 1..={max_depth}"))?,
     };
     Ok(Some(GraphQuery {
         kind,
         target: target.to_string(),
         depth,
+        to,
     }))
 }
 

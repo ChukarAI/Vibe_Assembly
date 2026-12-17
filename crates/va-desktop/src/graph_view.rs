@@ -11,9 +11,11 @@
 //! Shown nodes/edges are capped (strongest first); what the caps
 //! hide is counted in the footer, and ambiguous symbol edges —
 //! which claim no target file — are counted in the header,
-//! never drawn as a guess. Clicking a node selects it: its
-//! aggregated in/out edges list below, and Open file jumps to
-//! the code view.
+//! never drawn as a guess. Dependency cycles and dead-code
+//! candidates (ADR-100) badge in the header and list in a static
+//! health panel under the board; candidates are never claimed
+//! dead. Clicking a node selects it: its aggregated in/out
+//! edges list below, and Open file jumps to the code view.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -394,6 +396,11 @@ pub fn layout_graph_stable(graph: &GraphData, previous: &GraphLayout) -> GraphLa
 pub struct NodeDetail {
     pub outgoing: Vec<(String, EdgeKind, EdgeConfidence, usize)>,
     pub incoming: Vec<(String, EdgeKind, EdgeConfidence, usize)>,
+    /// Dead-code candidate names in this file (ADR-100);
+    /// candidates only, never claimed dead.
+    pub dead_candidates: Vec<String>,
+    /// Whether this file sits in a dependency cycle (ADR-100).
+    pub in_cycle: bool,
 }
 
 pub fn node_detail(graph: &GraphData, id: &str) -> NodeDetail {
@@ -415,7 +422,58 @@ pub fn node_detail(graph: &GraphData, id: &str) -> NodeDetail {
     };
     outgoing.sort_by(order);
     incoming.sort_by(order);
-    NodeDetail { outgoing, incoming }
+    NodeDetail {
+        outgoing,
+        incoming,
+        dead_candidates: graph
+            .dead_candidates
+            .iter()
+            .filter(|c| c.file == id)
+            .map(|c| c.name.clone())
+            .collect(),
+        in_cycle: graph
+            .cycles
+            .iter()
+            .any(|cycle| cycle.iter().any(|m| m == id)),
+    }
+}
+
+/// Bounded health lines for the panel under the board
+/// (ADR-100): cycles first, then dead-code candidates, each
+/// list capped with the omitted count stated. Empty when the
+/// graph is clean, so the panel costs nothing then. Pure and
+/// static — no animation, layout untouched.
+pub fn graph_health_lines(graph: &GraphData) -> Vec<String> {
+    let mut lines = Vec::new();
+    for cycle in graph.cycles.iter().take(5) {
+        lines.push(format!("cycle: {{{}}}", cycle.join(", ")));
+    }
+    if graph.cycles.len() > 5 {
+        lines.push(format!("… {} more cycle(s)", graph.cycles.len() - 5));
+    }
+    for candidate in graph.dead_candidates.iter().take(8) {
+        lines.push(format!(
+            "dead-code candidate: {}:{} ({}){}",
+            candidate.file,
+            candidate.name,
+            candidate.kind.as_str(),
+            if candidate.ambiguous_inbound > 0 {
+                format!(
+                    " [ambiguous inbound ×{}, target not claimed]",
+                    candidate.ambiguous_inbound
+                )
+            } else {
+                String::new()
+            }
+        ));
+    }
+    if graph.dead_candidates.len() > 8 {
+        lines.push(format!(
+            "… {} more dead-code candidate(s) — candidates only, never proven dead",
+            graph.dead_candidates.len() - 8
+        ));
+    }
+    lines
 }
 
 /// Stable per-group dot colour from the theme palette.
@@ -497,6 +555,21 @@ pub fn render(workbench: &Workbench, cx: &mut Context<Workbench>) -> Div {
     if graph.ambiguous_edges > 0 {
         header = header.child(ui_kit::TintedBadge::render(
             format!("{} ambiguous — no target claimed", graph.ambiguous_edges),
+            theme::warning(),
+        ));
+    }
+    if !graph.cycles.is_empty() {
+        header = header.child(ui_kit::TintedBadge::render(
+            format!("{} dependency cycle(s)", graph.cycles.len()),
+            theme::warning(),
+        ));
+    }
+    if !graph.dead_candidates.is_empty() {
+        header = header.child(ui_kit::TintedBadge::render(
+            format!(
+                "{} dead-code candidate(s) — not proven dead",
+                graph.dead_candidates.len()
+            ),
             theme::warning(),
         ));
     }
@@ -657,6 +730,24 @@ pub fn render(workbench: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 )),
         );
     }
+    let health = graph_health_lines(graph);
+    if !health.is_empty() {
+        let mut panel = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .px(px(14.0))
+            .py(px(6.0))
+            .border_t_1()
+            .border_color(theme::border())
+            .text_size(px(theme::MICRO))
+            .text_color(theme::text_muted());
+        for line in health {
+            panel = panel.child(div().truncate().child(line));
+        }
+        body = body.child(panel);
+    }
     if let Some(id) = selected {
         body = body.child(detail_panel(workbench, &id, cx));
     }
@@ -711,11 +802,24 @@ fn detail_panel(workbench: &Workbench, id: &str, cx: &mut Context<Workbench>) ->
                 .text_size(px(theme::MICRO))
                 .text_color(theme::text_muted())
                 .child(format!(
-                    "{} · {} symbols · {} out · {} in",
+                    "{} · {} symbols · {} out · {} in{}{}",
                     node.group,
                     node.symbols,
                     detail.outgoing.len(),
-                    detail.incoming.len()
+                    detail.incoming.len(),
+                    if detail.in_cycle {
+                        " · in a dependency cycle"
+                    } else {
+                        ""
+                    },
+                    if detail.dead_candidates.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " · dead-code candidate(s): {}",
+                            detail.dead_candidates.join(", ")
+                        )
+                    }
                 )),
         );
     }
@@ -804,6 +908,8 @@ mod tests {
             updated_at_ms: 0,
             checked_at_ms: 0,
             stale_reason: None,
+            dead_candidates: Vec::new(),
+            cycles: Vec::new(),
             fingerprint: 1,
         }
     }
@@ -857,6 +963,8 @@ mod tests {
             updated_at_ms: 0,
             checked_at_ms: 0,
             stale_reason: None,
+            dead_candidates: Vec::new(),
+            cycles: Vec::new(),
             fingerprint: 2,
         };
         let layout = layout_graph(&graph);
@@ -914,5 +1022,47 @@ mod tests {
         let detail = node_detail(&sample(), "crates/b/src/main.rs");
         assert_eq!(detail.outgoing[0].0, "crates/a/src/lib.rs");
         assert_eq!(detail.outgoing[0].3, 5);
+    }
+
+    #[test]
+    fn health_lines_bounded_and_detail_flags_cycle_and_dead() {
+        // ADR-100: cycles + dead-code candidates list bounded
+        // with omitted counts; clean graph costs no panel.
+        assert!(graph_health_lines(&sample()).is_empty());
+        let mut graph = sample();
+        graph.cycles = vec![vec![
+            "crates/a/src/lib.rs".to_string(),
+            "crates/a/src/util.rs".to_string(),
+        ]];
+        graph.dead_candidates = (0..10)
+            .map(|i| va_harness::repomap::DeadCandidate {
+                name: format!("orphan_{i}"),
+                file: "crates/a/src/util.rs".to_string(),
+                kind: va_harness::repomap::SymbolKind::Function,
+                ambiguous_inbound: if i == 0 { 2 } else { 0 },
+            })
+            .collect();
+        let lines = graph_health_lines(&graph);
+        assert!(lines[0].contains("cycle:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("ambiguous inbound")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("2 more dead-code candidate(s)")),
+            "{lines:?}"
+        );
+        assert!(lines.len() <= 1 + 8 + 1, "{lines:?}");
+        let detail = node_detail(&graph, "crates/a/src/util.rs");
+        assert!(detail.in_cycle);
+        assert_eq!(detail.dead_candidates.len(), 10);
+        let clean = node_detail(&graph, "README.md");
+        assert!(!clean.in_cycle);
+        assert!(clean.dead_candidates.is_empty());
+        // Health data never moves nodes: layout is identical
+        // with and without it (identity-keyed stability).
+        assert_eq!(layout_graph(&graph), layout_graph(&sample()));
     }
 }

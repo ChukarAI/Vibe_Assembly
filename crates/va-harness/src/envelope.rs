@@ -175,6 +175,9 @@ const GRAPH_QUERY_FIELDS: &[FieldSpec] = &[
     field("kind", FieldKind::Text),
     field("target", FieldKind::Text),
     field("depth", FieldKind::Number),
+    // Destination for kind `path` (ADR-100); absent/null for
+    // every other kind. Unknown keys still reject by name.
+    optional_field("to", FieldKind::Text),
 ];
 
 /// Atomic-step declaration (ADR-098): the defined symbol and
@@ -838,6 +841,25 @@ mod tests {
         let mut empty: Value = serde_json::from_str(r#"{"graph_query":{},"done":false}"#).unwrap();
         repair_envelope(EnvelopeKind::CodePatch, &mut empty);
         assert!(empty.get("graph_query").is_none());
+    }
+
+    #[test]
+    fn graph_query_path_to_field_strict() {
+        // ADR-100: kind `path` carries `to`; the field is
+        // sanctioned on both envelopes, unknown keys still
+        // reject by name.
+        let value: Value = serde_json::from_str(
+            r#"{"graph_query":{"kind":"path","target":"a","to":"b","depth":4},"done":false}"#,
+        )
+        .unwrap();
+        assert!(check_envelope(EnvelopeKind::BossPlan, &value).is_ok());
+        assert!(check_envelope(EnvelopeKind::CodePatch, &value).is_ok());
+        let bad: Value = serde_json::from_str(
+            r#"{"graph_query":{"kind":"path","target":"a","to":"b","via":"c"},"done":false}"#,
+        )
+        .unwrap();
+        let rejection = check_envelope(EnvelopeKind::BossPlan, &bad).unwrap_err();
+        assert_eq!(rejection.field, "graph_query.via");
     }
     use super::*;
     use serde_json::json;

@@ -400,105 +400,215 @@ impl RepoMap {
     ///
     /// Priority files are rendered first, followed by alphabetical workspace files.
     /// Token budget estimation uses standard ~4 characters per token heuristic.
+    /// When the whole map does not fit, symbols are ranked by graph
+    /// degree instead of alphabet (ADR-100, see `render_ranked`).
     pub fn render_within_budget(&self, max_tokens: usize, priority_files: &[PathBuf]) -> String {
+        self.render_ranked(max_tokens, priority_files, None, &[])
+    }
+
+    /// Ranked repomap render (ADR-100, graph decision engine II).
+    ///
+    /// When everything fits the budget the render is the old
+    /// priority-then-alphabetical map, byte for byte. When it does
+    /// not fit, the graph decides what survives: task-mentioned
+    /// symbols first, then priority-file symbols, then hubs before
+    /// leaves by degree over exact/resolved edges only (ambiguous
+    /// edges never rank anything — their target is not claimed).
+    /// The rendered map states how many symbols were omitted and
+    /// why, so a truncated map never masquerades as the whole repo.
+    pub fn render_ranked(
+        &self,
+        max_tokens: usize,
+        priority_files: &[PathBuf],
+        task: Option<&str>,
+        resolved: &[RepoEdge],
+    ) -> String {
         let token_budget = if max_tokens == 0 { 2048 } else { max_tokens };
         let char_limit = token_budget * 4;
 
-        let mut ordered_paths: Vec<&PathBuf> = Vec::new();
-        let mut seen = HashSet::new();
-
-        // 1. Priority files first
-        for p in priority_files {
-            let norm = normalize_rel_path(p);
-            if self.files.contains_key(&norm) && seen.insert(norm.clone()) {
-                if let Some((k, _)) = self.files.get_key_value(&norm) {
-                    ordered_paths.push(k);
-                }
-            }
+        struct Item {
+            file: PathBuf,
+            line: String,
+            name: String,
+            degree: usize,
+            mentioned: bool,
+            priority: bool,
+            is_symbol: bool,
         }
 
-        // 2. Remaining files in alphabetical order
-        for k in self.files.keys() {
-            if seen.insert(k.clone()) {
-                ordered_paths.push(k);
+        let priority: HashSet<PathBuf> = priority_files
+            .iter()
+            .map(|p| normalize_rel_path(p))
+            .filter(|p| self.files.contains_key(p))
+            .collect();
+        let edges = self.edges_with_resolved(resolved);
+        let degrees = symbol_degrees(&edges);
+
+        let mut headers: BTreeMap<PathBuf, String> = BTreeMap::new();
+        let mut per_file: BTreeMap<PathBuf, Vec<Item>> = BTreeMap::new();
+        for (path, entry) in &self.files {
+            if entry.symbols.is_empty() && entry.blocks.is_empty() {
+                continue;
             }
-        }
-
-        let mut out = String::with_capacity(char_limit.min(64 * 1024));
-        let mut truncated = false;
-
-        for path in ordered_paths {
-            if let Some(entry) = self.files.get(path) {
-                if entry.symbols.is_empty() && entry.blocks.is_empty() {
-                    continue;
-                }
-
-                let path_display = crate::display_rel_path(path);
-                let file_header = format!(
+            headers.insert(
+                path.clone(),
+                format!(
                     "{} [file: {}, {} blocks]:\n",
-                    path_display,
+                    crate::display_rel_path(path),
                     entry.file_short_hash,
                     entry.blocks.len()
-                );
-
-                if out.len() + file_header.len() > char_limit {
-                    truncated = true;
-                    break;
-                }
-                out.push_str(&file_header);
-
-                if entry.symbols.is_empty() {
-                    // Show block outline if no specific named symbols
-                    for b in &entry.blocks {
-                        let sig_short = if b.signature.len() > 60 {
-                            format!("{}…", &b.signature[..57])
-                        } else {
-                            b.signature.clone()
-                        };
-                        let line = format!(
+                ),
+            );
+            let mut items = Vec::new();
+            if entry.symbols.is_empty() {
+                for b in &entry.blocks {
+                    items.push(Item {
+                        file: path.clone(),
+                        line: format!(
                             "  block {:04X} (lines {:>3}..{:<3}): {}\n",
                             (b.hash >> 48) as u16,
                             b.start_line,
                             b.end_line,
-                            sig_short
-                        );
-                        if out.len() + line.len() > char_limit {
-                            truncated = true;
-                            break;
-                        }
-                        out.push_str(&line);
-                    }
-                } else {
-                    for sym in &entry.symbols {
-                        let line = format!(
+                            truncate_chars(&b.signature, 60)
+                        ),
+                        name: String::new(),
+                        degree: 0,
+                        mentioned: false,
+                        priority: priority.contains(path),
+                        is_symbol: false,
+                    });
+                }
+            } else {
+                for sym in &entry.symbols {
+                    items.push(Item {
+                        file: path.clone(),
+                        line: format!(
                             "  {} {} [block: {}, lines: {}..{}]\n",
                             sym.kind.as_str(),
                             sym.name,
                             sym.block_short_hash,
                             sym.block_range.0,
                             sym.block_range.1
-                        );
-                        if out.len() + line.len() > char_limit {
-                            truncated = true;
-                            break;
-                        }
-                        out.push_str(&line);
+                        ),
+                        degree: degrees
+                            .get(&(path.clone(), sym.name.clone()))
+                            .copied()
+                            .unwrap_or(0),
+                        mentioned: task
+                            .is_some_and(|t| sym.name.len() >= 3 && contains_word(t, &sym.name)),
+                        priority: priority.contains(path),
+                        name: sym.name.clone(),
+                        is_symbol: true,
+                    });
+                }
+            }
+            per_file.insert(path.clone(), items);
+        }
+
+        let total_cost: usize = per_file
+            .iter()
+            .map(|(path, items)| {
+                headers[path].len() + 1 + items.iter().map(|i| i.line.len()).sum::<usize>()
+            })
+            .sum();
+        if total_cost <= char_limit {
+            // Everything fits: priority files first, then
+            // alphabetical, symbols in source order (pre-ADR-100).
+            let mut ordered: Vec<&PathBuf> = Vec::new();
+            let mut seen = HashSet::new();
+            for p in priority_files {
+                let norm = normalize_rel_path(p);
+                if per_file.contains_key(&norm) && seen.insert(norm.clone()) {
+                    if let Some((k, _)) = per_file.get_key_value(&norm) {
+                        ordered.push(k);
                     }
                 }
-
-                if truncated {
-                    break;
+            }
+            for k in per_file.keys() {
+                if seen.insert(k.clone()) {
+                    ordered.push(k);
+                }
+            }
+            let mut out = String::with_capacity(total_cost);
+            for path in ordered {
+                out.push_str(&headers[path]);
+                for item in &per_file[path] {
+                    out.push_str(&item.line);
                 }
                 out.push('\n');
             }
+            return out;
         }
 
-        if truncated {
-            out.push_str(&format!(
-                "\n[... repomap truncated to fit token budget of {token_budget} tokens ...]\n"
-            ));
+        // Over budget: rank every item; hubs survive, leaves go.
+        let total_symbols: usize = per_file
+            .values()
+            .flat_map(|items| items.iter())
+            .filter(|i| i.is_symbol)
+            .count();
+        let total_blocks: usize = per_file
+            .values()
+            .flat_map(|items| items.iter())
+            .filter(|i| !i.is_symbol)
+            .count();
+        let mut ranked: Vec<&Item> = per_file.values().flat_map(|items| items.iter()).collect();
+        ranked.sort_by(|a, b| {
+            b.mentioned
+                .cmp(&a.mentioned)
+                .then(b.priority.cmp(&a.priority))
+                .then(b.degree.cmp(&a.degree))
+                .then(a.file.cmp(&b.file))
+                .then(a.name.cmp(&b.name))
+                .then(a.line.cmp(&b.line))
+        });
+        // Reserve room for the omitted statement itself.
+        let fill_limit = char_limit.saturating_sub(280.min(char_limit / 2));
+        let mut used = 0usize;
+        let mut selected: Vec<&Item> = Vec::new();
+        let mut selected_files: HashSet<&PathBuf> = HashSet::new();
+        for item in ranked {
+            let header_cost = if selected_files.contains(&item.file) {
+                0
+            } else {
+                headers[&item.file].len() + 1
+            };
+            if used + header_cost + item.line.len() > fill_limit {
+                continue; // a shorter later item may still fit
+            }
+            used += header_cost + item.line.len();
+            selected_files.insert(&item.file);
+            selected.push(item);
         }
+        let shown_symbols = selected.iter().filter(|i| i.is_symbol).count();
+        let shown_blocks = selected.iter().filter(|i| !i.is_symbol).count();
 
+        // Group by file; files ordered by their best-ranked item,
+        // items inside a file in rank order (hubs first).
+        let mut file_order: Vec<&PathBuf> = Vec::new();
+        let mut by_file: BTreeMap<&PathBuf, Vec<&Item>> = BTreeMap::new();
+        for item in &selected {
+            if !by_file.contains_key(&item.file) {
+                file_order.push(&item.file);
+            }
+            by_file.entry(&item.file).or_default().push(item);
+        }
+        let mut out = String::with_capacity(char_limit.min(64 * 1024));
+        for path in file_order {
+            out.push_str(&headers[path]);
+            for item in &by_file[path] {
+                out.push_str(&item.line);
+            }
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "[... repomap truncated to fit token budget of {token_budget} tokens: ranked by graph degree (exact/resolved edges only, task-mentioned first); {shown_symbols} of {total_symbols} symbols shown, {} omitted (lowest degree first){} ...]\n",
+            total_symbols - shown_symbols,
+            if total_blocks > shown_blocks {
+                format!("; {} block outline(s) omitted", total_blocks - shown_blocks)
+            } else {
+                String::new()
+            }
+        ));
         out
     }
 }
@@ -940,6 +1050,31 @@ pub struct GraphData {
     /// Stated staleness (sweep cap / unreadable file), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_reason: Option<String>,
+    /// Dead-code candidates (ADR-100): zero exact/resolved
+    /// inbound edges and not an entry point. Candidates only —
+    /// never claimed dead; ambiguous inbound is counted per
+    /// candidate with its target not claimed.
+    #[serde(default)]
+    pub dead_candidates: Vec<DeadCandidate>,
+    /// Dependency cycles (ADR-100): strongly connected file
+    /// sets over exact/resolved import edges, members sorted.
+    #[serde(default)]
+    pub cycles: Vec<Vec<String>>,
+}
+
+/// One dead-code candidate (ADR-100). A candidate is a symbol
+/// the graph cannot see being used; reflection, macros, FFI,
+/// trait dispatch and external callers are invisible to text
+/// edges, so this is never a claim that the symbol is dead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadCandidate {
+    pub name: String,
+    /// Workspace-relative path, forward slashes.
+    pub file: String,
+    pub kind: SymbolKind,
+    /// Ambiguous edges naming this symbol: one of them might
+    /// target it, but the target is not claimed (ADR-082).
+    pub ambiguous_inbound: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1369,6 +1504,17 @@ impl RepoMap {
             nodes,
             edges: aggregated.into_values().collect(),
             ambiguous_edges,
+            dead_candidates: self.dead_candidates(resolved),
+            cycles: self
+                .dependency_cycles(resolved)
+                .iter()
+                .map(|cycle| {
+                    cycle
+                        .iter()
+                        .map(|member| crate::display_rel_path(member))
+                        .collect()
+                })
+                .collect(),
             fingerprint: self.fingerprint(),
             generation: self.generation,
             updated_at_ms: self.updated_at_ms,
@@ -1445,6 +1591,30 @@ fn confidence_rank(c: EdgeConfidence) -> u8 {
         EdgeConfidence::Exact => 1,
         EdgeConfidence::Ambiguous => 2,
     }
+}
+
+/// In+out degree per (file, symbol) over exact/resolved edges
+/// only (ADR-100). Ambiguous edges contribute nothing: their
+/// target is not claimed, so they must not rank, keep alive, or
+/// connect anything.
+fn symbol_degrees(edges: &[RepoEdge]) -> BTreeMap<(PathBuf, String), usize> {
+    let mut degrees: BTreeMap<(PathBuf, String), usize> = BTreeMap::new();
+    for edge in edges {
+        if edge.confidence == EdgeConfidence::Ambiguous {
+            continue;
+        }
+        if let Some(to) = &edge.to_file {
+            *degrees
+                .entry((to.clone(), edge.to_symbol.clone()))
+                .or_default() += 1;
+        }
+        if let Some(from) = &edge.from_symbol {
+            *degrees
+                .entry((edge.from_file.clone(), from.clone()))
+                .or_default() += 1;
+        }
+    }
+    degrees
 }
 
 impl RepoMap {
@@ -1736,6 +1906,236 @@ impl RepoMap {
 }
 
 // ----------------------------------------------------------------------
+// Graph decision engine II (ADR-100): dead-code candidates + cycles
+//
+// Same boundary as ADR-099: the graph reports deterministic
+// facts, the model/owner decides content. A dead-code candidate
+// is never claimed dead (macros, trait dispatch, FFI and
+// external callers are invisible to text edges); a cycle is a
+// strongly connected file set over exact/resolved edges only.
+// Ambiguous edges decide nothing in either report.
+
+impl RepoMap {
+    /// Symbols with zero exact/resolved inbound edges that are
+    /// not entry points (`main`, `pub`/`export`, `#[test]`,
+    /// module/impl declarations, integration-test/bench/example
+    /// files). Candidates only, sorted by file then name;
+    /// ambiguous inbound edges are counted per candidate with
+    /// their target not claimed.
+    pub fn dead_candidates(&self, resolved: &[RepoEdge]) -> Vec<DeadCandidate> {
+        let edges = self.edges_with_resolved(resolved);
+        let mut inbound: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+        let mut ambiguous_inbound: BTreeMap<String, usize> = BTreeMap::new();
+        for edge in &edges {
+            match edge.confidence {
+                EdgeConfidence::Ambiguous => {
+                    *ambiguous_inbound.entry(edge.to_symbol.clone()).or_default() += 1;
+                }
+                _ => {
+                    if let Some(to) = &edge.to_file {
+                        // A symbol referencing only itself is not
+                        // kept alive by that reference.
+                        let self_only = to == &edge.from_file
+                            && edge.from_symbol.as_deref() == Some(edge.to_symbol.as_str());
+                        if !self_only {
+                            inbound.insert((to.clone(), edge.to_symbol.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut candidates = Vec::new();
+        for (path, entry) in &self.files {
+            let in_entry_dir = path.components().any(|c| {
+                matches!(
+                    c.as_os_str().to_str(),
+                    Some("tests" | "benches" | "examples")
+                )
+            });
+            if in_entry_dir {
+                continue;
+            }
+            for sym in &entry.symbols {
+                if matches!(sym.kind, SymbolKind::Module | SymbolKind::Impl) {
+                    continue;
+                }
+                let sig = sym.signature.trim_start();
+                // Trait impl methods are entry points via
+                // dispatch (`fmt`, `default`, `drop`, …): the
+                // graph sees no call edge for them, ever.
+                let is_entry = sym.name == "main"
+                    || TRAIT_METHOD_NAMES.contains(&sym.name.as_str())
+                    || entry.test_names.contains(&sym.name)
+                    || sig.starts_with("pub ")
+                    || sig.starts_with("pub(")
+                    || sig.starts_with("export ");
+                if is_entry {
+                    continue;
+                }
+                if inbound.contains(&(path.clone(), sym.name.clone())) {
+                    continue;
+                }
+                candidates.push(DeadCandidate {
+                    name: sym.name.clone(),
+                    file: crate::display_rel_path(path),
+                    kind: sym.kind,
+                    ambiguous_inbound: ambiguous_inbound.get(&sym.name).copied().unwrap_or(0),
+                });
+            }
+        }
+        candidates.sort_by(|a, b| a.file.cmp(&b.file).then(a.name.cmp(&b.name)));
+        candidates.dedup_by(|a, b| a.file == b.file && a.name == b.name);
+        candidates
+    }
+
+    /// Dependency cycles among files/modules: strongly
+    /// connected sets (size > 1) over exact/resolved *import*
+    /// edges, self-edges excluded. Import edges are the module
+    /// dependency graph; call edges are excluded because
+    /// unique-name method calls (`div`, `contains`) connect
+    /// unrelated files and merge the whole workspace into one
+    /// false SCC (measured on this repo, ADR-100: import-only
+    /// gives believable 7/4/2-file cycles, call edges a
+    /// 53-file blob). Members sorted; cycles sorted by first
+    /// member. Kosaraju with iterative DFS — no recursion
+    /// depth risk on large workspaces, no new dependencies.
+    pub fn dependency_cycles(&self, resolved: &[RepoEdge]) -> Vec<Vec<PathBuf>> {
+        let edges = self.edges_with_resolved(resolved);
+        let mut forward: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+        let mut reverse: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+        for edge in &edges {
+            if edge.confidence == EdgeConfidence::Ambiguous || edge.kind != EdgeKind::Import {
+                continue; // never decides, never connects
+            }
+            let Some(to) = &edge.to_file else { continue };
+            if to == &edge.from_file {
+                continue;
+            }
+            forward
+                .entry(edge.from_file.clone())
+                .or_default()
+                .insert(to.clone());
+            forward.entry(to.clone()).or_default();
+            reverse
+                .entry(to.clone())
+                .or_default()
+                .insert(edge.from_file.clone());
+            reverse.entry(edge.from_file.clone()).or_default();
+        }
+        // Pass 1: finishing order on the forward graph.
+        let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut finish_order: Vec<PathBuf> = Vec::new();
+        for start in forward.keys() {
+            if visited.contains(start) {
+                continue;
+            }
+            let mut stack: Vec<(PathBuf, bool)> = vec![(start.clone(), false)];
+            while let Some((node, expanded)) = stack.pop() {
+                if expanded {
+                    finish_order.push(node);
+                    continue;
+                }
+                if !visited.insert(node.clone()) {
+                    continue;
+                }
+                stack.push((node.clone(), true));
+                if let Some(next) = forward.get(&node) {
+                    for neighbour in next {
+                        if !visited.contains(neighbour) {
+                            stack.push((neighbour.clone(), false));
+                        }
+                    }
+                }
+            }
+        }
+        // Pass 2: components on the reverse graph.
+        let mut assigned: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut cycles: Vec<Vec<PathBuf>> = Vec::new();
+        for start in finish_order.iter().rev() {
+            if assigned.contains(start) {
+                continue;
+            }
+            let mut component: Vec<PathBuf> = Vec::new();
+            let mut stack = vec![start.clone()];
+            assigned.insert(start.clone());
+            while let Some(node) = stack.pop() {
+                component.push(node.clone());
+                if let Some(prev) = reverse.get(&node) {
+                    for neighbour in prev {
+                        if assigned.insert(neighbour.clone()) {
+                            stack.push(neighbour.clone());
+                        }
+                    }
+                }
+            }
+            if component.len() > 1 {
+                component.sort();
+                cycles.push(component);
+            }
+        }
+        cycles.sort();
+        cycles
+    }
+
+    /// Boss-prompt cycle section (ADR-100), byte bounded and
+    /// present only when the task touches a cycle member (a
+    /// member path named in the task, or a task-mentioned
+    /// symbol defined in a member file). Empty otherwise, so
+    /// cycle-free tasks pay no prompt bytes.
+    pub fn render_cycles_near(
+        &self,
+        task: &str,
+        resolved: &[RepoEdge],
+        max_bytes: usize,
+    ) -> String {
+        let cycles = self.dependency_cycles(resolved);
+        if cycles.is_empty() {
+            return String::new();
+        }
+        let mentioned_files: BTreeSet<PathBuf> = self
+            .files
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .symbols
+                    .iter()
+                    .any(|s| s.name.len() >= 3 && contains_word(task, &s.name))
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        let touching: Vec<&Vec<PathBuf>> = cycles
+            .iter()
+            .filter(|cycle| {
+                cycle.iter().any(|member| {
+                    mentioned_files.contains(member)
+                        || task.contains(&crate::display_rel_path(member))
+                })
+            })
+            .collect();
+        if touching.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from(
+            "DEPENDENCY CYCLES touching this task (exact/resolved import edges; members are mutually dependent — a change in one reaches the others, plan them together or break the cycle deliberately):\n",
+        );
+        let mut omitted = 0usize;
+        for cycle in &touching {
+            let members: Vec<String> = cycle.iter().map(|p| crate::display_rel_path(p)).collect();
+            push_bounded(
+                &mut out,
+                &format!("- cycle: {{{}}}\n", members.join(", ")),
+                max_bytes,
+                &mut omitted,
+            );
+        }
+        if omitted > 0 {
+            out.push_str(&format!("[... {omitted} more cycle(s) omitted ...]\n"));
+        }
+        out
+    }
+}
+
+// ----------------------------------------------------------------------
 // Graph query (ADR-096)
 //
 // Models ask the graph instead of reading files to orient:
@@ -1753,6 +2153,9 @@ pub enum GraphQueryKind {
     DependsOn,
     UsedBy,
     Neighbors,
+    /// Shortest exact/resolved path from `target` to `to`
+    /// (ADR-100); `depth` is the hop bound.
+    Path,
 }
 
 impl GraphQueryKind {
@@ -1763,6 +2166,7 @@ impl GraphQueryKind {
             "depends_on" | "dependson" | "dependencies" => Some(Self::DependsOn),
             "used_by" | "usedby" | "dependents" => Some(Self::UsedBy),
             "neighbors" | "neighbours" => Some(Self::Neighbors),
+            "path" => Some(Self::Path),
             _ => None,
         }
     }
@@ -1774,6 +2178,7 @@ impl GraphQueryKind {
             Self::DependsOn => "depends_on",
             Self::UsedBy => "used_by",
             Self::Neighbors => "neighbors",
+            Self::Path => "path",
         }
     }
 
@@ -1794,9 +2199,41 @@ impl GraphQueryKind {
 pub struct GraphQuery {
     pub kind: GraphQueryKind,
     /// Exact symbol name or workspace-relative file path.
+    /// For `path`, the source symbol/file.
     pub target: String,
-    /// 1 or 2; clamped, never unbounded traversal.
+    /// 1 or 2 (path: hop bound 1..=6); clamped, never
+    /// unbounded traversal.
     pub depth: usize,
+    /// Destination symbol/file for `path`; `None` otherwise.
+    pub to: Option<String>,
+}
+
+/// One hop of a symbol path (ADR-100), confidence labelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathHop {
+    pub from_file: PathBuf,
+    pub from_symbol: Option<String>,
+    pub to_file: PathBuf,
+    pub to_symbol: String,
+    pub kind: EdgeKind,
+    pub confidence: EdgeConfidence,
+}
+
+/// Shortest-path answer between two symbols/files (ADR-100).
+/// Exact/resolved edges only; ambiguous edges are counted,
+/// never traversed and never given a target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolPath {
+    pub from: String,
+    pub to: String,
+    pub found: bool,
+    pub hops: Vec<PathHop>,
+    pub max_hops: usize,
+    /// Ambiguous edges naming the destination: not traversed.
+    pub ambiguous_not_traversed: usize,
+    /// Honest caveat (unknown endpoint, ambiguous identity,
+    /// same symbol), when one applies.
+    pub note: Option<String>,
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -1849,6 +2286,15 @@ impl RepoMap {
         max_bytes: usize,
         resolved: &[RepoEdge],
     ) -> String {
+        if query.kind == GraphQueryKind::Path {
+            let to = query.to.as_deref().unwrap_or("").trim();
+            if to.is_empty() {
+                return "GRAPH QUERY path rejected: `to` must name the destination symbol or file\n"
+                    .to_string();
+            }
+            let path = self.symbol_path(query.target.trim(), to, query.depth.clamp(1, 6), resolved);
+            return self.render_symbol_path(&path, max_bytes);
+        }
         let depth = query.depth.clamp(1, 2);
         let target = query.target.trim();
         let mut out = format!(
@@ -2078,6 +2524,239 @@ impl RepoMap {
         out
     }
 
+    /// Shortest path from one symbol/file to another over
+    /// exact/resolved edges only (ADR-100), BFS bounded at
+    /// `max_hops` (clamped 1..=8), deterministic tie-breaking.
+    /// File-level import edges are traversable from any symbol
+    /// in the importing file (the import is available to all of
+    /// them); ambiguous edges are counted, never traversed.
+    pub fn symbol_path(
+        &self,
+        from: &str,
+        to: &str,
+        max_hops: usize,
+        resolved: &[RepoEdge],
+    ) -> SymbolPath {
+        let max_hops = max_hops.clamp(1, 8);
+        let edges = self.edges_with_resolved(resolved);
+        let ambiguous_not_traversed = edges
+            .iter()
+            .filter(|e| e.confidence == EdgeConfidence::Ambiguous && e.to_symbol == to)
+            .count();
+        let base = |found: bool, hops: Vec<PathHop>, note: Option<String>| SymbolPath {
+            from: from.to_string(),
+            to: to.to_string(),
+            found,
+            hops,
+            max_hops,
+            ambiguous_not_traversed,
+            note,
+        };
+        let defs_of = |name: &str| -> Vec<PathBuf> {
+            self.files
+                .iter()
+                .filter(|(_, e)| e.symbols.iter().any(|s| s.name == name))
+                .map(|(p, _)| p.clone())
+                .collect()
+        };
+        let file_of = |name: &str| -> Option<PathBuf> {
+            let normalized = normalize_rel_path(Path::new(name));
+            self.files.contains_key(&normalized).then_some(normalized)
+        };
+        if from == to && (!defs_of(from).is_empty() || file_of(from).is_some()) {
+            return base(true, Vec::new(), Some("same symbol/file".to_string()));
+        }
+        let from_defs = defs_of(from);
+        let mut frontier: Vec<(PathBuf, Option<String>)> = Vec::new();
+        if let Some(file) = file_of(from) {
+            frontier.push((file, None));
+        } else {
+            for file in &from_defs {
+                frontier.push((file.clone(), Some(from.to_string())));
+            }
+        }
+        if frontier.is_empty() {
+            return base(
+                false,
+                Vec::new(),
+                Some(format!(
+                    "no exact symbol or file named `{from}` in the graph"
+                )),
+            );
+        }
+        let to_defs = defs_of(to);
+        let to_file = file_of(to);
+        if to_defs.is_empty() && to_file.is_none() {
+            return base(
+                false,
+                Vec::new(),
+                Some(format!("no exact symbol or file named `{to}` in the graph")),
+            );
+        }
+        let identity_note = if from_defs.len() > 1 || to_defs.len() > 1 {
+            Some(format!(
+                "ambiguous identity: `{from}` has {} definition(s), `{to}` has {}; path is by name, no single definition claimed",
+                from_defs.len().max(1),
+                to_defs.len().max(1)
+            ))
+        } else {
+            None
+        };
+        // BFS with parent pointers; state = (file, symbol).
+        type State = (PathBuf, Option<String>);
+        let mut parent: BTreeMap<State, (State, PathHop)> = BTreeMap::new();
+        let mut visited: BTreeSet<State> = frontier.iter().cloned().collect();
+        let mut goal: Option<State> = None;
+        'levels: for _level in 1..=max_hops {
+            let mut next: Vec<State> = Vec::new();
+            // Deterministic expansion: states in sorted order,
+            // edges in sorted order.
+            let mut states = frontier.clone();
+            states.sort();
+            for state in &states {
+                let mut outgoing: Vec<&RepoEdge> = edges
+                    .iter()
+                    .filter(|e| {
+                        e.confidence != EdgeConfidence::Ambiguous
+                            && e.from_file == state.0
+                            && (state.1.is_none()
+                                || e.from_symbol.is_none()
+                                || e.from_symbol == state.1)
+                    })
+                    .collect();
+                outgoing.sort_by(|a, b| {
+                    a.to_file
+                        .cmp(&b.to_file)
+                        .then(a.to_symbol.cmp(&b.to_symbol))
+                        .then(a.kind.as_str().cmp(b.kind.as_str()))
+                        .then(confidence_rank(a.confidence).cmp(&confidence_rank(b.confidence)))
+                        .then(a.from_symbol.cmp(&b.from_symbol))
+                });
+                for edge in outgoing {
+                    let Some(to_path) = &edge.to_file else {
+                        continue;
+                    };
+                    let next_state: State = (to_path.clone(), Some(edge.to_symbol.clone()));
+                    if !visited.insert(next_state.clone()) {
+                        continue;
+                    }
+                    parent.insert(
+                        next_state.clone(),
+                        (
+                            state.clone(),
+                            PathHop {
+                                from_file: edge.from_file.clone(),
+                                from_symbol: edge.from_symbol.clone(),
+                                to_file: to_path.clone(),
+                                to_symbol: edge.to_symbol.clone(),
+                                kind: edge.kind,
+                                confidence: edge.confidence,
+                            },
+                        ),
+                    );
+                    let reached = match &to_file {
+                        Some(file) => &next_state.0 == file,
+                        None => next_state.1.as_deref() == Some(to),
+                    };
+                    if reached {
+                        goal = Some(next_state);
+                        break 'levels;
+                    }
+                    next.push(next_state);
+                }
+            }
+            frontier = next;
+            if frontier.is_empty() {
+                break;
+            }
+        }
+        match goal {
+            Some(mut state) => {
+                let mut hops = Vec::new();
+                while let Some((prev, hop)) = parent.get(&state) {
+                    hops.push(hop.clone());
+                    state = prev.clone();
+                }
+                hops.reverse();
+                base(true, hops, identity_note)
+            }
+            None => base(false, Vec::new(), identity_note),
+        }
+    }
+
+    /// Bounded prompt/CLI text for a symbol path, confidence
+    /// per hop and weakest-link confidence stated.
+    pub fn render_symbol_path(&self, path: &SymbolPath, max_bytes: usize) -> String {
+        let mut out = format!(
+            "GRAPH PATH {} -> {} (max {} hops, exact/resolved edges only; ambiguous never traversed, target not claimed; {})\n",
+            path.from,
+            path.to,
+            path.max_hops,
+            self.graph_freshness_line()
+        );
+        let mut omitted = 0usize;
+        if let Some(note) = &path.note {
+            push_bounded(
+                &mut out,
+                &format!("note: {note}\n"),
+                max_bytes,
+                &mut omitted,
+            );
+        }
+        if path.found {
+            for (i, hop) in path.hops.iter().enumerate() {
+                let from = match &hop.from_symbol {
+                    Some(sym) => format!("{}:{sym}", crate::display_rel_path(&hop.from_file)),
+                    None => crate::display_rel_path(&hop.from_file),
+                };
+                push_bounded(
+                    &mut out,
+                    &format!(
+                        "hop {}: {from} -> {}:{} ({}, {})\n",
+                        i + 1,
+                        crate::display_rel_path(&hop.to_file),
+                        hop.to_symbol,
+                        hop.kind.as_str(),
+                        hop.confidence.as_str()
+                    ),
+                    max_bytes,
+                    &mut omitted,
+                );
+            }
+            let weakest = path
+                .hops
+                .iter()
+                .map(|h| h.confidence)
+                .max_by_key(|c| confidence_rank(*c));
+            push_bounded(
+                &mut out,
+                &format!(
+                    "path found: {} hop(s){}\n",
+                    path.hops.len(),
+                    weakest
+                        .map(|c| format!("; weakest hop confidence: {}", c.as_str()))
+                        .unwrap_or_default()
+                ),
+                max_bytes,
+                &mut omitted,
+            );
+        } else {
+            push_bounded(
+                &mut out,
+                &format!(
+                    "no path within {} hops over exact/resolved edges; {} ambiguous edge(s) toward `{}` not traversed (target not claimed)\n",
+                    path.max_hops, path.ambiguous_not_traversed, path.to
+                ),
+                max_bytes,
+                &mut omitted,
+            );
+        }
+        if omitted > 0 {
+            out.push_str(&format!("[... {omitted} line(s) omitted by budget ...]\n"));
+        }
+        out
+    }
+
     /// Signatures (never bodies) of graph neighbours of the
     /// Boss-chosen targets, so the coder orients from the
     /// slice instead of reading whole neighbouring files.
@@ -2284,8 +2963,177 @@ pub fn render_graph_text(graph: &GraphData) -> String {
             edge.count
         ));
     }
+    // ADR-100 health report: cycles + dead-code candidates.
+    // Counts always stated (including zero); lists bounded.
+    out.push_str(&format!(
+        "dependency cycles: {} (strongly connected file sets, exact/resolved import edges only)\n",
+        graph.cycles.len()
+    ));
+    for cycle in graph.cycles.iter().take(20) {
+        out.push_str(&format!("  cycle: {{{}}}\n", cycle.join(", ")));
+    }
+    if graph.cycles.len() > 20 {
+        out.push_str(&format!(
+            "  [... {} more cycle(s) omitted ...]\n",
+            graph.cycles.len() - 20
+        ));
+    }
+    out.push_str(&format!(
+        "dead-code candidates: {} (zero exact/resolved inbound, not main/pub/test; candidates only, never proven dead)\n",
+        graph.dead_candidates.len()
+    ));
+    for candidate in graph.dead_candidates.iter().take(50) {
+        out.push_str(&format!(
+            "  candidate: {}:{} ({}){}\n",
+            candidate.file,
+            candidate.name,
+            candidate.kind.as_str(),
+            if candidate.ambiguous_inbound > 0 {
+                format!(
+                    " [ambiguous inbound x{}, target not claimed]",
+                    candidate.ambiguous_inbound
+                )
+            } else {
+                String::new()
+            }
+        ));
+    }
+    if graph.dead_candidates.len() > 50 {
+        out.push_str(&format!(
+            "  [... {} more candidate(s) omitted ...]\n",
+            graph.dead_candidates.len() - 50
+        ));
+    }
     out
 }
+
+/// Trait method names that are entry points via dispatch;
+/// dead-code candidacy never applies (ADR-100).
+const TRAIT_METHOD_NAMES: &[&str] = &[
+    "fmt",
+    "default",
+    "drop",
+    "clone",
+    "eq",
+    "ne",
+    "partial_cmp",
+    "cmp",
+    "hash",
+    "deref",
+    "deref_mut",
+    "index",
+    "index_mut",
+    "next",
+    "poll",
+    "from_str",
+    "write_str",
+    "borrow",
+    "borrow_mut",
+    "as_ref",
+    "as_mut",
+    "add",
+    "sub",
+    "mul",
+    "div",
+    "rem",
+    "neg",
+    "not",
+];
+
+/// Std/core method names whose `.name(` form is almost never
+/// the workspace symbol of the same name (ADR-100): a unique
+/// workspace `contains`/`collect`/`clamp` otherwise collects
+/// an exact edge from every iterator/string call in the repo,
+/// poisoning degree ranking, blast radius and dead-code
+/// reports. Free/path calls (`contains(...)`,
+/// `Type::contains(...)`) still count.
+const GENERIC_METHOD_NAMES: &[&str] = &[
+    "contains",
+    "collect",
+    "clone",
+    "to_string",
+    "to_owned",
+    "as_str",
+    "as_ref",
+    "as_mut",
+    "borrow",
+    "len",
+    "is_empty",
+    "push",
+    "pop",
+    "insert",
+    "remove",
+    "clear",
+    "get",
+    "iter",
+    "into_iter",
+    "next",
+    "map",
+    "filter",
+    "fold",
+    "sum",
+    "count",
+    "first",
+    "last",
+    "sort",
+    "sort_by",
+    "dedup",
+    "extend",
+    "append",
+    "truncate",
+    "replace",
+    "split",
+    "join",
+    "trim",
+    "parse",
+    "read",
+    "write",
+    "flush",
+    "seek",
+    "lines",
+    "chars",
+    "bytes",
+    "keys",
+    "values",
+    "entry",
+    "unwrap",
+    "expect",
+    "ok",
+    "err",
+    "is_some",
+    "is_none",
+    "is_ok",
+    "is_err",
+    "min",
+    "max",
+    "clamp",
+    "add",
+    "sub",
+    "mul",
+    "div",
+    "rem",
+    "starts_with",
+    "ends_with",
+    "find",
+    "position",
+    "any",
+    "all",
+    "enumerate",
+    "zip",
+    "chain",
+    "take",
+    "skip",
+    "rev",
+    "copied",
+    "cloned",
+    "flatten",
+    "flat_map",
+    "filter_map",
+    "retain",
+    "swap",
+    "split_off",
+    "drain",
+];
 
 /// Extract import/call observations from one file. Rust only for now:
 /// the harness's own workspaces are Rust-first, and a wrong edge is
@@ -2445,7 +3293,11 @@ fn call_names_in_line(line: &str) -> Vec<String> {
             if j < bytes.len() && bytes[j] == b'(' && !CALL_KEYWORDS.contains(&name) {
                 // `fn name(` is a definition, not a call.
                 let before = line[..start].trim_end();
-                if !before.ends_with("fn") {
+                // `.name(` with a std-generic name is a std
+                // method call, not the workspace symbol
+                // (ADR-100); never invent that exact edge.
+                let generic_method = before.ends_with('.') && GENERIC_METHOD_NAMES.contains(&name);
+                if !before.ends_with("fn") && !generic_method {
                     names.push(name.to_string());
                 }
             }
@@ -2956,6 +3808,7 @@ mod edge_tests {
                 kind: GraphQueryKind::Callers,
                 target: "parse".to_string(),
                 depth: 1,
+                to: None,
             },
             2048,
             &[],
@@ -2974,6 +3827,7 @@ mod edge_tests {
                 kind: GraphQueryKind::UsedBy,
                 target: "shared".to_string(),
                 depth: 2,
+                to: None,
             },
             2048,
             &[],
@@ -2992,6 +3846,7 @@ mod edge_tests {
                 kind: GraphQueryKind::DependsOn,
                 target: "src/lib.rs".to_string(),
                 depth: 2,
+                to: None,
             },
             512,
             &[],
@@ -3004,6 +3859,7 @@ mod edge_tests {
                 kind: GraphQueryKind::Neighbors,
                 target: "nope_missing".to_string(),
                 depth: 1,
+                to: None,
             },
             1024,
             &[],
@@ -3191,5 +4047,236 @@ mod edge_tests {
         // No connected tests: uncertain.
         let none = map.select_tests(&[PathBuf::from("src/report.rs")], &[]);
         assert!(none.uncertain_reason.is_some(), "{none:?}");
+    }
+
+    #[test]
+    fn ranked_repomap_hubs_and_task_mentions_survive_budget() {
+        // ADR-100: over budget, degree decides — the hub every
+        // caller uses survives, alphabetically-early leaves do
+        // not, and the omission is stated with counts.
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(Path::new("src/zzz_hub.rs"), "pub fn hub_function() {}\n");
+        for i in 0..6 {
+            map.add_file(
+                Path::new(&format!("src/caller{i}.rs")),
+                &format!("pub fn caller{i}() {{ hub_function(); }}\n"),
+            );
+        }
+        for i in 0..20 {
+            map.add_file(
+                Path::new(&format!("src/aaa_leaf{i:02}.rs")),
+                &format!("fn lonely_leaf_{i}() {{}}\n"),
+            );
+        }
+        let rendered = map.render_ranked(120, &[], None, &[]);
+        assert!(rendered.contains("hub_function"), "{rendered}");
+        assert!(rendered.contains("ranked by graph degree"), "{rendered}");
+        assert!(
+            rendered.contains("omitted (lowest degree first)"),
+            "{rendered}"
+        );
+        // Shown + omitted accounts for every symbol.
+        let note = rendered.lines().last().unwrap();
+        assert!(note.contains("of 27 symbols shown"), "{note}");
+        // Task-mentioned leaf outranks unmentioned hubs' callers.
+        let tasked = map.render_ranked(120, &[], Some("fix lonely_leaf_7 please"), &[]);
+        assert!(tasked.contains("lonely_leaf_7"), "{tasked}");
+        let leaf_pos = tasked.find("lonely_leaf_7").unwrap();
+        let hub_pos = tasked.find("hub_function").unwrap();
+        assert!(leaf_pos < hub_pos, "task-mentioned first: {tasked}");
+        // Under budget: old alphabetical render, no ranking note.
+        let full = map.render_ranked(100_000, &[], None, &[]);
+        assert!(!full.contains("ranked by graph degree"), "{full}");
+        assert!(full.contains("lonely_leaf_19"), "{full}");
+        assert!(
+            full.find("aaa_leaf00").unwrap() < full.find("zzz_hub").unwrap(),
+            "alphabetical when it fits: {full}"
+        );
+    }
+
+    #[test]
+    fn dead_candidates_exclude_entry_points_and_state_ambiguous() {
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(
+            Path::new("src/lib.rs"),
+            "pub fn public_api() {\n    used_helper();\n}\nfn used_helper() {}\nfn orphan_helper() {}\nfn main() {}\n#[test]\nfn checks_things() {}\nfn dup() {}\n",
+        );
+        map.add_file(
+            Path::new("src/other.rs"),
+            "fn dup() {}\npub fn call_dup() {\n    dup();\n}\n",
+        );
+        map.add_file(
+            Path::new("tests/integration.rs"),
+            "fn test_only_helper() {}\n",
+        );
+        let candidates = map.dead_candidates(&[]);
+        let names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"orphan_helper"), "{names:?}");
+        // Entry points and used symbols are never candidates.
+        for alive in [
+            "public_api",
+            "used_helper",
+            "main",
+            "checks_things",
+            "test_only_helper",
+            "call_dup",
+        ] {
+            assert!(!names.contains(&alive), "{alive} in {names:?}");
+        }
+        // `dup` has two definitions; the call is ambiguous, so
+        // both are candidates with ambiguous inbound stated and
+        // no target claimed.
+        let dups: Vec<&DeadCandidate> = candidates.iter().filter(|c| c.name == "dup").collect();
+        assert_eq!(dups.len(), 2, "{candidates:?}");
+        assert!(dups.iter().all(|c| c.ambiguous_inbound >= 1), "{dups:?}");
+        let orphan = candidates
+            .iter()
+            .find(|c| c.name == "orphan_helper")
+            .unwrap();
+        assert_eq!(orphan.ambiguous_inbound, 0);
+        // Trait dispatch methods are entry points, never
+        // candidates; std-generic method calls invent no edge.
+        let mut map2 = RepoMap::new(Path::new("/ws"));
+        map2.add_file(
+            Path::new("src/a.rs"),
+            "struct Thing;\nimpl std::fmt::Display for Thing {\n    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {\n        write!(f, \"x\")\n    }\n}\nfn contains() {}\npub fn check(items: &[i32]) -> bool {\n    items.contains(&1)\n}\n",
+        );
+        let names2: Vec<String> = map2
+            .dead_candidates(&[])
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(!names2.contains(&"fmt".to_string()), "{names2:?}");
+        // `items.contains(..)` is the slice method, not the
+        // workspace `contains`: no exact edge is invented, so
+        // the workspace fn stays a candidate.
+        assert!(names2.contains(&"contains".to_string()), "{names2:?}");
+        assert!(!map2
+            .edges()
+            .iter()
+            .any(|e| e.to_symbol == "contains" && e.confidence == EdgeConfidence::Exact));
+    }
+
+    #[test]
+    fn dependency_cycles_scc_exact_only() {
+        let mut map = RepoMap::new(Path::new("/ws"));
+        // a -> b -> c -> a cycle; d -> a acyclic; e self-only.
+        map.add_file(
+            Path::new("src/a.rs"),
+            "use crate::b::bee;\npub fn aye() { bee(); }\n",
+        );
+        map.add_file(
+            Path::new("src/b.rs"),
+            "use crate::c::cee;\npub fn bee() { cee(); }\n",
+        );
+        map.add_file(
+            Path::new("src/c.rs"),
+            "use crate::a::aye;\npub fn cee() { aye(); }\n",
+        );
+        map.add_file(
+            Path::new("src/d.rs"),
+            "use crate::a::aye;\npub fn dee() { aye(); }\n",
+        );
+        map.add_file(
+            Path::new("src/e.rs"),
+            "pub fn ee() { ee_helper(); }\nfn ee_helper() {}\n",
+        );
+        let cycles = map.dependency_cycles(&[]);
+        assert_eq!(cycles.len(), 1, "{cycles:?}");
+        let members: Vec<String> = cycles[0]
+            .iter()
+            .map(|p| crate::display_rel_path(p))
+            .collect();
+        assert_eq!(members, vec!["src/a.rs", "src/b.rs", "src/c.rs"]);
+        // Boss section only when the task touches a member.
+        let near = map.render_cycles_near("change aye behaviour", &[], 512);
+        assert!(near.contains("DEPENDENCY CYCLES"), "{near}");
+        assert!(near.len() <= 512 + 64, "{near}");
+        assert!(map.render_cycles_near("write prose", &[], 512).is_empty());
+        // GraphData + CLI text carry cycles and candidates.
+        let graph = map.graph(&[]);
+        assert_eq!(graph.cycles.len(), 1);
+        let text = render_graph_text(&graph);
+        assert!(text.contains("dependency cycles: 1"), "{text}");
+        assert!(text.contains("dead-code candidates:"), "{text}");
+        assert!(text.contains("never proven dead"), "{text}");
+    }
+
+    #[test]
+    fn symbol_path_found_bounded_and_confidence_labelled() {
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(
+            Path::new("src/a.rs"),
+            "pub fn start_here() { middle_step(); }\n",
+        );
+        map.add_file(
+            Path::new("src/b.rs"),
+            "pub fn middle_step() { final_step(); }\n",
+        );
+        map.add_file(Path::new("src/c.rs"), "pub fn final_step() {}\n");
+        map.add_file(Path::new("src/d.rs"), "pub fn isolated() {}\nfn dup() {}\n");
+        map.add_file(
+            Path::new("src/e.rs"),
+            "fn dup() {}\npub fn call_dup() { dup(); }\n",
+        );
+
+        let path = map.symbol_path("start_here", "final_step", 4, &[]);
+        assert!(path.found, "{path:?}");
+        assert_eq!(path.hops.len(), 2);
+        assert_eq!(path.hops[0].to_symbol, "middle_step");
+        assert_eq!(path.hops[1].to_symbol, "final_step");
+        assert!(path
+            .hops
+            .iter()
+            .all(|h| h.confidence == EdgeConfidence::Exact));
+        let rendered = map.render_symbol_path(&path, 2048);
+        assert!(rendered.contains("hop 1:"), "{rendered}");
+        assert!(
+            rendered.contains("weakest hop confidence: exact"),
+            "{rendered}"
+        );
+
+        // Hop bound is honoured: 1 hop cannot reach final_step.
+        let bounded = map.symbol_path("start_here", "final_step", 1, &[]);
+        assert!(!bounded.found, "{bounded:?}");
+        // No path to an isolated symbol; ambiguous edges toward
+        // `dup` are counted, never traversed.
+        let none = map.symbol_path("start_here", "isolated", 4, &[]);
+        assert!(!none.found);
+        let amb = map.symbol_path("call_dup", "dup", 4, &[]);
+        assert!(!amb.found, "{amb:?}");
+        assert!(amb.ambiguous_not_traversed >= 1, "{amb:?}");
+        let amb_text = map.render_symbol_path(&amb, 2048);
+        assert!(amb_text.contains("not traversed"), "{amb_text}");
+        // Unknown endpoint and same-symbol are stated honestly.
+        let unknown = map.symbol_path("start_here", "nope_missing", 4, &[]);
+        assert!(!unknown.found);
+        assert!(unknown.note.unwrap().contains("nope_missing"));
+        let same = map.symbol_path("start_here", "start_here", 4, &[]);
+        assert!(same.found && same.hops.is_empty());
+        // graph_query kind path goes through the same answer.
+        let answer = map.query_graph(
+            &GraphQuery {
+                kind: GraphQueryKind::Path,
+                target: "start_here".to_string(),
+                depth: 4,
+                to: Some("final_step".to_string()),
+            },
+            2048,
+            &[],
+        );
+        assert!(answer.contains("GRAPH PATH"), "{answer}");
+        assert!(answer.contains("path found: 2 hop(s)"), "{answer}");
+        let rejected = map.query_graph(
+            &GraphQuery {
+                kind: GraphQueryKind::Path,
+                target: "start_here".to_string(),
+                depth: 4,
+                to: None,
+            },
+            2048,
+            &[],
+        );
+        assert!(rejected.contains("rejected"), "{rejected}");
     }
 }
