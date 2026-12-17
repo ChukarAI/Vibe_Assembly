@@ -728,6 +728,13 @@ pub struct EngineStats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FailureStreak {
     signature: String,
+    /// The command whose failure opened the streak. Only a pass of
+    /// this same command clears it (wave 24): a passing
+    /// `cargo check` interleaved with a failing `cargo test`
+    /// cleared the streak every cycle, so identical-failure
+    /// stagnation never tripped and the run looped check/test
+    /// until the step cap.
+    command: String,
     attempts: u32,
     changed_since_failure: bool,
     second_chance_used: bool,
@@ -757,6 +764,21 @@ fn failing_test_names(stdout: &str, stderr: &str) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// Whether an operator-declared known-failing name covers one
+/// failing test from cargo output. Cargo prints unit tests with
+/// their module path (`commands::tests::foo`) while operators
+/// declare bare test names, so a declaration matches the full
+/// path or any `::`-suffixed tail of it (`foo`, `tests::foo`).
+/// Exact-only matching made the ADR-109 baseline unusable for
+/// unit tests: the gate kept failing on declared environment
+/// failures and the debug loop burned the step cap (wave 24).
+fn known_failing_covers(declared: &str, failing: &str) -> bool {
+    failing == declared
+        || failing
+            .strip_suffix(declared)
+            .is_some_and(|head| head.ends_with("::"))
 }
 
 pub struct Engine {
@@ -1355,9 +1377,11 @@ impl Engine {
                     {
                         let failing = failing_test_names(&res.stdout, &res.stderr);
                         if !failing.is_empty()
-                            && failing
-                                .iter()
-                                .all(|name| self.known_failing_tests.iter().any(|k| k == name))
+                            && failing.iter().all(|name| {
+                                self.known_failing_tests
+                                    .iter()
+                                    .any(|k| known_failing_covers(k, name))
+                            })
                         {
                             passed = true;
                         }
@@ -1447,7 +1471,17 @@ impl Engine {
                             stderr: err_detail,
                         });
                     }
-                    self.last_failure = None;
+                    // Only a pass of the streak's own command
+                    // clears it; an unrelated passing verification
+                    // (check between test failures) must not reset
+                    // identical-failure stagnation (wave 24).
+                    if self
+                        .last_failure
+                        .as_ref()
+                        .is_some_and(|streak| streak.command == command)
+                    {
+                        self.last_failure = None;
+                    }
                 }
             }
         }
@@ -1681,6 +1715,7 @@ impl Engine {
             && failure.command != "rewrite";
         self.last_failure = Some(FailureStreak {
             signature: key.clone(),
+            command: failure.command.clone(),
             attempts,
             changed_since_failure: false,
             second_chance_used: second_chance_used || earns_second_chance,
@@ -2205,6 +2240,66 @@ mod tests {
         assert_eq!(engine.stats().stagnation_events, 1);
         assert_eq!(session.to_jsonl().matches("[failure:").count(), 3);
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn passing_other_command_does_not_reset_failure_streak() {
+        // Wave 24 live shape: `cargo check` passes, `cargo test`
+        // fails identically, repeat. The passing check cleared
+        // the streak every cycle, so stagnation never tripped
+        // and the run looped until the step cap.
+        let repo = temp_repo("alternating-streak");
+        let verify = |command: &str| Action::Verify {
+            command: command.to_string(),
+        };
+        let mut planner = ScriptedRetryPlanner {
+            script: vec![verify("exit 1"), verify("exit 0"), verify("exit 1")],
+            index: 0,
+            recoveries: 0,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(10);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected { attempts, .. }) => {
+                assert_eq!(attempts, 2, "the second identical failure must stagnate");
+            }
+            other => panic!("expected StagnationDetected, got {other:?}"),
+        }
+        assert_eq!(engine.stats().stagnation_events, 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn known_failing_baseline_matches_bare_and_partial_names() {
+        // Cargo prints unit tests with module paths; operators
+        // declare bare names (wave 24).
+        assert!(known_failing_covers(
+            "mcp_plan_flow_with_external_boss",
+            "mcp::tests::mcp_plan_flow_with_external_boss"
+        ));
+        assert!(known_failing_covers(
+            "tests::mcp_plan_flow_with_external_boss",
+            "mcp::tests::mcp_plan_flow_with_external_boss"
+        ));
+        assert!(known_failing_covers(
+            "udp_discovery_collects_worker_announcements",
+            "udp_discovery_collects_worker_announcements"
+        ));
+        // A name that is only a substring tail, not a `::`
+        // segment, must not cover a different test.
+        assert!(!known_failing_covers(
+            "flow_with_external_boss",
+            "mcp::tests::mcp_plan_flow_with_external_boss"
+        ));
+        assert!(!known_failing_covers("other_test", "mcp::tests::foo"));
+        let names = failing_test_names(
+            "test mcp::tests::foo ... FAILED\ntest bar ... ok\n",
+            "test baz ... FAILED\n",
+        );
+        assert_eq!(
+            names,
+            vec!["baz".to_string(), "mcp::tests::foo".to_string()]
+        );
     }
 
     #[test]

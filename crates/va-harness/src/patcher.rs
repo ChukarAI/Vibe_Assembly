@@ -463,7 +463,11 @@ fn delimiter_balance(source: &str) -> [i64; 3] {
 /// Files that were already unbalanced (mid-edit, non-code)
 /// are left alone: only a balanced-to-unbalanced transition
 /// is rejected.
-fn check_delimiter_balance(before: &str, after: String) -> Result<String, PatchError> {
+fn check_delimiter_balance(
+    before: &str,
+    after: String,
+    target: Option<&Block>,
+) -> Result<String, PatchError> {
     let before_balance = delimiter_balance(before);
     let balance = delimiter_balance(&after);
     // Reject when the patch introduces imbalance, or moves an
@@ -476,13 +480,27 @@ fn check_delimiter_balance(before: &str, after: String) -> Result<String, PatchE
     if balance != [0, 0, 0] && after_total >= before_total {
         {
             let names = ["{}", "()", "[]"];
-            let detail = balance
+            let mut detail = balance
                 .iter()
                 .zip(names)
                 .filter(|(n, _)| **n != 0)
                 .map(|(n, name)| format!("{name} net {n:+}"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            // Wave 24: the coder replaced a 7-line sub-block
+            // (lines 63-69 of a function) with the whole function
+            // plus new code, twice; the leftover tail unbalanced
+            // the file and the net counts alone never told it
+            // why. Name the exact extent it is replacing.
+            if let Some(block) = target {
+                detail.push_str(&format!(
+                    "; target block {} is lines {}-{} only (`{}`) - the replacement replaces exactly those lines and the rest of the file remains, so do not include code from outside that range",
+                    short_hash(block.hash),
+                    block.start_line,
+                    block.end_line,
+                    block.signature.chars().take(48).collect::<String>()
+                ));
+            }
             return Err(PatchError::UnbalancedDelimiters { detail });
         }
     }
@@ -534,7 +552,7 @@ pub fn apply_patch_with_tier(source: &str, op: &PatchOp) -> Result<(String, Edit
             let block = matches[0].clone();
             let updated = replace_lines(source, &block, &op.replacement)?;
             return Ok((
-                check_delimiter_balance(source, updated)?,
+                check_delimiter_balance(source, updated, Some(&block))?,
                 EditTier::ExactHash,
             ));
         }
@@ -555,7 +573,7 @@ pub fn apply_patch_with_tier(source: &str, op: &PatchOp) -> Result<(String, Edit
     if let Some(anchor) = anchor {
         if let Some(updated) = anchor_exact(source, anchor, &op.replacement)? {
             return Ok((
-                check_delimiter_balance(source, updated)?,
+                check_delimiter_balance(source, updated, None)?,
                 EditTier::ExactAnchor,
             ));
         }
@@ -564,7 +582,7 @@ pub fn apply_patch_with_tier(source: &str, op: &PatchOp) -> Result<(String, Edit
     match recover_or_fail(source, op) {
         Ok(updated) => {
             return Ok((
-                check_delimiter_balance(source, updated)?,
+                check_delimiter_balance(source, updated, None)?,
                 EditTier::ExactSignature,
             ))
         }
@@ -585,13 +603,13 @@ pub fn apply_patch_with_tier(source: &str, op: &PatchOp) -> Result<(String, Edit
     let anchor = anchor.expect("anchor checked above");
     if let Some(updated) = anchor_typographic(source, anchor, &op.replacement)? {
         return Ok((
-            check_delimiter_balance(source, updated)?,
+            check_delimiter_balance(source, updated, None)?,
             EditTier::Typographic,
         ));
     }
     if let Some(updated) = anchor_trailing_whitespace(source, anchor, &op.replacement)? {
         return Ok((
-            check_delimiter_balance(source, updated)?,
+            check_delimiter_balance(source, updated, None)?,
             EditTier::TrailingWhitespace,
         ));
     }
@@ -929,6 +947,35 @@ mod tests {
             ..op
         };
         assert!(apply_patch(SAMPLE, &op).is_ok());
+    }
+
+    #[test]
+    fn unbalanced_patch_error_names_the_target_block_extent() {
+        // Wave 24 shape: a sub-block inside a function replaced
+        // with the whole function; the leftover tail unbalances
+        // the file. The error must name the block's line range.
+        let source = "fn f() {\n    let a = if true {\n        1\n    } else {\n        2\n    };\n    a\n}\n";
+        let blocks = segment_blocks(source);
+        let target = blocks
+            .iter()
+            .find(|b| b.signature == "fn f() {")
+            .unwrap()
+            .clone();
+        assert!(
+            target.end_line < source.lines().count(),
+            "fixture block must be a sub-block: {target:?}"
+        );
+        let op = PatchOp::new(target.hash, "fn f() {\n    3\n}\n\nfn g() {\n    4\n}");
+        match apply_patch(source, &op) {
+            Err(PatchError::UnbalancedDelimiters { detail }) => {
+                assert!(
+                    detail.contains(&format!("lines {}-{}", target.start_line, target.end_line)),
+                    "detail names the extent: {detail}"
+                );
+                assert!(detail.contains("rest of the file remains"), "{detail}");
+            }
+            other => panic!("expected UnbalancedDelimiters, got {other:?}"),
+        }
     }
 
     #[test]

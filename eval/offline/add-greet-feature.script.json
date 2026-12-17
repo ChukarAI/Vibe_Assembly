@@ -1,5 +1,6 @@
 [
   "{\"files\": [\"src/lib.rs\"], \"verify\": \"cargo check --all-targets\", \"done\": false}",
   "{\"patches\": [{\"file\": \"src/lib.rs\", \"target_hash\": \"F9AA\", \"replacement\": \"pub fn add(left: u64, right: u64) -> u64 {\\n    left + right\\n}\\n\\npub fn greet(name: &str) -> String {\\n    format!(\\\"Hello, {}!\\\", name)\\n}\"}, {\"file\": \"src/lib.rs\", \"target_hash\": \"61CD\", \"replacement\": \"    #[test]\\n    fn it_works() {\\n        assert_eq!(add(2, 2), 4);\\n    }\\n\\n    #[test]\\n    fn greet_returns_hello() {\\n        assert_eq!(greet(\\\"World\\\"), \\\"Hello, World!\\\");\\n    }\\n}\"}], \"done\": false, \"abort\": null}",
+  "{\"patches\": [], \"done\": true, \"abort\": null}",
   "{\"complete\": true, \"missing\": []}"
 ]

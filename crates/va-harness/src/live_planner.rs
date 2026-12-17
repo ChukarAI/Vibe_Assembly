@@ -4517,7 +4517,7 @@ impl LiveRouterPlanner {
              {}\n\
              Rules:\n\
              - Address blocks by the short hash shown in this prompt, never by line number; never invent a hash (a large file's BLOCK INDEX lists the valid set). \"(text in FULL FILE below)\" blocks patch by hash like verbatim ones; their text is the named line range of the FULL FILE section.\n\
-             - `replacement` is the complete new block text, indentation preserved. Real code only, never placeholders such as `todo!()`.\n\
+             - `replacement` is the complete new block text, indentation preserved. Real code only, never placeholders such as `todo!()`. Blocks are often part of a function: replacement replaces exactly its lines= range, rest remains. To append items, target the last block, starting with its exact text.\n\
              - A FULL FILE marked \"for reference\" is context to reuse (structs, methods, dispatch), not a rewrite offer — patch the EXACT BLOCKS.\n\
              - Orient via graph before reading: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2, path takes \"to\" + hop bound; ambiguous claims no target; half a read round).\n\
              - Need unseen content? {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches; it is inlined and you are asked again. Non-empty workspace path only, secret-looking files refused, at most {MAX_READ_ROUNDS} read rounds per step. Files ≤{REFERENCE_MAX_BYTES} bytes inline whole; reads stay inlined later this step, so never re-ask.\n\
