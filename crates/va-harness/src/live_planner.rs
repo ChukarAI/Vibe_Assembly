@@ -3924,6 +3924,11 @@ impl LiveRouterPlanner {
             let tier = self.role_tier("code");
             let specific: Vec<u64> = hashes.iter().flatten().copied().collect();
             let mut large_note = String::new();
+            let relevant_hashes = if large_file {
+                task_relevant_block_hashes(&content, &self.task_text())
+            } else {
+                BTreeSet::new()
+            };
             let wanted: Vec<&Block> = if large_file && specific.is_empty() {
                 let task = self.task_text().to_lowercase();
                 let task_words: BTreeSet<String> = task
@@ -3955,6 +3960,40 @@ impl LiveRouterPlanner {
                     chosen.len()
                 );
                 chosen
+            } else if large_file {
+                // Targeted blocks plus a tier-capped set of
+                // task-relevant blocks the Boss did not target:
+                // live, the Boss targeted the imports of a
+                // 136 KB file and the coder never saw the Eval
+                // definition it had to edit (wave-20 dogfood).
+                let supplement_cap = match tier {
+                    StrengthTier::Weak => 4,
+                    StrengthTier::Standard => 3,
+                    StrengthTier::Strong => 2,
+                };
+                let mut chosen: Vec<&Block> = blocks
+                    .iter()
+                    .filter(|b| specific.contains(&b.hash))
+                    .collect();
+                let mut supplemented = 0usize;
+                for block in &blocks {
+                    if supplemented >= supplement_cap {
+                        break;
+                    }
+                    if relevant_hashes.contains(&block.hash)
+                        && !chosen.iter().any(|c| c.hash == block.hash)
+                    {
+                        chosen.push(block);
+                        supplemented += 1;
+                    }
+                }
+                if supplemented > 0 {
+                    large_note = format!(
+                        "[large file ({} bytes): targeted block(s) plus {supplemented} task-relevant block(s) shown verbatim with the block index below — read any other block by its index hash; never invent a hash]\n",
+                        content.len()
+                    );
+                }
+                chosen
             } else {
                 blocks
                     .iter()
@@ -3980,6 +4019,7 @@ impl LiveRouterPlanner {
                     ),
                     index_cap,
                     &targeted,
+                    &relevant_hashes,
                 )
             } else {
                 String::new()
@@ -5227,12 +5267,15 @@ impl LiveRouterPlanner {
                         // with the block index instead — the
                         // model picks a real hash next round.
                         return Ok(ReadInline {
-                            section: block_index_section(
+                            section: block_index_section_capped(
                                 &label,
                                 &content,
                                 &format!(
                                     "READ BLOCK {label} hash={hash_text} was not found; no content was inlined. Valid blocks in this file (ask for one by hash):"
                                 ),
+                                4096,
+                                &BTreeSet::new(),
+                                &task_relevant_block_hashes(&content, &self.task_text()),
                             ),
                             key: format!("index:{label}:{:016X}", hash_file(&content)),
                             file: label,
@@ -5253,7 +5296,7 @@ impl LiveRouterPlanner {
                     )
                 } else {
                     return Ok(ReadInline {
-                        section: block_index_section(
+                        section: block_index_section_capped(
                             &label,
                             &content,
                             &format!(
@@ -5261,6 +5304,9 @@ impl LiveRouterPlanner {
                                 content.len(),
                                 REFERENCE_MAX_BYTES
                             ),
+                            4096,
+                            &BTreeSet::new(),
+                            &task_relevant_block_hashes(&content, &self.task_text()),
                         ),
                         key: format!("index:{label}:{:016X}", hash_file(&content)),
                         file: label,
@@ -8103,8 +8149,24 @@ fn resolve_hash(file: &Path, hash_text: &str, root: &Path) -> Option<u64> {
 /// Bounded block index for a large file: hash, line range and
 /// signature per block, capped so orientation never becomes
 /// the whole file by another name (wave-19 dogfood).
-fn block_index_section(label: &str, content: &str, header: &str) -> String {
-    block_index_section_capped(label, content, header, 4096, &BTreeSet::new())
+/// Hashes of blocks whose signature names a task word
+/// (ADR-105): the blocks a coder in a huge file most likely
+/// needs, wherever in the file they sit.
+fn task_relevant_block_hashes(content: &str, task_text: &str) -> BTreeSet<u64> {
+    let task_words: BTreeSet<String> = task_text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| w.len() >= 3)
+        .map(str::to_string)
+        .collect();
+    segment_blocks(content)
+        .iter()
+        .filter(|b| {
+            let sig = b.signature.to_lowercase();
+            task_words.iter().any(|w| sig.contains(w.as_str()))
+        })
+        .map(|b| b.hash)
+        .collect()
 }
 
 /// Block index with an explicit byte cap and targeted blocks
@@ -8117,6 +8179,7 @@ fn block_index_section_capped(
     header: &str,
     max_bytes: usize,
     targeted: &BTreeSet<u64>,
+    priority: &BTreeSet<u64>,
 ) -> String {
     let blocks = segment_blocks(content);
     let line_for = |block: &Block| {
@@ -8136,11 +8199,17 @@ fn block_index_section_capped(
     };
     let mut shown: BTreeSet<usize> = BTreeSet::new();
     let mut used = header.len() + 1;
-    // Targeted first for selection (rendered in file order).
+    // Targeted and task-relevant blocks first for selection
+    // (rendered in file order): a file-order fill of a 653-block
+    // file shows only its first ~35 blocks, which is exactly
+    // where the needed definition is not (wave-20 dogfood).
     for (i, block) in blocks.iter().enumerate() {
-        if targeted.contains(&block.hash) {
-            used += line_for(block).len();
-            shown.insert(i);
+        if targeted.contains(&block.hash) || priority.contains(&block.hash) {
+            let line = line_for(block);
+            if targeted.contains(&block.hash) || used + line.len() <= max_bytes {
+                used += line.len();
+                shown.insert(i);
+            }
         }
     }
     for (i, block) in blocks.iter().enumerate() {
@@ -14484,6 +14553,42 @@ mod tests {
             verbatim_blocks <= 4,
             "{verbatim_blocks} verbatim blocks, want tier-capped relevant only"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_file_slice_supplements_target_with_task_relevant_blocks() {
+        // ADR-105 (wave-20 dogfood): the Boss targeted the
+        // imports of a 136 KB file; the Eval definition sat
+        // past the block index's file-order fill and the coder
+        // oriented until its budget died. Task-relevant blocks
+        // now ride verbatim (tier-capped) and win index slots.
+        let root = temp_root("large-slice-supplement");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut big = String::from("use std::path::PathBuf;\n\n");
+        for n in 0..400 {
+            big.push_str(&format!(
+                "pub fn handler_{n}(value: u64) -> u64 {{\n    value + {n}\n}}\n\n"
+            ));
+        }
+        big.push_str("pub fn run_eval_command() -> i32 {\n    // eval_body_marker\n    0\n}\n");
+        assert!(big.len() > REFERENCE_MAX_BYTES);
+        std::fs::write(root.join("src/big.rs"), &big).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Add eval --list.").unwrap();
+        let first = segment_blocks(&big).first().expect("first block").hash;
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig {
+            task_prompt: Some("Add an eval --list flag".to_string()),
+            ..LivePlannerConfig::default_for(&root)
+        });
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/big.rs"),
+            block_hash: Some(first),
+        }];
+        let session = Session::new();
+        let prompt = planner.code_prompt(&session).expect("code prompt");
+        assert!(prompt.contains("task-relevant block(s) shown"), "{prompt}");
+        assert!(prompt.contains("eval_body_marker"), "{prompt}");
+        assert!(prompt.contains("run_eval_command"), "{prompt}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
