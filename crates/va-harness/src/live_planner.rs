@@ -497,6 +497,20 @@ pub struct LiveRouterPlanner {
     /// The planner checks the reserve against it before starting a
     /// completion and clamps every attempt's timeout to it (ADR-065).
     deadline: Option<std::time::Instant>,
+    /// ADR-106: summary of the large-file slice the current code
+    /// prompt showed (file, bytes, shown block hashes), set by
+    /// `code_prompt` when any target file is over the reference
+    /// cap. Its presence arms patch-or-abort forcing: the
+    /// task-relevant blocks are already in the prompt, so
+    /// orientation rounds after that are rationed by tier.
+    large_slice_summary: Option<String>,
+    /// ADR-106: largest target-file size in the current slice,
+    /// for the file-size-scaled orientation budget.
+    large_slice_max_bytes: usize,
+    /// ADR-106: observed wall latency per model (ms, last
+    /// attempt), for deadline-aware call sizing. Measured here,
+    /// never advertised or guessed.
+    observed_latency_ms: BTreeMap<String, u64>,
     /// The planner role that produced the last action, for the engine's
     /// per-role tool scoping (see `Planner::acting_role`).
     action_role: Option<String>,
@@ -841,8 +855,12 @@ impl OrientationCache {
     }
 
     /// Charge one free duplicate re-prompt against the loop
-    /// bound. `what` names the repeated request for the abort.
-    fn note_duplicate(&mut self, model: &str, what: &str) -> Result<(), EngineError> {
+    /// bound. Returns true when the bound is exceeded: the
+    /// caller forces plan/patch-or-abort (ADR-106) instead of
+    /// aborting the run — wave-21 dogfood, the Boss repeated
+    /// one neighbours query and the run died before the coder
+    /// ever saw the slice.
+    fn note_duplicate(&mut self, model: &str, _what: &str) -> bool {
         let spent = match self.free_duplicates.iter_mut().find(|(m, _)| m == model) {
             Some((_, count)) => {
                 *count += 1;
@@ -853,12 +871,7 @@ impl OrientationCache {
                 1
             }
         };
-        if spent > MAX_FREE_DUPLICATE_ORIENTATION {
-            return Err(EngineError::Aborted(format!(
-                "orientation loop: {what} was requested again after {MAX_FREE_DUPLICATE_ORIENTATION} duplicate answers from cache in one step — the answer is already in the prompt; patch, reply done:true, or abort with a reason instead of asking again"
-            )));
-        }
-        Ok(())
+        spent > MAX_FREE_DUPLICATE_ORIENTATION
     }
 }
 
@@ -870,6 +883,11 @@ struct OrientationSession {
     rounds: Vec<(String, OrientationBudget)>,
     sections: Vec<String>,
     cache: OrientationCache,
+    /// ADR-106: models already sent the patch-or-abort denial
+    /// in this call. A further orientation ask from one of them
+    /// ends the step with a structured abort instead of another
+    /// denial round.
+    forced_models: Vec<String>,
 }
 
 /// What one read round resolved to: the workspace-relative label the
@@ -957,6 +975,9 @@ impl LiveRouterPlanner {
             event_clock: None,
             cancel_file: None,
             deadline: None,
+            large_slice_summary: None,
+            large_slice_max_bytes: 0,
+            observed_latency_ms: BTreeMap::new(),
             action_role: None,
             plan_targets: Vec::new(),
             plan_remainder_files: Vec::new(),
@@ -1145,6 +1166,31 @@ impl LiveRouterPlanner {
     /// the engine overwrites it with the completed step count when
     /// the error surfaces from `next_action`; outside a run (`ask`)
     /// it is 0.
+    /// ADR-106: milliseconds left before the run deadline, if
+    /// one is set.
+    fn deadline_remaining_ms(&self) -> Option<u64> {
+        self.deadline.map(|deadline| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64
+        })
+    }
+
+    /// ADR-106: the deadline is tight for `role` when less than
+    /// twice the current model's observed call latency remains
+    /// — one more slow call plus its follow-up may not fit.
+    /// Unobserved models are never tight: no data, no shrink.
+    fn deadline_tight_for(&mut self, role: &str) -> bool {
+        let Some(remaining) = self.deadline_remaining_ms() else {
+            return false;
+        };
+        let model = self.resolve_model(role);
+        match self.observed_latency_ms.get(&model) {
+            Some(&observed) if observed > 0 => remaining < observed.saturating_mul(2),
+            _ => false,
+        }
+    }
+
     fn check_deadline_reserve(&self, role: &str) -> Result<(), EngineError> {
         let Some(deadline) = self.deadline else {
             return Ok(());
@@ -2215,7 +2261,62 @@ impl LiveRouterPlanner {
         // entirely, so it has no chain (the pin is the operator's
         // whole answer for the role), and candidates an earlier
         // fallback already passed are never retried.
-        let candidates = self.remaining_role_candidates(role);
+        let mut candidates = self.remaining_role_candidates(role);
+        // ADR-106 deadline-aware call sizing: when the time
+        // left is under twice the current model's observed
+        // latency, prefer a fallback observed to be faster
+        // (this completion only; stickiness still belongs to
+        // real fallbacks). Unobserved fallbacks are not
+        // assumed faster — wave-20's fallback was itself the
+        // slow model. And a call whose observed latency cannot
+        // finish inside the remaining time minus the
+        // finalization reserve is not started at all.
+        if let Some(remaining) = self.deadline_remaining_ms() {
+            if let Some(current) = candidates.first().cloned() {
+                if let Some(&observed) = self.observed_latency_ms.get(&current) {
+                    if observed > 0 && remaining < observed.saturating_mul(2) {
+                        let faster = candidates[1..]
+                            .iter()
+                            .filter_map(|m| {
+                                self.observed_latency_ms
+                                    .get(m)
+                                    .filter(|&&lat| lat > 0 && lat < observed)
+                                    .map(|&lat| (lat, m.clone()))
+                            })
+                            .min();
+                        if let Some((lat, faster_model)) = faster {
+                            self.emit(
+                                AgentEventKind::DeadlineSizing {
+                                    role: role.to_string(),
+                                    detail: format!(
+                                        "remaining {remaining} ms < 2x observed {observed} ms for {current}; preferring faster observed fallback {faster_model} ({lat} ms) for this call"
+                                    ),
+                                },
+                                session,
+                            );
+                            candidates.retain(|m| *m != faster_model);
+                            candidates.insert(0, faster_model);
+                        } else if remaining
+                            <= observed.saturating_add(DEADLINE_FINALIZATION_RESERVE_MS)
+                        {
+                            self.emit(
+                                AgentEventKind::DeadlineSizing {
+                                    role: role.to_string(),
+                                    detail: format!(
+                                        "not starting call: remaining {remaining} ms cannot cover observed {observed} ms for {current} plus the finalization reserve"
+                                    ),
+                                },
+                                session,
+                            );
+                            return Err(EngineError::DeadlineReserve {
+                                steps: (self.step_index as u32).saturating_sub(1),
+                                remaining_ms: remaining,
+                            });
+                        }
+                    }
+                }
+            }
+        }
         // ADR-091: the transport-retry budget is per planner
         // step. Reset lazily when the step moved on; the first
         // attempt of each completion is never charged, so a
@@ -2361,6 +2462,12 @@ impl LiveRouterPlanner {
                         .transport_retry_spent_ms
                         .saturating_add(attempt_started.elapsed().as_millis() as u64);
                 }
+                // ADR-106: observed wall latency per model, every
+                // attempt, success or failure — the seam deadline
+                // sizing reads. Telemetry latency (when present)
+                // still feeds `last_latency_ms` below.
+                self.observed_latency_ms
+                    .insert(model.clone(), attempt_started.elapsed().as_millis() as u64);
                 match completion {
                     Ok(result) => {
                         // ADR-075: completion bytes that came back.
@@ -3087,14 +3194,30 @@ impl LiveRouterPlanner {
                         let boss_model = self.resolve_model("boss");
                         let note = match graph_cache.graph_lookup(&boss_model, &query) {
                             GraphCacheHit::Duplicate(answer) => {
-                                graph_cache.note_duplicate(
+                                if graph_cache.note_duplicate(
                                     &boss_model,
                                     &format!(
                                         "graph query {} {}",
                                         query.kind.as_str(),
                                         query.target
                                     ),
-                                )?;
+                                ) {
+                                    // ADR-106: duplicate loop forces
+                                    // a plan, not run death.
+                                    graph_rounds = MAX_BOSS_GRAPH_QUERIES;
+                                    self.emit(
+                                        AgentEventKind::OrientationForced {
+                                            role: "boss".to_string(),
+                                            model: boss_model.clone(),
+                                            detail: format!(
+                                                "duplicate graph query loop ({} {}); graph budget forced exhausted, plan required",
+                                                query.kind.as_str(),
+                                                query.target
+                                            ),
+                                        },
+                                        session,
+                                    );
+                                }
                                 self.emit_duplicate_graph_query(
                                     "boss",
                                     session,
@@ -3884,7 +4007,30 @@ impl LiveRouterPlanner {
         // coder's tier, like the step caps that produced the
         // targets. The code tier sizes the step; a debug round
         // reuses the same slice shape.
-        let slice_budget = self.role_tier("code").slice_budget_bytes();
+        // ADR-106 deadline-aware call sizing: when the time
+        // left is under twice the code model's observed call
+        // latency, the slice shrinks (half budget, no neighbour
+        // signatures below) so the call that must land is the
+        // smallest one that can still patch. The decision is
+        // logged by `code_action` via DeadlineSizing.
+        let deadline_tight = self.deadline_tight_for("code");
+        if deadline_tight {
+            self.emit(
+                AgentEventKind::DeadlineSizing {
+                    role: "code".to_string(),
+                    detail: format!(
+                        "remaining {:?} ms < 2x observed latency for the code model; slice budget halved and neighbour signatures dropped for this step",
+                        self.deadline_remaining_ms()
+                    ),
+                },
+                session,
+            );
+        }
+        let slice_budget = if deadline_tight {
+            self.role_tier("code").slice_budget_bytes() / 2
+        } else {
+            self.role_tier("code").slice_budget_bytes()
+        };
         let targets = self.plan_targets.clone();
         // Group target hashes by file, preserving first-seen order.
         // `None` in a file's list means "all blocks" (no hash named).
@@ -3902,6 +4048,11 @@ impl LiveRouterPlanner {
         let mut block_sections = String::new();
         let mut full_sections = String::new();
         let mut content_bytes = 0usize;
+        // ADR-106: large-file slice summary for patch-or-abort
+        // forcing, rebuilt on every code prompt.
+        self.large_slice_summary = None;
+        self.large_slice_max_bytes = 0;
+        let mut large_summary_parts: Vec<String> = Vec::new();
         for (file, hashes) in &files {
             let full = self.config.repo_root.join(file);
             let content = std::fs::read_to_string(&full).map_err(|e| {
@@ -4024,6 +4175,34 @@ impl LiveRouterPlanner {
             } else {
                 String::new()
             };
+            if large_file {
+                self.large_slice_max_bytes = self.large_slice_max_bytes.max(content.len());
+                let shown: Vec<String> = wanted
+                    .iter()
+                    .take(8)
+                    .map(|b| {
+                        format!(
+                            "{:04X} lines={}-{} {}",
+                            (b.hash >> 48) as u16,
+                            b.start_line,
+                            b.end_line,
+                            b.signature.chars().take(48).collect::<String>()
+                        )
+                    })
+                    .collect();
+                large_summary_parts.push(format!(
+                    "{} ({} bytes, {} blocks): shown verbatim [{}]{}",
+                    display_rel_path(file),
+                    content.len(),
+                    blocks.len(),
+                    shown.join("; "),
+                    if wanted.len() > shown.len() {
+                        format!(" +{} more shown", wanted.len() - shown.len())
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
             let lines: Vec<&str> = content.lines().collect();
             let block_body = |block: &Block| lines[block.start_line - 1..block.end_line].join("\n");
             // Verbatim form, built once so its size can be weighed
@@ -4148,6 +4327,9 @@ impl LiveRouterPlanner {
                 block_sections.push_str(&emitted);
             }
         }
+        if !large_summary_parts.is_empty() {
+            self.large_slice_summary = Some(large_summary_parts.join("\n"));
+        }
         let (surface, _) = session
             .context_surface_with_budget(&self.config.context)
             .map_err(|e| EngineError::Aborted(format!("context surface: {e}")))?;
@@ -4191,10 +4373,14 @@ impl LiveRouterPlanner {
         // reading neighbouring files whole. Tier-aware: weak
         // coders get the most orientation, strong the least.
         self.ensure_resolved_edges(session);
-        let neighbor_budget = match self.role_tier("code") {
-            StrengthTier::Weak => 2048,
-            StrengthTier::Standard => 1536,
-            StrengthTier::Strong => 768,
+        let neighbor_budget = if deadline_tight {
+            0
+        } else {
+            match self.role_tier("code") {
+                StrengthTier::Weak => 2048,
+                StrengthTier::Standard => 1536,
+                StrengthTier::Strong => 768,
+            }
         };
         let neighbor_targets: Vec<(PathBuf, Option<u64>)> = targets
             .iter()
@@ -5273,7 +5459,7 @@ impl LiveRouterPlanner {
                                 &format!(
                                     "READ BLOCK {label} hash={hash_text} was not found; no content was inlined. Valid blocks in this file (ask for one by hash):"
                                 ),
-                                4096,
+                                2048,
                                 &BTreeSet::new(),
                                 &task_relevant_block_hashes(&content, &self.task_text()),
                             ),
@@ -5304,7 +5490,7 @@ impl LiveRouterPlanner {
                                 content.len(),
                                 REFERENCE_MAX_BYTES
                             ),
-                            4096,
+                            2048,
                             &BTreeSet::new(),
                             &task_relevant_block_hashes(&content, &self.task_text()),
                         ),
@@ -5385,6 +5571,64 @@ impl LiveRouterPlanner {
         // (ADR-055): every follow-up repeats all orientation
         // gathered so far, in first-asked order.
         loop {
+            // ADR-106 patch-or-abort forcing: the slice already
+            // showed the task-relevant blocks of a large file,
+            // and this model has spent its tier's orientation
+            // rounds since. Deny further orientation once, with
+            // the shown-blocks summary, and force
+            // patch/done/abort; a second orientation ask after
+            // the denial ends the step as a structured abort —
+            // an honest outcome, not loop death by budget.
+            if matches!(
+                outcome,
+                CodeOutcome::Read { .. } | CodeOutcome::GraphQuery(_)
+            ) {
+                if let Some(summary) = self.large_slice_summary.clone() {
+                    let model = self.resolve_model(role);
+                    let charged = rounds
+                        .iter()
+                        .find(|(m, _)| *m == model)
+                        .map(|(_, b)| b.reads + b.graph_queries)
+                        .unwrap_or(0);
+                    let limit = patch_or_abort_round_limit(self.role_tier(role));
+                    if charged >= limit {
+                        if orientation.forced_models.contains(&model) {
+                            return Ok(CodeOutcome::Abort(format!(
+                                "patch-or-abort forcing (ADR-106): {model} asked for orientation again after the denial; the slice already showed the task-relevant blocks and {charged} orientation round(s) were spent. Shown: {summary}"
+                            )));
+                        }
+                        orientation.forced_models.push(model.clone());
+                        self.emit(
+                            AgentEventKind::OrientationForced {
+                                role: role.to_string(),
+                                model: model.clone(),
+                                detail: format!(
+                                    "{charged} orientation round(s) spent (tier limit {limit}) after relevant blocks were shown; further orientation denied. Shown: {summary}"
+                                ),
+                            },
+                            session,
+                        );
+                        let mut follow_up = format!(
+                            "ORIENTATION DENIED (patch-or-abort): the slice already showed the task-relevant blocks of the large file, and you have spent {charged} orientation round(s) since. No further reads or graph queries will be answered in this step. Shown blocks summary:\n{summary}\n"
+                        );
+                        follow_up.push_str(&reads_reminder(read_sections));
+                        follow_up.push_str(&format!(
+                            "Reply with ONLY JSON using exactly this schema:\n{}\nReturn one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the concrete reason the shown blocks cannot be patched. Do NOT send read or graph_query again. No prose, no markdown fences, no commentary.",
+                            self.patch_schema()
+                        ));
+                        let reprompt = follow_up_prompt(prompt, &follow_up);
+                        let value = self.complete_json(
+                            role,
+                            &reprompt,
+                            self.patch_schema(),
+                            session,
+                            EnvelopeKind::CodePatch,
+                        )?;
+                        outcome = self.interpret_code_value(&value, session)?;
+                        continue;
+                    }
+                }
+            }
             // ADR-102: `duplicate_note` is set when the request
             // was already answered in this call — the cached
             // section rides the follow-up again with the note,
@@ -5402,10 +5646,15 @@ impl LiveRouterPlanner {
                     let inline = self.read_inline(&file, block_hash.as_deref())?;
                     if let Some(cached) = cache.read_lookup(&self.resolve_model(role), &inline.key)
                     {
-                        cache.note_duplicate(
+                        if cache.note_duplicate(
                             &self.resolve_model(role),
                             &format!("read of {}", inline.file),
-                        )?;
+                        ) {
+                            return Ok(CodeOutcome::Abort(format!(
+                                "orientation loop forcing (ADR-106): read of {} was requested again after {MAX_FREE_DUPLICATE_ORIENTATION} duplicate answers from cache in one step — the answer is already in the prompt",
+                                inline.file
+                            )));
+                        }
                         self.duplicate_orientation_count += 1;
                         let round = rounds
                             .iter()
@@ -5439,9 +5688,14 @@ impl LiveRouterPlanner {
                         budget.units += 2;
                         budget.reads += 1;
                         let round = budget.reads;
-                        if budget.units > MAX_ORIENTATION_UNITS {
+                        if budget.units
+                            > orientation_units_cap(
+                                self.role_tier(role),
+                                self.large_slice_max_bytes,
+                            )
+                        {
                             return Err(EngineError::Aborted(format!(
-                                "code asked for read round {round} in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per model in one step (graph queries cost half a round); patch with what has been shown, reply done:true, or abort with a reason"
+                                "code asked for read round {round} in one step — at most {MAX_READ_ROUNDS} read rounds are allowed per model in one step (orientation budget exhausted for this step); patch with what has been shown, reply done:true, or abort with a reason"
                             )));
                         }
                         cache.read_store(&model, inline.key.clone(), inline.section.clone());
@@ -5468,10 +5722,16 @@ impl LiveRouterPlanner {
                     let query = query.clone();
                     match cache.graph_lookup(&self.resolve_model(role), &query) {
                         GraphCacheHit::Duplicate(answer) => {
-                            cache.note_duplicate(
+                            if cache.note_duplicate(
                                 &self.resolve_model(role),
                                 &format!("graph query {} {}", query.kind.as_str(), query.target),
-                            )?;
+                            ) {
+                                return Ok(CodeOutcome::Abort(format!(
+                                    "orientation loop forcing (ADR-106): graph query {} {} was requested again after {MAX_FREE_DUPLICATE_ORIENTATION} duplicate answers from cache in one step — the answer is already in the prompt",
+                                    query.kind.as_str(),
+                                    query.target
+                                )));
+                            }
                             let round = rounds
                                 .iter()
                                 .find(|(m, _)| *m == self.resolve_model(role))
@@ -5503,8 +5763,18 @@ impl LiveRouterPlanner {
                                 .find(|(m, _)| *m == self.resolve_model(role))
                                 .map(|(_, b)| b.graph_queries)
                                 .unwrap_or(0);
-                            let answer =
-                                self.graph_query_answer(role, session, &query, round, 1536, false);
+                            let answer = self.graph_query_answer(
+                                role,
+                                session,
+                                &query,
+                                round,
+                                if self.large_slice_summary.is_some() {
+                                    1024
+                                } else {
+                                    1536
+                                },
+                                false,
+                            );
                             if let Some(old) = old {
                                 if let Some(slot) = read_sections.iter_mut().find(|s| **s == old) {
                                     *slot = answer.clone();
@@ -5531,13 +5801,28 @@ impl LiveRouterPlanner {
                             budget.units += 1;
                             budget.graph_queries += 1;
                             let round = budget.graph_queries;
-                            if budget.units > MAX_ORIENTATION_UNITS {
+                            if budget.units
+                                > orientation_units_cap(
+                                    self.role_tier(role),
+                                    self.large_slice_max_bytes,
+                                )
+                            {
                                 return Err(EngineError::Aborted(format!(
-                                    "code asked for graph query round {round} in one step — orientation budget exhausted (at most {MAX_READ_ROUNDS} read rounds per model in one step, graph queries cost half); patch with what has been shown, reply done:true, or abort with a reason"
+                                    "code asked for graph query round {round} in one step — orientation budget exhausted for this step; patch with what has been shown, reply done:true, or abort with a reason"
                                 )));
                             }
-                            let answer =
-                                self.graph_query_answer(role, session, &query, round, 1536, true);
+                            let answer = self.graph_query_answer(
+                                role,
+                                session,
+                                &query,
+                                round,
+                                if self.large_slice_summary.is_some() {
+                                    1024
+                                } else {
+                                    1536
+                                },
+                                true,
+                            );
                             cache.graph_store(&model, &query, answer.clone());
                             (answer, "Here is the graph answer you asked for:")
                         }
@@ -7087,6 +7372,49 @@ const MAX_READ_ROUNDS: u32 = 4;
 /// old four-read bound is unchanged and graph answers are
 /// the cheaper way to orient.
 const MAX_ORIENTATION_UNITS: u32 = MAX_READ_ROUNDS * 2;
+
+/// ADR-106 patch-or-abort forcing: once the slice already shows
+/// the task-relevant blocks of a large file (block index +
+/// targeted/relevant blocks verbatim, ADR-105), the coder gets
+/// at most this many further charged orientation rounds, by
+/// tier. Live, the dogfood coder oriented round after round in
+/// a 136 KB file instead of patching what was shown, and the
+/// budget/deadline died around it. Weak coders keep one extra
+/// look; nobody gets to browse.
+fn patch_or_abort_round_limit(tier: StrengthTier) -> u32 {
+    match tier {
+        StrengthTier::Weak => 2,
+        StrengthTier::Standard | StrengthTier::Strong => 1,
+    }
+}
+
+/// ADR-106 orientation budget scaled by file size and tier:
+/// the unit ceiling (read 2, graph query 1) grows for large
+/// target files — orientation there is genuinely harder — and
+/// weak coders get the most. This is the ceiling; the
+/// patch-or-abort round limit above is the earlier trigger
+/// when the relevant blocks are already shown. Read answers
+/// pay for the larger ceiling by being smaller: block-index
+/// answers cap at 2 KiB and graph answers at 1 KiB in a
+/// large-file step, so progress per byte rises.
+fn orientation_units_cap(tier: StrengthTier, largest_file_bytes: usize) -> u32 {
+    if largest_file_bytes <= REFERENCE_MAX_BYTES {
+        return MAX_ORIENTATION_UNITS;
+    }
+    let base = match tier {
+        StrengthTier::Weak => 12,
+        StrengthTier::Standard => 10,
+        StrengthTier::Strong => 8,
+    };
+    // A truly huge file (>4x the reference cap) earns two more
+    // units for weak/standard coders; strong stays at the old
+    // bound — it is expected to patch from the slice.
+    if largest_file_bytes > 4 * REFERENCE_MAX_BYTES && tier != StrengthTier::Strong {
+        base + 2
+    } else {
+        base
+    }
+}
 
 /// Boss graph queries per planning round (ADR-096).
 const MAX_BOSS_GRAPH_QUERIES: u32 = 4;
@@ -11244,11 +11572,18 @@ mod tests {
         let (port, server, bodies) = run_fake_router_capturing(replies);
         let (mut planner, _events) = patch_lib_planner(&root, port);
         let session = Session::new();
-        let error = planner
+        // ADR-106: the fourth duplicate ends the step as a
+        // structured abort outcome, not a run-killing error.
+        let action = planner
             .code_action(&session)
-            .expect_err("fourth duplicate aborts");
+            .expect("structured abort outcome");
         server.join().expect("fake Router thread");
-        assert!(error.to_string().contains("orientation loop"), "{error}");
+        match action {
+            Action::Abort { reason, .. } => {
+                assert!(reason.contains("orientation loop"), "{reason}")
+            }
+            other => panic!("expected structured abort, got {other:?}"),
+        }
         assert_eq!(bodies.lock().expect("request recorder").len(), 5);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -14593,6 +14928,159 @@ mod tests {
     }
 
     #[test]
+    fn patch_or_abort_forcing_denies_orientation_after_relevant_shown() {
+        // ADR-106 (wave-20 dogfood): the slice already showed
+        // the task-relevant blocks of a large file; the coder
+        // oriented instead of patching until budget/deadline
+        // died. Standard tier gets one orientation round, then
+        // a denial carrying the shown-blocks summary forces
+        // patch/done/abort.
+        let root = temp_root("patch-or-abort");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut big = String::new();
+        for n in 0..400 {
+            big.push_str(&format!(
+                "pub fn handler_{n}(value: u64) -> u64 {{\n    value + {n}\n}}\n\n"
+            ));
+        }
+        assert!(big.len() > REFERENCE_MAX_BYTES);
+        std::fs::write(root.join("src/big.rs"), &big).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Change handler_200.").unwrap();
+        let blocks = segment_blocks(&big);
+        let target = blocks
+            .iter()
+            .find(|b| b.signature.contains("handler_200"))
+            .expect("target block")
+            .hash;
+        let short = format!("{:04X}", (target >> 48) as u16);
+        let other = blocks
+            .iter()
+            .find(|b| b.signature.contains("handler_201"))
+            .expect("other block")
+            .hash;
+        let other_short = format!("{:04X}", (other >> 48) as u16);
+        let patch = format!(
+            "{{\"patches\":[{{\"file\":\"src/big.rs\",\"target_hash\":\"{short}\",\"replacement\":{}}}],\"done\":false,\"abort\":null}}",
+            serde_json::to_string(
+                "pub fn handler_200(value: u64) -> u64 {\n    value * 2\n}"
+            )
+            .unwrap()
+        );
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (
+                200,
+                chat_body(&read_reply("src/big.rs", Some(&other_short))),
+            ),
+            (200, chat_body(&read_reply("src/big.rs", Some(&short)))),
+            (200, chat_body(&patch)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner.config.task_prompt = Some("Change handler_200 to double its input".to_string());
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/big.rs"),
+            block_hash: Some(target),
+        }];
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("denial then patch lands");
+        server.join().expect("fake Router thread");
+        assert!(matches!(action, Action::Patch { .. }), "{action:?}");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3);
+        let denial = user_prompt_of(&bodies[2]);
+        assert!(denial.contains("ORIENTATION DENIED"), "{denial}");
+        assert!(denial.contains("Shown blocks summary"), "{denial}");
+        assert!(denial.contains("handler_200"), "{denial}");
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|k| matches!(k, AgentEventKind::OrientationForced { .. })),
+            "forcing must be logged"
+        );
+        drop(bodies);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Asking again after the denial: structured abort,
+        // not another denial round or budget death.
+        let root = temp_root("patch-or-abort-again");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/big.rs"), &big).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "Change handler_200.").unwrap();
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (
+                200,
+                chat_body(&read_reply("src/big.rs", Some(&other_short))),
+            ),
+            (200, chat_body(&read_reply("src/big.rs", Some(&short)))),
+            (
+                200,
+                chat_body(&read_reply("src/big.rs", Some(&other_short))),
+            ),
+        ]);
+        let (mut planner, _events) = repair_planner(&root, port);
+        planner.config.task_prompt = Some("Change handler_200 to double its input".to_string());
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/big.rs"),
+            block_hash: Some(target),
+        }];
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("structured abort outcome");
+        server.join().expect("fake Router thread");
+        assert_eq!(bodies.lock().expect("request recorder").len(), 3);
+        match action {
+            Action::Abort { reason, .. } => {
+                assert!(reason.contains("patch-or-abort forcing"), "{reason}")
+            }
+            other => panic!("expected structured abort, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orientation_budget_scales_with_file_size_and_tier() {
+        // ADR-106: ceiling grows for large files, weak most;
+        // forcing limits are the earlier trigger.
+        assert_eq!(patch_or_abort_round_limit(StrengthTier::Weak), 2);
+        assert_eq!(patch_or_abort_round_limit(StrengthTier::Standard), 1);
+        assert_eq!(patch_or_abort_round_limit(StrengthTier::Strong), 1);
+        assert_eq!(
+            orientation_units_cap(StrengthTier::Weak, REFERENCE_MAX_BYTES),
+            MAX_ORIENTATION_UNITS
+        );
+        assert_eq!(orientation_units_cap(StrengthTier::Weak, 136 * 1024), 14);
+        assert_eq!(
+            orientation_units_cap(StrengthTier::Standard, 136 * 1024),
+            12
+        );
+        assert_eq!(orientation_units_cap(StrengthTier::Strong, 136 * 1024), 8);
+    }
+
+    #[test]
+    fn deadline_tight_needs_observed_latency() {
+        // ADR-106: no observed latency, no shrink — sizing
+        // never guesses.
+        let root = temp_root("deadline-tight");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        let (mut planner, _events) = repair_planner(&root, 9);
+        planner.deadline =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(90_000));
+        assert!(!planner.deadline_tight_for("code"));
+        planner
+            .observed_latency_ms
+            .insert("code-model".to_string(), 60_000);
+        assert!(planner.deadline_tight_for("code"));
+        planner.deadline =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(300_000));
+        assert!(!planner.deadline_tight_for("code"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn whole_file_read_of_a_large_file_answers_block_index() {
         // Wave-19 dogfood: a whole-file (or unknown-hash) read
         // of a large file used to abort the run. It now answers
@@ -14622,7 +15110,7 @@ mod tests {
             whole.section
         );
         assert!(whole.section.contains("Valid blocks"), "{}", whole.section);
-        assert!(whole.section.len() <= 4096 + 256, "{}", whole.section.len());
+        assert!(whole.section.len() <= 2048 + 256, "{}", whole.section.len());
         let unknown = planner
             .read_inline(Path::new("src/lib.rs"), Some("6019FB51D4CE0609"))
             .expect("index answer, not abort");

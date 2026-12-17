@@ -402,6 +402,25 @@ pub enum AgentEventKind {
         missing_count: u32,
         detail: String,
     },
+    /// ADR-106: the coder kept orienting after the slice already
+    /// showed the task-relevant blocks of a large file, so the
+    /// harness denied further orientation and forced
+    /// patch/done/abort with the shown-blocks summary. `detail`
+    /// names the limit spent and what was shown.
+    OrientationForced {
+        role: String,
+        model: String,
+        detail: String,
+    },
+    /// ADR-106: deadline-aware call sizing acted — a faster
+    /// observed fallback was preferred, the slice was shrunk, or
+    /// a call that could not finish inside the reserve was not
+    /// started. `detail` states remaining time and the observed
+    /// latencies the decision used.
+    DeadlineSizing {
+        role: String,
+        detail: String,
+    },
     CostExceeded {
         role: Option<String>,
         spent_micros: u64,
