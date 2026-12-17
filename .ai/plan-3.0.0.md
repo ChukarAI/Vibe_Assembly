@@ -24,14 +24,15 @@ switch, conversation list, chat→agent-task handoff, run observation inside the
 chat surface). Today chat is a fallback path, not a mode. Desktop ships
 Windows-only; Linux is headless CLI/agent only, no macOS asset.
 
-### 2. Optional Vibe Local connection — MOSTLY EXISTS
+### 2. Optional Vibe Local connection — IMPLEMENTED (Wave 27, ADR-113; desktop visual verdict pending)
 Exists: `va-core::local_node` — probe `GET /v1/models` on 127.0.0.1:20129,
 LAN UDP discovery with token auth, `available_model_pool` includes Vibe Local
 when Router offline, desktop catalogue merges it, direct local chat works.
 Assembly already runs fully without it (free APIs via Router/gateways).
-Missing: auto-discovery *offer* flow (detect → offer install/connect only when
-user chooses a local model), local endpoint as a first-class role-map target
-with stated tier, health/quality surfacing in desktop. Small.
+Wave 27 landed the missing pieces: auto-discovery *offer* flow (detect →
+offer connect, decline remembered, doctor reset re-offers; never silent),
+`local:<model-id>` role-map target with stated tier (unknown = Weak
+fail-closed), health badge in desktop + doctor. No install bundling.
 
 ### 3. Conversation/workspace sync with Vibe Chat phone — MISSING
 Exists: durable run registry (record + JSONL events + checkpoint + resume),

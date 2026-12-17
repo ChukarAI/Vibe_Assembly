@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 869 tests in the workspace (867 passing locally; the 2
+**Current status:** 913 tests in the workspace (911 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -518,15 +518,28 @@ deterministic and independent; `--judge-model` is reported for audit and display
   shape; the sender IP wins over unresolvable hostnames). Announced workers
   are then enriched through their own `GET /v1/models`; no replies is a
   normal empty result.
-- `up` probes both nodes, spawns `vibe-local serve` from sibling release
-  paths when offline, and reports LAN workers in human and `--json` output;
-  `doctor` checks the local node informationally; `models` and
-  `run --auto-combo` merge zero-cost local models when the router is offline.
-- Liquid Glass merges router, local, and LAN catalogues without duplicates,
-  badges local models (`Vulkan` / `CUDA` / `CPU` / `LAN`, `$0 / local`), and
-  routes composer turns directly to the node's `/v1/chat/completions` when
-  the router is offline. After a local turn the Session drawer and status
-  strip show live tok/s, the backend, and `$0.00` spend.
+- Detection never adds a provider silently (ADR-113): a detected node is
+  *offered* — desktop model menu, `doctor --accept-local` /
+  `--decline-local` / `--reset-local-offer` (human + agent CLI, MCP
+  `local_offer`) — and the answer persists in `.ai/local_node.json`
+  (decline remembered across restarts; only an explicit reset re-offers;
+  no node at all is informational, never an error). Only after accept do
+  local/LAN models join the pool, `models`, `run --auto-combo`, and the
+  desktop catalogue. `up` still probes both nodes and spawns
+  `vibe-local serve` from sibling release paths when offline.
+- The role map can target the accepted node: `"model": "local:<model-id>"`
+  (fallbacks may mix Router and local candidates), validated against the
+  node's live catalogue, priced $0, with the tier stated honestly from
+  model identity (`weak · 1.7B in model id`; unknown size is Weak,
+  fail-closed). All-local runs need no Router at all.
+- Liquid Glass merges router, local, and LAN catalogues without duplicates
+  (after accept), badges local models (`Vulkan` / `CUDA` / `CPU` / `LAN`,
+  `$0 / local · <stated tier>`), shows a health badge in the status bar
+  (`Vibe Local · 3 ms · <model>`; doctor prints the same health line),
+  and routes composer turns directly to the node's
+  `/v1/chat/completions` when the router is offline. After a local turn
+  the Session drawer and status strip show live tok/s, the backend, and
+  `$0.00` spend.
 
 | Variable | Purpose |
 |---|---|
