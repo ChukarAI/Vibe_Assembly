@@ -177,6 +177,15 @@ const GRAPH_QUERY_FIELDS: &[FieldSpec] = &[
     field("depth", FieldKind::Number),
 ];
 
+/// Atomic-step declaration (ADR-098): the defined symbol and
+/// the full definition+sites file set that must change
+/// together. Shape/justification are validated in the planner
+/// against the graph; strict decoding here only bounds keys.
+const ATOMIC_FIELDS: &[FieldSpec] = &[
+    field("symbol", FieldKind::Text),
+    field("files", FieldKind::Array),
+];
+
 const BOSS_PLAN_FIELDS: &[FieldSpec] = &[
     field("files", FieldKind::Array),
     nested("targets", FieldKind::Array, TARGET_FIELDS),
@@ -190,6 +199,9 @@ const BOSS_PLAN_FIELDS: &[FieldSpec] = &[
     // carrying only `graph_query` asks the live graph and is
     // re-prompted with the bounded answer.
     optional_nested("graph_query", FieldKind::Object, GRAPH_QUERY_FIELDS),
+    // Atomic multi-file step (ADR-098): null or absent means an
+    // ordinary step under the tier caps.
+    optional_nested("atomic", FieldKind::Object, ATOMIC_FIELDS),
 ];
 
 /// Code patch fields, including the legacy aliases (`path`,
@@ -770,6 +782,32 @@ fn parse_numeric_string(text: &str) -> Option<serde_json::Number> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn atomic_envelope_strict_nested_keys() {
+        // ADR-098: `atomic` is a known nested Boss-plan field;
+        // unknown nested keys reject by name, and an empty
+        // object placeholder is omitted like other optional
+        // fields (ADR-089).
+        let value: Value = serde_json::from_str(
+            r#"{"targets":[],"done":false,"atomic":{"symbol":"format_price","files":["src/pricing.rs","src/cart.rs"]}}"#,
+        )
+        .unwrap();
+        assert!(check_envelope(EnvelopeKind::BossPlan, &value).is_ok());
+        let bad: Value = serde_json::from_str(
+            r#"{"targets":[],"done":false,"atomic":{"symbol":"format_price","files":[],"force":true}}"#,
+        )
+        .unwrap();
+        let rejection = check_envelope(EnvelopeKind::BossPlan, &bad).unwrap_err();
+        assert_eq!(rejection.field, "atomic.force");
+        let mut empty: Value =
+            serde_json::from_str(r#"{"targets":[],"done":false,"atomic":{}}"#).unwrap();
+        let repairs = repair_envelope(EnvelopeKind::BossPlan, &mut empty);
+        assert!(empty.get("atomic").is_none(), "empty placeholder omitted");
+        assert!(repairs
+            .iter()
+            .any(|r| r.field == "atomic" && r.coercion == "empty_object_omitted"));
+    }
 
     #[test]
     fn graph_query_envelope_strict_and_numeric_string_depth() {

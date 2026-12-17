@@ -39,7 +39,7 @@ pub trait Planner {
     /// Called when a patch or verification fails. Return `true` to let the
     /// planner attempt a recovery (Debug feedback loop); the default keeps the
     /// original fail-fast behaviour.
-    fn on_failure(&mut self, _failure: &StepFailure) -> bool {
+    fn on_failure(&mut self, _failure: &StepFailure, _session: &Session) -> bool {
         false
     }
 
@@ -1658,7 +1658,7 @@ impl Engine {
                 verification_failure: !matches!(failure.command.as_str(), "patch" | "rewrite"),
             });
         }
-        Ok(planner.on_failure(failure))
+        Ok(planner.on_failure(failure, session))
     }
 
     /// Re-hash every block of a just-modified file so the pinned working-set
@@ -1917,7 +1917,7 @@ mod tests {
             })
         }
 
-        fn on_failure(&mut self, _failure: &StepFailure) -> bool {
+        fn on_failure(&mut self, _failure: &StepFailure, _session: &Session) -> bool {
             true
         }
     }
@@ -1937,7 +1937,7 @@ mod tests {
             Ok(action)
         }
 
-        fn on_failure(&mut self, _failure: &StepFailure) -> bool {
+        fn on_failure(&mut self, _failure: &StepFailure, _session: &Session) -> bool {
             self.recoveries += 1;
             true
         }

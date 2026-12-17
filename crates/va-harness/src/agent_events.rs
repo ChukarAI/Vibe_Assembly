@@ -276,6 +276,23 @@ pub enum AgentEventKind {
         name: String,
         source: String,
     },
+    /// An atomic multi-file step moved (ADR-098): `phase` is
+    /// `declared` (Boss declaration justified, caps raised for
+    /// this step only), `remainder_pending` (a partial edit is
+    /// expected progress; the engine proceeds to the declared
+    /// remainder instead of debug-repairing a known-incomplete
+    /// state), `debug_round` (gate failed after the full set
+    /// was attempted; one debug round over the whole set), or
+    /// `rolled_back` (that debug round also failed the gate;
+    /// every atomic file was restored to its pre-step
+    /// snapshot). `files` is the declared set; `detail` names
+    /// the pending/restored files or the failure.
+    AtomicStep {
+        symbol: String,
+        phase: String,
+        files: Vec<String>,
+        detail: String,
+    },
     /// Dependency-edge source for Boss slicing (ADR-082): whether
     /// rust-analyzer resolved edges were used, served from the
     /// fingerprint cache, or text edges carried the plan because

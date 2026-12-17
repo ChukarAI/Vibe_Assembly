@@ -84,6 +84,22 @@ impl StrengthTier {
         }
     }
 
+    /// Raised caps for one Boss-declared atomic step (ADR-098):
+    /// a signature / enum-variant change whose definition and
+    /// every site must land together or nothing compiles. The
+    /// raise is bounded and tier-aware — at most 6 files for
+    /// any tier, fewer targets for weaker coders — and it
+    /// applies to that step only. The slice byte budget is
+    /// deliberately NOT raised: a bigger file set still has to
+    /// fit the tier's prompt budget, eliding blocks past it.
+    pub fn atomic_step_caps(&self) -> (usize, usize) {
+        match self {
+            StrengthTier::Weak => (8, 4),
+            StrengthTier::Standard => (12, 6),
+            StrengthTier::Strong => (18, 6),
+        }
+    }
+
     /// Aggregate byte budget for block/full-file content in one
     /// code/debug slice (ADR-076), scaled with the step caps: a
     /// Weak step is one file, so one whole-file reference inline
@@ -678,6 +694,10 @@ mod tests {
         assert_eq!(StrengthTier::Weak.slice_budget_bytes(), 16 * 1024);
         assert_eq!(StrengthTier::Standard.slice_budget_bytes(), 28 * 1024);
         assert_eq!(StrengthTier::Strong.slice_budget_bytes(), 48 * 1024);
+        // ADR-098 atomic caps: raised, bounded at 6 files.
+        assert_eq!(StrengthTier::Weak.atomic_step_caps(), (8, 4));
+        assert_eq!(StrengthTier::Standard.atomic_step_caps(), (12, 6));
+        assert_eq!(StrengthTier::Strong.atomic_step_caps(), (18, 6));
         assert!(StrengthTier::Weak < StrengthTier::Standard);
         assert!(StrengthTier::Standard < StrengthTier::Strong);
     }

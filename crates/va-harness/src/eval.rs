@@ -220,6 +220,10 @@ pub struct EvalRunReport {
     /// Code reads inlined (ADR-097): orientation by reading.
     #[serde(default)]
     pub code_reads: u32,
+    /// Atomic steps declared (ADR-098): whether the Boss used
+    /// the definition+sites mechanism at all.
+    #[serde(default)]
+    pub atomic_steps: u32,
     /// Wire attempts sent, retries and fallbacks included.
     pub model_calls: u64,
     /// Prompt bytes sent (system + user, every attempt).
@@ -543,6 +547,7 @@ fn run_attempt_in(
         judge_rejections: stats.judge_rejections,
         graph_queries: planner.orientation_counts().0,
         code_reads: planner.orientation_counts().1,
+        atomic_steps: planner.atomic_step_count(),
         model_calls: total.calls,
         prompt_bytes: total.prompt_bytes(),
         system_bytes: total.system_bytes,

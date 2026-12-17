@@ -44,8 +44,8 @@ use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
 use crate::recipes::{discover_recipes, recipe_names, render_catalog, Recipe};
 use crate::repomap::{
-    extract_symbols, load_graph_cache, rust_analyzer_edges, store_graph_cache, GraphQuery,
-    GraphQueryKind, RepoEdge, RepoMap,
+    extract_symbols, load_graph_cache, rust_analyzer_edges, store_graph_cache, EdgeConfidence,
+    GraphQuery, GraphQueryKind, RepoEdge, RepoMap,
 };
 use crate::session::{hash_str, ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
 
@@ -342,6 +342,55 @@ struct Target {
     block_hash: Option<u64>,
 }
 
+/// One Boss-declared atomic step in flight (ADR-098): a
+/// definition plus every site that must change with it, or
+/// nothing compiles. The declaration raised the tier caps for
+/// this step only (see `StrengthTier::atomic_step_caps`); the
+/// slice byte budget was not raised. `snapshot` is each
+/// declared file's pre-step content, captured at declaration
+/// time, so a gate failure after the full set was attempted
+/// (plus one atomic debug round) rolls every file back
+/// together — never a half-applied signature change left as
+/// the workspace state. `patched_files` tracks progress
+/// through the set: while a remainder is pending, a partial
+/// edit is expected progress and the engine proceeds to the
+/// remainder instead of verifying or debug-repairing a
+/// known-incomplete state.
+#[derive(Debug, Clone)]
+struct AtomicStep {
+    symbol: String,
+    files: Vec<PathBuf>,
+    targets: Vec<Target>,
+    snapshot: Vec<(PathBuf, String)>,
+    patched_files: BTreeSet<PathBuf>,
+    /// Gate failures after the full set was attempted. The
+    /// first earns one debug round over the whole set; the
+    /// second rolls the set back.
+    gate_failures: u32,
+    /// `done:true` replies refused while a remainder was
+    /// pending (bounded, then the run aborts naming it).
+    done_refusals: u32,
+}
+
+impl AtomicStep {
+    fn remainder_files(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter(|f| !self.patched_files.contains(*f))
+            .cloned()
+            .collect()
+    }
+
+    fn remainder_targets(&self) -> Vec<Target> {
+        let remainder = self.remainder_files();
+        self.targets
+            .iter()
+            .filter(|t| remainder.contains(&t.file))
+            .cloned()
+            .collect()
+    }
+}
+
 /// Measured prompt/completion traffic for one role (ADR-075).
 ///
 /// Counted at the wire seam in `complete`: every attempt that is
@@ -523,6 +572,10 @@ pub struct LiveRouterPlanner {
     /// graph-query saving is measured, not assumed.
     graph_query_count: u32,
     code_read_count: u32,
+    /// Atomic steps declared this planner's lifetime
+    /// (ADR-098): eval reports it so an atomic-mechanism
+    /// effect is measured, not assumed from pass rates.
+    atomic_step_count: u32,
     /// Consecutive format failures in the current step (ADR-083):
     /// unparseable/truncated replies counted in `complete_json`,
     /// empty actions and malformed reads counted in
@@ -551,6 +604,21 @@ pub struct LiveRouterPlanner {
     /// is re-chosen on every planning round. `None` = no recipe
     /// chosen, the coder prompt carries no recipe text.
     plan_recipe: Option<Recipe>,
+    /// The atomic step in flight (ADR-098), if the Boss
+    /// declared one and it has neither passed the gate nor
+    /// rolled back. Scoped to that step: a non-atomic plan
+    /// clears it, and the raised caps die with it.
+    plan_atomic: Option<AtomicStep>,
+    /// Symbols whose atomic step already rolled back this
+    /// task (ADR-098): at most one rollback per symbol, and a
+    /// re-declaration is rejected with the sanctioned next
+    /// move, so rollback → redeclare cannot loop.
+    atomic_rollbacks: BTreeSet<String>,
+    /// Failure evidence from a rolled-back atomic step,
+    /// handed to the next Boss planning round as a delimited
+    /// section (like completion-review missing items) and
+    /// consumed there.
+    pending_atomic_failure: Option<String>,
     /// Eight harness surfaces, strictly reset to base at every task start.
     layers: HarnessLayers,
     /// Offline-mock: the no-op patch has been produced.
@@ -718,11 +786,15 @@ impl LiveRouterPlanner {
             prompt_usage: BTreeMap::new(),
             graph_query_count: 0,
             code_read_count: 0,
+            atomic_step_count: 0,
             format_failure_streak: 0,
             format_failure_step: 0,
             transport_retry_spent_ms: 0,
             transport_retry_step: 0,
             plan_recipe: None,
+            plan_atomic: None,
+            atomic_rollbacks: BTreeSet::new(),
+            pending_atomic_failure: None,
             layers: HarnessLayers::base(),
             offline_patched: false,
         }
@@ -1007,6 +1079,11 @@ impl LiveRouterPlanner {
         (self.graph_query_count, self.code_read_count)
     }
 
+    /// Atomic steps declared so far (ADR-098).
+    pub fn atomic_step_count(&self) -> u32 {
+        self.atomic_step_count
+    }
+
     /// Resolved role → model map for the roles actually used so far.
     /// Only roles the run resolved appear here — never a guess.
     pub fn models_used(&self) -> &BTreeMap<String, String> {
@@ -1112,6 +1189,9 @@ impl LiveRouterPlanner {
         self.transport_retry_spent_ms = 0;
         self.transport_retry_step = 0;
         self.plan_recipe = None;
+        self.plan_atomic = None;
+        self.atomic_rollbacks.clear();
+        self.pending_atomic_failure = None;
         // A new task re-reads the run records (ADR-067): runs that
         // finished since the last task are history for this one.
         self.run_experience = None;
@@ -2612,6 +2692,19 @@ impl LiveRouterPlanner {
         // numbers, so prompt and validation cannot disagree.
         let code_tier = self.role_tier("code");
         let (max_targets, max_files) = code_tier.step_caps();
+        // ADR-098: the raised caps an atomic declaration may
+        // use for one step, stated beside the ordinary caps so
+        // prompt and validation cannot disagree.
+        let (atomic_max_targets, atomic_max_files) = code_tier.atomic_step_caps();
+        // A rolled-back atomic step hands its gate failure to
+        // this planning round (ADR-098), consumed once the
+        // reply parses, like completion-review missing items.
+        let atomic_failure_section = match &self.pending_atomic_failure {
+            Some(detail) => format!(
+                "ATOMIC STEP ROLLED BACK — the previous atomic change failed verification after its debug round and every file was restored to its pre-step state. Do not re-declare it atomic; plan the smallest ordinary step that moves toward the TASK, or reply done:true if the TASK is already complete.\n{detail}\n\n"
+            ),
+            None => String::new(),
+        };
         // ADR-082: dependency edges near the task (<=1 KiB, empty
         // when nothing is near) so related files land in one step.
         let edge_section = self.boss_edge_section(session);
@@ -2624,7 +2717,7 @@ impl LiveRouterPlanner {
             .map_err(|e| EngineError::Aborted(format!("recipe catalog refused: {e}")))?;
         let catalog_section = render_catalog(&recipes);
         let prompt = format!(
-            "TASK\n{}\n\n{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
+            "TASK\n{}\n\n{}{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
              REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n{}\
              SESSION CONTEXT\n{}\n\n{}\n\
              Your job: identify the files and exact blocks needed for the next step of the task.\n\
@@ -2638,11 +2731,12 @@ impl LiveRouterPlanner {
              - Step size: at most {max_targets} targets across at most {max_files} file(s) in one step (coder tier: {code_tier}). Plan finer steps than that when the work allows; targets past the cap are deferred to later steps, not executed now.\n\
              - When DEPENDENCY EDGES are present, keep edge-adjacent files in the same step when the cap allows; an ambiguous edge names no target file, so do not guess one.\n\
              - Orient via graph first: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries); plan from the bounded answer. Ambiguous claims no target.\n\
-             - If the TASK changes a function signature or an enum variant, FIRST reply with a graph_query (callers for a function, used_by for a type) and no targets, then plan the definition plus EVERY caller/match site it names in one plan (targets past the cap defer, they are not dropped). A partial signature/variant change does not compile, so never plan only some of the sites.\n\
+             - Atomic change: if the TASK changes a function signature or an enum variant (definition + sites must compile together), declare \"atomic\":{{\"symbol\":\"<defined function/type name>\",\"files\":[definition file + EVERY caller/match-site file]}} and target every atomic file in this one plan; caps raise for this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Every atomic file must be linked to the symbol (graph edge or reference); an unrelated or over-cap atomic declaration is rejected. Otherwise reply \"atomic\":null. Graph_query first only if you do not know the sites. A partial signature/variant change does not compile, so never plan only some of the sites.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
             completion_missing_section,
+            atomic_failure_section,
             experience_section,
             // Lean inventory, no file heads (ADR-059).
             self.workspace_inventory(session, InventoryEvidence::Lean),
@@ -2676,6 +2770,9 @@ impl LiveRouterPlanner {
         // `envelope_rejected`. Rejections count toward the
         // ADR-083 format budget. A done plan carries no recipe.
         let mut denial_hint: Option<String> = None;
+        // ADR-098: the validated atomic declaration for this
+        // plan, if any; caps and snapshot below key off it.
+        let mut atomic_decl: Option<(String, Vec<PathBuf>)> = None;
         let mut denial_used = false;
         let mut graph_rounds = 0u32;
         let mut graph_answers: Vec<String> = Vec::new();
@@ -2791,8 +2888,22 @@ impl LiveRouterPlanner {
                     "recipe must be a recipe name or null; valid recipes: {valid}"
                 )),
             };
+            // ADR-098: an atomic declaration is validated
+            // against the graph and the tier's atomic caps
+            // before the plan is accepted; an unjustified or
+            // over-cap declaration is a structured rejection
+            // whose hint names the sanctioned next move, one
+            // denial re-prompt, then `envelope_rejected` —
+            // exactly the recipe path.
+            let chosen = chosen
+                .map_err(|detail| ("recipe", detail))
+                .and_then(|recipe| {
+                    self.validate_atomic_declaration(&value, code_tier)
+                        .map(|atomic| (recipe, atomic))
+                        .map_err(|detail| ("atomic", detail))
+                });
             match chosen {
-                Ok(recipe) => {
+                Ok((recipe, atomic)) => {
                     if let Some(recipe) = &recipe {
                         self.emit(
                             AgentEventKind::RecipeAttached {
@@ -2803,13 +2914,14 @@ impl LiveRouterPlanner {
                         );
                     }
                     self.plan_recipe = recipe;
+                    atomic_decl = atomic;
                     break value;
                 }
-                Err(detail) => {
+                Err((field, detail)) => {
                     self.emit(
                         AgentEventKind::EnvelopeRejected {
                             role: "boss".to_string(),
-                            field: "recipe".to_string(),
+                            field: field.to_string(),
                             detail: detail.clone(),
                         },
                         session,
@@ -2841,11 +2953,13 @@ impl LiveRouterPlanner {
         // The missing-items section reached the Boss and its reply
         // parsed: consume it (see the section's construction above).
         self.pending_completion_missing.clear();
+        self.pending_atomic_failure = None;
 
         if value.get("done").and_then(Value::as_bool) == Some(true) {
             self.boss_done = true;
             self.plan_targets.clear();
             self.plan_remainder_files.clear();
+            self.plan_atomic = None;
             self.emit_plan_checkpoint(session);
             return Ok(());
         }
@@ -2862,7 +2976,7 @@ impl LiveRouterPlanner {
                     .get("block_hash")
                     .or_else(|| item.get("hash"))
                     .and_then(Value::as_str);
-                let file_path = PathBuf::from(file);
+                let file_path = normalize_plan_path(file);
                 let block_hash =
                     hash_text.and_then(|h| resolve_hash(&file_path, h, &self.config.repo_root));
                 targets.push(Target {
@@ -2875,7 +2989,7 @@ impl LiveRouterPlanner {
             if let Some(files) = value.get("files").and_then(Value::as_array) {
                 for file in files.iter().filter_map(Value::as_str) {
                     targets.push(Target {
-                        file: PathBuf::from(file),
+                        file: normalize_plan_path(file),
                         block_hash: None,
                     });
                 }
@@ -2884,6 +2998,16 @@ impl LiveRouterPlanner {
         // De-duplicate on (file, hash).
         let mut seen = std::collections::HashSet::new();
         targets.retain(|t| seen.insert((t.file.clone(), t.block_hash)));
+        // ADR-098: a justified atomic declaration raises the
+        // caps for this step only; validation already bounded
+        // the declaration inside them, so an atomic plan is
+        // never sliced — slicing it would recreate the partial
+        // change it exists to prevent.
+        let (max_targets, max_files) = if atomic_decl.is_some() {
+            (atomic_max_targets, atomic_max_files)
+        } else {
+            (max_targets, max_files)
+        };
         // Cap the step (ADR-035, scaled by coder tier in ADR-081):
         // at most `max_targets` targets across at most `max_files`
         // distinct files, in the Boss's order. A target is kept
@@ -2924,6 +3048,44 @@ impl LiveRouterPlanner {
                 self.config.verification_command = Some(cmd.trim().to_string());
             }
         }
+        // ADR-098: arm the atomic step (or clear any previous
+        // one — the raise is scoped to this step). The
+        // snapshot is captured now, before the code call, so
+        // rollback restores the exact pre-step state.
+        self.plan_atomic = match &atomic_decl {
+            Some((symbol, files)) => {
+                self.atomic_step_count += 1;
+                let snapshot = files
+                    .iter()
+                    .map(|file| {
+                        let content = std::fs::read_to_string(self.config.repo_root.join(file))
+                            .unwrap_or_default();
+                        (file.clone(), content)
+                    })
+                    .collect();
+                self.emit(
+                    AgentEventKind::AtomicStep {
+                        symbol: symbol.clone(),
+                        phase: "declared".to_string(),
+                        files: files.iter().map(|f| display_rel_path(f)).collect(),
+                        detail: format!(
+                            "caps raised for this step only: at most {atomic_max_targets} targets across at most {atomic_max_files} files; slice byte budget unchanged"
+                        ),
+                    },
+                    session,
+                );
+                Some(AtomicStep {
+                    symbol: symbol.clone(),
+                    files: files.clone(),
+                    targets: targets.clone(),
+                    snapshot,
+                    patched_files: BTreeSet::new(),
+                    gate_failures: 0,
+                    done_refusals: 0,
+                })
+            }
+            None => None,
+        };
         self.plan_targets = targets;
         self.plan_remainder_files = remainder_files;
         // A sliced plan is not the whole step, so the run must re-plan
@@ -2962,6 +3124,262 @@ impl LiveRouterPlanner {
             },
             session,
         );
+    }
+
+    /// Validate a Boss atomic declaration (ADR-098). `Ok(None)`
+    /// is an ordinary step. A declaration must justify itself:
+    /// the symbol is defined exactly once in the workspace,
+    /// its definition file is in the set, every other file is
+    /// linked to the symbol by an exact/resolved graph edge
+    /// or a textual reference (ambiguous edges claim no
+    /// target and justify nothing), the plan targets every
+    /// atomic file and no file outside the set, and the set
+    /// fits the tier's atomic caps. Every rejection names the
+    /// sanctioned next move for the denial re-prompt.
+    fn validate_atomic_declaration(
+        &self,
+        value: &Value,
+        code_tier: StrengthTier,
+    ) -> Result<Option<(String, Vec<PathBuf>)>, String> {
+        let Some(atomic) = value.get("atomic") else {
+            return Ok(None);
+        };
+        if atomic.is_null() {
+            return Ok(None);
+        }
+        let (atomic_max_targets, atomic_max_files) = code_tier.atomic_step_caps();
+        let hint = format!(
+            "declare atomic only for a definition+sites change that must compile together (at most {atomic_max_targets} targets across at most {atomic_max_files} files, every atomic file targeted), or reply \"atomic\":null and plan an ordinary step"
+        );
+        let Some(obj) = atomic.as_object() else {
+            return Err(format!(
+                "atomic must be null or {{\"symbol\":\"defined-name\",\"files\":[\"relative/path\"]}}; {hint}"
+            ));
+        };
+        let symbol = obj
+            .get("symbol")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+            })
+            .ok_or_else(|| format!("atomic.symbol must name the defined function/type; {hint}"))?;
+        // `Shape::Triangle` names the enum that must change;
+        // the definition that justifies the set is `Shape`.
+        let symbol = symbol.split("::").next().unwrap_or(symbol).to_string();
+        if self.atomic_rollbacks.contains(&symbol) {
+            return Err(format!(
+                "atomic step for `{symbol}` already rolled back this task; do not re-declare it atomic — plan the smallest ordinary step toward the TASK"
+            ));
+        }
+        let Some(file_list) = obj.get("files").and_then(Value::as_array) else {
+            return Err(format!(
+                "atomic.files must list the definition file plus every site file; {hint}"
+            ));
+        };
+        let mut files: Vec<PathBuf> = Vec::new();
+        for item in file_list {
+            let Some(text) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(format!(
+                    "atomic.files entries must be relative paths; {hint}"
+                ));
+            };
+            let path = normalize_plan_path(text);
+            if path.is_absolute()
+                || path.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                    )
+                })
+                || text.contains(':')
+                || is_secret_read_path(&path)
+            {
+                return Err(format!(
+                    "atomic file `{text}` must be a workspace-relative non-secret path; {hint}"
+                ));
+            }
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        if files.len() < 2 {
+            return Err(format!(
+                "atomic declares {} file(s); a one-file change needs no atomic declaration — {hint}",
+                files.len()
+            ));
+        }
+        if files.len() > atomic_max_files {
+            return Err(format!(
+                "atomic declares {} files, over the {atomic_max_files}-file atomic cap for tier {code_tier}; name only the definition and its sites, or {hint}",
+                files.len()
+            ));
+        }
+        // The plan must target exactly the atomic set.
+        let mut planned_files: Vec<PathBuf> = Vec::new();
+        let mut planned_targets = 0usize;
+        if let Some(list) = value.get("targets").and_then(Value::as_array) {
+            for item in list {
+                if let Some(file) = item
+                    .get("file")
+                    .or_else(|| item.get("path"))
+                    .and_then(Value::as_str)
+                {
+                    planned_targets += 1;
+                    let path = normalize_plan_path(file);
+                    if !planned_files.contains(&path) {
+                        planned_files.push(path);
+                    }
+                }
+            }
+        }
+        if planned_files.is_empty() {
+            if let Some(list) = value.get("files").and_then(Value::as_array) {
+                for file in list.iter().filter_map(Value::as_str) {
+                    planned_targets += 1;
+                    let path = normalize_plan_path(file);
+                    if !planned_files.contains(&path) {
+                        planned_files.push(path);
+                    }
+                }
+            }
+        }
+        if planned_targets > atomic_max_targets {
+            return Err(format!(
+                "atomic plan carries {planned_targets} targets, over the {atomic_max_targets}-target atomic cap for tier {code_tier}; target one block per site, or {hint}"
+            ));
+        }
+        for file in &files {
+            if !planned_files.contains(file) {
+                return Err(format!(
+                    "atomic file {} is declared but not targeted; target every atomic file in this plan, or {hint}",
+                    display_rel_path(file)
+                ));
+            }
+        }
+        for file in &planned_files {
+            if !files.contains(file) {
+                return Err(format!(
+                    "planned file {} is outside the atomic set; include it in atomic.files if it must change with `{symbol}`, or drop it from this step",
+                    display_rel_path(file)
+                ));
+            }
+        }
+        // Justification from the graph where available.
+        let Some(map) = &self.repomap_map else {
+            return Err(format!(
+                "atomic declaration for `{symbol}` cannot be justified without a repository map; {hint}"
+            ));
+        };
+        let mut definition_files: Vec<PathBuf> = Vec::new();
+        for (path, entry) in &map.files {
+            if entry.symbols.iter().any(|s| s.name == symbol) && !definition_files.contains(path) {
+                definition_files.push(path.clone());
+            }
+        }
+        if definition_files.is_empty() {
+            return Err(format!(
+                "atomic symbol `{symbol}` is not defined in the workspace; name the defined function/type that changes (for a new enum variant, the enum), or {hint}"
+            ));
+        }
+        if definition_files.len() > 1 {
+            return Err(format!(
+                "atomic symbol `{symbol}` has {} definitions ({}); ambiguous identity justifies no atomic set — graph_query first, or {hint}",
+                definition_files.len(),
+                definition_files
+                    .iter()
+                    .map(|f| display_rel_path(f))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let definition_file = definition_files.into_iter().next().expect("one definition");
+        if !files.contains(&definition_file) {
+            return Err(format!(
+                "atomic set for `{symbol}` omits its definition file {}; include it, or {hint}",
+                display_rel_path(&definition_file)
+            ));
+        }
+        let edges = map.edges_with_resolved(&self.resolved_edges);
+        for file in &files {
+            if *file == definition_file {
+                continue;
+            }
+            let graph_linked = edges.iter().any(|edge| {
+                edge.from_file == *file
+                    && edge.to_file.as_ref() == Some(&definition_file)
+                    && edge.to_symbol == symbol
+                    && matches!(
+                        edge.confidence,
+                        EdgeConfidence::Exact | EdgeConfidence::Resolved
+                    )
+            });
+            if graph_linked {
+                continue;
+            }
+            // Where the graph has no edge (fully-qualified use,
+            // a match site the extractor cannot see), a textual
+            // reference is the justification. A file with
+            // neither is unrelated per the graph and rejects.
+            let text_linked = std::fs::read_to_string(self.config.repo_root.join(file))
+                .map(|content| contains_symbol_word(&content, &symbol))
+                .unwrap_or(false);
+            if !text_linked {
+                return Err(format!(
+                    "atomic file {} is unrelated to `{symbol}` per the graph (no exact/resolved edge and no reference); drop it from the atomic set, or {hint}",
+                    display_rel_path(file)
+                ));
+            }
+        }
+        Ok(Some((symbol, files)))
+    }
+
+    /// Roll the atomic set back to its pre-step snapshot
+    /// (ADR-098) and clear it. Returns the restored files.
+    /// Best-effort per file: a restore that fails is named in
+    /// the event detail, never silent.
+    fn rollback_atomic(&mut self, session: &Session, detail: &str) -> Vec<PathBuf> {
+        let Some(atomic) = self.plan_atomic.take() else {
+            return Vec::new();
+        };
+        let mut restored = Vec::new();
+        let mut failures = Vec::new();
+        for (file, content) in &atomic.snapshot {
+            let full = self.config.repo_root.join(file);
+            match va_core::runtime::AtomicStateSync::write_atomic(
+                full.as_path(),
+                content.as_bytes(),
+            ) {
+                Ok(()) => restored.push(file.clone()),
+                Err(e) => failures.push(format!("{}: {e}", display_rel_path(file))),
+            }
+        }
+        self.atomic_rollbacks.insert(atomic.symbol.clone());
+        self.repomap_dirty = true;
+        self.emit(
+            AgentEventKind::AtomicStep {
+                symbol: atomic.symbol.clone(),
+                phase: "rolled_back".to_string(),
+                files: atomic.files.iter().map(|f| display_rel_path(f)).collect(),
+                detail: if failures.is_empty() {
+                    format!(
+                        "{detail}; restored {} file(s) to the pre-step snapshot",
+                        restored.len()
+                    )
+                } else {
+                    format!(
+                        "{detail}; restored {} file(s), FAILED to restore {}",
+                        restored.len(),
+                        failures.join(", ")
+                    )
+                },
+            },
+            session,
+        );
+        restored
     }
 
     /// Whether the next call is a Debug round: a previous step failed
@@ -3019,6 +3437,38 @@ impl LiveRouterPlanner {
     /// exactly those words. Rendered on every code/debug call,
     /// sliced or not — a small Boss plan creates the same mismatch.
     fn step_scope_line(&self) -> String {
+        // ADR-098: an atomic slice names the whole set, what
+        // already landed, and what is still pending — the
+        // coder must patch every pending file, and a partial
+        // reply is progress toward the remainder, never done.
+        if let Some(atomic) = &self.plan_atomic {
+            let pending = atomic
+                .remainder_files()
+                .iter()
+                .map(|f| display_rel_path(f))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let patched = if atomic.patched_files.is_empty() {
+                "none yet".to_string()
+            } else {
+                atomic
+                    .patched_files
+                    .iter()
+                    .map(|f| display_rel_path(f))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if pending.is_empty() {
+                return format!(
+                    "STEP SCOPE: ATOMIC STEP for `{}` — every declared file was patched but verification failed; the whole set is shown below. Fix the failure across the set; a partial fix does not compile either.",
+                    atomic.symbol
+                );
+            }
+            return format!(
+                "STEP SCOPE: ATOMIC STEP for `{}` — the definition and every site below must change together or nothing compiles. Already patched: {patched}. Still pending: {pending}. Patch EVERY pending file in this reply; do not reply done:true while any pending file is unpatched.",
+                atomic.symbol
+            );
+        }
         let mut files: Vec<String> = Vec::new();
         for target in &self.plan_targets {
             let file = display_rel_path(&target.file);
@@ -3743,20 +4193,151 @@ impl LiveRouterPlanner {
         }
         match outcome {
             CodeOutcome::Done => {
+                // ADR-098: done:true while an atomic remainder
+                // is pending is not completion — the partial
+                // state does not compile and is never reported
+                // ok. Proceed to the declared remainder; a
+                // coder that keeps declaring done over it
+                // aborts honestly after two refusals, with the
+                // set rolled back.
+                if let Some(atomic) = &mut self.plan_atomic {
+                    let remainder = atomic.remainder_files();
+                    if !remainder.is_empty() {
+                        atomic.done_refusals += 1;
+                        let refusals = atomic.done_refusals;
+                        let symbol = atomic.symbol.clone();
+                        let files: Vec<String> =
+                            atomic.files.iter().map(|f| display_rel_path(f)).collect();
+                        if refusals > 2 {
+                            self.rollback_atomic(
+                                session,
+                                "coder declared done over a pending atomic remainder",
+                            );
+                            return Ok(Action::Abort {
+                                reason: format!(
+                                    "atomic step for `{symbol}` incomplete: coder declared done:true with {} file(s) still pending ({})",
+                                    remainder.len(),
+                                    remainder
+                                        .iter()
+                                        .map(|f| display_rel_path(f))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ),
+                                stop_reason: None,
+                            });
+                        }
+                        self.plan_targets = atomic.remainder_targets();
+                        self.plan_remainder_files = remainder.clone();
+                        self.boss_done = true;
+                        self.emit(
+                            AgentEventKind::AtomicStep {
+                                symbol,
+                                phase: "remainder_pending".to_string(),
+                                files,
+                                detail: format!(
+                                    "done:true refused; proceeding to pending file(s): {}",
+                                    remainder
+                                        .iter()
+                                        .map(|f| display_rel_path(f))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ),
+                            },
+                            session,
+                        );
+                        return self.code_action(session);
+                    }
+                }
                 self.plan_targets.clear();
                 self.plan_remainder_files.clear();
                 self.next_terminal_action(session)
             }
-            CodeOutcome::Abort(reason) => Ok(Action::Abort {
-                reason,
-                stop_reason: abort_stop_reason,
-            }),
+            CodeOutcome::Abort(reason) => {
+                // ADR-098: an abort mid-atomic-step must not
+                // leave a half-applied set as workspace state.
+                if self
+                    .plan_atomic
+                    .as_ref()
+                    .is_some_and(|a| !a.patched_files.is_empty())
+                {
+                    self.rollback_atomic(session, "coder aborted mid-atomic-step");
+                } else {
+                    self.plan_atomic = None;
+                }
+                Ok(Action::Abort {
+                    reason,
+                    stop_reason: abort_stop_reason,
+                })
+            }
             CodeOutcome::Actions(patches) => {
-                self.plan_targets.clear();
-                self.plan_remainder_files.clear();
                 self.verification_emitted = false;
                 self.canonical_verification_emitted = false;
                 self.canonical_test_emitted = false;
+                // ADR-098: track progress through the atomic
+                // set. A partial reply that patched at least
+                // one new declared file is expected progress:
+                // the next call targets the declared remainder
+                // directly — no gate, no debug round on a
+                // known-incomplete state. A reply that made no
+                // new progress falls through to the gate, whose
+                // failure `on_failure` routes to the remainder.
+                let mut remainder_targets: Vec<Target> = Vec::new();
+                let mut remainder_files: Vec<PathBuf> = Vec::new();
+                if let Some(atomic) = &mut self.plan_atomic {
+                    let before = atomic.patched_files.len();
+                    for action in &patches {
+                        let path = match action {
+                            Action::Patch { path, .. } | Action::Rewrite { path, .. } => {
+                                Some(path)
+                            }
+                            _ => None,
+                        };
+                        if let Some(path) = path {
+                            if atomic.files.contains(path) {
+                                atomic.patched_files.insert(path.clone());
+                            }
+                        }
+                    }
+                    let remainder = atomic.remainder_files();
+                    if !remainder.is_empty() && atomic.patched_files.len() > before {
+                        remainder_targets = atomic.remainder_targets();
+                        remainder_files = remainder;
+                    }
+                }
+                if remainder_files.is_empty() {
+                    self.plan_targets.clear();
+                    self.plan_remainder_files.clear();
+                } else {
+                    let (symbol, files) = self
+                        .plan_atomic
+                        .as_ref()
+                        .map(|a| {
+                            (
+                                a.symbol.clone(),
+                                a.files.iter().map(|f| display_rel_path(f)).collect(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.emit(
+                        AgentEventKind::AtomicStep {
+                            symbol,
+                            phase: "remainder_pending".to_string(),
+                            files,
+                            detail: format!(
+                                "partial atomic edit is expected progress; proceeding to pending file(s) without verification: {}",
+                                remainder_files
+                                    .iter()
+                                    .map(|f| display_rel_path(f))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        },
+                        session,
+                    );
+                    self.plan_targets = remainder_targets;
+                    self.plan_remainder_files = remainder_files;
+                    self.boss_done = true;
+                }
                 self.pending_actions.extend(patches);
                 self.pending_actions
                     .pop_front()
@@ -4682,6 +5263,10 @@ impl LiveRouterPlanner {
         if let Some(action) = self.next_gate_action()? {
             return Ok(action);
         }
+        // ADR-098: the gate passed on the full atomic set —
+        // the step is complete and its snapshot is discarded.
+        // (A rejecting completion review replans ordinarily.)
+        self.plan_atomic = None;
         if !self.completion_review_applies() {
             return Ok(Action::Done);
         }
@@ -5246,7 +5831,7 @@ impl Planner for LiveRouterPlanner {
         self.code_action(session)
     }
 
-    fn on_failure(&mut self, failure: &StepFailure) -> bool {
+    fn on_failure(&mut self, failure: &StepFailure, session: &Session) -> bool {
         // Mock/offline runs keep deterministic fail-fast semantics.
         if !self.is_live() {
             return false;
@@ -5277,12 +5862,153 @@ impl Planner for LiveRouterPlanner {
             raw,
             VERIFY_STDERR_BYTES,
         ));
+        // ADR-098 atomic routing. Three shapes:
+        // - a write failure inside the set: the failed file is
+        //   un-marked and the remainder (it included) is
+        //   re-targeted whole-file with the failure evidence;
+        // - a verification failure while a declared remainder
+        //   is pending: expected progress, not stagnation and
+        //   not a debug loop — diagnostics are cleared, the
+        //   failure is not counted or reflected on, and the
+        //   engine proceeds to the remainder;
+        // - a verification failure after the full set was
+        //   attempted: the first earns one debug round over
+        //   the whole set (never just the last-patched file);
+        //   the second rolls every file back to the pre-step
+        //   snapshot and replans with the evidence.
+        let mut atomic_handled = false;
+        let mut atomic_expected_progress = false;
+        if self.plan_atomic.is_some() {
+            atomic_handled = true;
+            let write_failure = matches!(failure.command.as_str(), "patch" | "rewrite");
+            if write_failure {
+                if let Some(atomic) = &mut self.plan_atomic {
+                    if let Some(file) = &failure.file {
+                        atomic.patched_files.remove(&normalize_plan_path(file));
+                    }
+                    self.plan_targets = atomic
+                        .remainder_files()
+                        .into_iter()
+                        .map(|file| Target {
+                            file,
+                            block_hash: None,
+                        })
+                        .collect();
+                    self.plan_remainder_files = atomic.remainder_files();
+                }
+                self.boss_done = true;
+            } else {
+                let remainder = self
+                    .plan_atomic
+                    .as_ref()
+                    .map(|a| a.remainder_files())
+                    .unwrap_or_default();
+                if !remainder.is_empty() {
+                    atomic_expected_progress = true;
+                    self.last_diagnostics.clear();
+                    self.last_failure_detail = None;
+                    if let Some(atomic) = &self.plan_atomic {
+                        self.plan_targets = atomic.remainder_targets();
+                        self.emit(
+                            AgentEventKind::AtomicStep {
+                                symbol: atomic.symbol.clone(),
+                                phase: "remainder_pending".to_string(),
+                                files: atomic
+                                    .files
+                                    .iter()
+                                    .map(|f| display_rel_path(f))
+                                    .collect(),
+                                detail: format!(
+                                    "verification failure with a declared remainder pending is expected progress, not stagnation; proceeding to: {}",
+                                    remainder
+                                        .iter()
+                                        .map(|f| display_rel_path(f))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ),
+                            },
+                            session,
+                        );
+                    }
+                    self.plan_remainder_files = remainder;
+                    self.boss_done = true;
+                } else {
+                    let gate_failures = {
+                        let atomic = self.plan_atomic.as_mut().expect("checked above");
+                        atomic.gate_failures += 1;
+                        atomic.gate_failures
+                    };
+                    if gate_failures == 1 {
+                        if let Some(atomic) = &self.plan_atomic {
+                            self.plan_targets = atomic
+                                .files
+                                .iter()
+                                .map(|file| Target {
+                                    file: file.clone(),
+                                    block_hash: None,
+                                })
+                                .collect();
+                            self.emit(
+                                AgentEventKind::AtomicStep {
+                                    symbol: atomic.symbol.clone(),
+                                    phase: "debug_round".to_string(),
+                                    files: atomic
+                                        .files
+                                        .iter()
+                                        .map(|f| display_rel_path(f))
+                                        .collect(),
+                                    detail: "gate failed after the full atomic set was attempted; one debug round over the whole set".to_string(),
+                                },
+                                session,
+                            );
+                        }
+                        self.plan_remainder_files.clear();
+                        self.boss_done = true;
+                    } else {
+                        let detail = self
+                            .last_failure_detail
+                            .clone()
+                            .unwrap_or_else(|| failure.detail.clone());
+                        self.rollback_atomic(
+                            session,
+                            "gate failed after the full atomic set and its debug round",
+                        );
+                        self.pending_atomic_failure =
+                            Some(crate::diagnostics::truncate_observation(&detail, 2048));
+                        self.last_diagnostics.clear();
+                        self.last_failure_detail = None;
+                        self.plan_targets.clear();
+                        self.plan_remainder_files.clear();
+                        self.boss_done = false;
+                    }
+                }
+            }
+        }
         // Count verification failures per file: a patch that fails to
         // apply (command "patch") is not a verification failure and
         // never makes a rewrite eligible. Verification failures carry
         // no file, so attribute them to the last patched file, or the
         // first plan target when nothing was patched yet.
-        if failure.command != "patch" {
+        // ADR-098: a full-set atomic gate failure counts
+        // against every declared file, so the atomic debug
+        // round offers whole-file rewrite for any of them —
+        // counting only the last-patched file left the other
+        // sites rewrite-ineligible, and a coder rewrite
+        // attempt there aborted the run live.
+        let atomic_full_set_failure = atomic_handled
+            && !atomic_expected_progress
+            && !matches!(failure.command.as_str(), "patch" | "rewrite")
+            && self
+                .plan_atomic
+                .as_ref()
+                .is_some_and(|a| a.remainder_files().is_empty());
+        if atomic_full_set_failure {
+            if let Some(atomic) = &self.plan_atomic {
+                for file in &atomic.files {
+                    *self.failed_verifications.entry(file.clone()).or_insert(0) += 1;
+                }
+            }
+        } else if failure.command != "patch" && !atomic_expected_progress {
             let file = failure
                 .file
                 .as_ref()
@@ -5298,7 +6024,10 @@ impl Planner for LiveRouterPlanner {
         // the *new* hash by the stable signature captured before patching.
         // A rewrite carries no signature, so its file is re-targeted as a
         // whole (block_hash `None`) — Debug sees every block of it.
-        if let Some((file, signature)) = self.last_patch.clone() {
+        // ADR-098: an atomic failure already re-targeted above.
+        if atomic_handled {
+            // Targets and boss_done set by the atomic routing.
+        } else if let Some((file, signature)) = self.last_patch.clone() {
             let full = self.config.repo_root.join(&file);
             let retargeted = match signature {
                 Some(signature) => std::fs::read_to_string(&full).ok().and_then(|content| {
@@ -5319,19 +6048,21 @@ impl Planner for LiveRouterPlanner {
             self.plan_remainder_files.clear();
             self.boss_done = false;
         }
-        let evidence = failure.detail.lines().take(5).collect::<Vec<_>>().join(" ");
-        if let Some(base) = self.layers.get("c3_memory").map(str::to_string) {
-            let _ = self.layers.set(
-                "c3_memory",
-                format!(
-                    "{base}\nFailure evidence for `{}` ({}): {}",
-                    failure.command,
-                    failure.language,
-                    evidence.trim()
-                ),
-            );
+        if !atomic_expected_progress {
+            let evidence = failure.detail.lines().take(5).collect::<Vec<_>>().join(" ");
+            if let Some(base) = self.layers.get("c3_memory").map(str::to_string) {
+                let _ = self.layers.set(
+                    "c3_memory",
+                    format!(
+                        "{base}\nFailure evidence for `{}` ({}): {}",
+                        failure.command,
+                        failure.language,
+                        evidence.trim()
+                    ),
+                );
+            }
+            self.reflect(failure);
         }
-        self.reflect(failure);
         self.verification_emitted = false;
         self.canonical_verification_emitted = false;
         self.canonical_test_emitted = false;
@@ -5437,6 +6168,39 @@ const MAX_BOSS_GRAPH_QUERIES: u32 = 4;
 /// or null; `Err(detail)` names the sanctioned shape for the
 /// denial re-prompt. Depth defaults to 1, range 1..=2
 /// fail-closed (never clamped silently).
+/// A plan path as the planner compares it: forward slashes,
+/// no leading `./` (ADR-098 atomic files and targets must
+/// compare equal however the Boss spelled them).
+fn normalize_plan_path(text: &str) -> PathBuf {
+    let normalized = text.trim().replace('\\', "/");
+    PathBuf::from(normalized.trim_start_matches("./"))
+}
+
+/// Whether `content` references `symbol` as a whole word
+/// (ADR-098 textual justification where the graph has no
+/// edge): identifier boundaries on both sides, so `Shape`
+/// does not match inside `Shapes`.
+fn contains_symbol_word(content: &str, symbol: &str) -> bool {
+    if symbol.is_empty() {
+        return false;
+    }
+    let bytes = content.as_bytes();
+    let mut start = 0usize;
+    while let Some(pos) = content[start..].find(symbol) {
+        let at = start + pos;
+        let before_ok =
+            at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        let after = at + symbol.len();
+        let after_ok =
+            after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + symbol.len();
+    }
+    false
+}
+
 fn parse_graph_query(item: Option<&Value>) -> Result<Option<GraphQuery>, String> {
     let Some(item) = item else {
         return Ok(None);
@@ -5500,7 +6264,7 @@ const MAX_CONSECUTIVE_FORMAT_FAILURES: u32 = 3;
 /// repair asks for the same shape the first call asked for. The
 /// text is the schema the plan prompt always carried inline,
 /// extracted unchanged.
-const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\",\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}";
+const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\",\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"atomic\":{\"symbol\":\"defined-name\",\"files\":[\"relative/path\"]}}";
 
 /// The Boss completion-review reply schema (ADR-050), shared by the
 /// review prompt and its JSON-repair re-prompt like the patch schema.
@@ -12476,7 +13240,7 @@ mod tests {
             detail: detail.to_string(),
         };
         assert!(
-            planner.on_failure(&failure),
+            planner.on_failure(&failure, &Session::new()),
             "a live planner accepts the failure for recovery"
         );
     }
@@ -14166,6 +14930,653 @@ mod tests {
         assert_eq!(StrengthTier::Weak.step_caps(), (3, 1));
         assert_eq!(StrengthTier::Standard.step_caps(), (6, 2));
         assert_eq!(StrengthTier::Strong.step_caps(), (12, 4));
+    }
+
+    /// ADR-098 fixture: a definition plus three callers in
+    /// four files (the live `graph-signature-callers` shape),
+    /// plus one unrelated file. Returns the root and the
+    /// (file, short-hash) target per atomic file, in order.
+    fn atomic_fixture(tag: &str) -> (PathBuf, Vec<(String, String)>) {
+        let root = cargo_project_root(tag, "pub mod pricing;\npub mod cart;\npub mod invoice;\npub mod receipt;\npub mod unrelated;\n");
+        let files: [(&str, &str, &str); 5] = [
+            (
+                "src/pricing.rs",
+                "pub fn format_price(cents: i64) -> String {\n    format!(\"{}.{:02}\", cents / 100, cents % 100)\n}\n",
+                "pub fn format_price",
+            ),
+            (
+                "src/cart.rs",
+                "use crate::pricing::format_price;\n\npub fn cart() -> String {\n    format_price(1250)\n}\n",
+                "pub fn cart",
+            ),
+            (
+                "src/invoice.rs",
+                "use crate::pricing::format_price;\n\npub fn invoice() -> String {\n    format_price(3000)\n}\n",
+                "pub fn invoice",
+            ),
+            (
+                "src/receipt.rs",
+                "use crate::pricing::format_price;\n\npub fn receipt() -> String {\n    format_price(4250)\n}\n",
+                "pub fn receipt",
+            ),
+            (
+                "src/unrelated.rs",
+                "pub fn unrelated() -> u64 {\n    7\n}\n",
+                "pub fn unrelated",
+            ),
+        ];
+        let mut targets = Vec::new();
+        for (file, content, needle) in files {
+            std::fs::write(root.join(file), content).unwrap();
+            let lines: Vec<&str> = content.lines().collect();
+            let block = segment_blocks(content)
+                .into_iter()
+                .find(|b| {
+                    lines[b.start_line - 1..b.end_line]
+                        .join("\n")
+                        .contains(needle)
+                })
+                .unwrap_or_else(|| panic!("no block containing {needle} in {file}"));
+            targets.push((
+                file.to_string(),
+                format!("{:04X}", (block.hash >> 48) as u16),
+            ));
+        }
+        (root, targets)
+    }
+
+    fn atomic_plan_json(targets: &[(String, String)], files: &[&str]) -> String {
+        let list = targets
+            .iter()
+            .map(|(file, hash)| format!("{{\"file\":\"{file}\",\"block_hash\":\"{hash}\"}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let files = files
+            .iter()
+            .map(|f| format!("\"{f}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"targets\":[{list}],\"verify\":\"cargo check --all-targets\",\"done\":false,\"atomic\":{{\"symbol\":\"format_price\",\"files\":[{files}]}}}}"
+        )
+    }
+
+    /// A patch reply using exact anchors (ADR-088), so the
+    /// test does not depend on block segmentation.
+    fn anchor_patch_reply(patches: &[(&str, &str, &str)]) -> String {
+        let list: Vec<Value> = patches
+            .iter()
+            .map(|(file, anchor, replacement)| {
+                serde_json::json!({
+                    "file": file,
+                    "target_hash": "0000",
+                    "anchor": anchor,
+                    "replacement": replacement,
+                })
+            })
+            .collect();
+        serde_json::json!({"patches": list, "done": false, "abort": null}).to_string()
+    }
+
+    fn atomic_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(String, String, String)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::AtomicStep {
+                    symbol,
+                    phase,
+                    detail,
+                    ..
+                } => Some((symbol.clone(), phase.clone(), detail.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn atomic_declaration_raises_caps_for_one_step_only() {
+        // ADR-098: a justified atomic plan keeps all 4 files
+        // under Standard (ordinary cap 2); the next ordinary
+        // plan slices at 2 again — the raise is step-scoped.
+        let (root, targets) = atomic_fixture("atomic-caps");
+        let atomic_files = [
+            "src/pricing.rs",
+            "src/cart.rs",
+            "src/invoice.rs",
+            "src/receipt.rs",
+        ];
+        let atomic = atomic_plan_json(&targets[..4], &atomic_files);
+        let ordinary = boss_plan_json(
+            &targets[..4]
+                .iter()
+                .map(|(f, h)| (f.as_str(), h.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&atomic)), (200, chat_body(&ordinary))]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        let session = Session::new();
+        planner.boss_plan(&session).expect("atomic plan parses");
+        assert_eq!(
+            planner.plan_targets.len(),
+            4,
+            "atomic plan keeps every site"
+        );
+        assert!(planner.boss_done, "an atomic plan is never sliced");
+        assert!(planner.plan_atomic.is_some());
+        assert_eq!(planner.atomic_step_count(), 1);
+        assert!(
+            atomic_events(&events)
+                .iter()
+                .any(|(s, p, _)| s == "format_price" && p == "declared"),
+            "declared event: {:?}",
+            atomic_events(&events)
+        );
+        // Prompt discipline: the mechanism is stated with its
+        // bounds, and the whole Boss prompt stays bounded.
+        let bodies = bodies.lock().unwrap();
+        let boss_prompt = user_prompt_of(&bodies[0]);
+        assert!(
+            boss_prompt.contains("at most 12 targets across at most 6 files"),
+            "atomic caps stated: {boss_prompt}"
+        );
+        assert!(boss_prompt.contains("\"atomic\""), "schema carries atomic");
+        assert!(
+            boss_prompt.len() < 16_384,
+            "boss prompt {} bytes over bound",
+            boss_prompt.len()
+        );
+        drop(bodies);
+        planner.boss_plan(&session).expect("ordinary plan parses");
+        server.join().expect("fake Router thread");
+        let mut files: Vec<&PathBuf> = planner.plan_targets.iter().map(|t| &t.file).collect();
+        files.sort();
+        files.dedup();
+        assert_eq!(files.len(), 2, "ordinary caps return after the atomic step");
+        assert!(planner.plan_atomic.is_none(), "atomic state is step-scoped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_validation_justified_unjustified_and_over_cap() {
+        // ADR-098 validation, directly: justified passes;
+        // unrelated, unknown-symbol, untargeted, one-file and
+        // over-cap declarations reject naming the next move.
+        let (root, targets) = atomic_fixture("atomic-validate");
+        let mut planner = LiveRouterPlanner::new(&root);
+        planner.ensure_repomap();
+        let plan = |files: &[&str], target_files: &[&str], symbol: &str| {
+            serde_json::json!({
+                "targets": target_files.iter().map(|f| {
+                    let hash = targets.iter().find(|(tf, _)| tf == f).map(|(_, h)| h.clone()).unwrap_or_default();
+                    serde_json::json!({"file": f, "block_hash": hash})
+                }).collect::<Vec<_>>(),
+                "done": false,
+                "atomic": {"symbol": symbol, "files": files},
+            })
+        };
+        let all = [
+            "src/pricing.rs",
+            "src/cart.rs",
+            "src/invoice.rs",
+            "src/receipt.rs",
+        ];
+        let justified = planner
+            .validate_atomic_declaration(&plan(&all, &all, "format_price"), StrengthTier::Standard)
+            .expect("justified atomic validates");
+        assert_eq!(
+            justified.map(|(s, f)| (s, f.len())),
+            Some(("format_price".to_string(), 4))
+        );
+        // Absent/null is an ordinary step.
+        assert_eq!(
+            planner
+                .validate_atomic_declaration(
+                    &serde_json::json!({"targets": [], "done": false, "atomic": null}),
+                    StrengthTier::Standard
+                )
+                .unwrap(),
+            None
+        );
+        let unrelated = ["src/pricing.rs", "src/cart.rs", "src/unrelated.rs"];
+        let err = planner
+            .validate_atomic_declaration(
+                &plan(&unrelated, &unrelated, "format_price"),
+                StrengthTier::Standard,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("unrelated") && err.contains("\"atomic\":null"),
+            "unjustified hint: {err}"
+        );
+        let err = planner
+            .validate_atomic_declaration(&plan(&all, &all, "no_such_fn"), StrengthTier::Standard)
+            .unwrap_err();
+        assert!(err.contains("not defined"), "unknown symbol: {err}");
+        let err = planner
+            .validate_atomic_declaration(
+                &plan(&all, &all[..3], "format_price"),
+                StrengthTier::Standard,
+            )
+            .unwrap_err();
+        assert!(err.contains("not targeted"), "untargeted site: {err}");
+        let err = planner
+            .validate_atomic_declaration(
+                &plan(&all[..1], &all[..1], "format_price"),
+                StrengthTier::Standard,
+            )
+            .unwrap_err();
+        assert!(err.contains("one-file"), "one file: {err}");
+        // Over the 6-file Standard atomic cap.
+        let seven = [
+            "src/pricing.rs",
+            "src/cart.rs",
+            "src/invoice.rs",
+            "src/receipt.rs",
+            "src/unrelated.rs",
+            "src/lib.rs",
+            "src/extra.rs",
+        ];
+        let err = planner
+            .validate_atomic_declaration(
+                &plan(&seven, &all, "format_price"),
+                StrengthTier::Standard,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("over the 6-file atomic cap"),
+            "over cap: {err}"
+        );
+        // Weak tier ceiling is lower (4 files).
+        let five = [
+            "src/pricing.rs",
+            "src/cart.rs",
+            "src/invoice.rs",
+            "src/receipt.rs",
+            "src/unrelated.rs",
+        ];
+        let err = planner
+            .validate_atomic_declaration(&plan(&five, &five, "format_price"), StrengthTier::Weak)
+            .unwrap_err();
+        assert!(
+            err.contains("over the 4-file atomic cap"),
+            "weak cap: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_unjustified_declaration_gets_denial_reprompt() {
+        // ADR-098 through the Boss loop: an unjustified
+        // declaration is rejected with the sanctioned next
+        // move; the corrected ordinary plan is accepted.
+        let (root, targets) = atomic_fixture("atomic-denial");
+        let bad_files = ["src/pricing.rs", "src/cart.rs", "src/unrelated.rs"];
+        let bad_targets: Vec<(String, String)> =
+            vec![targets[0].clone(), targets[1].clone(), targets[4].clone()];
+        let bad = atomic_plan_json(&bad_targets, &bad_files);
+        let good = boss_plan_json(&[
+            (targets[0].0.as_str(), targets[0].1.as_str()),
+            (targets[1].0.as_str(), targets[1].1.as_str()),
+        ]);
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&bad)), (200, chat_body(&good))]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        planner
+            .boss_plan(&Session::new())
+            .expect("corrected plan parses");
+        server.join().expect("fake Router thread");
+        assert!(planner.plan_atomic.is_none());
+        let rejected: Vec<String> = events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::EnvelopeRejected { field, detail, .. } if field == "atomic" => {
+                    Some(detail.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected.len(), 1, "one atomic rejection: {rejected:?}");
+        assert!(rejected[0].contains("unrelated"), "{}", rejected[0]);
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "one denial re-prompt");
+        assert!(
+            user_prompt_of(&bodies[1]).contains("Your previous reply was rejected"),
+            "denial hint rides the re-prompt"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_partial_edit_proceeds_to_remainder_without_gate() {
+        // ADR-098 end to end: the coder patches definition +
+        // one caller; the engine proceeds straight to the
+        // declared remainder (no verification of the partial
+        // state, no debug loop), then the gate judges the
+        // full set.
+        let (root, targets) = atomic_fixture("atomic-partial");
+        let atomic_files = [
+            "src/pricing.rs",
+            "src/cart.rs",
+            "src/invoice.rs",
+            "src/receipt.rs",
+        ];
+        let boss = atomic_plan_json(&targets[..4], &atomic_files);
+        let first = anchor_patch_reply(&[
+            (
+                "src/pricing.rs",
+                "pub fn format_price(cents: i64) -> String {",
+                "pub fn format_price(cents: i64, currency: &str) -> String {",
+            ),
+            (
+                "src/pricing.rs",
+                "format!(\"{}.{:02}\", cents / 100, cents % 100)",
+                "format!(\"{}{}.{:02}\", currency, cents / 100, cents % 100)",
+            ),
+            (
+                "src/cart.rs",
+                "format_price(1250)",
+                "format_price(1250, \"EUR \")",
+            ),
+        ]);
+        let second = anchor_patch_reply(&[
+            (
+                "src/invoice.rs",
+                "format_price(3000)",
+                "format_price(3000, \"EUR \")",
+            ),
+            (
+                "src/receipt.rs",
+                "format_price(4250)",
+                "format_price(4250, \"EUR \")",
+            ),
+        ]);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&boss)),
+            (200, chat_body(&first)),
+            (200, chat_body(&second)),
+            (200, chat_body(REVIEW_ACCEPT)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        planner.config.language = LanguageLens::Rust;
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        engine
+            .run(&mut session, &mut planner)
+            .expect("atomic run finishes ok");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            4,
+            "boss, code, remainder code, review — no gate/debug between slices"
+        );
+        let remainder_prompt = user_prompt_of(&bodies[2]);
+        assert!(
+            remainder_prompt.contains("ATOMIC STEP")
+                && remainder_prompt.contains("Still pending: src/invoice.rs, src/receipt.rs"),
+            "remainder prompt names pending sites: {remainder_prompt}"
+        );
+        assert!(
+            atomic_events(&events)
+                .iter()
+                .any(|(_, p, _)| p == "remainder_pending"),
+            "remainder event: {:?}",
+            atomic_events(&events)
+        );
+        assert!(
+            std::fs::read_to_string(root.join("src/receipt.rs"))
+                .unwrap()
+                .contains("format_price(4250, \"EUR \")"),
+            "every site landed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_done_over_remainder_is_refused() {
+        // ADR-098: done:true over a pending remainder never
+        // reaches the gate as completion; the remainder is
+        // prompted instead.
+        let (root, targets) = atomic_fixture("atomic-done-refused");
+        let atomic_files = [
+            "src/pricing.rs",
+            "src/cart.rs",
+            "src/invoice.rs",
+            "src/receipt.rs",
+        ];
+        let boss = atomic_plan_json(&targets[..4], &atomic_files);
+        let all = anchor_patch_reply(&[
+            (
+                "src/pricing.rs",
+                "pub fn format_price(cents: i64) -> String {",
+                "pub fn format_price(cents: i64, currency: &str) -> String {",
+            ),
+            (
+                "src/cart.rs",
+                "format_price(1250)",
+                "format_price(1250, \"EUR \")",
+            ),
+            (
+                "src/invoice.rs",
+                "format_price(3000)",
+                "format_price(3000, \"EUR \")",
+            ),
+            (
+                "src/receipt.rs",
+                "format_price(4250)",
+                "format_price(4250, \"EUR \")",
+            ),
+        ]);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&boss)),
+            (200, chat_body(r#"{"done":true}"#)),
+            (200, chat_body(&all)),
+            (200, chat_body(REVIEW_ACCEPT)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        planner.config.language = LanguageLens::Rust;
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        engine
+            .run(&mut session, &mut planner)
+            .expect("run finishes after the remainder lands");
+        server.join().expect("fake Router thread");
+        assert_eq!(bodies.lock().unwrap().len(), 4);
+        assert!(
+            atomic_events(&events)
+                .iter()
+                .any(|(_, p, d)| p == "remainder_pending" && d.contains("done:true refused")),
+            "done refusal event: {:?}",
+            atomic_events(&events)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_remainder_verification_failure_is_expected_progress() {
+        // ADR-098: a verification failure while a remainder
+        // is pending clears diagnostics, counts nothing, and
+        // targets the remainder — not a debug round.
+        let (root, targets) = atomic_fixture("atomic-expected");
+        let atomic_files = [
+            "src/pricing.rs",
+            "src/cart.rs",
+            "src/invoice.rs",
+            "src/receipt.rs",
+        ];
+        let boss = atomic_plan_json(&targets[..4], &atomic_files);
+        let (port, server, _bodies) = run_fake_router_capturing(vec![(200, chat_body(&boss))]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        planner.boss_plan(&Session::new()).expect("atomic plan");
+        server.join().expect("fake Router thread");
+        // Simulate definition+one caller landed.
+        if let Some(atomic) = &mut planner.plan_atomic {
+            atomic.patched_files.insert(PathBuf::from("src/pricing.rs"));
+            atomic.patched_files.insert(PathBuf::from("src/cart.rs"));
+        }
+        fail_verification(&mut planner, "error: this function takes 2 arguments");
+        assert!(planner.last_failure_detail.is_none(), "diagnostics cleared");
+        assert!(
+            planner.failed_verifications.is_empty(),
+            "expected progress counts no failure"
+        );
+        let mut files: Vec<String> = planner
+            .plan_targets
+            .iter()
+            .map(|t| display_rel_path(&t.file))
+            .collect();
+        files.sort();
+        assert_eq!(files, vec!["src/invoice.rs", "src/receipt.rs"]);
+        assert!(
+            atomic_events(&events)
+                .iter()
+                .any(|(_, p, d)| p == "remainder_pending" && d.contains("expected progress")),
+            "event: {:?}",
+            atomic_events(&events)
+        );
+        // Full set attempted: the gate failure counts against
+        // every declared file, so the atomic debug round
+        // offers rewrite for any site, not just the last
+        // patched one.
+        if let Some(atomic) = &mut planner.plan_atomic {
+            for file in atomic_files {
+                atomic.patched_files.insert(PathBuf::from(file));
+            }
+        }
+        fail_verification(&mut planner, "error: mismatched types");
+        for file in atomic_files {
+            assert_eq!(
+                planner.failed_verifications.get(&PathBuf::from(file)),
+                Some(&1),
+                "{file} counts the full-set gate failure"
+            );
+        }
+        assert!(
+            planner
+                .rewrite_candidates()
+                .contains(&PathBuf::from("src/cart.rs")),
+            "debug round offers rewrite for every atomic site"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_gate_failure_debug_round_then_rollback() {
+        // ADR-098: full set attempted, gate fails → one debug
+        // round over the whole set; gate fails again → every
+        // file rolls back to the pre-step snapshot and the
+        // Boss replans with the evidence (and may not
+        // re-declare the same symbol atomic).
+        let (root, targets) = atomic_fixture("atomic-rollback");
+        let originals: Vec<(String, String)> = targets[..4]
+            .iter()
+            .map(|(f, _)| (f.clone(), std::fs::read_to_string(root.join(f)).unwrap()))
+            .collect();
+        let atomic_files = [
+            "src/pricing.rs",
+            "src/cart.rs",
+            "src/invoice.rs",
+            "src/receipt.rs",
+        ];
+        let boss = atomic_plan_json(&targets[..4], &atomic_files);
+        // Invoice site left on the old signature: gate fails.
+        let first = anchor_patch_reply(&[
+            (
+                "src/pricing.rs",
+                "pub fn format_price(cents: i64) -> String {",
+                "pub fn format_price(cents: i64, currency: &str) -> String {",
+            ),
+            (
+                "src/cart.rs",
+                "format_price(1250)",
+                "format_price(1250, \"EUR \")",
+            ),
+            (
+                "src/receipt.rs",
+                "format_price(4250)",
+                "format_price(4250, \"EUR \")",
+            ),
+            // Touches invoice (so the full set was attempted)
+            // without fixing the call.
+            ("src/invoice.rs", "format_price(3000)", "format_price(3000)"),
+        ]);
+        // Debug round makes it differently wrong: type error.
+        let debug = anchor_patch_reply(&[(
+            "src/invoice.rs",
+            "format_price(3000)",
+            "format_price(3000, 42)",
+        )]);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&boss)),
+            (200, chat_body(&first)),
+            (200, chat_body(&debug)),
+            (200, chat_body(r#"{"done":true}"#)),
+            (200, chat_body(REVIEW_ACCEPT)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        planner.config.language = LanguageLens::Rust;
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        engine
+            .run(&mut session, &mut planner)
+            .expect("restored workspace passes the gate");
+        server.join().expect("fake Router thread");
+        for (file, original) in &originals {
+            assert_eq!(
+                &std::fs::read_to_string(root.join(file)).unwrap(),
+                original,
+                "{file} rolled back to the pre-step snapshot"
+            );
+        }
+        let phases: Vec<String> = atomic_events(&events)
+            .into_iter()
+            .map(|(_, p, _)| p)
+            .collect();
+        assert!(
+            phases.contains(&"debug_round".to_string())
+                && phases.contains(&"rolled_back".to_string()),
+            "phases: {phases:?}"
+        );
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 5, "boss, code, debug, boss replan, review");
+        assert!(
+            user_prompt_of(&bodies[3]).contains("ATOMIC STEP ROLLED BACK"),
+            "replan carries the rollback evidence"
+        );
+        assert!(
+            planner.atomic_rollbacks.contains("format_price"),
+            "symbol cannot be re-declared atomic this task"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
