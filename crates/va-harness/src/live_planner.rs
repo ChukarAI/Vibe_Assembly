@@ -27,8 +27,9 @@ use va_core::model_profile::{ModelSignals, StrengthTier};
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::parser::parse_active_task;
 use va_core::router_client::{
-    anthropic_chat_completion, chat_completion, chat_completion_tls, fetch_assignment_with_context,
-    resolve_router_endpoint, ChatMessage, RequestContext, RouterAuth, RouterEndpoint, RouterStatus,
+    anthropic_chat_completion, chat_completion, chat_completion_streaming, chat_completion_tls,
+    fetch_assignment_with_context, resolve_router_endpoint, streaming_decision, ChatCompletion,
+    ChatMessage, RequestContext, RouterAuth, RouterEndpoint, RouterStatus, StreamingDecision,
     WireFormat, DEFAULT_CHAT_TIMEOUT_MS,
 };
 
@@ -509,6 +510,35 @@ impl RolePromptUsage {
             Some(self.latency_ms_total / self.calls)
         }
     }
+}
+
+/// How a chat reply actually arrived (ADR-116). Surfaces
+/// state this verbatim: streamed token-by-token, or
+/// synchronous with the reason — never a fake drip-feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatDelivery {
+    Streamed { chunks: usize },
+    Synchronous { reason: String },
+}
+
+impl ChatDelivery {
+    pub fn label(&self) -> String {
+        match self {
+            ChatDelivery::Streamed { chunks } => {
+                format!("streamed \u{b7} {chunks} chunk(s)")
+            }
+            ChatDelivery::Synchronous { reason } => {
+                format!("synchronous fallback: {reason}")
+            }
+        }
+    }
+}
+
+/// One chat answer plus its delivery facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskOutcome {
+    pub text: String,
+    pub delivery: ChatDelivery,
 }
 
 pub struct LiveRouterPlanner {
@@ -2371,6 +2401,30 @@ impl LiveRouterPlanner {
         user_prompt: &str,
         session: &Session,
     ) -> Result<String, EngineError> {
+        Ok(self
+            .complete_with_delivery(role, user_prompt, session, None)?
+            .0)
+    }
+
+    /// `complete` with an optional delta sink (ADR-116, chat
+    /// only). With a sink, plain-HTTP OpenAI-wire attempts
+    /// request SSE streaming and emit deltas as they arrive;
+    /// every other shape — https, Anthropic wire, a provider
+    /// answering JSON anyway — is synchronous and says so in
+    /// the returned [`ChatDelivery`]. A stream that fails
+    /// after emitting deltas is never retried or fallen back:
+    /// the user already saw partial text, and a second answer
+    /// would silently replace it.
+    fn complete_with_delivery(
+        &mut self,
+        role: &str,
+        user_prompt: &str,
+        session: &Session,
+        mut sink: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<(String, ChatDelivery), EngineError> {
+        // Deltas emitted to the sink across all attempts of
+        // this completion; >0 forbids retry/fallback.
+        let mut emitted_chunks = 0usize;
         // An external role is done by the calling agent, not by a model:
         // Assembly never places a completion for it. This fires before
         // any network call, so an external Boss refuses fast even when
@@ -2606,27 +2660,90 @@ impl LiveRouterPlanner {
                     // providers, the Anthropic Messages client for direct
                     // Anthropic providers. `tls` picks the WinHTTP HTTPS
                     // transport in either case.
-                    let completion = if let Some(inner) = local_model_id(&model) {
+                    // ADR-116: with a delta sink, plain-HTTP
+                    // OpenAI-wire attempts stream; everything
+                    // else is synchronous with the reason
+                    // stated in the delivery. Without a sink
+                    // this is exactly the historical path.
+                    let sync_delivery = |reason: &str| ChatDelivery::Synchronous {
+                        reason: reason.to_string(),
+                    };
+                    let decision = streaming_decision(
+                        self.config.tls && local_model_id(&model).is_none(),
+                        if local_model_id(&model).is_some() {
+                            WireFormat::OpenAi
+                        } else {
+                            self.config.wire_format
+                        },
+                    );
+                    let want_stream = sink.is_some() && decision == StreamingDecision::Stream;
+                    let completion: Result<(ChatCompletion, ChatDelivery), String> = if let Some(
+                        inner,
+                    ) =
+                        local_model_id(&model)
+                    {
                         match &self.config.local_endpoint {
-                            Some((host, port)) => chat_completion(
-                                host,
-                                *port,
-                                "/v1/chat/completions",
-                                &RouterAuth {
-                                    bearer: local_token(),
-                                    api_key: None,
-                                },
-                                &ctx,
-                                inner,
-                                &messages,
-                                self.config.temperature,
-                                Some(self.effective_max_tokens(role)),
-                                attempt_timeout_ms,
-                            ),
-                            None => Err(format!(
-                            "connect: local target `{model}` has no accepted Vibe Local endpoint"
-                        )),
-                        }
+                                Some((host, port)) => {
+                                    let auth = RouterAuth {
+                                        bearer: local_token(),
+                                        api_key: None,
+                                    };
+                                    if want_stream {
+                                        let sink_ref = sink.as_deref_mut().expect("want_stream");
+                                        let mut counting = |text: &str| {
+                                            emitted_chunks += 1;
+                                            sink_ref(text);
+                                        };
+                                        chat_completion_streaming(
+                                            host,
+                                            *port,
+                                            "/v1/chat/completions",
+                                            &auth,
+                                            &ctx,
+                                            inner,
+                                            &messages,
+                                            self.config.temperature,
+                                            Some(self.effective_max_tokens(role)),
+                                            attempt_timeout_ms,
+                                            &mut counting,
+                                        )
+                                        .map(|streamed| {
+                                            let delivery = if streamed.streamed {
+                                                ChatDelivery::Streamed {
+                                                    chunks: streamed.chunks,
+                                                }
+                                            } else {
+                                                sync_delivery(
+                                                    streamed
+                                                        .fallback_reason
+                                                        .as_deref()
+                                                        .unwrap_or("provider answered synchronously"),
+                                                )
+                                            };
+                                            (streamed.completion, delivery)
+                                        })
+                                    } else {
+                                        chat_completion(
+                                            host,
+                                            *port,
+                                            "/v1/chat/completions",
+                                            &auth,
+                                            &ctx,
+                                            inner,
+                                            &messages,
+                                            self.config.temperature,
+                                            Some(self.effective_max_tokens(role)),
+                                            attempt_timeout_ms,
+                                        )
+                                        .map(|completion| {
+                                            (completion, sync_delivery("streaming not requested"))
+                                        })
+                                    }
+                                }
+                                None => Err(format!(
+                                    "connect: local target `{model}` has no accepted Vibe Local endpoint"
+                                )),
+                            }
                     } else {
                         match self.config.wire_format {
                             WireFormat::Anthropic => {
@@ -2637,6 +2754,10 @@ impl LiveRouterPlanner {
                                     .as_deref()
                                     .or(self.config.auth.bearer.as_deref())
                                     .unwrap_or("");
+                                let reason = match &decision {
+                                    StreamingDecision::Synchronous(reason) => *reason,
+                                    StreamingDecision::Stream => "streaming not requested",
+                                };
                                 anthropic_chat_completion(
                                     &self.config.router_host,
                                     self.config.router_port,
@@ -2650,19 +2771,62 @@ impl LiveRouterPlanner {
                                     Some(self.effective_max_tokens(role)),
                                     attempt_timeout_ms,
                                 )
+                                .map(|completion| (completion, sync_delivery(reason)))
                             }
-                            WireFormat::OpenAi if self.config.tls => chat_completion_tls(
-                                &self.config.router_host,
-                                self.config.router_port,
-                                &self.config.router_path,
-                                &self.config.auth,
-                                &ctx,
-                                &model,
-                                &messages,
-                                self.config.temperature,
-                                Some(self.effective_max_tokens(role)),
-                                attempt_timeout_ms,
-                            ),
+                            WireFormat::OpenAi if self.config.tls => {
+                                let reason = match &decision {
+                                    StreamingDecision::Synchronous(reason) => *reason,
+                                    StreamingDecision::Stream => "streaming not requested",
+                                };
+                                chat_completion_tls(
+                                    &self.config.router_host,
+                                    self.config.router_port,
+                                    &self.config.router_path,
+                                    &self.config.auth,
+                                    &ctx,
+                                    &model,
+                                    &messages,
+                                    self.config.temperature,
+                                    Some(self.effective_max_tokens(role)),
+                                    attempt_timeout_ms,
+                                )
+                                .map(|completion| (completion, sync_delivery(reason)))
+                            }
+                            WireFormat::OpenAi if want_stream => {
+                                let sink_ref = sink.as_deref_mut().expect("want_stream");
+                                let mut counting = |text: &str| {
+                                    emitted_chunks += 1;
+                                    sink_ref(text);
+                                };
+                                chat_completion_streaming(
+                                    &self.config.router_host,
+                                    self.config.router_port,
+                                    &self.config.router_path,
+                                    &self.config.auth,
+                                    &ctx,
+                                    &model,
+                                    &messages,
+                                    self.config.temperature,
+                                    Some(self.effective_max_tokens(role)),
+                                    attempt_timeout_ms,
+                                    &mut counting,
+                                )
+                                .map(|streamed| {
+                                    let delivery = if streamed.streamed {
+                                        ChatDelivery::Streamed {
+                                            chunks: streamed.chunks,
+                                        }
+                                    } else {
+                                        sync_delivery(
+                                            streamed
+                                                .fallback_reason
+                                                .as_deref()
+                                                .unwrap_or("provider answered synchronously"),
+                                        )
+                                    };
+                                    (streamed.completion, delivery)
+                                })
+                            }
                             WireFormat::OpenAi => chat_completion(
                                 &self.config.router_host,
                                 self.config.router_port,
@@ -2674,7 +2838,10 @@ impl LiveRouterPlanner {
                                 self.config.temperature,
                                 Some(self.effective_max_tokens(role)),
                                 attempt_timeout_ms,
-                            ),
+                            )
+                            .map(|completion| {
+                                (completion, sync_delivery("streaming not requested"))
+                            }),
                         }
                     };
                     if charged_to_retry_budget {
@@ -2707,7 +2874,7 @@ impl LiveRouterPlanner {
                         system_bytes: messages[0].content.len() as u64,
                         user_bytes: messages[1].content.len() as u64,
                         completion_bytes: match &completion {
-                            Ok(result) => result.content.len() as u64,
+                            Ok((result, _)) => result.content.len() as u64,
                             Err(_) => 0,
                         },
                         latency_ms: attempt_latency_ms,
@@ -2716,7 +2883,7 @@ impl LiveRouterPlanner {
                     self.emit(call.to_event_kind(), session);
                     self.last_model_call = Some(call);
                     match completion {
-                        Ok(result) => {
+                        Ok((result, delivery)) => {
                             // ADR-075: completion bytes that came back.
                             {
                                 let usage = self.prompt_usage.entry(role.to_string()).or_default();
@@ -2753,9 +2920,18 @@ impl LiveRouterPlanner {
                             if let Some(backend) = &result.telemetry.backend {
                                 self.last_backend = Some(backend.clone());
                             }
-                            break Ok(result.content);
+                            break Ok((result.content, delivery));
                         }
                         Err(e) => {
+                            // ADR-116: partial deltas already
+                            // reached the user; retrying or
+                            // falling back would silently
+                            // replace shown text. Fail stated.
+                            if emitted_chunks > 0 {
+                                break Err(format!(
+                                    "stream interrupted after {emitted_chunks} chunk(s) already shown: {e}"
+                                ));
+                            }
                             last_transport_error = e.clone();
                             let retryable =
                                 !e.contains("401") && !e.contains("403") && !e.contains("HTTP 4");
@@ -2786,7 +2962,7 @@ impl LiveRouterPlanner {
                 }
             };
             match outcome {
-                Ok(content) => return Ok(content),
+                Ok(pair) => return Ok(pair),
                 Err(e) => {
                     // ADR-091: a charged attempt that spent the
                     // last of the budget ends the step structured,
@@ -2809,7 +2985,8 @@ impl LiveRouterPlanner {
                     // never fall back — another model on the same
                     // endpoint would fail the same way, or the failure
                     // is about the run, not the model.
-                    if completion_failure_is_fallback_eligible(&e)
+                    if emitted_chunks == 0
+                        && completion_failure_is_fallback_eligible(&e)
                         && candidate + 1 < candidates.len()
                     {
                         let next = candidates[candidate + 1].clone();
@@ -4369,10 +4546,15 @@ impl LiveRouterPlanner {
                 // live, the Boss targeted the imports of a
                 // 136 KB file and the coder never saw the Eval
                 // definition it had to edit (wave-20 dogfood).
+                // Wave-30: +1 per tier. The defining block
+                // consumes a supplement slot, so a three-arm
+                // dispatch chain (enum + Show + Diff) left
+                // the last arm and its fallthrough listing
+                // out of the slice and the coder aborted.
                 let supplement_cap = match tier {
-                    StrengthTier::Weak => 4,
-                    StrengthTier::Standard => 3,
-                    StrengthTier::Strong => 2,
+                    StrengthTier::Weak => 5,
+                    StrengthTier::Standard => 4,
+                    StrengthTier::Strong => 3,
                 };
                 let mut chosen: Vec<&Block> = blocks
                     .iter()
@@ -4409,16 +4591,44 @@ impl LiveRouterPlanner {
             // can end mid-call with its continuation unshown —
             // live, the coder correctly aborted rather than
             // patch an unterminated arm. Show each wanted
-            // block's immediate neighbours (one before, two
-            // after) verbatim, in file order, deduplicated.
+            // block's neighbours verbatim, in file order,
+            // deduplicated. Forward reach is longer (wave-30
+            // dogfood): a dispatch chain's fallthrough — the
+            // plain `runs` listing a new `runs count` handler
+            // must match — sat five fragmented blocks past
+            // the last `RunsCommand::` usage block, beyond
+            // the old +3 reach, and the coder correctly
+            // aborted rather than guess the enumeration API.
+            // Budget elision below spends on core blocks
+            // before adjacency, so the wider window cannot
+            // starve the blocks that matter.
+            // Wave-30 dogfood: core blocks (targeted +
+            // supplement) vs adjacency neighbours, kept apart
+            // so budget elision below can spend on the core
+            // first instead of in file order.
+            let core_hashes: BTreeSet<u64> = wanted.iter().map(|b| b.hash).collect();
+            // A neighbour of a ranked block inherits its
+            // parent's rank for budget allocation: the
+            // fallthrough listing is adjacency of the
+            // dispatch usage blocks, and ranking adjacency
+            // last elided exactly it (wave-30 retry).
+            let mut neighbour_rank: std::collections::BTreeMap<u64, usize> =
+                std::collections::BTreeMap::new();
             let wanted: Vec<&Block> = if large_file && !wanted.is_empty() {
                 let mut indices: BTreeSet<usize> = BTreeSet::new();
                 for block in &wanted {
                     if let Some(i) = blocks.iter().position(|b| b.hash == block.hash) {
-                        for offset in [-2isize, -1, 0, 1, 2, 3] {
+                        let parent_rank = relevant_ranked.iter().position(|h| *h == block.hash);
+                        for offset in [-2isize, -1, 0, 1, 2, 3, 4, 5, 6] {
                             let j = i as isize + offset;
                             if j >= 0 && (j as usize) < blocks.len() {
                                 indices.insert(j as usize);
+                                if let Some(rank) = parent_rank {
+                                    let entry = neighbour_rank
+                                        .entry(blocks[j as usize].hash)
+                                        .or_insert(rank);
+                                    *entry = (*entry).min(rank);
+                                }
                             }
                         }
                     }
@@ -4455,32 +4665,13 @@ impl LiveRouterPlanner {
             };
             if large_file {
                 self.large_slice_max_bytes = self.large_slice_max_bytes.max(content.len());
-                let shown: Vec<String> = wanted
-                    .iter()
-                    .take(8)
-                    .map(|b| {
-                        format!(
-                            "{:04X} lines={}-{} {}",
-                            (b.hash >> 48) as u16,
-                            b.start_line,
-                            b.end_line,
-                            b.signature.chars().take(48).collect::<String>()
-                        )
-                    })
-                    .collect();
-                large_summary_parts.push(format!(
-                    "{} ({} bytes, {} blocks): shown verbatim [{}]{}",
-                    display_rel_path(file),
-                    content.len(),
-                    blocks.len(),
-                    shown.join("; "),
-                    if wanted.len() > shown.len() {
-                        format!(" +{} more shown", wanted.len() - shown.len())
-                    } else {
-                        String::new()
-                    }
-                ));
             }
+            // Blocks actually admitted verbatim; the elision
+            // branch narrows this. The slice summary built
+            // after the branch must not claim elided blocks
+            // were shown (wave-30: it did, and patch-or-abort
+            // forcing then denied reads for unseen code).
+            let mut admitted_hashes: BTreeSet<u64> = wanted.iter().map(|b| b.hash).collect();
             let lines: Vec<&str> = content.lines().collect();
             let block_body = |block: &Block| lines[block.start_line - 1..block.end_line].join("\n");
             // Verbatim form, built once so its size can be weighed
@@ -4573,18 +4764,53 @@ impl LiveRouterPlanner {
                 );
                 emitted.push_str(&large_note);
                 emitted.push_str(&index_section);
+                // Wave-30 dogfood (`runs count`, third failure
+                // shape): elision spent the budget in file
+                // order, so early Boss targets and their
+                // adjacency neighbours consumed it and the
+                // task-relevant dispatch blocks late in the
+                // file were the ones elided — the coder then
+                // correctly aborted. Allocate by priority
+                // (ranked task-relevant first, then other core
+                // blocks, adjacency last), emit in file order.
+                let pieces: Vec<String> = wanted
+                    .iter()
+                    .map(|block| {
+                        format!(
+                            "BLOCK hash={:04X} full={:016X} lines={}-{}\n---\n{}\n---\n",
+                            (block.hash >> 48) as u16,
+                            block.hash,
+                            block.start_line,
+                            block.end_line,
+                            block_body(block)
+                        )
+                    })
+                    .collect();
+                let rank_of = |hash: u64| {
+                    if let Some(at) = relevant_ranked.iter().position(|h| *h == hash) {
+                        (0usize, at)
+                    } else if let Some(at) = neighbour_rank.get(&hash) {
+                        (1, *at)
+                    } else if core_hashes.contains(&hash) {
+                        (2, usize::MAX)
+                    } else {
+                        (3, usize::MAX)
+                    }
+                };
+                let mut allocation: Vec<usize> = (0..wanted.len()).collect();
+                allocation.sort_by_key(|&i| (rank_of(wanted[i].hash), i));
+                let mut admitted: BTreeSet<usize> = BTreeSet::new();
+                let mut spent = content_bytes + emitted.len();
+                for i in allocation {
+                    if spent + pieces[i].len() <= slice_budget {
+                        spent += pieces[i].len();
+                        admitted.insert(i);
+                    }
+                }
                 let mut elided = 0usize;
-                for block in &wanted {
-                    let piece = format!(
-                        "BLOCK hash={:04X} full={:016X} lines={}-{}\n---\n{}\n---\n",
-                        (block.hash >> 48) as u16,
-                        block.hash,
-                        block.start_line,
-                        block.end_line,
-                        block_body(block)
-                    );
-                    if content_bytes + emitted.len() + piece.len() <= slice_budget {
-                        emitted.push_str(&piece);
+                for (i, block) in wanted.iter().enumerate() {
+                    if admitted.contains(&i) {
+                        emitted.push_str(&pieces[i]);
                     } else {
                         elided += 1;
                         emitted.push_str(&format!(
@@ -4601,8 +4827,46 @@ impl LiveRouterPlanner {
                         "[{elided} block(s) elided by the {slice_budget}-byte slice budget]\n"
                     ));
                 }
+                admitted_hashes = admitted.iter().map(|&i| wanted[i].hash).collect();
                 content_bytes += emitted.len();
                 block_sections.push_str(&emitted);
+            }
+            if large_file {
+                let shown_blocks: Vec<&&Block> = wanted
+                    .iter()
+                    .filter(|b| admitted_hashes.contains(&b.hash))
+                    .collect();
+                let shown: Vec<String> = shown_blocks
+                    .iter()
+                    .take(8)
+                    .map(|b| {
+                        format!(
+                            "{:04X} lines={}-{} {}",
+                            (b.hash >> 48) as u16,
+                            b.start_line,
+                            b.end_line,
+                            b.signature.chars().take(48).collect::<String>()
+                        )
+                    })
+                    .collect();
+                let elided_count = wanted.len() - shown_blocks.len();
+                large_summary_parts.push(format!(
+                    "{} ({} bytes, {} blocks): shown verbatim [{}]{}{}",
+                    display_rel_path(file),
+                    content.len(),
+                    blocks.len(),
+                    shown.join("; "),
+                    if shown_blocks.len() > shown.len() {
+                        format!(" +{} more shown", shown_blocks.len() - shown.len())
+                    } else {
+                        String::new()
+                    },
+                    if elided_count > 0 {
+                        format!("; {elided_count} slice block(s) elided by budget, not shown")
+                    } else {
+                        String::new()
+                    }
+                ));
             }
         }
         if !large_summary_parts.is_empty() {
@@ -7182,13 +7446,41 @@ impl LiveRouterPlanner {
     /// Read-only architect query (`vibe-assembly chat`, `prompt --mode chat`).
     /// Never emits a patch and never writes to the repository.
     pub fn ask(&mut self, question: &str, session: &Session) -> Result<String, EngineError> {
+        Ok(self.ask_inner(question, session, None)?.text)
+    }
+
+    /// Chat ask with token streaming where the provider
+    /// supports it (ADR-116): deltas reach `on_delta` as they
+    /// arrive; the outcome states streamed vs synchronous
+    /// fallback honestly. The offline mock never calls the
+    /// sink and says so.
+    pub fn ask_streaming(
+        &mut self,
+        question: &str,
+        session: &Session,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<AskOutcome, EngineError> {
+        self.ask_inner(question, session, Some(on_delta))
+    }
+
+    fn ask_inner(
+        &mut self,
+        question: &str,
+        session: &Session,
+        on_delta: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<AskOutcome, EngineError> {
         if self.config.offline_mock {
-            return Ok(format!(
-                "Offline mock read-only answer (mode=chat, language={}).\n\
-                 No router call was made and no file was written.\n\n\
-                 Question: {question}",
-                self.language().as_str()
-            ));
+            return Ok(AskOutcome {
+                text: format!(
+                    "Offline mock read-only answer (mode=chat, language={}).\n\
+                     No router call was made and no file was written.\n\n\
+                     Question: {question}",
+                    self.language().as_str()
+                ),
+                delivery: ChatDelivery::Synchronous {
+                    reason: "offline mock: no model call was made".to_string(),
+                },
+            });
         }
         self.layers.reset_to_base();
         self.ensure_repomap();
@@ -7204,7 +7496,8 @@ impl LiveRouterPlanner {
             self.repomap_rendered.as_deref().unwrap_or(""),
             surface.render_with_working_set(&working_set),
         );
-        self.complete("chat", &prompt, session)
+        let (text, delivery) = self.complete_with_delivery("chat", &prompt, session, on_delta)?;
+        Ok(AskOutcome { text, delivery })
     }
 
     /// Record an evidence-backed lesson for a failure (once per signature).
@@ -9023,11 +9316,31 @@ fn ranked_task_relevant_blocks(content: &str, task_text: &str) -> Vec<u64> {
         &lines[start..end.max(start)]
     };
     // Task-named definitions and the blocks defining them.
+    // Wave-30 dogfood: token overlap alone also names
+    // incidental definitions (`plain`, `agent_error` for a
+    // task saying "plain runs listing" / "va-agent"), and
+    // their defining boost outranked the dispatch usage
+    // sites, so the supplement never reached the chain's
+    // tail. An identifier the task mentions verbatim
+    // (`RunsCommand`) is a stronger signal than a shared
+    // token: its definition and usage sites boost above
+    // token-only matches.
     let mut task_named: BTreeSet<String> = BTreeSet::new();
+    let mut verbatim_named: BTreeSet<String> = BTreeSet::new();
     let mut defining: BTreeSet<usize> = BTreeSet::new();
+    let mut defining_verbatim: BTreeSet<usize> = BTreeSet::new();
     for (i, block) in blocks.iter().enumerate() {
         for name in defined_names(block_lines(block)) {
-            if signature_tokens(&name).iter().any(|t| words.contains(t)) {
+            // Verbatim means identifier-shaped (camelCase
+            // or snake_case): a plain English word that
+            // happens to be a function name (`plain`) is
+            // not a mention of that function.
+            if task_text.contains(&name) && name.chars().any(|c| c.is_uppercase() || c == '_') {
+                verbatim_named.insert(name.clone());
+                defining_verbatim.insert(i);
+                task_named.insert(name);
+                defining.insert(i);
+            } else if signature_tokens(&name).iter().any(|t| words.contains(t)) {
                 task_named.insert(name);
                 defining.insert(i);
             }
@@ -9035,6 +9348,30 @@ fn ranked_task_relevant_blocks(content: &str, task_text: &str) -> Vec<u64> {
     }
     let usage_needles: Vec<(String, String)> = task_named
         .iter()
+        .filter(|name| !verbatim_named.contains(*name))
+        .map(|name| (format!("{name}::"), format!("{name}(")))
+        .collect();
+    // Rarity gate (wave-30): a verbatim identifier used
+    // everywhere (`AgentCommand::` in every dispatch arm)
+    // discriminates nothing; boosting all its usage sites
+    // flooded the supplement and starved the rare
+    // identifier's chain (`RunsCommand::`, three sites).
+    // Only rare verbatim identifiers boost usage sites.
+    let verbatim_needles: Vec<(String, String)> = verbatim_named
+        .iter()
+        .filter(|name| {
+            let path = format!("{name}::");
+            let call = format!("{name}(");
+            blocks
+                .iter()
+                .filter(|block| {
+                    block_lines(block)
+                        .iter()
+                        .any(|line| line.contains(&path) || line.contains(&call))
+                })
+                .count()
+                <= 8
+        })
         .map(|name| (format!("{name}::"), format!("{name}(")))
         .collect();
     let line_ranges = task_line_ranges(task_text);
@@ -9091,15 +9428,21 @@ fn ranked_task_relevant_blocks(content: &str, task_text: &str) -> Vec<u64> {
         // The defining block may score nothing on its
         // signature (derive/doc first line); a usage site is
         // where a new variant/case must be wired in.
-        if defining.contains(&i) {
+        let uses = |needles: &[(String, String)]| {
+            !needles.is_empty()
+                && block_lines(block).iter().any(|line| {
+                    needles
+                        .iter()
+                        .any(|(path, call)| line.contains(path) || line.contains(call))
+                })
+        };
+        if defining_verbatim.contains(&i) {
+            score += 12.0;
+        } else if uses(&verbatim_needles) {
+            score += 11.0;
+        } else if defining.contains(&i) {
             score += 6.0;
-        } else if !usage_needles.is_empty()
-            && block_lines(block).iter().any(|line| {
-                usage_needles
-                    .iter()
-                    .any(|(path, call)| line.contains(path) || line.contains(call))
-            })
-        {
+        } else if uses(&usage_needles) {
             score += 5.0;
         }
         if line_ranges
@@ -10921,6 +11264,111 @@ mod tests {
     }
 
     #[test]
+    fn ask_streaming_streams_sse_states_json_fallback_and_never_retries_partial() {
+        // ADR-116: SSE deltas reach the sink in order and the
+        // delivery says streamed; a provider answering JSON
+        // anyway yields zero sink calls and a stated
+        // synchronous fallback; a stream dying after partial
+        // deltas fails stated with no retry/fallback attempt.
+        use std::io::{Read, Write};
+        let root = temp_root("ask-streaming");
+        let sse_body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n";
+        let json_body = r#"{"model":"m","choices":[{"message":{"content":"whole"}}]}"#;
+        let partial_body = "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\ndata: {\"error\":{\"message\":\"boom\"}}\n\n";
+        let responses = vec![
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                sse_body.len()
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                json_body.len()
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial_body}",
+                partial_body.len()
+            ),
+        ];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for response in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head_text = String::from_utf8_lossy(&head).to_string();
+                let content_len = head_text
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body_buf = vec![0u8; content_len];
+                let _ = stream.read_exact(&mut body_buf);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config
+            .role_models
+            .insert("chat".to_string(), "chat-model".to_string());
+        config
+            .role_fallbacks
+            .insert("chat".to_string(), vec!["fallback-model".to_string()]);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+
+        let mut deltas: Vec<String> = Vec::new();
+        let outcome = planner
+            .ask_streaming("hi", &session, &mut |d| deltas.push(d.to_string()))
+            .unwrap();
+        assert_eq!(deltas, vec!["Hel".to_string(), "lo".to_string()]);
+        assert_eq!(outcome.text, "Hello");
+        assert_eq!(outcome.delivery, ChatDelivery::Streamed { chunks: 2 });
+
+        let mut deltas: Vec<String> = Vec::new();
+        let outcome = planner
+            .ask_streaming("hi", &session, &mut |d| deltas.push(d.to_string()))
+            .unwrap();
+        assert!(deltas.is_empty(), "synchronous answer must not drip-feed");
+        assert_eq!(outcome.text, "whole");
+        assert!(
+            matches!(&outcome.delivery, ChatDelivery::Synchronous { reason } if reason.contains("application/json")),
+            "{:?}",
+            outcome.delivery
+        );
+
+        let mut deltas: Vec<String> = Vec::new();
+        let error = planner
+            .ask_streaming("hi", &session, &mut |d| deltas.push(d.to_string()))
+            .unwrap_err();
+        assert_eq!(deltas, vec!["part".to_string()]);
+        assert!(
+            error
+                .to_string()
+                .contains("stream interrupted after 1 chunk(s)"),
+            "{error}"
+        );
+        // Exactly three requests: the partial failure spent no
+        // retry and no fallback.
+        server.join().expect("fake Router thread");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn ranked_relevance_prefers_definitions_over_imports_and_headers() {
         // Wave-23 dogfood shape: imports/header match task
         // words ("agent", "eval") and sit first in the file;
@@ -10936,6 +11384,55 @@ mod tests {
             first.signature.contains("run_eval_command"),
             "first ranked: {}",
             first.signature
+        );
+    }
+
+    #[test]
+    fn ranked_relevance_verbatim_identifier_outranks_incidental_definitions() {
+        // Wave-30 dogfood: a task mentioning `RunsCommand`
+        // verbatim also token-matches incidental definitions
+        // (`plain`, `agent_error`); their defining boost
+        // outranked the dispatch usage sites and the slice
+        // stopped mid-chain. Verbatim-mentioned identifiers
+        // and their usage sites rank above token-only ones.
+        let mut content = String::from(
+            "pub fn plain() -> u64 {\n    0\n}\npub fn agent_error() -> u64 {\n    0\n}\npub enum RunsCommand {\n    Show,\n}\npub enum AgentCommand {\n    Runs,\n}\npub fn route() -> u64 {\n    if let Some(RunsCommand::Show) = action {\n        return 1;\n    }\n    0\n}\n",
+        );
+        // A verbatim identifier used everywhere discriminates
+        // nothing: its usage sites must not flood the ranking
+        // ahead of the rare identifier's chain.
+        for n in 0..10 {
+            content.push_str(&format!(
+                "pub fn arm_{n}() -> u64 {{\n    match cmd {{ AgentCommand::Runs => {n}, _ => 0 }}\n}}\n"
+            ));
+        }
+        let ranked = ranked_task_relevant_blocks(
+            &content,
+            "Add a runs count subcommand to va-agent: new RunsCommand variant \
+             in the AgentCommand::Runs arm, matching how the plain runs \
+             listing counts entries",
+        );
+        let blocks = segment_blocks(&content);
+        let signatures: Vec<&str> = ranked
+            .iter()
+            .filter_map(|hash| blocks.iter().find(|b| b.hash == *hash))
+            .map(|b| b.signature.as_str())
+            .collect();
+        let usage_at = signatures
+            .iter()
+            .position(|sig| sig.contains("fn route"))
+            .expect("usage site ranked");
+        let plain_at = signatures
+            .iter()
+            .position(|sig| sig.contains("fn plain"))
+            .expect("incidental definition ranked");
+        assert!(
+            usage_at < plain_at,
+            "usage site must outrank incidental definition: {signatures:?}"
+        );
+        assert!(
+            usage_at <= 2,
+            "rare usage site must stay at the top despite the common              verbatim identifier's arms: {signatures:?}"
         );
     }
 
@@ -15857,6 +16354,60 @@ mod tests {
             blocks_end - blocks_start <= StrengthTier::Standard.slice_budget_bytes(),
             "slice section {} bytes exceeds the Standard budget",
             blocks_end - blocks_start
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_file_slice_reaches_dispatch_fallthrough_listing() {
+        // Wave-30 dogfood (`runs count`, third failure): the
+        // wave-29 usage-site ranking put the dispatch chain
+        // in the slice, but the plain listing the new handler
+        // must match is the chain's fallthrough, fragmented
+        // blocks past the last usage block — beyond the old
+        // +3 adjacency reach. The coder correctly aborted
+        // rather than guess the enumeration API. Forward
+        // adjacency now reaches the fallthrough.
+        let root = temp_root("large-slice-fallthrough");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut big = String::from(
+            "#[derive(Subcommand)]\npub enum RunsCommand {\n    Summary {\n        run_id: String,\n    },\n    Show {\n        run_id: String,\n    },\n}\n\n",
+        );
+        for n in 0..400 {
+            big.push_str(&format!(
+                "pub fn handler_{n}(value: u64) -> u64 {{\n    value + {n}\n}}\n\n"
+            ));
+        }
+        big.push_str(
+            "pub fn route(action: Option<Cmd>, json: bool) -> i32 {\n    match action {\n        Cmd::Runs { action, json } => {\n            if let Some(RunsCommand::Show { run_id }) = action {\n                return match load_record(run_id) {\n                    Ok(record) => {\n                        println!(\"{record}\");\n                        0\n                    }\n                    Err(e) => agent_error(&e, json),\n                };\n            }\n            if let Some(RunsCommand::Summary { run_id }) = action {\n                return match summarize_run(run_id) {\n                    Ok(summary) => {\n                        if json {\n                            println!(\"{}\", summary.json);\n                        } else {\n                            for line in &summary.lines {\n                                println!(\"{line}\");\n                            }\n                        }\n                        match summary.kind {\n                            Kind::A => println!(\"a\"),\n                            Kind::B => println!(\"b\"),\n                            _ => println!(\"c\"),\n                        }\n                        match summary.state {\n                            State::X => println!(\"x\"),\n                            _ => println!(\"y\"),\n                        }\n                        0\n                    }\n                    Err(e) => agent_error(&e, json),\n                };\n            }\n            let now = now_ms();\n            let mut rows: Vec<String> = Vec::new();\n            for id in list_run_ids(root) {\n                // listing_marker\n                let Ok(record) = load_record(&id) else {\n                    continue;\n                };\n                rows.push(record);\n            }\n            println!(\"{}\", rows.len());\n            0\n        }\n        _ => 1,\n    }\n}\n",
+        );
+        assert!(big.len() > REFERENCE_MAX_BYTES);
+        std::fs::write(root.join("src/big.rs"), &big).unwrap();
+        let task = "Add a `runs count` subcommand printing how many runs exist, \
+                    matching how the plain runs listing counts entries";
+        std::fs::write(root.join(".ai/active_task.md"), task).unwrap();
+        let target = segment_blocks(&big)
+            .iter()
+            .find(|b| b.signature.contains("#[derive"))
+            .expect("enum block")
+            .hash;
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig {
+            task_prompt: Some(task.to_string()),
+            ..LivePlannerConfig::default_for(&root)
+        });
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/big.rs"),
+            block_hash: Some(target),
+        }];
+        let session = Session::new();
+        let prompt = planner.code_prompt(&session).expect("code prompt");
+        assert!(
+            prompt.contains("listing_marker"),
+            "fallthrough listing must ride the slice: {prompt}"
+        );
+        assert!(
+            prompt.contains("list_run_ids"),
+            "enumeration helper must be visible: {prompt}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

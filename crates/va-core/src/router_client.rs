@@ -612,6 +612,39 @@ pub fn strip_think_blocks(text: &str) -> String {
     out.trim().to_string()
 }
 
+/// Visible prefix of a partially streamed reply (ADR-116):
+/// closed `<think>...</think>` blocks removed, and everything
+/// from an unclosed `<think>` onward held back until it
+/// closes — streamed display must not leak reasoning that
+/// the final cleaned reply would strip. No trimming, so the
+/// result is prefix-stable as more deltas arrive.
+pub fn visible_stream_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        let lower = rest.to_lowercase();
+        let Some(start) = lower.find("<think>") else {
+            // Hold back a trailing partial "<think" prefix.
+            let mut cut = rest.len();
+            for n in 1.."<think>".len() {
+                if lower.ends_with(&"<think>"[..n]) {
+                    cut = rest.len() - n;
+                    break;
+                }
+            }
+            out.push_str(&rest[..cut]);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after_open = start + "<think>".len();
+        let Some(rel_end) = lower[after_open..].find("</think>") else {
+            break;
+        };
+        rest = &rest[after_open + rel_end + "</think>".len()..];
+    }
+    out
+}
+
 /// Discover active host proxies or local VPN tunnel ports.
 pub fn discover_host_proxies() -> Vec<String> {
     let mut proxies = Vec::new();
@@ -1107,6 +1140,566 @@ pub fn parse_chat_completion(
         finish_reason,
         telemetry: extract_telemetry(headers),
         raw: json,
+    })
+}
+
+/// One decoded server-sent-events frame from a streaming chat
+/// completion (ADR-116).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// A content delta, in wire order. Never empty.
+    Delta(String),
+    /// The provider's `[DONE]` sentinel (or Anthropic
+    /// `message_stop`).
+    Done,
+    /// An error frame, or a malformed frame: fail closed, the
+    /// stream is not usable past this point.
+    Error(String),
+}
+
+/// Incremental SSE decoder (ADR-116): hand-rolled, zero new
+/// dependencies. Feed arbitrary byte slices — frames split
+/// across reads, split CRLF pairs, and multi-line `data:`
+/// fields all decode the same as one whole-body feed.
+/// Comments (`:` lines) and `event:`/`id:`/`retry:` fields are
+/// ignored; the payload decides. OpenAI delta frames
+/// (`choices[0].delta.content`, legacy `choices[0].text`) and
+/// Anthropic `content_block_delta` text frames both yield
+/// [`StreamEvent::Delta`]; reasoning fields never do.
+#[derive(Debug, Default)]
+pub struct SseDecoder {
+    /// Bytes not yet terminated by `\n`.
+    partial_line: Vec<u8>,
+    /// `data:` lines of the frame being accumulated.
+    data_lines: Vec<String>,
+    /// Last `model` echoed by a frame, when present.
+    pub model: Option<String>,
+    /// Last non-null `finish_reason`/`stop_reason`, when present.
+    pub finish_reason: Option<String>,
+}
+
+impl SseDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one read's bytes; returns the events completed by
+    /// them, in order.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        for &byte in bytes {
+            if byte == b'\n' {
+                let line = std::mem::take(&mut self.partial_line);
+                self.handle_line(&line, &mut events);
+            } else {
+                self.partial_line.push(byte);
+            }
+        }
+        events
+    }
+
+    /// Flush at end of body: a final unterminated line and a
+    /// frame with no trailing blank line still count.
+    pub fn finish(&mut self) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        if !self.partial_line.is_empty() {
+            let line = std::mem::take(&mut self.partial_line);
+            self.handle_line(&line, &mut events);
+        }
+        self.dispatch(&mut events);
+        events
+    }
+
+    fn handle_line(&mut self, raw: &[u8], events: &mut Vec<StreamEvent>) {
+        let line = String::from_utf8_lossy(raw);
+        let line = line.strip_suffix('\r').unwrap_or(&line);
+        if line.is_empty() {
+            self.dispatch(events);
+        } else if let Some(data) = line.strip_prefix("data:") {
+            self.data_lines
+                .push(data.strip_prefix(' ').unwrap_or(data).to_string());
+        }
+        // Comments and other fields carry no content here.
+    }
+
+    fn dispatch(&mut self, events: &mut Vec<StreamEvent>) {
+        if self.data_lines.is_empty() {
+            return;
+        }
+        let payload = std::mem::take(&mut self.data_lines).join("\n");
+        let payload = payload.trim();
+        if payload.is_empty() {
+            return;
+        }
+        if payload == "[DONE]" {
+            events.push(StreamEvent::Done);
+            return;
+        }
+        let value: serde_json::Value = match serde_json::from_str(payload) {
+            Ok(value) => value,
+            Err(e) => {
+                events.push(StreamEvent::Error(format!("malformed SSE frame: {e}")));
+                return;
+            }
+        };
+        if let Some(model) = value.get("model").and_then(|m| m.as_str()) {
+            self.model = Some(model.to_string());
+        }
+        if let Some(error) = value.get("error") {
+            if !error.is_null() {
+                let message = error
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| error.to_string());
+                events.push(StreamEvent::Error(message));
+                return;
+            }
+        }
+        match value.get("type").and_then(|t| t.as_str()) {
+            Some("error") => {
+                let message = value
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("provider stream error")
+                    .to_string();
+                events.push(StreamEvent::Error(message));
+                return;
+            }
+            Some("message_stop") => {
+                events.push(StreamEvent::Done);
+                return;
+            }
+            Some("content_block_delta") => {
+                if let Some(text) = value
+                    .get("delta")
+                    .and_then(|d| d.get("text"))
+                    .and_then(|t| t.as_str())
+                {
+                    if !text.is_empty() {
+                        events.push(StreamEvent::Delta(text.to_string()));
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(reason) = value
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(|r| r.as_str())
+            .or_else(|| value.get("stop_reason").and_then(|r| r.as_str()))
+        {
+            self.finish_reason = Some(reason.to_string());
+        }
+        let delta = value
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first())
+            .and_then(|choice| {
+                choice
+                    .get("delta")
+                    .and_then(|d| d.get("content"))
+                    .or_else(|| choice.get("text"))
+            })
+            .and_then(|v| v.as_str());
+        if let Some(text) = delta {
+            if !text.is_empty() {
+                events.push(StreamEvent::Delta(text.to_string()));
+            }
+        }
+    }
+}
+
+/// Incremental chunked-transfer decoder: the streaming path
+/// cannot wait for the whole body the way `decode_chunked`
+/// does. Feed arbitrary slices; decoded body bytes come back
+/// as they complete. A malformed size line is an error, never
+/// a silent truncation.
+#[derive(Debug)]
+pub struct ChunkedDecoder {
+    state: ChunkedState,
+    /// True once the terminal zero chunk and trailers ended.
+    pub finished: bool,
+}
+
+#[derive(Debug)]
+enum ChunkedState {
+    SizeLine(Vec<u8>),
+    Data(usize),
+    DataEnd(u8),
+    Trailer(Vec<u8>),
+    Done,
+}
+
+impl Default for ChunkedDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChunkedDecoder {
+    pub fn new() -> Self {
+        Self {
+            state: ChunkedState::SizeLine(Vec::new()),
+            finished: false,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match &mut self.state {
+                ChunkedState::SizeLine(line) => {
+                    let byte = rest[0];
+                    rest = &rest[1..];
+                    if byte == b'\n' {
+                        let text = String::from_utf8_lossy(line);
+                        let size_text = text.trim().split(';').next().unwrap_or("");
+                        let size = usize::from_str_radix(size_text, 16)
+                            .map_err(|_| format!("malformed chunk size line: {}", text.trim()))?;
+                        self.state = if size == 0 {
+                            ChunkedState::Trailer(Vec::new())
+                        } else {
+                            ChunkedState::Data(size)
+                        };
+                    } else if byte != b'\r' {
+                        line.push(byte);
+                        if line.len() > 64 {
+                            return Err("chunk size line over 64 bytes".to_string());
+                        }
+                    }
+                }
+                ChunkedState::Data(remaining) => {
+                    let take = (*remaining).min(rest.len());
+                    out.extend_from_slice(&rest[..take]);
+                    *remaining -= take;
+                    rest = &rest[take..];
+                    if *remaining == 0 {
+                        self.state = ChunkedState::DataEnd(0);
+                    }
+                }
+                ChunkedState::DataEnd(seen) => {
+                    let byte = rest[0];
+                    rest = &rest[1..];
+                    // Expect CRLF; tolerate a bare LF.
+                    if byte == b'\n' {
+                        self.state = ChunkedState::SizeLine(Vec::new());
+                    } else if byte == b'\r' && *seen == 0 {
+                        *seen = 1;
+                    } else {
+                        return Err("malformed chunk terminator".to_string());
+                    }
+                }
+                ChunkedState::Trailer(line) => {
+                    let byte = rest[0];
+                    rest = &rest[1..];
+                    if byte == b'\n' {
+                        if line.is_empty() || line == b"\r" {
+                            self.state = ChunkedState::Done;
+                            self.finished = true;
+                        } else {
+                            line.clear();
+                        }
+                    } else {
+                        line.push(byte);
+                    }
+                }
+                ChunkedState::Done => {
+                    rest = &[];
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Whether a chat call may stream, decided before any wire
+/// attempt (ADR-116). Synchronous is a stated fallback, never
+/// a fake drip-feed of a whole response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamingDecision {
+    Stream,
+    Synchronous(&'static str),
+}
+
+/// Streaming rides the raw-TCP HTTP path only. The HTTPS
+/// transport (WinHTTP) returns whole responses, and on
+/// non-Windows https already fails closed — streaming must
+/// not weaken either. The Anthropic wire format stays
+/// synchronous in this wave; its SSE shape is decoded by
+/// [`SseDecoder`] but not yet requested.
+pub fn streaming_decision(tls: bool, wire: WireFormat) -> StreamingDecision {
+    if tls {
+        StreamingDecision::Synchronous(
+            "https transport returns whole responses, streaming unavailable",
+        )
+    } else if wire == WireFormat::Anthropic {
+        StreamingDecision::Synchronous("anthropic wire format is synchronous in this build")
+    } else {
+        StreamingDecision::Stream
+    }
+}
+
+/// True when response headers declare an SSE body.
+pub fn response_is_sse(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .get("content-type")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+}
+
+/// Result of [`chat_completion_streaming`]: the completion
+/// plus how it actually arrived. `streamed == false` means
+/// the provider answered synchronously despite `stream: true`
+/// and no delta was emitted — callers state the fallback
+/// instead of pretending tokens streamed.
+#[derive(Debug)]
+pub struct StreamedCompletion {
+    pub completion: ChatCompletion,
+    pub streamed: bool,
+    /// Delta frames emitted to the callback.
+    pub chunks: usize,
+    /// Why it was not streamed, when it was not.
+    pub fallback_reason: Option<String>,
+}
+
+/// POST an OpenAI-compatible chat completion with
+/// `stream: true` over plain HTTP, emitting each content
+/// delta to `on_delta` as it arrives (ADR-116). A provider
+/// that ignores streaming and answers JSON yields
+/// `streamed: false` with the parsed completion and zero
+/// callback invocations. An SSE error/malformed frame, a
+/// non-2xx status, or a transport fault is `Err` — including
+/// after partial deltas, which the caller must not silently
+/// retry (the user already saw them). The socket read timeout
+/// bounds each read, so a stalled stream fails closed.
+#[allow(clippy::too_many_arguments)]
+pub fn chat_completion_streaming(
+    host: &str,
+    port: u16,
+    path: &str,
+    auth: &RouterAuth,
+    ctx: &RequestContext,
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: f32,
+    max_tokens: Option<u32>,
+    timeout_ms: u64,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<StreamedCompletion, String> {
+    let mut payload = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": true,
+    });
+    if let (Some(level), _) = ctx.reasoning_effort.resolve_for_model(model, false) {
+        payload["reasoning_effort"] = serde_json::Value::String(level.to_string());
+    }
+    let body = serde_json::to_string(&payload).map_err(|e| format!("encode request: {e}"))?;
+    let timeout = Duration::from_millis(timeout_ms);
+
+    let addr = format!("{host}:{port}")
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address for {host}:{port}"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect: {e}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+
+    let mut headers: Vec<(String, String)> = auth.headers();
+    headers.extend(ctx.headers());
+    headers.push(("Accept".to_string(), "text/event-stream".to_string()));
+    let mut req = format!("POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    for (k, v) in &headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("Content-Type: application/json\r\n");
+    req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    req.push_str("Connection: close\r\n\r\n");
+    req.push_str(&body);
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
+
+    // Read the response head first; body bytes that arrive in
+    // the same read are kept, not dropped.
+    let mut pending: Vec<u8> = Vec::new();
+    let (status, resp_headers, body_rest) = loop {
+        if let Some(at) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&pending[..at]).to_string();
+            let rest = pending[at + 4..].to_vec();
+            let status = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .ok_or_else(|| "no status code".to_string())?;
+            let mut map = BTreeMap::new();
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    map.insert(k.trim().to_lowercase(), v.trim().to_string());
+                }
+            }
+            break (status, map, rest);
+        }
+        if pending.len() > 64 * 1024 {
+            return Err("malformed HTTP response: head over 64 KiB".to_string());
+        }
+        let mut buf = [0u8; 8192];
+        let read = stream
+            .read(&mut buf)
+            .map_err(|e| normalize_read_error(&e))?;
+        if read == 0 {
+            return Err("malformed HTTP response: closed before head".to_string());
+        }
+        pending.extend_from_slice(&buf[..read]);
+    };
+
+    let chunked = resp_headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let mut chunk_decoder = ChunkedDecoder::new();
+    let mut decode_body = |bytes: &[u8]| -> Result<Vec<u8>, String> {
+        if chunked {
+            chunk_decoder.feed(bytes)
+        } else {
+            Ok(bytes.to_vec())
+        }
+    };
+
+    if !(200..300).contains(&status) {
+        // Drain a bounded error body for the message.
+        let mut error_body = decode_body(&body_rest)?;
+        let mut buf = [0u8; 8192];
+        while error_body.len() < 64 * 1024 {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(read) => error_body.extend_from_slice(&decode_body(&buf[..read])?),
+                Err(_) => break,
+            }
+        }
+        if status == 401 || status == 403 {
+            return Err(format!(
+                "gateway returned {status} - set VIBE_ROUTER_TOKEN, VIBE_ROUTER_API_KEY, or place .vibe_router_token in the workspace"
+            ));
+        }
+        return Err(format!(
+            "chat completion failed with HTTP {status}: {}",
+            String::from_utf8_lossy(&error_body).trim()
+        ));
+    }
+
+    if !response_is_sse(&resp_headers) {
+        // The provider answered synchronously. Read the whole
+        // body and parse it as such — stated, never drip-fed.
+        let mut whole = decode_body(&body_rest)?;
+        let mut buf = [0u8; 8192];
+        loop {
+            let read = stream
+                .read(&mut buf)
+                .map_err(|e| normalize_read_error(&e))?;
+            if read == 0 {
+                break;
+            }
+            whole.extend_from_slice(&decode_body(&buf[..read])?);
+            if whole.len() > 16 * 1024 * 1024 {
+                return Err("chat completion body over 16 MiB".to_string());
+            }
+        }
+        let content_type = resp_headers
+            .get("content-type")
+            .cloned()
+            .unwrap_or_else(|| "no content-type".to_string());
+        let completion = parse_chat_completion(&String::from_utf8_lossy(&whole), &resp_headers)?;
+        return Ok(StreamedCompletion {
+            completion,
+            streamed: false,
+            chunks: 0,
+            fallback_reason: Some(format!(
+                "provider answered {content_type} instead of text/event-stream"
+            )),
+        });
+    }
+
+    let mut decoder = SseDecoder::new();
+    let mut content = String::new();
+    let mut chunks = 0usize;
+    let mut saw_done = false;
+    let mut handle_events = |events: Vec<StreamEvent>,
+                             content: &mut String,
+                             chunks: &mut usize,
+                             saw_done: &mut bool|
+     -> Result<(), String> {
+        for event in events {
+            match event {
+                StreamEvent::Delta(text) => {
+                    *chunks += 1;
+                    content.push_str(&text);
+                    on_delta(&text);
+                }
+                StreamEvent::Done => *saw_done = true,
+                StreamEvent::Error(message) => {
+                    return Err(format!("chat completion stream error: {message}"));
+                }
+            }
+        }
+        Ok(())
+    };
+    let first = decode_body(&body_rest)?;
+    handle_events(
+        decoder.feed(&first),
+        &mut content,
+        &mut chunks,
+        &mut saw_done,
+    )?;
+    let mut buf = [0u8; 8192];
+    while !saw_done {
+        let read = stream
+            .read(&mut buf)
+            .map_err(|e| normalize_read_error(&e))?;
+        if read == 0 {
+            break;
+        }
+        let decoded = decode_body(&buf[..read])?;
+        handle_events(
+            decoder.feed(&decoded),
+            &mut content,
+            &mut chunks,
+            &mut saw_done,
+        )?;
+        if content.len() > 16 * 1024 * 1024 {
+            return Err("chat completion stream over 16 MiB".to_string());
+        }
+    }
+    if !saw_done {
+        handle_events(decoder.finish(), &mut content, &mut chunks, &mut saw_done)?;
+    }
+    if content.is_empty() {
+        return Err("chat completion stream contained no assistant content".to_string());
+    }
+    Ok(StreamedCompletion {
+        completion: ChatCompletion {
+            content,
+            model: decoder.model.clone().or_else(|| Some(model.to_string())),
+            finish_reason: decoder.finish_reason.clone(),
+            telemetry: extract_telemetry(&resp_headers),
+            raw: serde_json::Value::Null,
+        },
+        streamed: true,
+        chunks,
+        fallback_reason: None,
     })
 }
 
@@ -2101,6 +2694,183 @@ pub fn chat_completion_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sse_decoder_handles_split_frames_done_and_comments() {
+        // ADR-116: frames split at arbitrary byte boundaries
+        // (including inside CRLF) decode identically.
+        let wire = ": keepalive\r\n\
+                    data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\r\n\r\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n\
+                    data: [DONE]\n\n";
+        let mut decoder = SseDecoder::new();
+        let mut events = Vec::new();
+        for byte in wire.as_bytes() {
+            events.extend(decoder.feed(&[*byte]));
+        }
+        events.extend(decoder.finish());
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Delta("Hel".to_string()),
+                StreamEvent::Delta("lo".to_string()),
+                StreamEvent::Done,
+            ]
+        );
+        assert_eq!(decoder.model.as_deref(), Some("m1"));
+        assert_eq!(decoder.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn sse_decoder_error_and_malformed_frames_fail_closed() {
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(b"data: {\"error\":{\"message\":\"upstream exploded\"}}\n\n");
+        assert_eq!(
+            events,
+            vec![StreamEvent::Error("upstream exploded".to_string())]
+        );
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(b"data: {not json}\n\n");
+        assert!(
+            matches!(&events[..], [StreamEvent::Error(m)] if m.contains("malformed SSE frame")),
+            "{events:?}"
+        );
+        // Anthropic text deltas decode; reasoning does not leak.
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret\"}}]}\n\n",
+        );
+        assert_eq!(events, vec![StreamEvent::Delta("hi".to_string())]);
+    }
+
+    #[test]
+    fn chunked_decoder_handles_split_chunks_and_trailers() {
+        let wire = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\n";
+        let mut decoder = ChunkedDecoder::new();
+        let mut out = Vec::new();
+        for byte in wire {
+            out.extend(decoder.feed(&[*byte]).unwrap());
+        }
+        assert_eq!(out, b"hello world");
+        assert!(decoder.finished);
+        let mut decoder = ChunkedDecoder::new();
+        assert!(decoder.feed(b"zz\r\nhello\r\n").is_err());
+    }
+
+    #[test]
+    fn streaming_decision_states_synchronous_fallbacks() {
+        assert_eq!(
+            streaming_decision(false, WireFormat::OpenAi),
+            StreamingDecision::Stream
+        );
+        assert!(matches!(
+            streaming_decision(true, WireFormat::OpenAi),
+            StreamingDecision::Synchronous(_)
+        ));
+        assert!(matches!(
+            streaming_decision(false, WireFormat::Anthropic),
+            StreamingDecision::Synchronous(_)
+        ));
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "content-type".to_string(),
+            "text/event-stream; charset=utf-8".to_string(),
+        );
+        assert!(response_is_sse(&headers));
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        assert!(!response_is_sse(&headers));
+    }
+
+    #[test]
+    fn chat_completion_streaming_emits_deltas_and_states_json_fallback() {
+        use std::io::{Read, Write};
+        // Two connections: SSE first, synchronous JSON second.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2f\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n\r\n2f\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n\r\ne\r\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 80\r\nConnection: close\r\n\r\n{\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"whole\"},\"finish_reason\":\"stop\"}]}",
+            ] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    buf.push(byte[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                // Drain the request body by content-length.
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                let _ = stream.read_exact(&mut body);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let auth = RouterAuth::default();
+        let ctx = RequestContext::default();
+        let messages = [ChatMessage::user("hi")];
+        let mut deltas: Vec<String> = Vec::new();
+        let streamed = chat_completion_streaming(
+            "127.0.0.1",
+            port,
+            "/v1/chat/completions",
+            &auth,
+            &ctx,
+            "m",
+            &messages,
+            0.0,
+            None,
+            5_000,
+            &mut |text| deltas.push(text.to_string()),
+        )
+        .unwrap();
+        assert!(streamed.streamed);
+        assert_eq!(streamed.chunks, 2);
+        assert_eq!(deltas, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(streamed.completion.content, "ab");
+
+        let mut deltas: Vec<String> = Vec::new();
+        let fallback = chat_completion_streaming(
+            "127.0.0.1",
+            port,
+            "/v1/chat/completions",
+            &auth,
+            &ctx,
+            "m",
+            &messages,
+            0.0,
+            None,
+            5_000,
+            &mut |text| deltas.push(text.to_string()),
+        )
+        .unwrap();
+        assert!(!fallback.streamed);
+        assert_eq!(fallback.chunks, 0);
+        assert!(deltas.is_empty(), "synchronous answer must not drip-feed");
+        assert_eq!(fallback.completion.content, "whole");
+        assert!(fallback
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("application/json"));
+    }
+
+    #[test]
+    fn visible_stream_text_holds_back_think_blocks() {
+        assert_eq!(visible_stream_text("Hel"), "Hel");
+        assert_eq!(visible_stream_text("<think>secret"), "");
+        assert_eq!(visible_stream_text("<think>secret</think>Hi"), "Hi");
+        assert_eq!(visible_stream_text("Hi <thi"), "Hi ");
+        assert_eq!(visible_stream_text("a<think>x</think>b<think>y"), "ab");
+    }
 
     #[test]
     fn anthropic_headers_carry_the_key_and_pinned_version() {

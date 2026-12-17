@@ -2658,15 +2658,60 @@ fn run_chat(
             context = ContextWindowConfig::new(context_window_tokens(&active_model));
         }
 
-        match planner.ask(question, &session) {
-            Ok(answer) => {
+        // ADR-116: stream deltas as they arrive where the
+        // provider supports SSE; a synchronous answer prints
+        // whole and the caption states the fallback reason.
+        // Think blocks are held back from the streamed
+        // display exactly as the final cleaning strips them.
+        let mut raw_streamed = String::new();
+        let mut printed_visible = String::new();
+        let mut header_printed = false;
+        let outcome = planner.ask_streaming(question, &session, &mut |delta| {
+            raw_streamed.push_str(delta);
+            let visible = va_core::router_client::visible_stream_text(&raw_streamed);
+            if let Some(suffix) = visible.strip_prefix(&printed_visible) {
+                if !suffix.is_empty() {
+                    if !header_printed {
+                        print!("\n{}architect>{} ", accent, p.reset);
+                        header_printed = true;
+                    }
+                    print!("{suffix}");
+                    let _ = std::io::stdout().flush();
+                    printed_visible = visible;
+                }
+            }
+        });
+        match outcome {
+            Ok(outcome) => {
+                let answer = outcome.text;
                 let cleaned = va_core::router_client::strip_think_blocks(&answer);
-                println!("\n{}architect>{} {}", accent, p.reset, cleaned);
-                // Per-reply observability: model, latency,
-                // prompt bytes when a wire call was measured.
+                if header_printed {
+                    // Any visible tail the stream held back
+                    // (e.g. after a closing think block).
+                    if let Some(suffix) = cleaned.strip_prefix(printed_visible.trim()) {
+                        print!("{suffix}");
+                    }
+                    println!();
+                } else {
+                    println!("\n{}architect>{} {}", accent, p.reset, cleaned);
+                }
+                // Per-reply observability: delivery (streamed
+                // vs stated synchronous fallback), model,
+                // latency, prompt bytes when measured.
                 match &planner.last_model_call {
-                    Some(call) => println!(" {}[{}]{}", p.dim, call.label(), p.reset),
-                    None => println!(" {}[no model call recorded]{}", p.dim, p.reset),
+                    Some(call) => println!(
+                        " {}[{} \u{b7} {}]{}",
+                        p.dim,
+                        outcome.delivery.label(),
+                        call.label(),
+                        p.reset
+                    ),
+                    None => println!(
+                        " {}[{} \u{b7} no model call recorded]{}",
+                        p.dim,
+                        outcome.delivery.label(),
+                        p.reset
+                    ),
                 }
                 println!();
                 session.push(NodeKind::Thought { text: answer });

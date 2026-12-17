@@ -1971,6 +1971,11 @@ struct ReplyTurn {
     text: String,
     call: Option<ChatCall>,
     system: bool,
+    /// ADR-116: streamed vs stated synchronous fallback,
+    /// when this reply arrived through the streaming path.
+    /// `None` for seeded/persisted turns (unknown, not
+    /// claimed either way).
+    delivery: Option<String>,
 }
 
 impl ReplyTurn {
@@ -1978,10 +1983,14 @@ impl ReplyTurn {
     /// bytes when measured; an honest unknown otherwise —
     /// never a fabricated zero.
     fn caption(&self) -> String {
-        match &self.call {
+        let base = match &self.call {
             Some(call) => call.label(),
             None if self.system => "system notice · no model call".to_string(),
             None => "no model call recorded".to_string(),
+        };
+        match &self.delivery {
+            Some(delivery) => format!("{delivery} · {base}"),
+            None => base,
         }
     }
 }
@@ -2035,6 +2044,7 @@ fn persisted_chats(root: &Path) -> InitialChats {
                         text: message.text.clone(),
                         call: message.call.clone(),
                         system: message.role == ChatRole::System,
+                        delivery: None,
                     });
                 }
             }
@@ -3865,6 +3875,15 @@ enum InputTarget {
     Workspace,
 }
 
+/// ADR-116: a chat reply streaming in the background: which
+/// thread/reply slot it fills and the user text to persist
+/// with it when it lands. One at a time.
+struct PendingChat {
+    chat_id: u64,
+    reply_index: usize,
+    user_text: String,
+}
+
 pub struct GlassPreview {
     mode: ExecutionMode,
     /// Agent | Chat surface (ADR-112). Chat is beta and
@@ -3967,6 +3986,7 @@ pub struct GlassPreview {
     typo_notice_epoch: usize,
     sent: Vec<SentMessage>,
     replies: HashMap<u64, Vec<ReplyTurn>>,
+    pending_chat: Option<PendingChat>,
     nav_focus: FocusHandle,
     search_focus: FocusHandle,
     composer_focus: FocusHandle,
@@ -4123,6 +4143,7 @@ impl GlassPreview {
             typo_notice_epoch: 0,
             sent: initial.sent,
             replies: initial.replies,
+            pending_chat: None,
             nav_focus: cx.focus_handle(),
             search_focus: cx.focus_handle(),
             composer_focus: cx.focus_handle(),
@@ -4857,15 +4878,19 @@ impl GlassPreview {
     /// turn stays in memory and the header says so. A write
     /// failure is surfaced in the rail, never swallowed.
     fn persist_turn(&mut self, user_text: &str, reply: Option<&ReplyTurn>) {
+        let chat_id = self.active_chat;
+        self.persist_turn_for(chat_id, user_text, reply);
+    }
+
+    /// Persist one turn into a named thread (ADR-116: a
+    /// streamed reply may land after the user switched
+    /// threads; it still belongs to the thread it was asked
+    /// in).
+    fn persist_turn_for(&mut self, chat_id: u64, user_text: &str, reply: Option<&ReplyTurn>) {
         let Some(root) = self.live.as_ref().map(|live| live.root.clone()) else {
             return;
         };
-        let Some(chat) = self
-            .chats
-            .iter()
-            .find(|chat| chat.id == self.active_chat)
-            .cloned()
-        else {
+        let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id).cloned() else {
             return;
         };
         let conversation_id = match &chat.conversation {
@@ -4892,11 +4917,7 @@ impl GlassPreview {
                         );
                     }
                 }
-                if let Some(thread) = self
-                    .chats
-                    .iter_mut()
-                    .find(|thread| thread.id == self.active_chat)
-                {
+                if let Some(thread) = self.chats.iter_mut().find(|thread| thread.id == chat_id) {
                     thread.kind = ChatKind::Persisted;
                     thread.conversation = Some((root.clone(), id.clone()));
                 }
@@ -4924,15 +4945,11 @@ impl GlassPreview {
         }
         match result {
             Ok(()) => {
-                if let Some(thread) = self
-                    .chats
-                    .iter_mut()
-                    .find(|thread| thread.id == self.active_chat)
-                {
+                if let Some(thread) = self.chats.iter_mut().find(|thread| thread.id == chat_id) {
                     let turns = self
                         .sent
                         .iter()
-                        .filter(|message| message.chat == self.active_chat)
+                        .filter(|message| message.chat == chat_id)
                         .count()
                         + 1;
                     thread.meta = format!("{turns} turn(s) · saved");
@@ -5021,6 +5038,16 @@ impl GlassPreview {
     }
 
     fn send_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // ADR-116: one streamed reply at a time; the draft
+        // stays put until it lands, never queued silently.
+        if self.pending_chat.is_some()
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.chat_stream_active())
+        {
+            return;
+        }
         let (text, fixed) = spell::correct(self.draft.trim());
         if text.is_empty() {
             return;
@@ -5039,6 +5066,7 @@ impl GlassPreview {
         // surface decides the mode: chat mode is read-only,
         // agent mode keeps the selected writing mode.
         let mut reply_turn: Option<ReplyTurn> = None;
+        let mut streaming = false;
         let effective_mode = self.effective_mode();
         if let Some(live) = self.live.as_mut() {
             live.set_mode(effective_mode);
@@ -5084,11 +5112,40 @@ impl GlassPreview {
             }
             live.reasoning_effort = self.thinking.effort();
             live.prompt_input = text.clone();
+            // ADR-116: read-only chat streams on a background
+            // thread; agent/task execution keeps the
+            // synchronous engine path. The placeholder reply
+            // fills in place as deltas arrive (or, under
+            // reduced motion, stays a static receiving note
+            // until the whole reply lands — the caption still
+            // states how it actually arrived).
+            if !effective_mode.allows_writes() && live.start_chat_stream(&text) {
+                streaming = true;
+                let placeholder = if calm() {
+                    "Receiving reply\u{2026}".to_string()
+                } else {
+                    "\u{2026}".to_string()
+                };
+                let replies = self.replies.entry(self.active_chat).or_default();
+                replies.push(ReplyTurn {
+                    text: placeholder,
+                    call: None,
+                    system: false,
+                    delivery: None,
+                });
+                self.pending_chat = Some(PendingChat {
+                    chat_id: self.active_chat,
+                    reply_index: replies.len() - 1,
+                    user_text: text.clone(),
+                });
+            }
             // Only items this send produced may caption it: a
             // failed query states its system notice instead of
             // re-showing the previous reply.
             let thread_before = live.thread.len();
-            let _ = live.submit_prompt();
+            if !streaming {
+                let _ = live.submit_prompt();
+            }
             reply_turn = live.thread[thread_before..]
                 .iter()
                 .rev()
@@ -5097,11 +5154,16 @@ impl GlassPreview {
                         text: text.clone(),
                         call: live.last_chat_call.clone(),
                         system: false,
+                        delivery: live
+                            .last_chat_delivery
+                            .as_ref()
+                            .map(|delivery| delivery.label()),
                     }),
                     crate::state::ThreadItem::System { text } => Some(ReplyTurn {
                         text: text.clone(),
                         call: live.last_chat_call.clone(),
                         system: true,
+                        delivery: None,
                     }),
                     _ => None,
                 });
@@ -5112,7 +5174,9 @@ impl GlassPreview {
                     .push(reply.clone());
             }
         }
-        self.persist_turn(&text, reply_turn.as_ref());
+        if !streaming {
+            self.persist_turn(&text, reply_turn.as_ref());
+        }
         // Files travel with the message they were attached to.
         let files = std::mem::take(&mut self.attachments);
         self.sent.push(SentMessage {
@@ -5142,6 +5206,76 @@ impl GlassPreview {
             .detach();
         }
         window.focus(&self.composer_focus);
+        if streaming {
+            // Poll the stream at ~20 Hz: cheap text updates
+            // only, no animation properties; the loop dies
+            // with the reply (zero idle cost).
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let keep_going = this.update(cx, |this, cx| {
+                    let Some(pending) = &this.pending_chat else {
+                        return false;
+                    };
+                    let (chat_id, reply_index) = (pending.chat_id, pending.reply_index);
+                    let finished = this.live.as_mut().and_then(|live| live.poll_chat_stream());
+                    match finished {
+                        Some(finished) => {
+                            let pending = this.pending_chat.take().expect("pending chat");
+                            let call = this
+                                .live
+                                .as_ref()
+                                .and_then(|live| live.last_chat_call.clone());
+                            let reply = ReplyTurn {
+                                text: finished.text,
+                                call,
+                                system: finished.system,
+                                delivery: finished.delivery,
+                            };
+                            if let Some(slot) = this
+                                .replies
+                                .entry(chat_id)
+                                .or_default()
+                                .get_mut(reply_index)
+                            {
+                                *slot = reply.clone();
+                            }
+                            this.persist_turn_for(chat_id, &pending.user_text, Some(&reply));
+                            this.thread_settled = false;
+                            cx.notify();
+                            false
+                        }
+                        None => {
+                            if !calm() {
+                                if let Some(live) = this.live.as_ref() {
+                                    let visible = va_core::router_client::visible_stream_text(
+                                        &live.chat_partial,
+                                    );
+                                    if !visible.is_empty() {
+                                        if let Some(slot) = this
+                                            .replies
+                                            .entry(chat_id)
+                                            .or_default()
+                                            .get_mut(reply_index)
+                                        {
+                                            slot.text = visible;
+                                        }
+                                    }
+                                }
+                            }
+                            cx.notify();
+                            true
+                        }
+                    }
+                });
+                match keep_going {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(80))
@@ -16519,18 +16653,24 @@ mod tests {
                 succeeded: true,
             }),
             system: false,
+            delivery: Some("streamed · 3 chunk(s)".to_string()),
         };
-        assert_eq!(measured.caption(), "m1 · 850 ms · prompt 1.0 KB");
+        assert_eq!(
+            measured.caption(),
+            "streamed · 3 chunk(s) · m1 · 850 ms · prompt 1.0 KB"
+        );
         let unknown = ReplyTurn {
             text: "offline".to_string(),
             call: None,
             system: false,
+            delivery: None,
         };
         assert_eq!(unknown.caption(), "no model call recorded");
         let notice = ReplyTurn {
             text: "failed".to_string(),
             call: None,
             system: true,
+            delivery: None,
         };
         assert_eq!(notice.caption(), "system notice · no model call");
     }

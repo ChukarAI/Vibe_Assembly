@@ -23,7 +23,7 @@ use va_harness::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use va_harness::engine::{Engine, StagnationPolicy};
 use va_harness::experience::ExperienceStore;
 use va_harness::judge::{DiffLine as JudgeDiffLine, Judge, Verdict};
-use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
+use va_harness::live_planner::{ChatDelivery, LivePlannerConfig, LiveRouterPlanner};
 use va_harness::patcher::{apply_patch, find_blocks_by_hash, segment_blocks, Block, PatchOp};
 use va_harness::repomap::{GraphData, RepoMap};
 use va_harness::sandbox::{SandboxConfig, SandboxExecutor};
@@ -319,6 +319,28 @@ pub enum PaletteScope {
 
 // ---------------------------------------------------------------------- state
 
+/// ADR-116: one message from the background chat-stream
+/// thread to the UI poll.
+enum ChatStreamMsg {
+    Delta(String),
+    Done(Box<ChatStreamDone>),
+}
+
+struct ChatStreamDone {
+    result: Result<va_harness::live_planner::AskOutcome, String>,
+    call: Option<ChatCall>,
+    tok_per_sec: Option<f32>,
+    backend: Option<String>,
+}
+
+/// The finished streamed reply, for the surface that started
+/// it to caption and persist.
+pub struct ChatStreamFinished {
+    pub text: String,
+    pub system: bool,
+    pub delivery: Option<String>,
+}
+
 pub struct WorkbenchState {
     pub root: PathBuf,
     pub workspace: Workspace,
@@ -401,6 +423,14 @@ pub struct WorkbenchState {
     /// unknown, never a fabricated zero. Reset at the start of
     /// every send so a stale call never captions a new reply.
     pub last_chat_call: Option<ChatCall>,
+    /// ADR-116: how the last chat reply arrived (streamed
+    /// vs stated synchronous fallback), for the caption.
+    pub last_chat_delivery: Option<ChatDelivery>,
+    /// ADR-116: background chat-stream channel + the raw
+    /// partial reply accumulated from its deltas. One stream
+    /// at a time; `None` when idle (zero idle cost).
+    chat_stream_rx: Option<std::sync::mpsc::Receiver<ChatStreamMsg>>,
+    pub chat_partial: String,
     pub lock: LockStatus,
     pub git_branch: String,
     pub router_endpoint: String,
@@ -515,6 +545,9 @@ impl WorkbenchState {
             last_tok_per_sec: None,
             last_backend: None,
             last_chat_call: None,
+            last_chat_delivery: None,
+            chat_stream_rx: None,
+            chat_partial: String::new(),
             lock,
             git_branch,
             router_endpoint,
@@ -1091,6 +1124,126 @@ impl WorkbenchState {
         self.refresh_session_views();
         self.refresh_context_usage();
         SubmitOutcome::Queued
+    }
+
+    /// ADR-116: start a read-only chat reply on a background
+    /// thread, streaming deltas into `chat_partial` for the
+    /// UI poll. Returns false when a stream is already
+    /// running or the text is empty — one reply at a time,
+    /// never queued silently. The planner, session clone,
+    /// and channel move to the thread; nothing blocks the UI.
+    pub fn start_chat_stream(&mut self, text: &str) -> bool {
+        if text.trim().is_empty() || self.chat_stream_rx.is_some() {
+            return false;
+        }
+        self.thread.push(ThreadItem::User {
+            text: text.to_string(),
+        });
+        self.push_session(NodeKind::Prompt {
+            role: "user".to_string(),
+            text: text.to_string(),
+        });
+        self.last_chat_call = None;
+        self.last_chat_delivery = None;
+        self.chat_partial.clear();
+        // The planner itself is not Send (its event sink is
+        // a plain FnMut); its config is, so the planner is
+        // built inside the background thread.
+        let config = self.planner_config(text);
+        let session = self.session.clone();
+        let question = text.to_string();
+        let (tx, rx) = std::sync::mpsc::channel::<ChatStreamMsg>();
+        self.chat_stream_rx = Some(rx);
+        self.status_message = "Receiving reply\u{2026}".to_string();
+        std::thread::spawn(move || {
+            let mut planner = LiveRouterPlanner::with_config(config);
+            planner.begin_task();
+            let delta_tx = tx.clone();
+            let result = planner
+                .ask_streaming(&question, &session, &mut |delta| {
+                    let _ = delta_tx.send(ChatStreamMsg::Delta(delta.to_string()));
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ChatStreamMsg::Done(Box::new(ChatStreamDone {
+                result,
+                call: planner.last_model_call.clone(),
+                tok_per_sec: planner.last_tok_per_sec,
+                backend: planner.last_backend.clone(),
+            })));
+        });
+        true
+    }
+
+    pub fn chat_stream_active(&self) -> bool {
+        self.chat_stream_rx.is_some()
+    }
+
+    /// Drain pending stream deltas into `chat_partial`.
+    /// Returns the finished reply once, when the background
+    /// thread completes; the thread/session/telemetry state
+    /// is applied here exactly as the synchronous read-only
+    /// path applies it.
+    pub fn poll_chat_stream(&mut self) -> Option<ChatStreamFinished> {
+        let rx = self.chat_stream_rx.as_ref()?;
+        let mut done: Option<ChatStreamDone> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(ChatStreamMsg::Delta(delta)) => self.chat_partial.push_str(&delta),
+                Ok(ChatStreamMsg::Done(finished)) => {
+                    done = Some(*finished);
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = Some(ChatStreamDone {
+                        result: Err("chat stream thread ended without a reply".to_string()),
+                        call: None,
+                        tok_per_sec: None,
+                        backend: None,
+                    });
+                    break;
+                }
+            }
+        }
+        let done = done?;
+        self.chat_stream_rx = None;
+        self.last_chat_call = done.call;
+        self.last_tok_per_sec = done.tok_per_sec;
+        self.last_backend = done.backend;
+        let finished = match done.result {
+            Ok(outcome) => {
+                let cleaned = va_core::router_client::strip_think_blocks(&outcome.text);
+                self.push_session(NodeKind::Thought {
+                    text: outcome.text.clone(),
+                });
+                self.thread.push(ThreadItem::Assistant {
+                    text: cleaned.clone(),
+                    read_only: true,
+                });
+                self.last_chat_delivery = Some(outcome.delivery.clone());
+                self.status_message = "Read-only response; no patch staged".to_string();
+                ChatStreamFinished {
+                    text: cleaned,
+                    system: false,
+                    delivery: Some(outcome.delivery.label()),
+                }
+            }
+            Err(error) => {
+                let text = format!("Read-only query failed: {error}");
+                self.thread.push(ThreadItem::System { text: text.clone() });
+                self.status_message = "Read-only query failed".to_string();
+                ChatStreamFinished {
+                    text,
+                    system: true,
+                    delivery: None,
+                }
+            }
+        };
+        self.chat_partial.clear();
+        self.persist_session();
+        self.refresh_session_views();
+        self.refresh_context_usage();
+        Some(finished)
     }
 
     /// Build the live planner configuration for one prompt. Router liveness
@@ -3242,6 +3395,45 @@ mod tests {
         state.run_tournament();
         assert_eq!(state.tournament_runs, 1);
 
+        drop(state);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chat_stream_polls_to_a_stated_delivery() {
+        // ADR-116: the background chat stream lands through
+        // the poll with its delivery stated; with the Router
+        // dead the offline mock answers synchronously and
+        // says so instead of faking streamed tokens.
+        let dir = temp_workspace("chat-stream");
+        let mut state = state_for(&dir);
+        state.set_mode(ExecutionMode::Chat);
+        assert!(state.start_chat_stream("describe the workspace"));
+        assert!(
+            !state.start_chat_stream("second while busy"),
+            "one streamed reply at a time"
+        );
+        let mut finished = None;
+        for _ in 0..200 {
+            if let Some(done) = state.poll_chat_stream() {
+                finished = Some(done);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let finished = finished.expect("stream finishes");
+        assert!(!finished.system, "{}", finished.text);
+        assert!(finished.text.contains("Offline mock"), "{}", finished.text);
+        assert!(
+            finished
+                .delivery
+                .as_deref()
+                .unwrap_or("")
+                .contains("synchronous fallback"),
+            "{:?}",
+            finished.delivery
+        );
+        assert!(!state.chat_stream_active());
         drop(state);
         let _ = fs::remove_dir_all(dir);
     }
