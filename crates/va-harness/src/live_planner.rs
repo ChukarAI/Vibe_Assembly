@@ -32,6 +32,7 @@ use va_core::router_client::{
 };
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
+use crate::chat_store::ChatCall;
 use crate::components::HarnessLayers;
 use crate::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use crate::display_rel_path;
@@ -530,6 +531,16 @@ pub struct LiveRouterPlanner {
     pub last_tok_per_sec: Option<f32>,
     /// Inference backend (`vulkan|cuda|cpu`) reported by the last completion.
     pub last_backend: Option<String>,
+    /// ADR-112: the last wire attempt as a chat call record —
+    /// the same facts the ADR-111 `ModelCall` event carries,
+    /// kept on the planner so surfaces without an event sink
+    /// (desktop chat mode, CLI chat) can state model, latency,
+    /// and prompt bytes per reply. Every attempt overwrites
+    /// it, so after a fallback it names the attempt that
+    /// produced the reply; `None` until the first wire call
+    /// (an offline-mock answer leaves it `None`: unknown,
+    /// never a fabricated zero).
+    pub last_model_call: Option<ChatCall>,
     /// Resolved role → model map, cached after the first assignment query.
     models: BTreeMap<String, String>,
     /// Roles that fell back mid-run: role → the fallback model now in
@@ -1051,6 +1062,7 @@ impl LiveRouterPlanner {
             last_latency_ms: 0,
             last_tok_per_sec: None,
             last_backend: None,
+            last_model_call: None,
             models: BTreeMap::new(),
             fallback_models: initial_fallbacks,
             budget_downgraded: BTreeSet::new(),
@@ -2610,21 +2622,20 @@ impl LiveRouterPlanner {
                         usage.latency_ms_total.saturating_add(attempt_latency_ms);
                     usage.latency_ms_max = usage.latency_ms_max.max(attempt_latency_ms);
                 }
-                self.emit(
-                    AgentEventKind::ModelCall {
-                        role: role.to_string(),
-                        model: model.clone(),
-                        system_bytes: messages[0].content.len() as u64,
-                        user_bytes: messages[1].content.len() as u64,
-                        completion_bytes: match &completion {
-                            Ok(result) => result.content.len() as u64,
-                            Err(_) => 0,
-                        },
-                        latency_ms: attempt_latency_ms,
-                        succeeded: completion.is_ok(),
+                let call = ChatCall {
+                    role: role.to_string(),
+                    model: model.clone(),
+                    system_bytes: messages[0].content.len() as u64,
+                    user_bytes: messages[1].content.len() as u64,
+                    completion_bytes: match &completion {
+                        Ok(result) => result.content.len() as u64,
+                        Err(_) => 0,
                     },
-                    session,
-                );
+                    latency_ms: attempt_latency_ms,
+                    succeeded: completion.is_ok(),
+                };
+                self.emit(call.to_event_kind(), session);
+                self.last_model_call = Some(call);
                 match completion {
                     Ok(result) => {
                         // ADR-075: completion bytes that came back.

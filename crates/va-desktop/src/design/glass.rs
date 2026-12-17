@@ -24,8 +24,12 @@ use gpui::{
     WindowControlArea,
 };
 use va_core::local_node::LocalNodeStatus;
-use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
+use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort, SurfaceMode};
 use va_core::router_client::{GatewayModel, WireFormat};
+use va_harness::chat_store::{
+    append_message, create_conversation, list_conversations, new_conversation_id, ChatCall,
+    ChatMessage, ChatRole, Conversation, HANDOFF_MAX_BYTES,
+};
 
 use crate::branding;
 use crate::design::icon::{icon, icon_img, icon_wide};
@@ -829,6 +833,30 @@ fn stored_thinking(model_id: &str) -> Option<ThinkingLevel> {
 
 fn store_thinking(model_id: &str, level: ThinkingLevel) {
     write_preference(&thinking_key(model_id), level.effort().as_str());
+}
+
+/// The Agent|Chat surface choice (ADR-112) survives a
+/// relaunch in the same preferences file as theme/thinking.
+/// An unknown stored value reads as no preference (the
+/// launch mode decides), never as a guessed surface.
+fn parse_surface(raw: &str) -> Option<SurfaceMode> {
+    raw.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        if key.trim() != "surface" {
+            return None;
+        }
+        value.trim().parse::<SurfaceMode>().ok()
+    })
+}
+
+fn stored_surface() -> Option<SurfaceMode> {
+    std::fs::read_to_string(preferences_path()?)
+        .ok()
+        .and_then(|raw| parse_surface(&raw))
+}
+
+fn store_surface(surface: SurfaceMode) {
+    write_preference("surface", surface.as_str());
 }
 
 // ---------------------------------------------------------------- repository
@@ -1764,7 +1792,7 @@ fn workspace_file_meta(path: &Path) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChatGroup {
     Today,
     Yesterday,
@@ -1774,6 +1802,10 @@ enum ChatGroup {
 enum ChatKind {
     /// A recorded session: the user prompt and the reply that closed it.
     Archive { prompt: String, reply: String },
+    /// A persisted conversation (ADR-112): its turns live in
+    /// `.ai/chats/<id>.jsonl` and survive a relaunch; selecting
+    /// it continues the same conversation.
+    Persisted,
     /// A fresh chat, empty until the first message is sent.
     New,
 }
@@ -1789,6 +1821,11 @@ struct ChatThread {
     /// The workspace this chat belongs to; `None` is a quick task — a
     /// chat started with no project and no setup.
     workspace_id: Option<String>,
+    /// The persisted conversation behind this thread as
+    /// (workspace root, conversation id); `None` until the
+    /// first send creates the file (or forever, with no live
+    /// workspace to persist into).
+    conversation: Option<(PathBuf, String)>,
 }
 
 /// Load the real workspace backend when the launch directory is a Vibe
@@ -1821,42 +1858,155 @@ fn live_for(root: &Path, mode: ExecutionMode) -> WorkbenchState {
     )
 }
 
-/// Real chat threads derived from the session DAG's recorded user prompts and
-/// their replies. With no workspace (or no history) there is a single fresh
-/// chat, not a demo.
-fn initial_chats(live: &Option<WorkbenchState>) -> Vec<ChatThread> {
+/// One assistant-side turn as rendered: the reply text, the
+/// measured model call behind it when one exists (ADR-112),
+/// and whether it is a system notice (a failure stated in
+/// the thread) rather than a model reply.
+#[derive(Clone)]
+struct ReplyTurn {
+    text: String,
+    call: Option<ChatCall>,
+    system: bool,
+}
+
+impl ReplyTurn {
+    /// The caption under a reply: model, latency, prompt
+    /// bytes when measured; an honest unknown otherwise —
+    /// never a fabricated zero.
+    fn caption(&self) -> String {
+        match &self.call {
+            Some(call) => call.label(),
+            None if self.system => "system notice · no model call".to_string(),
+            None => "no model call recorded".to_string(),
+        }
+    }
+}
+
+/// The rail at launch: threads plus the turns seeded into
+/// them and any conversation files that failed to parse
+/// (surfaced, never silently dropped).
+struct InitialChats {
+    chats: Vec<ChatThread>,
+    sent: Vec<SentMessage>,
+    replies: HashMap<u64, Vec<ReplyTurn>>,
+    errors: Vec<String>,
+}
+
+/// Stable rail id for a persisted conversation: the high bit
+/// keeps it clear of session node ids and the new-chat
+/// counter, and hashing the conversation id keeps the same
+/// thread selected across a workspace-switch reload.
+fn persisted_thread_id(conversation_id: &str) -> u64 {
+    va_harness::session::fnv1a64(conversation_id.as_bytes()) | (1u64 << 63)
+}
+
+fn chat_group_for(updated_ms: u64, now_ms: u64) -> ChatGroup {
+    const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+    if now_ms.saturating_sub(updated_ms) < DAY_MS {
+        ChatGroup::Today
+    } else {
+        ChatGroup::Yesterday
+    }
+}
+
+/// Persisted conversations under one workspace root as rail
+/// threads with their turns seeded in append order.
+fn persisted_chats(root: &Path) -> InitialChats {
+    let list = list_conversations(root);
+    let now = va_harness::agent_runs::now_ms();
     let mut chats = Vec::new();
-    if let Some(state) = live {
-        let nodes: Vec<_> = state.session.nodes().collect();
-        for (i, node) in nodes.iter().enumerate() {
-            if let va_harness::session::NodeKind::Prompt { role, text } = &node.kind {
-                if role != "user" {
-                    continue;
+    let mut sent = Vec::new();
+    let mut replies: HashMap<u64, Vec<ReplyTurn>> = HashMap::new();
+    for conversation in &list.conversations {
+        let thread_id = persisted_thread_id(&conversation.id);
+        for message in &conversation.messages {
+            match message.role {
+                ChatRole::User => sent.push(SentMessage {
+                    chat: thread_id,
+                    text: message.text.clone(),
+                    attachments: Vec::new(),
+                }),
+                ChatRole::Assistant | ChatRole::System => {
+                    replies.entry(thread_id).or_default().push(ReplyTurn {
+                        text: message.text.clone(),
+                        call: message.call.clone(),
+                        system: message.role == ChatRole::System,
+                    });
                 }
-                let reply = nodes[i + 1..]
-                    .iter()
-                    .find_map(|n| match &n.kind {
-                        va_harness::session::NodeKind::Thought { text } => Some(text.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                chats.push(ChatThread {
-                    id: node.id,
-                    title: draft_title(text),
-                    meta: format!("node {}", node.id),
-                    files: 0,
-                    group: ChatGroup::Today,
-                    kind: ChatKind::Archive {
-                        prompt: text.clone(),
-                        reply,
-                    },
-                    workspace_id: None,
-                });
+            }
+        }
+        chats.push(ChatThread {
+            id: thread_id,
+            title: conversation.display_title(),
+            meta: format!("{} turn(s) · saved", conversation.user_turns()),
+            files: 0,
+            group: chat_group_for(conversation.updated_ms(), now),
+            kind: ChatKind::Persisted,
+            workspace_id: conversation.workspace_id.clone(),
+            conversation: Some((root.to_path_buf(), conversation.id.clone())),
+        });
+    }
+    InitialChats {
+        chats,
+        sent,
+        replies,
+        errors: list.errors,
+    }
+}
+
+/// Real chat threads at launch (ADR-112): persisted
+/// conversations first; with none on disk, the legacy
+/// session-DAG archive derivation; with no workspace (or no
+/// history) a single fresh chat, not a demo. The archive
+/// derivation is skipped once persisted conversations exist
+/// because chat sends record both stores — deriving both
+/// would list every conversation twice.
+fn initial_chats(live: &Option<WorkbenchState>) -> InitialChats {
+    let mut initial = InitialChats {
+        chats: Vec::new(),
+        sent: Vec::new(),
+        replies: HashMap::new(),
+        errors: Vec::new(),
+    };
+    if let Some(state) = live {
+        let persisted = persisted_chats(&state.root);
+        initial.chats = persisted.chats;
+        initial.sent = persisted.sent;
+        initial.replies = persisted.replies;
+        initial.errors = persisted.errors;
+        if initial.chats.is_empty() {
+            let nodes: Vec<_> = state.session.nodes().collect();
+            for (i, node) in nodes.iter().enumerate() {
+                if let va_harness::session::NodeKind::Prompt { role, text } = &node.kind {
+                    if role != "user" {
+                        continue;
+                    }
+                    let reply = nodes[i + 1..]
+                        .iter()
+                        .find_map(|n| match &n.kind {
+                            va_harness::session::NodeKind::Thought { text } => Some(text.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    initial.chats.push(ChatThread {
+                        id: node.id,
+                        title: draft_title(text),
+                        meta: format!("node {}", node.id),
+                        files: 0,
+                        group: ChatGroup::Today,
+                        kind: ChatKind::Archive {
+                            prompt: text.clone(),
+                            reply,
+                        },
+                        workspace_id: None,
+                        conversation: None,
+                    });
+                }
             }
         }
     }
-    if chats.is_empty() {
-        chats.push(ChatThread {
+    if initial.chats.is_empty() {
+        initial.chats.push(ChatThread {
             id: 0,
             title: "New chat".to_string(),
             meta: "now · just started".to_string(),
@@ -1864,9 +2014,10 @@ fn initial_chats(live: &Option<WorkbenchState>) -> Vec<ChatThread> {
             group: ChatGroup::Today,
             kind: ChatKind::New,
             workspace_id: None,
+            conversation: None,
         });
     }
-    chats
+    initial
 }
 
 #[derive(Clone)]
@@ -3610,6 +3761,12 @@ enum InputTarget {
 
 pub struct GlassPreview {
     mode: ExecutionMode,
+    /// Agent | Chat surface (ADR-112). Chat is beta and
+    /// read-only; agent keeps the selected execution mode.
+    surface: SurfaceMode,
+    /// Conversation files that failed to parse at load,
+    /// stated in the rail instead of silently dropped.
+    chat_errors: Vec<String>,
     day: bool,
     nav_open: bool,
     nav_epoch: usize,
@@ -3696,7 +3853,7 @@ pub struct GlassPreview {
     typo_notice: Option<usize>,
     typo_notice_epoch: usize,
     sent: Vec<SentMessage>,
-    replies: HashMap<u64, Vec<String>>,
+    replies: HashMap<u64, Vec<ReplyTurn>>,
     nav_focus: FocusHandle,
     search_focus: FocusHandle,
     composer_focus: FocusHandle,
@@ -3746,8 +3903,13 @@ impl GlassPreview {
         let thread_scroll = ScrollHandle::new();
         let launch_root = repo_root();
         let live = load_live(mode);
-        let chats = initial_chats(&live);
+        let initial = initial_chats(&live);
+        let chats = initial.chats;
         let next_chat = chats.len() as u64;
+        // The stored Agent|Chat choice wins; without one the
+        // launch execution mode decides (ADR-112).
+        let surface = stored_surface().unwrap_or_else(|| SurfaceMode::from_execution_mode(mode));
+        let active_chat = chats.first().map(|chat| chat.id).unwrap_or(0);
         let (workspaces, active_workspace) = stored_workspaces();
         let repo_start = active_workspace.as_ref().and_then(|id| {
             workspaces
@@ -3765,6 +3927,8 @@ impl GlassPreview {
             .unwrap_or(ThinkingLevel::Auto);
         let mut preview = Self {
             mode,
+            surface,
+            chat_errors: initial.errors,
             day,
             nav_open: false,
             nav_epoch: 0,
@@ -3787,7 +3951,7 @@ impl GlassPreview {
             all_runs: false,
             applied_chats: Vec::new(),
             chats,
-            active_chat: 0,
+            active_chat,
             next_chat,
             chat_epoch: 0,
             model: 0,
@@ -3831,8 +3995,8 @@ impl GlassPreview {
             parked_drafts: HashMap::new(),
             typo_notice: None,
             typo_notice_epoch: 0,
-            sent: Vec::new(),
-            replies: HashMap::new(),
+            sent: initial.sent,
+            replies: initial.replies,
             nav_focus: cx.focus_handle(),
             search_focus: cx.focus_handle(),
             composer_focus: cx.focus_handle(),
@@ -3853,6 +4017,8 @@ impl GlassPreview {
         // ran against the launch checkout. A restored workspace whose
         // folder is gone fails closed inside, keeping the launch root.
         preview.retarget_live();
+        preview.reload_persisted_chats();
+        preview.settle_context_chat();
         preview
     }
 
@@ -4349,6 +4515,270 @@ impl GlassPreview {
         cx.notify();
     }
 
+    /// The execution mode a send runs under on the current
+    /// surface (ADR-112): chat is always read-only, agent
+    /// keeps the selected writing mode.
+    fn effective_mode(&self) -> ExecutionMode {
+        self.surface.execution_mode(self.mode)
+    }
+
+    fn set_surface(&mut self, surface: SurfaceMode, cx: &mut Context<Self>) {
+        if self.surface == surface {
+            return;
+        }
+        self.surface = surface;
+        store_surface(surface);
+        self.model_menu = false;
+        cx.notify();
+    }
+
+    /// Reload persisted conversations after the live root
+    /// changed (workspace switch): threads persisted under
+    /// the old root leave the rail (their files stay), the
+    /// new root's conversations load in their place. A
+    /// conversation with no stored workspace belongs to the
+    /// context whose root it was loaded from, so CLI-created
+    /// conversations show in that workspace.
+    fn reload_persisted_chats(&mut self) {
+        let root = self.live.as_ref().map(|live| live.root.clone());
+        let stale: Vec<u64> = self
+            .chats
+            .iter()
+            .filter(|chat| {
+                matches!(chat.kind, ChatKind::Persisted)
+                    && chat
+                        .conversation
+                        .as_ref()
+                        .map(|(chat_root, _)| Some(chat_root) != root.as_ref())
+                        .unwrap_or(true)
+            })
+            .map(|chat| chat.id)
+            .collect();
+        if stale.is_empty() && root.is_some() {
+            // Same root: the loaded threads are already the
+            // disk state plus this session's sends.
+            let loaded_root = self
+                .chats
+                .iter()
+                .find(|chat| matches!(chat.kind, ChatKind::Persisted))
+                .and_then(|chat| chat.conversation.as_ref().map(|(r, _)| r.clone()));
+            if loaded_root == root {
+                for chat in &mut self.chats {
+                    if matches!(chat.kind, ChatKind::Persisted) && chat.workspace_id.is_none() {
+                        chat.workspace_id = self.active_workspace.clone();
+                    }
+                }
+                return;
+            }
+        }
+        self.chats.retain(|chat| !stale.contains(&chat.id));
+        self.sent.retain(|message| !stale.contains(&message.chat));
+        for id in &stale {
+            self.replies.remove(id);
+        }
+        self.chat_errors.clear();
+        if let Some(root) = root {
+            let persisted = persisted_chats(&root);
+            let (mut chats, sent, replies, errors) = (
+                persisted.chats,
+                persisted.sent,
+                persisted.replies,
+                persisted.errors,
+            );
+            for chat in &mut chats {
+                if chat.workspace_id.is_none() {
+                    chat.workspace_id = self.active_workspace.clone();
+                }
+            }
+            // Skip conversations already on the rail (same
+            // root reloaded after a switch back and forth).
+            let known: HashSet<u64> = self.chats.iter().map(|chat| chat.id).collect();
+            chats.retain(|chat| !known.contains(&chat.id));
+            let fresh: HashSet<u64> = chats.iter().map(|chat| chat.id).collect();
+            self.sent
+                .extend(sent.into_iter().filter(|m| fresh.contains(&m.chat)));
+            for (id, turns) in replies {
+                if fresh.contains(&id) {
+                    self.replies.insert(id, turns);
+                }
+            }
+            chats.append(&mut self.chats);
+            self.chats = chats;
+            self.chat_errors = errors;
+        }
+    }
+
+    /// Persist one sent turn and its reply into the active
+    /// chat's conversation file, creating it on first send
+    /// (seeding a legacy archive turn so continuing an
+    /// archive chat does not lose it). With no live
+    /// workspace there is nowhere honest to persist: the
+    /// turn stays in memory and the header says so. A write
+    /// failure is surfaced in the rail, never swallowed.
+    fn persist_turn(&mut self, user_text: &str, reply: Option<&ReplyTurn>) {
+        let Some(root) = self.live.as_ref().map(|live| live.root.clone()) else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .iter()
+            .find(|chat| chat.id == self.active_chat)
+            .cloned()
+        else {
+            return;
+        };
+        let conversation_id = match &chat.conversation {
+            Some((chat_root, id)) if *chat_root == root => id.clone(),
+            _ => {
+                let id = new_conversation_id(user_text);
+                let conversation =
+                    Conversation::new(id.clone(), chat.title.clone(), chat.workspace_id.clone());
+                if let Err(error) = create_conversation(&root, &conversation) {
+                    self.chat_errors.push(error);
+                    return;
+                }
+                if let ChatKind::Archive { prompt, reply } = &chat.kind {
+                    let _ = append_message(
+                        &root,
+                        &id,
+                        &ChatMessage::new(ChatRole::User, prompt.clone()),
+                    );
+                    if !reply.is_empty() {
+                        let _ = append_message(
+                            &root,
+                            &id,
+                            &ChatMessage::new(ChatRole::Assistant, reply.clone()),
+                        );
+                    }
+                }
+                if let Some(thread) = self
+                    .chats
+                    .iter_mut()
+                    .find(|thread| thread.id == self.active_chat)
+                {
+                    thread.kind = ChatKind::Persisted;
+                    thread.conversation = Some((root.clone(), id.clone()));
+                }
+                id
+            }
+        };
+        let mut result = append_message(
+            &root,
+            &conversation_id,
+            &ChatMessage::new(ChatRole::User, user_text.to_string()),
+        );
+        if result.is_ok() {
+            if let Some(reply) = reply {
+                let role = if reply.system {
+                    ChatRole::System
+                } else {
+                    ChatRole::Assistant
+                };
+                result = append_message(
+                    &root,
+                    &conversation_id,
+                    &ChatMessage::new(role, reply.text.clone()).with_call(reply.call.clone()),
+                );
+            }
+        }
+        match result {
+            Ok(()) => {
+                if let Some(thread) = self
+                    .chats
+                    .iter_mut()
+                    .find(|thread| thread.id == self.active_chat)
+                {
+                    let turns = self
+                        .sent
+                        .iter()
+                        .filter(|message| message.chat == self.active_chat)
+                        .count()
+                        + 1;
+                    thread.meta = format!("{turns} turn(s) · saved");
+                    thread.group = ChatGroup::Today;
+                }
+            }
+            Err(error) => self.chat_errors.push(error),
+        }
+    }
+
+    /// The active conversation as a store record, turns in
+    /// order (archive turn first, then sent/reply pairs).
+    fn active_conversation(&self) -> Conversation {
+        let chat = self.active_thread();
+        let mut conversation = Conversation::new(
+            chat.conversation
+                .as_ref()
+                .map(|(_, id)| id.clone())
+                .unwrap_or_else(|| "unsaved".to_string()),
+            chat.title.clone(),
+            chat.workspace_id.clone(),
+        );
+        if let ChatKind::Archive { prompt, reply } = &chat.kind {
+            conversation
+                .messages
+                .push(ChatMessage::new(ChatRole::User, prompt.clone()));
+            if !reply.is_empty() {
+                conversation
+                    .messages
+                    .push(ChatMessage::new(ChatRole::Assistant, reply.clone()));
+            }
+        }
+        let sent: Vec<&SentMessage> = self
+            .sent
+            .iter()
+            .filter(|message| message.chat == self.active_chat)
+            .collect();
+        let replies = self.replies.get(&self.active_chat);
+        for (index, message) in sent.iter().enumerate() {
+            conversation
+                .messages
+                .push(ChatMessage::new(ChatRole::User, message.text.clone()));
+            if let Some(reply) = replies.and_then(|turns| turns.get(index)) {
+                let role = if reply.system {
+                    ChatRole::System
+                } else {
+                    ChatRole::Assistant
+                };
+                conversation
+                    .messages
+                    .push(ChatMessage::new(role, reply.text.clone()).with_call(reply.call.clone()));
+            }
+        }
+        conversation
+    }
+
+    fn can_handoff(&self) -> bool {
+        self.active_conversation().user_turns() > 0
+    }
+
+    /// Chat-to-task handoff (ADR-112): switch to the agent
+    /// surface with the composer prefilled by the bounded,
+    /// deterministic handoff summary. Nothing runs until the
+    /// user reviews and sends it through the existing task
+    /// path.
+    fn handoff_active_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let conversation = self.active_conversation();
+        if conversation.user_turns() == 0 {
+            return;
+        }
+        // A draft the user was writing is kept in front of
+        // the handoff for review, never silently replaced.
+        let handoff = conversation.handoff_task(HANDOFF_MAX_BYTES);
+        self.draft = if self.draft.trim().is_empty() {
+            handoff
+        } else {
+            format!("{}\n\n{handoff}", self.draft.trim_end())
+        };
+        self.draft_selection = InputSelection::default();
+        self.draft_selection.head = self.draft.len();
+        self.draft_selection.anchor = self.draft.len();
+        self.set_surface(SurfaceMode::Agent, cx);
+        window.focus(&self.composer_focus);
+        self.thread_settled = false;
+        cx.notify();
+    }
+
     fn send_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (text, fixed) = spell::correct(self.draft.trim());
         if text.is_empty() {
@@ -4359,14 +4789,18 @@ impl GlassPreview {
             .iter_mut()
             .find(|chat| chat.id == self.active_chat)
         {
-            if matches!(chat.kind, ChatKind::New) && chat.title == "New chat" {
+            if chat.title == "New chat" {
                 chat.title = draft_title(&text);
                 chat.meta = "now · just started".to_string();
             }
         }
-        // Real engine execution against the workspace (read-only in Chat).
+        // Real engine execution against the workspace. The
+        // surface decides the mode: chat mode is read-only,
+        // agent mode keeps the selected writing mode.
+        let mut reply_turn: Option<ReplyTurn> = None;
+        let effective_mode = self.effective_mode();
         if let Some(live) = self.live.as_mut() {
-            live.set_mode(self.mode);
+            live.set_mode(effective_mode);
             if let Some(choice) = self.models.get(self.model) {
                 live.set_model(choice.id.clone());
                 // Local models carry their direct endpoint; the workbench
@@ -4409,17 +4843,35 @@ impl GlassPreview {
             }
             live.reasoning_effort = self.thinking.effort();
             live.prompt_input = text.clone();
+            // Only items this send produced may caption it: a
+            // failed query states its system notice instead of
+            // re-showing the previous reply.
+            let thread_before = live.thread.len();
             let _ = live.submit_prompt();
-            if let Some(reply) = live.thread.iter().rev().find_map(|item| match item {
-                crate::state::ThreadItem::Assistant { text, .. } => Some(text.clone()),
-                _ => None,
-            }) {
+            reply_turn = live.thread[thread_before..]
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    crate::state::ThreadItem::Assistant { text, .. } => Some(ReplyTurn {
+                        text: text.clone(),
+                        call: live.last_chat_call.clone(),
+                        system: false,
+                    }),
+                    crate::state::ThreadItem::System { text } => Some(ReplyTurn {
+                        text: text.clone(),
+                        call: live.last_chat_call.clone(),
+                        system: true,
+                    }),
+                    _ => None,
+                });
+            if let Some(reply) = &reply_turn {
                 self.replies
                     .entry(self.active_chat)
                     .or_default()
-                    .push(reply);
+                    .push(reply.clone());
             }
         }
+        self.persist_turn(&text, reply_turn.as_ref());
         // Files travel with the message they were attached to.
         let files = std::mem::take(&mut self.attachments);
         self.sent.push(SentMessage {
@@ -4651,6 +5103,7 @@ impl GlassPreview {
                         group: ChatGroup::Today,
                         kind: ChatKind::New,
                         workspace_id: context.clone(),
+                        conversation: None,
                     },
                 );
                 id
@@ -5236,6 +5689,7 @@ impl GlassPreview {
         self.persist_workspaces();
         self.retarget_repo(cx);
         self.retarget_live();
+        self.reload_persisted_chats();
         self.refresh_workspace_index(cx);
         // The editor belongs to the context: a file opened under the
         // previous workspace (or quick tasks) never leaks into the new
@@ -5260,6 +5714,7 @@ impl GlassPreview {
             self.active_workspace = None;
             self.retarget_repo(cx);
             self.retarget_live();
+            self.reload_persisted_chats();
             self.refresh_workspace_index(cx);
             self.editor_workspace = None;
         }
@@ -5302,6 +5757,7 @@ impl GlassPreview {
                     group: ChatGroup::Today,
                     kind: ChatKind::New,
                     workspace_id: context.clone(),
+                    conversation: None,
                 },
             );
             self.active_chat = id;
@@ -5580,7 +6036,10 @@ impl EntityInputHandler for GlassPreview {
 
 impl Render for GlassPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode = self.mode;
+        let mode = self.effective_mode();
+        let surface = self.surface;
+        let can_handoff = surface.is_chat() && self.can_handoff();
+        let chat_errors = self.chat_errors.clone();
         let day = self.day;
         let nav_open = self.nav_open;
         let nav_epoch = self.nav_epoch;
@@ -5761,6 +6220,7 @@ impl Render for GlassPreview {
                                 quick_count,
                                 indexed_files,
                                 workspace_index_missing,
+                                &chat_errors,
                                 cx,
                             ))
                             .child(
@@ -5771,6 +6231,8 @@ impl Render for GlassPreview {
                                     .child(conversation(
                                         &thread_scroll,
                                         ConversationState {
+                                            surface,
+                                            can_handoff,
                                             compact,
                                             show_tokens,
                                             context_used,
@@ -5886,6 +6348,7 @@ impl Render for GlassPreview {
             })
             .child(status_bar(
                 mode,
+                surface,
                 nav_pinned,
                 chat.files,
                 workspace.as_deref(),
@@ -6499,6 +6962,7 @@ fn rail(
     quick_count: usize,
     indexed_files: usize,
     index_missing: bool,
+    chat_errors: &[String],
     cx: &mut Context<GlassPreview>,
 ) -> Div {
     let active_ref = workspaces
@@ -6591,6 +7055,29 @@ fn rail(
                     cx,
                 )),
         )
+        .when(!chat_errors.is_empty(), |this| {
+            // A conversation file that failed to parse is
+            // stated here, never silently dropped (ADR-112).
+            this.child(
+                div()
+                    .mx(px(6.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(danger_tint())
+                    .border_1()
+                    .border_color(danger_tint())
+                    .text_size(px(10.5))
+                    .line_height(px(14.0))
+                    .text_color(ink_soft())
+                    .child(format!(
+                        "{} conversation file(s) could not be read: {}",
+                        chat_errors.len(),
+                        ellipsize(&chat_errors[0], 90)
+                    )),
+            )
+            .child(div().h(px(8.0)))
+        })
         .child(div().h(px(8.0)))
         .child(chat_section_label("TODAY"))
         .child(
@@ -6978,13 +7465,15 @@ fn project_chip(
 // -------------------------------------------------------------- conversation
 
 struct ConversationState {
+    surface: SurfaceMode,
+    can_handoff: bool,
     compact: bool,
     show_tokens: bool,
     context_used: f32,
     chat: ChatThread,
     chat_epoch: usize,
     sent: Vec<SentMessage>,
-    replies: Vec<String>,
+    replies: Vec<ReplyTurn>,
     draft: String,
     draft_selection: InputSelection,
     typo_notice: Option<usize>,
@@ -7066,6 +7555,8 @@ fn conversation(
     cx: &mut Context<GlassPreview>,
 ) -> Div {
     let ConversationState {
+        surface,
+        can_handoff,
         compact,
         show_tokens,
         context_used,
@@ -7098,6 +7589,18 @@ fn conversation(
         dissolve,
     } = state;
     let blank = matches!(chat.kind, ChatKind::New) && sent.is_empty();
+    // Turns interleave sent/reply in conversation order
+    // (ADR-112); each reply carries its measured caption.
+    let mut turns: Vec<Div> = Vec::new();
+    for (index, message) in sent.iter().enumerate() {
+        turns.push(sent_turn(&message.text, &message.attachments));
+        if let Some(reply) = replies.get(index) {
+            turns.push(reply_turn(&reply.text, Some(reply.caption())));
+        }
+    }
+    for reply in replies.iter().skip(sent.len()) {
+        turns.push(reply_turn(&reply.text, Some(reply.caption())));
+    }
     div()
         .flex_1()
         .min_w_0()
@@ -7112,6 +7615,8 @@ fn conversation(
         .border_color(panel_border())
         .shadow(panel_shadow())
         .child(conversation_header(
+            surface,
+            can_handoff,
             compact,
             &chat,
             model,
@@ -7159,14 +7664,17 @@ fn conversation(
                                             archive_parts(&chat.kind),
                                             |this, (prompt, reply)| {
                                                 this.child(sent_turn(&prompt, &[]))
-                                                    .child(reply_turn(&reply))
+                                                    .child(reply_turn(
+                                                    &reply,
+                                                    Some(
+                                                        "earlier session · no model call recorded"
+                                                            .to_string(),
+                                                    ),
+                                                ))
                                             },
                                         )
-                                        .when(blank, |this| this.child(empty_thread()))
-                                        .children(sent.iter().map(|message| {
-                                            sent_turn(&message.text, &message.attachments)
-                                        }))
-                                        .children(replies.iter().map(|reply| reply_turn(reply)))
+                                        .when(blank, |this| this.child(empty_thread(surface)))
+                                        .children(turns)
                                         .with_animation(
                                             ("glass-chat", chat_epoch),
                                             Animation::new(motion(180))
@@ -7242,6 +7750,7 @@ fn conversation(
                 )),
         )
         .child(composer(
+            surface,
             compact,
             draft,
             draft_selection,
@@ -8670,8 +9179,177 @@ fn model_option(
         })
 }
 
+/// Agent|Chat segmented switch geometry (ADR-112). Cheap
+/// properties only: a tinted fill on the active segment, no
+/// animated shadow or blur; the switch itself is instant, so
+/// reduced motion has nothing to collapse.
+const SURFACE_SEGMENT_AGENT_W: f32 = 62.0;
+const SURFACE_SEGMENT_CHAT_W: f32 = 78.0;
+const SURFACE_SEGMENT_COMPACT_W: f32 = 54.0;
+const SURFACE_SWITCH_PAD: f32 = 3.0;
+
+fn surface_segment_width(surface: SurfaceMode, compact: bool) -> f32 {
+    if compact {
+        SURFACE_SEGMENT_COMPACT_W
+    } else {
+        match surface {
+            SurfaceMode::Agent => SURFACE_SEGMENT_AGENT_W,
+            SurfaceMode::Chat => SURFACE_SEGMENT_CHAT_W,
+        }
+    }
+}
+
+fn surface_switch_width(compact: bool) -> f32 {
+    SURFACE_SWITCH_PAD * 2.0
+        + 2.0
+        + surface_segment_width(SurfaceMode::Agent, compact)
+        + surface_segment_width(SurfaceMode::Chat, compact)
+}
+
+/// The header status line: surface first, then what the
+/// thread is. Chat mode names its beta + read-only boundary
+/// and whether the conversation is saved.
+fn header_status(
+    surface: SurfaceMode,
+    persisted: bool,
+    archive: bool,
+    fresh: bool,
+    compact: bool,
+) -> &'static str {
+    match surface {
+        SurfaceMode::Chat => {
+            if compact {
+                "Chat (beta) · read-only"
+            } else if persisted {
+                "Chat (beta) · read-only · saved locally"
+            } else if archive {
+                "Chat (beta) · read-only · earlier session"
+            } else if fresh {
+                "Chat (beta) · read-only · new conversation"
+            } else {
+                "Chat (beta) · read-only · not saved yet"
+            }
+        }
+        SurfaceMode::Agent => {
+            if compact {
+                "Agent · Code mode"
+            } else if archive {
+                "Agent · Code mode · earlier"
+            } else if fresh {
+                "Agent · Code mode · new session"
+            } else {
+                "Agent · Code mode · this session"
+            }
+        }
+    }
+}
+
+fn surface_switch(surface: SurfaceMode, compact: bool, cx: &mut Context<GlassPreview>) -> Div {
+    let segment = |target: SurfaceMode, cx: &mut Context<GlassPreview>| {
+        let active = surface == target;
+        div()
+            .id(match target {
+                SurfaceMode::Agent => "glass-surface-agent",
+                SurfaceMode::Chat => "glass-surface-chat",
+            })
+            .w(px(surface_segment_width(target, compact)))
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .rounded_full()
+            .cursor_pointer()
+            .tooltip(hint(match target {
+                SurfaceMode::Agent => "Agent mode: runs tasks, edits, verifies",
+                SurfaceMode::Chat => "Chat mode (beta): read-only conversation",
+            }))
+            .when(active, |this| this.bg(brand_tint()))
+            .when(!active, |this| {
+                this.hover(|style| style.bg(hover_wash()))
+                    .active(|style| style.bg(press_wash()))
+            })
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.set_surface(target, cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .when(active, |this| {
+                        this.font_weight(FontWeight::SEMIBOLD).text_color(ink())
+                    })
+                    .when(!active, |this| this.text_color(ink_muted()))
+                    .child(target.label()),
+            )
+            .when(target.is_chat() && !compact, |this| {
+                this.child(
+                    div()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(tint(0x14))
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink_muted())
+                        .child("beta"),
+                )
+            })
+    };
+    div()
+        .w(px(surface_switch_width(compact)))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(SURFACE_SWITCH_PAD))
+        .rounded_full()
+        .bg(glass_fill())
+        .border_1()
+        .border_color(tint(0x24))
+        .child(segment(SurfaceMode::Agent, cx))
+        .child(segment(SurfaceMode::Chat, cx))
+}
+
+/// "Turn into task" (ADR-112): prefills the agent composer
+/// with the bounded handoff summary for review; it never
+/// runs anything by itself.
+fn handoff_button(compact: bool, cx: &mut Context<GlassPreview>) -> Stateful<Div> {
+    div()
+        .id("glass-handoff")
+        .h(px(28.0))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(if compact { 7.0 } else { 10.0 }))
+        .rounded_full()
+        .bg(brand_tint())
+        .border_1()
+        .border_color(brand_line())
+        .cursor_pointer()
+        .tooltip(hint(
+            "Turn this conversation into an agent task (prefills the composer)",
+        ))
+        .hover(|style| style.bg(brand_tint()))
+        .active(|style| style.bg(press_wash()))
+        .on_click(cx.listener(|this, _event, window, cx| {
+            this.handoff_active_chat(window, cx);
+        }))
+        .child(icon("sparkles", 12.0, brand()))
+        .when(!compact, |this| {
+            this.child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ink())
+                    .child("Turn into task"),
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn conversation_header(
+    surface: SurfaceMode,
+    can_handoff: bool,
     compact: bool,
     chat: &ChatThread,
     model: usize,
@@ -8688,11 +9366,13 @@ fn conversation_header(
     session_map: bool,
     cx: &mut Context<GlassPreview>,
 ) -> Div {
-    let status = match chat.kind {
-        ChatKind::Archive { .. } => "Vibe · Code mode · earlier",
-        ChatKind::New if chat.title == "New chat" => "Vibe · Code mode · new session",
-        ChatKind::New => "Vibe · Code mode · this session",
-    };
+    let status = header_status(
+        surface,
+        matches!(chat.kind, ChatKind::Persisted),
+        matches!(chat.kind, ChatKind::Archive { .. }),
+        chat.title == "New chat",
+        compact,
+    );
     let chip = if chat.files > 0 {
         format!("{} files changed", chat.files)
     } else {
@@ -8777,11 +9457,12 @@ fn conversation_header(
                                         .truncate()
                                         .text_size(px(11.5))
                                         .text_color(ink_muted())
-                                        .child(if compact { "Vibe · Code mode" } else { status }),
+                                        .child(status),
                                 ),
                         ),
                 ),
         )
+        .child(surface_switch(surface, compact, cx))
         .child(
             div()
                 .relative()
@@ -8812,6 +9493,7 @@ fn conversation_header(
                 // At full width both sides grow so the pill stays centred; in
                 // compact the title needs the whole remainder instead.
                 .when(!compact, |this| this.flex_1().child(soft_chip(chip)))
+                .when(can_handoff, |this| this.child(handoff_button(compact, cx)))
                 .child(map_toggle(session_map, cx))
                 // History already lives in the nav; drop the shortcut when the
                 // header is tight so the session title keeps its room.
@@ -9504,28 +10186,45 @@ fn vibe_turn(content: impl IntoElement) -> Div {
 fn archive_parts(kind: &ChatKind) -> Option<(String, String)> {
     match kind {
         ChatKind::Archive { prompt, reply } => Some((prompt.clone(), reply.clone())),
-        ChatKind::New => None,
+        ChatKind::Persisted | ChatKind::New => None,
     }
 }
 
-fn reply_turn(text: &str) -> Div {
+fn reply_turn(text: &str, caption: Option<String>) -> Div {
     vibe_turn(
         div()
             .w_full()
             .max_w(px(580.0))
-            .p(px(11.0))
-            .rounded(px(14.0))
-            .bg(card_fill())
-            .border_1()
-            .border_color(panel_border_soft())
-            .text_size(px(13.0))
-            .line_height(px(20.0))
-            .text_color(ink_soft())
-            .child(text.to_string()),
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .p(px(11.0))
+                    .rounded(px(14.0))
+                    .bg(card_fill())
+                    .border_1()
+                    .border_color(panel_border_soft())
+                    .text_size(px(13.0))
+                    .line_height(px(20.0))
+                    .text_color(ink_soft())
+                    .child(text.to_string()),
+            )
+            // Per-reply observability (ADR-112): model,
+            // latency, prompt bytes — or the honest unknown.
+            .when_some(caption, |this, caption| {
+                this.child(
+                    div()
+                        .px(px(4.0))
+                        .text_size(px(10.0))
+                        .text_color(ink_muted())
+                        .child(caption),
+                )
+            }),
     )
 }
 
-fn empty_thread() -> Div {
+fn empty_thread(surface: SurfaceMode) -> Div {
     div()
         .w_full()
         .flex()
@@ -9552,7 +10251,10 @@ fn empty_thread() -> Div {
                 .text_size(px(15.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ink())
-                .child("Start a new chat"),
+                .child(match surface {
+                    SurfaceMode::Chat => "Start a new conversation",
+                    SurfaceMode::Agent => "Start a new chat",
+                }),
         )
         .child(
             div()
@@ -9561,10 +10263,17 @@ fn empty_thread() -> Div {
                 .text_size(px(12.5))
                 .line_height(px(19.0))
                 .text_color(ink_muted())
-                .child(
-                    "Ask for a change, attach a file, or search the codebase. \
-                     Nothing leaves this machine until you send.",
-                ),
+                .child(match surface {
+                    SurfaceMode::Chat => {
+                        "Chat mode is read-only: ask, explore, plan — nothing \
+                         is changed. Turn the conversation into a task when \
+                         you are ready to build."
+                    }
+                    SurfaceMode::Agent => {
+                        "Ask for a change, attach a file, or search the codebase. \
+                         Nothing leaves this machine until you send."
+                    }
+                }),
         )
 }
 
@@ -9941,6 +10650,7 @@ fn diff_row(sign: &'static str, wash: Option<Rgba>, spans: &[(&'static str, Rgba
 
 #[allow(clippy::too_many_arguments)]
 fn composer(
+    surface: SurfaceMode,
     compact: bool,
     draft: String,
     selection: InputSelection,
@@ -10045,7 +10755,10 @@ fn composer(
                             &draft,
                             &selection,
                             focused,
-                            "Ask me anything…",
+                            match surface {
+                                SurfaceMode::Chat => "Ask anything — read-only chat (beta)…",
+                                SurfaceMode::Agent => "Ask me anything…",
+                            },
                             15.0,
                             false,
                             &typos,
@@ -11898,6 +12611,7 @@ fn live_dot() -> AnyElement {
 #[allow(clippy::too_many_arguments)]
 fn status_bar(
     mode: ExecutionMode,
+    surface: SurfaceMode,
     pinned: bool,
     files: usize,
     workspace: Option<&str>,
@@ -11931,7 +12645,10 @@ fn status_bar(
                 .border_1()
                 .border_color(panel_border_soft())
                 .child(div().size(px(5.0)).rounded_full().bg(brand()))
-                .child(div().text_color(ink_soft()).child(mode.label())),
+                .child(div().text_color(ink_soft()).child(match surface {
+                    SurfaceMode::Chat => "Chat (beta) · read-only".to_string(),
+                    SurfaceMode::Agent => mode.label().to_string(),
+                })),
         )
         .child(separator())
         .child(status_chip(
@@ -14335,6 +15052,7 @@ mod tests {
             group: ChatGroup::Today,
             kind: ChatKind::New,
             workspace_id: workspace_id.map(str::to_string),
+            conversation: None,
         };
         let chats = vec![
             thread(1, None),
@@ -15281,10 +15999,146 @@ mod tests {
     }
 
     #[test]
-    fn empty_workspace_yields_a_single_fresh_chat() {
-        let chats = initial_chats(&None);
+    fn surface_preference_parses_and_rejects_garbage() {
+        assert_eq!(parse_surface("surface=chat\n"), Some(SurfaceMode::Chat));
+        assert_eq!(
+            parse_surface("theme=day\nsurface=agent\n"),
+            Some(SurfaceMode::Agent)
+        );
+        assert_eq!(parse_surface("surface=code\n"), None);
+        assert_eq!(parse_surface("theme=day\n"), None);
+        assert_eq!(parse_surface(""), None);
+    }
+
+    #[test]
+    fn surface_switch_layout_fits_compact_and_full_headers() {
+        // Full: pad + gap + Agent + Chat(beta) segments.
+        assert_eq!(surface_switch_width(false), 148.0);
+        // Compact drops the beta chip and narrows both
+        // segments so the title keeps its room.
+        assert_eq!(surface_switch_width(true), 116.0);
+        assert!(surface_switch_width(true) < surface_switch_width(false));
+        for compact in [false, true] {
+            for surface in SurfaceMode::ALL {
+                assert!(surface_segment_width(surface, compact) >= 54.0);
+            }
+        }
+    }
+
+    #[test]
+    fn header_status_names_surface_beta_and_saved_state() {
+        assert_eq!(
+            header_status(SurfaceMode::Chat, true, false, false, false),
+            "Chat (beta) · read-only · saved locally"
+        );
+        assert_eq!(
+            header_status(SurfaceMode::Chat, false, false, true, false),
+            "Chat (beta) · read-only · new conversation"
+        );
+        assert_eq!(
+            header_status(SurfaceMode::Chat, false, false, false, true),
+            "Chat (beta) · read-only"
+        );
+        assert_eq!(
+            header_status(SurfaceMode::Agent, false, true, false, false),
+            "Agent · Code mode · earlier"
+        );
+    }
+
+    #[test]
+    fn reply_caption_states_measured_call_or_honest_unknown() {
+        let measured = ReplyTurn {
+            text: "done".to_string(),
+            call: Some(ChatCall {
+                role: "chat".to_string(),
+                model: "m1".to_string(),
+                system_bytes: 100,
+                user_bytes: 924,
+                completion_bytes: 10,
+                latency_ms: 850,
+                succeeded: true,
+            }),
+            system: false,
+        };
+        assert_eq!(measured.caption(), "m1 · 850 ms · prompt 1.0 KB");
+        let unknown = ReplyTurn {
+            text: "offline".to_string(),
+            call: None,
+            system: false,
+        };
+        assert_eq!(unknown.caption(), "no model call recorded");
+        let notice = ReplyTurn {
+            text: "failed".to_string(),
+            call: None,
+            system: true,
+        };
+        assert_eq!(notice.caption(), "system notice · no model call");
+    }
+
+    #[test]
+    fn persisted_conversations_seed_rail_turns_in_order() {
+        let root = std::env::temp_dir().join(format!("va_glass_persisted_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        let conversation =
+            Conversation::new("chat-seed-1".to_string(), "New chat".to_string(), None);
+        create_conversation(&root, &conversation).unwrap();
+        append_message(
+            &root,
+            "chat-seed-1",
+            &ChatMessage::new(ChatRole::User, "first question"),
+        )
+        .unwrap();
+        append_message(
+            &root,
+            "chat-seed-1",
+            &ChatMessage::new(ChatRole::Assistant, "first answer"),
+        )
+        .unwrap();
+        append_message(
+            &root,
+            "chat-seed-1",
+            &ChatMessage::new(ChatRole::User, "second question"),
+        )
+        .unwrap();
+
+        let persisted = persisted_chats(&root);
+        let (chats, sent, replies, errors) = (
+            persisted.chats,
+            persisted.sent,
+            persisted.replies,
+            persisted.errors,
+        );
+        assert!(errors.is_empty());
         assert_eq!(chats.len(), 1);
-        assert_eq!(chats[0].title, "New chat");
-        assert!(matches!(chats[0].kind, ChatKind::New));
+        assert!(matches!(chats[0].kind, ChatKind::Persisted));
+        assert_eq!(chats[0].title, "first question");
+        assert_eq!(chats[0].meta, "2 turn(s) · saved");
+        // Stable, high-bit rail id: reloads select the same
+        // thread and never collide with node/counter ids.
+        assert_eq!(chats[0].id, persisted_thread_id("chat-seed-1"));
+        assert!(chats[0].id & (1u64 << 63) != 0);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(replies[&chats[0].id].len(), 1);
+        assert_eq!(replies[&chats[0].id][0].text, "first answer");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chat_group_buckets_by_day() {
+        let day = 24 * 60 * 60 * 1_000u64;
+        assert_eq!(chat_group_for(10 * day, 10 * day + 1), ChatGroup::Today);
+        assert_eq!(chat_group_for(10 * day, 12 * day), ChatGroup::Yesterday);
+        // Clock skew (future stamp) reads as today, not a panic.
+        assert_eq!(chat_group_for(12 * day, 10 * day), ChatGroup::Today);
+    }
+
+    #[test]
+    fn empty_workspace_yields_a_single_fresh_chat() {
+        let initial = initial_chats(&None);
+        assert_eq!(initial.chats.len(), 1);
+        assert_eq!(initial.chats[0].title, "New chat");
+        assert!(matches!(initial.chats[0].kind, ChatKind::New));
+        assert!(initial.errors.is_empty());
     }
 }

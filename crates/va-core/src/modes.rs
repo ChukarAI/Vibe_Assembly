@@ -147,6 +147,93 @@ impl FromStr for ExecutionMode {
     }
 }
 
+/// The two top-level desktop surfaces (ADR-112, Wave 26): the
+/// agent workbench (code/web/debug execution modes, patches,
+/// verification) and chat mode (read-only conversation, beta).
+/// This is a surface switch, not a fifth execution mode: chat
+/// maps to `ExecutionMode::Chat` and its hard read-only
+/// boundary, agent keeps whichever writing mode was selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SurfaceMode {
+    Agent,
+    Chat,
+}
+
+impl SurfaceMode {
+    pub const ALL: [SurfaceMode; 2] = [SurfaceMode::Agent, SurfaceMode::Chat];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SurfaceMode::Agent => "agent",
+            SurfaceMode::Chat => "chat",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SurfaceMode::Agent => "Agent",
+            SurfaceMode::Chat => "Chat",
+        }
+    }
+
+    /// Chat mode is beta until the owner visual verdict on
+    /// Windows (plan-3.0.0); the label says so wherever the
+    /// surface is named in full.
+    pub fn full_label(self) -> &'static str {
+        match self {
+            SurfaceMode::Agent => "Agent",
+            SurfaceMode::Chat => "Chat (beta)",
+        }
+    }
+
+    pub fn is_chat(self) -> bool {
+        matches!(self, SurfaceMode::Chat)
+    }
+
+    /// The execution mode a send runs under on this surface.
+    /// Chat is always the read-only architect mode; agent keeps
+    /// the selected writing mode, and a stale chat selection
+    /// falls back to code rather than silently staying
+    /// read-only on the agent surface.
+    pub fn execution_mode(self, selected: ExecutionMode) -> ExecutionMode {
+        match self {
+            SurfaceMode::Chat => ExecutionMode::Chat,
+            SurfaceMode::Agent => match selected {
+                ExecutionMode::Chat => ExecutionMode::Code,
+                other => other,
+            },
+        }
+    }
+
+    /// The surface a launch execution mode opens on when no
+    /// stored preference exists.
+    pub fn from_execution_mode(mode: ExecutionMode) -> SurfaceMode {
+        match mode {
+            ExecutionMode::Chat => SurfaceMode::Chat,
+            _ => SurfaceMode::Agent,
+        }
+    }
+}
+
+impl fmt::Display for SurfaceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SurfaceMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "agent" => Ok(SurfaceMode::Agent),
+            "chat" => Ok(SurfaceMode::Chat),
+            other => Err(format!("unknown surface `{other}` (expected agent|chat)")),
+        }
+    }
+}
+
 /// Programming-language lens. `Auto` infers from the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -689,6 +776,41 @@ mod tests {
         assert_eq!("website".parse(), Ok(ExecutionMode::Web));
         assert_eq!("AUDIT".parse(), Ok(ExecutionMode::Debug));
         assert!("nope".parse::<ExecutionMode>().is_err());
+    }
+
+    #[test]
+    fn surface_mode_maps_to_execution_modes_fail_closed() {
+        // Chat surface is always the read-only architect mode,
+        // whatever writing mode was selected before.
+        for selected in ExecutionMode::ALL {
+            assert_eq!(
+                SurfaceMode::Chat.execution_mode(selected),
+                ExecutionMode::Chat
+            );
+            assert!(!SurfaceMode::Chat.execution_mode(selected).allows_writes());
+        }
+        // Agent keeps the writing mode; a stale chat selection
+        // must not leave the agent surface silently read-only.
+        assert_eq!(
+            SurfaceMode::Agent.execution_mode(ExecutionMode::Web),
+            ExecutionMode::Web
+        );
+        assert_eq!(
+            SurfaceMode::Agent.execution_mode(ExecutionMode::Chat),
+            ExecutionMode::Code
+        );
+        assert_eq!(
+            SurfaceMode::from_execution_mode(ExecutionMode::Chat),
+            SurfaceMode::Chat
+        );
+        assert_eq!(
+            SurfaceMode::from_execution_mode(ExecutionMode::Debug),
+            SurfaceMode::Agent
+        );
+        assert_eq!("chat".parse(), Ok(SurfaceMode::Chat));
+        assert_eq!(" AGENT ".parse(), Ok(SurfaceMode::Agent));
+        assert!("code".parse::<SurfaceMode>().is_err());
+        assert_eq!(SurfaceMode::Chat.full_label(), "Chat (beta)");
     }
 
     #[test]

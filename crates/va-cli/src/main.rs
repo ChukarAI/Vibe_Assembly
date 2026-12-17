@@ -21,6 +21,10 @@ use va_core::router::fetch_live_assignment;
 use va_core::router_client::resolve_router_endpoint;
 use va_core::runtime::{detect_system_specs, AtomicStateSync};
 use va_core::state::Workspace;
+use va_harness::chat_store::{
+    append_message, create_conversation, list_conversations, load_conversation,
+    new_conversation_id, ChatMessage, ChatRole, Conversation, HANDOFF_MAX_BYTES,
+};
 use va_harness::computer_use::{
     AppApprovalMode, ComputerAction, ComputerUseRunner, DryRunDriver, PolicyDecision, SafetyPolicy,
     ScreenRect, ScreenshotScale, TargetContext, SENSITIVE_MARKERS,
@@ -67,6 +71,33 @@ enum GraphAction {
         /// Hop bound (1..=8)
         #[arg(long, default_value_t = 6)]
         max_hops: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChatAction {
+    /// List persisted conversations (.ai/chats/), newest first
+    List {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one conversation with per-reply model/latency/prompt bytes
+    Show {
+        /// Conversation id (see `chat list`)
+        id: String,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the bounded chat-to-task handoff summary for a
+    /// conversation (pipe it to `prompt` to run it as a task)
+    Handoff {
+        /// Conversation id (see `chat list`)
+        id: String,
+        /// Byte bound for the summary
+        #[arg(long, default_value_t = HANDOFF_MAX_BYTES)]
+        max_bytes: usize,
     },
 }
 
@@ -219,7 +250,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Start an interactive read-only architect chat
+    /// Start an interactive read-only architect chat (beta chat
+    /// mode, ADR-112), or inspect persisted conversations with
+    /// `chat list|show|handoff`
     Chat {
         /// Language lens: auto | rust | c | python | ts | go
         #[arg(long, default_value = "auto")]
@@ -230,6 +263,11 @@ enum Command {
         /// Independent judge model
         #[arg(long)]
         judge_model: Option<String>,
+        /// Continue a persisted conversation by id (see `chat list`)
+        #[arg(long = "continue")]
+        continue_id: Option<String>,
+        #[command(subcommand)]
+        action: Option<ChatAction>,
     },
     /// Launch the interactive terminal dashboard (alias: top)
     #[command(alias = "top")]
@@ -639,6 +677,8 @@ fn real_main() -> ExitCode {
             lang,
             model,
             judge_model,
+            continue_id,
+            action,
         }) => {
             let root = match Workspace::discover(&start) {
                 Some(r) => r,
@@ -654,7 +694,16 @@ fn real_main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            return run_chat(&root, language, model.clone(), judge_model.clone());
+            if let Some(action) = action {
+                return run_chat_action(&root, action);
+            }
+            return run_chat(
+                &root,
+                language,
+                model.clone(),
+                judge_model.clone(),
+                continue_id.clone(),
+            );
         }
         _ => {}
     }
@@ -1985,11 +2034,103 @@ fn run_prompt(
     }
 }
 
+fn run_chat_action(root: &Path, action: &ChatAction) -> ExitCode {
+    match action {
+        ChatAction::List { json } => {
+            let list = list_conversations(root);
+            for error in &list.errors {
+                eprintln!("⚠ {error}");
+            }
+            if *json {
+                let rows: Vec<serde_json::Value> = list
+                    .conversations
+                    .iter()
+                    .map(|conversation| {
+                        serde_json::json!({
+                            "id": conversation.id,
+                            "title": conversation.display_title(),
+                            "created_ms": conversation.created_ms,
+                            "updated_ms": conversation.updated_ms(),
+                            "user_turns": conversation.user_turns(),
+                            "workspace_id": conversation.workspace_id,
+                        })
+                    })
+                    .collect();
+                match serde_json::to_string_pretty(&rows) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => {
+                        eprintln!("❌ Serialization error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else if list.conversations.is_empty() {
+                println!("No persisted conversations yet (.ai/chats/). Start one with `chat`.");
+            } else {
+                for conversation in &list.conversations {
+                    println!("{}", conversation.summary_line());
+                }
+            }
+            // Corrupt files are reported, not hidden: a
+            // scripting caller must see the failure.
+            if list.errors.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        ChatAction::Show { id, json } => match load_conversation(root, id) {
+            Ok(conversation) => {
+                if *json {
+                    match serde_json::to_string_pretty(&serde_json::json!({
+                        "id": conversation.id,
+                        "title": conversation.display_title(),
+                        "created_ms": conversation.created_ms,
+                        "updated_ms": conversation.updated_ms(),
+                        "workspace_id": conversation.workspace_id,
+                        "messages": conversation.messages,
+                    })) {
+                        Ok(text) => println!("{text}"),
+                        Err(e) => {
+                            eprintln!("❌ Serialization error: {e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                } else {
+                    println!("{} · {}", conversation.id, conversation.display_title());
+                    for message in &conversation.messages {
+                        println!("\n{}> {}", message.role.as_str(), message.text);
+                        if let Some(call) = &message.call {
+                            println!("  [{}]", call.label());
+                        }
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("❌ {e}");
+                ExitCode::from(1)
+            }
+        },
+        ChatAction::Handoff { id, max_bytes } => match load_conversation(root, id) {
+            Ok(conversation) => {
+                // Task text only, so it pipes into `prompt`.
+                print!("{}", conversation.handoff_task(*max_bytes));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("❌ {e}");
+                ExitCode::from(1)
+            }
+        },
+    }
+}
+
 fn run_chat(
     root: &Path,
     language: LanguageLens,
     model: Option<String>,
     judge_model: Option<String>,
+    continue_id: Option<String>,
 ) -> ExitCode {
     use std::io::BufRead as _;
     use std::io::Write as _;
@@ -2011,9 +2152,54 @@ fn run_chat(
     let mut active_model = String::from("auto-combo");
     let mut context = ContextWindowConfig::default();
 
+    // ADR-112: the conversation persists as JSONL under
+    // .ai/chats/, the same store the desktop chat mode uses.
+    // --continue reopens one and seeds the session context
+    // from its turns; a missing/corrupt id fails closed.
+    let mut conversation = match &continue_id {
+        Some(id) => match load_conversation(root, id) {
+            Ok(conversation) => {
+                for message in &conversation.messages {
+                    match message.role {
+                        ChatRole::User => {
+                            session.push(NodeKind::Prompt {
+                                role: "user".to_string(),
+                                text: message.text.clone(),
+                            });
+                        }
+                        ChatRole::Assistant => {
+                            session.push(NodeKind::Thought {
+                                text: message.text.clone(),
+                            });
+                        }
+                        ChatRole::System => {}
+                    }
+                    let _ = session.commit();
+                }
+                conversation
+            }
+            Err(e) => {
+                eprintln!("❌ {e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => Conversation::new(
+            new_conversation_id("cli chat"),
+            "New chat".to_string(),
+            None,
+        ),
+    };
+    let mut persisted = continue_id.is_some();
+    if !persisted {
+        match create_conversation(root, &conversation) {
+            Ok(_) => persisted = true,
+            Err(e) => eprintln!(" {}⚠ conversation not persisted: {e}{}", p.red, p.reset),
+        }
+    }
+
     println!();
     println!(
-        " {}◆ CHAT / ARCHITECT · READ-ONLY{}  {}· {}{}",
+        " {}◆ CHAT (beta) / ARCHITECT · READ-ONLY{}  {}· {}{}",
         accent,
         p.reset,
         p.dim,
@@ -2021,8 +2207,8 @@ fn run_chat(
         p.reset
     );
     println!(
-        " {}Commands: /exit to quit, /status for context usage.{}",
-        p.dim, p.reset
+        " {}Conversation {} · Commands: /exit, /status, /handoff.{}",
+        p.dim, conversation.id, p.reset
     );
 
     let stdin = std::io::stdin();
@@ -2061,12 +2247,24 @@ fn run_chat(
             );
             continue;
         }
+        if question == "/handoff" {
+            println!("\n{}\n", conversation.handoff_task(HANDOFF_MAX_BYTES));
+            continue;
+        }
 
         session.push(NodeKind::Prompt {
             role: "user".to_string(),
             text: question.to_string(),
         });
         let _ = session.commit();
+        let user_message = ChatMessage::new(ChatRole::User, question.to_string());
+        if persisted {
+            if let Err(e) = append_message(root, &conversation.id, &user_message) {
+                eprintln!(" {}⚠ conversation not persisted: {e}{}", p.red, p.reset);
+                persisted = false;
+            }
+        }
+        conversation.messages.push(user_message);
 
         if active_model == "auto-combo" {
             active_model = planner.active_model("chat");
@@ -2076,9 +2274,25 @@ fn run_chat(
         match planner.ask(question, &session) {
             Ok(answer) => {
                 let cleaned = va_core::router_client::strip_think_blocks(&answer);
-                println!("\n{}architect>{} {}\n", accent, p.reset, cleaned);
+                println!("\n{}architect>{} {}", accent, p.reset, cleaned);
+                // Per-reply observability: model, latency,
+                // prompt bytes when a wire call was measured.
+                match &planner.last_model_call {
+                    Some(call) => println!(" {}[{}]{}", p.dim, call.label(), p.reset),
+                    None => println!(" {}[no model call recorded]{}", p.dim, p.reset),
+                }
+                println!();
                 session.push(NodeKind::Thought { text: answer });
                 let _ = session.commit();
+                let reply_message = ChatMessage::new(ChatRole::Assistant, cleaned)
+                    .with_call(planner.last_model_call.clone());
+                if persisted {
+                    if let Err(e) = append_message(root, &conversation.id, &reply_message) {
+                        eprintln!(" {}⚠ conversation not persisted: {e}{}", p.red, p.reset);
+                        persisted = false;
+                    }
+                }
+                conversation.messages.push(reply_message);
                 let (surface, compacted) = session
                     .context_surface_with_budget(&context)
                     .unwrap_or_default();
@@ -2086,14 +2300,21 @@ fn run_chat(
             }
             Err(e) => {
                 eprintln!(" {}✗ {}{}\n", p.red, e, p.reset);
+                let notice =
+                    ChatMessage::new(ChatRole::System, format!("Read-only query failed: {e}"))
+                        .with_call(planner.last_model_call.clone());
+                if persisted {
+                    let _ = append_message(root, &conversation.id, &notice);
+                }
+                conversation.messages.push(notice);
             }
         }
     }
 
     persist_session(root, &session);
     println!(
-        " {}session saved · read-only mode never wrote project files{}",
-        p.dim, p.reset
+        " {}conversation {} saved · read-only mode never wrote project files{}",
+        p.dim, conversation.id, p.reset
     );
     ExitCode::SUCCESS
 }

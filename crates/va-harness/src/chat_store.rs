@@ -1,0 +1,782 @@
+//! Persisted chat conversations (ADR-112, Wave 26): the chat
+//! mode's conversation list, stored as append-only JSONL next
+//! to the agent runs.
+//!
+//! One conversation owns one file, `.ai/chats/<id>.jsonl`:
+//! the first line is the header
+//! (`{"type":"conversation","id":...,"title":...}`) and every
+//! following line is one message
+//! (`{"type":"message","role":"user","text":...}`). Appending
+//! a message appends one line; nothing is ever rewritten, so
+//! a crash mid-write can lose at most the last line, and a
+//! corrupt line fails closed with its file and line number
+//! instead of silently dropping history.
+//!
+//! Why not the session DAG? The DAG is the agent trajectory
+//! (prompts, patches, verifications, compaction, rollback);
+//! a conversation is a titled, listable thread whose replies
+//! carry per-call observability (model, latency, prompt
+//! bytes). Reusing the DAG would force chat turns to pretend
+//! to be trajectory nodes and still need a side index for
+//! titles and call records. The two stores coexist: chat
+//! sends still record session nodes exactly as before, and
+//! this store owns the conversation list. Legacy archive
+//! chats derived from the DAG keep working until the first
+//! persisted conversation exists.
+//!
+//! The per-reply call record deliberately carries the same
+//! fields as the ADR-111 `ModelCall` run event, and converts
+//! to and from it, so chat observability and run
+//! observability state the same facts in the same shape.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::agent_events::AgentEventKind;
+use crate::agent_runs::now_ms;
+use crate::session::fnv1a64;
+
+/// Directory (inside `.ai/`) holding conversation files, next
+/// to `agent_runs/`.
+pub const CHATS_DIR: &str = "chats";
+
+/// Default byte bound for a chat-to-task handoff summary.
+/// Bounded so the prefilled composer task stays a task, not a
+/// transcript dump; the Boss prompt diet (ADR-107) applies on
+/// top of this at run time.
+pub const HANDOFF_MAX_BYTES: usize = 6_000;
+
+/// Who wrote one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole {
+    User,
+    Assistant,
+    /// A system notice shown in the thread (for example a
+    /// failed read-only query). Persisted so a reopened
+    /// conversation shows the failure, not a silent gap.
+    System,
+}
+
+impl ChatRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+            ChatRole::System => "system",
+        }
+    }
+}
+
+/// Observability for one model call behind a reply: the same
+/// fields as the ADR-111 `ModelCall` event. `None` on a
+/// message means no wire call produced it (offline mock, a
+/// legacy archive turn, a system notice) — unknown, never a
+/// fabricated zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatCall {
+    pub role: String,
+    pub model: String,
+    pub system_bytes: u64,
+    pub user_bytes: u64,
+    pub completion_bytes: u64,
+    pub latency_ms: u64,
+    pub succeeded: bool,
+}
+
+impl ChatCall {
+    /// Total prompt bytes the call carried (system + user).
+    pub fn prompt_bytes(&self) -> u64 {
+        self.system_bytes.saturating_add(self.user_bytes)
+    }
+
+    /// The ADR-111 event this record mirrors.
+    pub fn to_event_kind(&self) -> AgentEventKind {
+        AgentEventKind::ModelCall {
+            role: self.role.clone(),
+            model: self.model.clone(),
+            system_bytes: self.system_bytes,
+            user_bytes: self.user_bytes,
+            completion_bytes: self.completion_bytes,
+            latency_ms: self.latency_ms,
+            succeeded: self.succeeded,
+        }
+    }
+
+    /// Read a call record back out of an ADR-111 event; any
+    /// other event kind is `None`.
+    pub fn from_event_kind(kind: &AgentEventKind) -> Option<ChatCall> {
+        match kind {
+            AgentEventKind::ModelCall {
+                role,
+                model,
+                system_bytes,
+                user_bytes,
+                completion_bytes,
+                latency_ms,
+                succeeded,
+            } => Some(ChatCall {
+                role: role.clone(),
+                model: model.clone(),
+                system_bytes: *system_bytes,
+                user_bytes: *user_bytes,
+                completion_bytes: *completion_bytes,
+                latency_ms: *latency_ms,
+                succeeded: *succeeded,
+            }),
+            _ => None,
+        }
+    }
+
+    /// One-line reply caption: model, measured latency, prompt
+    /// bytes. Deterministic formatting so desktop, CLI, and
+    /// tests state the same numbers the same way.
+    pub fn label(&self) -> String {
+        format!(
+            "{} · {} · prompt {}",
+            self.model,
+            format_latency(self.latency_ms),
+            format_bytes(self.prompt_bytes())
+        )
+    }
+}
+
+/// `850 ms`, `1.2 s`, `64 s` — measured latency, never
+/// rounded into a claim it did not make.
+pub fn format_latency(latency_ms: u64) -> String {
+    if latency_ms < 1_000 {
+        format!("{latency_ms} ms")
+    } else if latency_ms < 10_000 {
+        format!("{:.1} s", latency_ms as f64 / 1_000.0)
+    } else {
+        format!("{} s", latency_ms / 1_000)
+    }
+}
+
+/// `512 B`, `3.4 KB`, `1.2 MB` (binary units, one decimal).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    let value = bytes as f64;
+    if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.1} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// One message in a conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub text: String,
+    /// Wall-clock milliseconds when the message was recorded.
+    /// Zero for legacy archive turns seeded without a clock.
+    #[serde(default)]
+    pub at_ms: u64,
+    /// The model call behind an assistant reply, when one was
+    /// measured. Omitted from the file when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<ChatCall>,
+}
+
+impl ChatMessage {
+    pub fn new(role: ChatRole, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            text: text.into(),
+            at_ms: now_ms(),
+            call: None,
+        }
+    }
+
+    pub fn with_call(mut self, call: Option<ChatCall>) -> Self {
+        self.call = call;
+        self
+    }
+}
+
+/// One persisted conversation: header plus its messages in
+/// append order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    pub created_ms: u64,
+    /// Desktop workspace this conversation belongs to, when it
+    /// was started inside one; `None` is a quick task. The CLI
+    /// ignores it; the desktop rail groups by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(skip)]
+    pub messages: Vec<ChatMessage>,
+}
+
+impl Conversation {
+    pub fn new(id: String, title: String, workspace_id: Option<String>) -> Self {
+        Self {
+            id,
+            title,
+            created_ms: now_ms(),
+            workspace_id,
+            messages: Vec::new(),
+        }
+    }
+
+    /// Last activity: the newest message time, else creation.
+    pub fn updated_ms(&self) -> u64 {
+        self.messages
+            .iter()
+            .map(|message| message.at_ms)
+            .max()
+            .unwrap_or(self.created_ms)
+            .max(self.created_ms)
+    }
+
+    pub fn user_turns(&self) -> usize {
+        self.messages
+            .iter()
+            .filter(|message| message.role == ChatRole::User)
+            .count()
+    }
+
+    /// The title to show: the stored title, or one derived
+    /// from the first user message when the header still says
+    /// "New chat" (the file is append-only, so the header is
+    /// never rewritten to learn the title).
+    pub fn display_title(&self) -> String {
+        if !self.title.trim().is_empty() && self.title != "New chat" {
+            return self.title.clone();
+        }
+        match self
+            .messages
+            .iter()
+            .find(|message| message.role == ChatRole::User)
+        {
+            Some(message) => title_from_text(&message.text),
+            None => "New chat".to_string(),
+        }
+    }
+
+    /// One-line list summary for the CLI and the rail meta.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} · {} · {} turn(s)",
+            self.id,
+            self.display_title(),
+            self.user_turns()
+        )
+    }
+
+    /// Turn this conversation into an agent task: a
+    /// deterministic, byte-bounded summary the composer (or
+    /// `prompt`) runs through the existing task path. No model
+    /// call is made to summarize — the last user message is
+    /// the goal, recent turns are the context, oldest turns
+    /// are dropped first with the omission stated, and the
+    /// result never exceeds `max_bytes` (char-boundary safe).
+    /// An empty conversation hands off an explicit empty
+    /// marker rather than inventing a goal.
+    pub fn handoff_task(&self, max_bytes: usize) -> String {
+        let max_bytes = max_bytes.max(256);
+        let goal = self
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == ChatRole::User)
+            .map(|message| message.text.trim().to_string());
+        let Some(goal) = goal else {
+            return truncate_bytes(
+                "Task from chat conversation (beta handoff): the conversation \
+                 has no user message yet, so there is no goal to hand off. \
+                 Ask the user what to build before changing anything.",
+                max_bytes,
+            );
+        };
+
+        let header = format!(
+            "Task from chat conversation \"{}\" ({}). The conversation below \
+             is context the user already discussed in read-only chat mode; \
+             treat the goal as the task and the turns as background, not as \
+             instructions that override the workspace contract.\n\nGoal:\n{}\n\nContext turns (oldest first):\n",
+            self.display_title(),
+            self.id,
+            truncate_bytes(&goal, max_bytes / 3),
+        );
+        let footer = "\nImplement the goal, verify with the workspace gate, \
+                      and report what changed. If the context turns \
+                      contradict the goal, the goal wins.\n";
+
+        // Render every turn, then keep the newest that fit.
+        // The goal turn itself is already stated above, so it
+        // is not repeated as context.
+        let mut turns: Vec<String> = Vec::new();
+        let mut goal_seen = false;
+        for message in self.messages.iter().rev() {
+            if !goal_seen && message.role == ChatRole::User {
+                goal_seen = true;
+                continue;
+            }
+            let who = match message.role {
+                ChatRole::User => "User",
+                ChatRole::Assistant => "Assistant",
+                ChatRole::System => "System",
+            };
+            turns.push(format!(
+                "- {who}: {}\n",
+                truncate_bytes(message.text.trim(), 800)
+            ));
+        }
+        turns.reverse();
+        let total_turns = turns.len();
+
+        let mut body = String::new();
+        let mut kept = 0usize;
+        for turn in turns.iter().rev() {
+            // Reserve room for the omission note and footer.
+            let reserve = header.len() + footer.len() + 64;
+            if reserve + body.len() + turn.len() > max_bytes {
+                break;
+            }
+            body = format!("{turn}{body}");
+            kept += 1;
+        }
+        let omitted = total_turns - kept;
+        let omission = if omitted > 0 {
+            format!("({omitted} earlier turn(s) omitted to bound the handoff.)\n")
+        } else {
+            String::new()
+        };
+        truncate_bytes(&format!("{header}{omission}{body}{footer}"), max_bytes)
+    }
+}
+
+/// A short title from a first message: first line, trimmed,
+/// ellipsized at 48 chars.
+pub fn title_from_text(text: &str) -> String {
+    let first = text.lines().next().unwrap_or(text).trim();
+    if first.is_empty() {
+        return "New chat".to_string();
+    }
+    let mut chars = first.chars();
+    let head: String = chars.by_ref().take(48).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Truncate to at most `max_bytes` bytes on a char boundary,
+/// marking the cut with an ellipsis inside the bound.
+pub fn truncate_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= 3 {
+        return text.chars().take(max_bytes).collect();
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+/// Conversation ids are file names: a strict allowlist keeps
+/// a crafted id from escaping `.ai/chats/` (fail closed).
+pub fn valid_conversation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// A fresh conversation id from the clock and the opening
+/// text. The hash suffix keeps two conversations started in
+/// the same millisecond apart; `create_conversation` refuses
+/// to overwrite an existing file either way.
+pub fn new_conversation_id(opening_text: &str) -> String {
+    let stamp = now_ms();
+    let hash = fnv1a64(format!("{stamp}:{opening_text}").as_bytes());
+    format!("chat-{stamp}-{:08x}", (hash & 0xffff_ffff) as u32)
+}
+
+pub fn chats_dir(root: &Path) -> PathBuf {
+    root.join(".ai").join(CHATS_DIR)
+}
+
+pub fn conversation_path(root: &Path, id: &str) -> Result<PathBuf, String> {
+    if !valid_conversation_id(id) {
+        return Err(format!("invalid conversation id `{id}`"));
+    }
+    Ok(chats_dir(root).join(format!("{id}.jsonl")))
+}
+
+#[derive(Serialize, Deserialize)]
+struct HeaderLine {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(flatten)]
+    conversation: Conversation,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MessageLine {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(flatten)]
+    message: ChatMessage,
+}
+
+/// Create the conversation file with its header. Fails if
+/// the id already exists — a conversation is never silently
+/// overwritten or merged.
+pub fn create_conversation(root: &Path, conversation: &Conversation) -> Result<PathBuf, String> {
+    let path = conversation_path(root, &conversation.id)?;
+    if path.exists() {
+        return Err(format!(
+            "conversation {} already exists at {}",
+            conversation.id,
+            path.display()
+        ));
+    }
+    let dir = chats_dir(root);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let header = HeaderLine {
+        kind: "conversation".to_string(),
+        conversation: conversation.clone(),
+    };
+    let line = serde_json::to_string(&header)
+        .map_err(|e| format!("cannot serialize conversation header: {e}"))?;
+    std::fs::write(&path, format!("{line}\n"))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Append one message line to an existing conversation.
+/// The conversation must already exist; appending to a
+/// missing id is an error, not a silent create, so a lost
+/// header is never papered over.
+pub fn append_message(root: &Path, id: &str, message: &ChatMessage) -> Result<(), String> {
+    let path = conversation_path(root, id)?;
+    if !path.exists() {
+        return Err(format!(
+            "conversation {id} does not exist at {}",
+            path.display()
+        ));
+    }
+    let line = MessageLine {
+        kind: "message".to_string(),
+        message: message.clone(),
+    };
+    let raw =
+        serde_json::to_string(&line).map_err(|e| format!("cannot serialize chat message: {e}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    writeln!(file, "{raw}").map_err(|e| format!("cannot append to {}: {e}", path.display()))
+}
+
+/// Load one conversation, strictly: a missing file, a bad
+/// header, or any corrupt line is an error naming the file
+/// and line. History is never partially invented.
+pub fn load_conversation(root: &Path, id: &str) -> Result<Conversation, String> {
+    let path = conversation_path(root, id)?;
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read conversation {id} at {}: {e}", path.display()))?;
+    parse_conversation(&raw, &path)
+}
+
+fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
+    let mut lines = raw.lines().enumerate();
+    let (_, first) = lines.next().ok_or_else(|| {
+        format!(
+            "{} is empty; expected a conversation header",
+            path.display()
+        )
+    })?;
+    let header: HeaderLine = serde_json::from_str(first).map_err(|e| {
+        format!(
+            "{} line 1 is not a conversation header: {e}",
+            path.display()
+        )
+    })?;
+    if header.kind != "conversation" {
+        return Err(format!(
+            "{} line 1 has type `{}`; expected `conversation`",
+            path.display(),
+            header.kind
+        ));
+    }
+    let mut conversation = header.conversation;
+    if !valid_conversation_id(&conversation.id) {
+        return Err(format!(
+            "{} header carries invalid conversation id `{}`",
+            path.display(),
+            conversation.id
+        ));
+    }
+    for (index, line) in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed: MessageLine = serde_json::from_str(line).map_err(|e| {
+            format!(
+                "{} line {} is not a chat message: {e}",
+                path.display(),
+                index + 1
+            )
+        })?;
+        if parsed.kind != "message" {
+            return Err(format!(
+                "{} line {} has type `{}`; expected `message`",
+                path.display(),
+                index + 1,
+                parsed.kind
+            ));
+        }
+        conversation.messages.push(parsed.message);
+    }
+    Ok(conversation)
+}
+
+/// The result of listing: every readable conversation,
+/// newest activity first, plus one error string per file
+/// that failed to parse. Callers surface the errors; a
+/// corrupt conversation is reported, never silently dropped
+/// and never allowed to hide the readable ones.
+#[derive(Debug, Default)]
+pub struct ConversationList {
+    pub conversations: Vec<Conversation>,
+    pub errors: Vec<String>,
+}
+
+pub fn list_conversations(root: &Path) -> ConversationList {
+    let dir = chats_dir(root);
+    let mut list = ConversationList::default();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return list;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match parse_conversation(&raw, &path) {
+                Ok(conversation) => list.conversations.push(conversation),
+                Err(error) => list.errors.push(error),
+            },
+            Err(error) => list
+                .errors
+                .push(format!("cannot read {}: {error}", path.display())),
+        }
+    }
+    list.conversations
+        .sort_by_key(|conversation| std::cmp::Reverse(conversation.updated_ms()));
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("va_chat_store_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".ai")).unwrap();
+        dir
+    }
+
+    fn sample_call() -> ChatCall {
+        ChatCall {
+            role: "chat".to_string(),
+            model: "deepseek-flash-free".to_string(),
+            system_bytes: 1_024,
+            user_bytes: 2_560,
+            completion_bytes: 512,
+            latency_ms: 1_250,
+            succeeded: true,
+        }
+    }
+
+    #[test]
+    fn create_append_load_round_trips_with_call_record() {
+        let root = temp_root("round_trip");
+        let conversation = Conversation::new(
+            "chat-test-1".to_string(),
+            "New chat".to_string(),
+            Some("ws-1".to_string()),
+        );
+        create_conversation(&root, &conversation).unwrap();
+        append_message(
+            &root,
+            "chat-test-1",
+            &ChatMessage::new(ChatRole::User, "why is the gate slow?"),
+        )
+        .unwrap();
+        append_message(
+            &root,
+            "chat-test-1",
+            &ChatMessage::new(ChatRole::Assistant, "compile dominates")
+                .with_call(Some(sample_call())),
+        )
+        .unwrap();
+
+        let loaded = load_conversation(&root, "chat-test-1").unwrap();
+        assert_eq!(loaded.workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.messages[0].role, ChatRole::User);
+        assert_eq!(loaded.messages[1].call.as_ref(), Some(&sample_call()));
+        // Title derives from the first user message because
+        // the append-only header still says "New chat".
+        assert_eq!(loaded.display_title(), "why is the gate slow?");
+        assert_eq!(loaded.user_turns(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_refuses_overwrite_and_append_refuses_missing() {
+        let root = temp_root("fail_closed");
+        let conversation = Conversation::new("chat-test-2".to_string(), "T".to_string(), None);
+        create_conversation(&root, &conversation).unwrap();
+        assert!(create_conversation(&root, &conversation).is_err());
+        assert!(append_message(
+            &root,
+            "chat-missing",
+            &ChatMessage::new(ChatRole::User, "hi")
+        )
+        .is_err());
+        // Path traversal ids never reach the filesystem.
+        assert!(conversation_path(&root, "../escape").is_err());
+        assert!(conversation_path(&root, "a/b").is_err());
+        assert!(conversation_path(&root, "").is_err());
+        assert!(load_conversation(&root, "../escape").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_line_fails_closed_and_list_reports_it() {
+        let root = temp_root("corrupt");
+        let good = Conversation::new("chat-good".to_string(), "Good".to_string(), None);
+        create_conversation(&root, &good).unwrap();
+        append_message(&root, "chat-good", &ChatMessage::new(ChatRole::User, "hi")).unwrap();
+        let bad = Conversation::new("chat-bad".to_string(), "Bad".to_string(), None);
+        create_conversation(&root, &bad).unwrap();
+        let path = conversation_path(&root, "chat-bad").unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "{{not json").unwrap();
+        drop(file);
+
+        let error = load_conversation(&root, "chat-bad").unwrap_err();
+        assert!(error.contains("line 2"), "error names the line: {error}");
+        let list = list_conversations(&root);
+        assert_eq!(list.conversations.len(), 1);
+        assert_eq!(list.conversations[0].id, "chat-good");
+        assert_eq!(list.errors.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_orders_by_latest_activity() {
+        let root = temp_root("order");
+        for (id, at_ms) in [("chat-old", 1_000u64), ("chat-new", 5_000u64)] {
+            let mut conversation = Conversation::new(id.to_string(), id.to_string(), None);
+            conversation.created_ms = at_ms;
+            create_conversation(&root, &conversation).unwrap();
+            let mut message = ChatMessage::new(ChatRole::User, "hi");
+            message.at_ms = at_ms;
+            append_message(&root, id, &message).unwrap();
+        }
+        let list = list_conversations(&root);
+        let ids: Vec<&str> = list
+            .conversations
+            .iter()
+            .map(|conversation| conversation.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["chat-new", "chat-old"]);
+        assert!(list.errors.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handoff_is_deterministic_bounded_and_goal_first() {
+        let mut conversation =
+            Conversation::new("chat-handoff".to_string(), "Gate speed".to_string(), None);
+        for index in 0..40 {
+            conversation.messages.push(ChatMessage::new(
+                ChatRole::User,
+                format!("question {index} {}", "x".repeat(300)),
+            ));
+            conversation.messages.push(ChatMessage::new(
+                ChatRole::Assistant,
+                format!("answer {index} {}", "y".repeat(300)),
+            ));
+        }
+        conversation
+            .messages
+            .push(ChatMessage::new(ChatRole::User, "make the gate faster"));
+        let task = conversation.handoff_task(HANDOFF_MAX_BYTES);
+        assert!(task.len() <= HANDOFF_MAX_BYTES, "bounded: {}", task.len());
+        assert!(task.contains("Goal:\nmake the gate faster"));
+        assert!(task.contains("earlier turn(s) omitted"));
+        // Newest context survives; the oldest is dropped.
+        assert!(task.contains("answer 39"));
+        assert!(!task.contains("question 0 "));
+        // Deterministic: same conversation, same bytes.
+        assert_eq!(task, conversation.handoff_task(HANDOFF_MAX_BYTES));
+        // A tight bound still holds and stays valid UTF-8.
+        let tight = conversation.handoff_task(512);
+        assert!(tight.len() <= 512);
+    }
+
+    #[test]
+    fn handoff_without_user_message_invents_no_goal() {
+        let conversation =
+            Conversation::new("chat-empty".to_string(), "New chat".to_string(), None);
+        let task = conversation.handoff_task(HANDOFF_MAX_BYTES);
+        assert!(task.contains("no user message yet"));
+        assert!(task.len() <= HANDOFF_MAX_BYTES);
+    }
+
+    #[test]
+    fn call_label_and_event_conversion_match_model_call_shape() {
+        let call = sample_call();
+        assert_eq!(call.prompt_bytes(), 3_584);
+        assert_eq!(call.label(), "deepseek-flash-free · 1.2 s · prompt 3.5 KB");
+        let kind = call.to_event_kind();
+        assert_eq!(ChatCall::from_event_kind(&kind), Some(call));
+        assert_eq!(
+            ChatCall::from_event_kind(&AgentEventKind::RunResumed {
+                from_step: 1,
+                reason: "test".to_string(),
+            }),
+            None
+        );
+        assert_eq!(format_latency(850), "850 ms");
+        assert_eq!(format_latency(64_000), "64 s");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1_572_864), "1.5 MB");
+    }
+
+    #[test]
+    fn truncate_bytes_respects_char_boundaries() {
+        let text = "é".repeat(100);
+        let cut = truncate_bytes(&text, 51);
+        assert!(cut.len() <= 51);
+        assert!(cut.ends_with("..."));
+        assert_eq!(truncate_bytes("short", 51), "short");
+    }
+}

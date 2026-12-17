@@ -17,6 +17,7 @@ use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::router_client::resolve_router_endpoint;
 use va_core::runtime::AtomicStateSync;
 use va_core::state::Workspace;
+use va_harness::chat_store::ChatCall;
 use va_harness::components::HarnessLayers;
 use va_harness::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use va_harness::engine::{Engine, StagnationPolicy};
@@ -393,6 +394,13 @@ pub struct WorkbenchState {
     pub last_tok_per_sec: Option<f32>,
     /// Inference backend reported by the last local completion.
     pub last_backend: Option<String>,
+    /// ADR-112: the model call behind the last reply (model,
+    /// latency, prompt bytes), for the chat surface's per-reply
+    /// caption and the persisted conversation record. `None`
+    /// when no wire call produced the reply (offline mock):
+    /// unknown, never a fabricated zero. Reset at the start of
+    /// every send so a stale call never captions a new reply.
+    pub last_chat_call: Option<ChatCall>,
     pub lock: LockStatus,
     pub git_branch: String,
     pub router_endpoint: String,
@@ -506,6 +514,7 @@ impl WorkbenchState {
             direct_wire: None,
             last_tok_per_sec: None,
             last_backend: None,
+            last_chat_call: None,
             lock,
             git_branch,
             router_endpoint,
@@ -992,6 +1001,7 @@ impl WorkbenchState {
         });
 
         let read_only = !self.mode.allows_writes();
+        self.last_chat_call = None;
         let mut planner = LiveRouterPlanner::with_config(self.planner_config(text));
         planner.begin_task();
 
@@ -1013,6 +1023,7 @@ impl WorkbenchState {
                     });
                 }
             }
+            self.last_chat_call = planner.last_model_call.clone();
             self.persist_session();
             self.refresh_session_views();
             self.refresh_context_usage();
@@ -1072,6 +1083,7 @@ impl WorkbenchState {
             }
         }
 
+        self.last_chat_call = planner.last_model_call.clone();
         self.spend_micros = self.session.total_cost_micros();
         self.latency_ms = self.session.total_latency_ms();
         self.capture_local_telemetry(&planner);

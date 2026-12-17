@@ -19,6 +19,7 @@ pub mod agent_events;
 pub mod agent_plan;
 pub mod agent_run;
 pub mod agent_runs;
+pub mod chat_store;
 pub mod components;
 pub mod computer_use;
 pub mod diagnostics;
