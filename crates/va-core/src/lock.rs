@@ -30,16 +30,24 @@ pub fn is_pid_alive(pid: u32) -> bool {
         #[link(name = "kernel32")]
         extern "system" {
             fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
+            fn GetExitCodeProcess(hProcess: isize, lpExitCode: *mut u32) -> i32;
             fn CloseHandle(hObject: isize) -> i32;
         }
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle != 0 {
-            CloseHandle(handle);
-            true
-        } else {
-            false
+        if handle == 0 {
+            return false;
         }
+        // OpenProcess also succeeds on an exited process whose
+        // object still has open handles (the Windows analogue of
+        // a Unix zombie); only the exit code tells it apart. A
+        // process that genuinely exited with code 259 reads as
+        // alive — fail-closed, never steal from a maybe-owner.
+        let mut exit_code: u32 = 0;
+        let queried = GetExitCodeProcess(handle, &mut exit_code) != 0;
+        CloseHandle(handle);
+        !queried || exit_code == STILL_ACTIVE
     }
 }
 
@@ -58,7 +66,8 @@ pub fn is_pid_alive(pid: u32) -> bool {
 }
 
 /// Process start time in unix milliseconds, where the platform
-/// exposes it (Linux `/proc`). Used to tell a live owner from a
+/// exposes it (Linux `/proc`, Windows `GetProcessTimes`). Used
+/// to tell a live owner from a
 /// reused pid: same pid, different start time = the owner died
 /// and the pid was recycled (ADR-103). The tick rate is assumed
 /// 100 Hz — the value only has to be computed the same way when
@@ -91,7 +100,54 @@ pub fn process_start_ms(pid: u32) -> Option<u64> {
     Some(btime_secs * 1000 + start_ticks * 10)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Windows: creation time from `GetProcessTimes`, converted
+/// from FILETIME (100 ns ticks since 1601) to unix milliseconds.
+/// `None` when the process cannot be opened or queried.
+#[cfg(windows)]
+pub fn process_start_ms(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
+            fn GetProcessTimes(
+                hProcess: isize,
+                lpCreationTime: *mut FileTime,
+                lpExitTime: *mut FileTime,
+                lpKernelTime: *mut FileTime,
+                lpUserTime: *mut FileTime,
+            ) -> i32;
+            fn CloseHandle(hObject: isize) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 {
+            return None;
+        }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+        CloseHandle(handle);
+        if !ok {
+            return None;
+        }
+        let ticks = ((creation.high as u64) << 32) | creation.low as u64;
+        // 11644473600000 ms between the FILETIME and unix epochs.
+        (ticks / 10_000).checked_sub(11_644_473_600_000)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn process_start_ms(_pid: u32) -> Option<u64> {
     None
 }
@@ -305,6 +361,34 @@ mod tests {
         assert_eq!(check_task_lock(&dir), LockStatus::Unlocked);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_death_proof_live_self_and_exited_child() {
+        // ADR-103: this process is alive with its recorded start
+        // time; an exited child is dead even while its handle is
+        // still held (Windows zombie analogue), and a live pid
+        // with a mismatched recorded start reads as pid reuse.
+        let me = std::process::id();
+        assert!(is_pid_alive(me));
+        assert!(!owner_is_dead(me, process_start_ms(me)));
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let start = process_start_ms(me).expect("start time on this platform");
+            assert!(owner_is_dead(me, Some(start - 3_600_000)));
+        }
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) {
+                vec!["/C", "exit", "0"]
+            } else {
+                vec![]
+            })
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        let _ = child.wait();
+        assert!(!is_pid_alive(pid), "exited child must read dead");
+        assert!(owner_is_dead(pid, Some(1)));
     }
 
     #[test]

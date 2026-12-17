@@ -3022,7 +3022,15 @@ mod tests {
             },
         );
         assert_eq!(first.status, "error", "error: {:?}", first.error);
-        let mut child = std::process::Command::new("true")
+        // The child handle stays open past `wait` on purpose:
+        // an exited process with open handles is the Windows
+        // zombie analogue and must still read as dead.
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) {
+                vec!["/C", "exit", "0"]
+            } else {
+                vec![]
+            })
             .spawn()
             .expect("spawn short-lived child");
         let dead_pid = child.id();
