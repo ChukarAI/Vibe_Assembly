@@ -70,6 +70,15 @@ sync stays labelled beta and the bundle moves as a file.
   repeat-3 wave 37: 46/48 (95.8%), 30,831 B/pass.
 - **Wave 41 — Launch readiness audit:** eval repeat-3 confirm, checklist
   vs this plan, release-notes draft brought current to ADR-126.
+- **Waves 42–44 — DONE (ADR-127…129):** declared scope survives the
+  patch (parallel fixture 3/3 at repeat 3), slice-coverage aborts
+  convert to bounded Boss replans, flag-task slice tier + atomic
+  import coverage + example-literal exemption + deadline-bounded
+  baseline capture; `runs --limit` dogfood completed on a scratch
+  copy (independent diff verification caught and corrected an
+  unapplied-limit acceptance). Release notes and this plan brought
+  current to ADR-129; eval repeat-3 confirmation recorded in the
+  changelog.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.

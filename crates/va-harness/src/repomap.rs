@@ -494,8 +494,7 @@ impl RepoMap {
                             .get(&(path.clone(), sym.name.clone()))
                             .copied()
                             .unwrap_or(0),
-                        mentioned: task
-                            .is_some_and(|t| sym.name.len() >= 3 && contains_word(t, &sym.name)),
+                        mentioned: task.is_some_and(|t| task_mentions_symbol(t, &sym.name)),
                         priority: priority.contains(path),
                         name: sym.name.clone(),
                         is_symbol: true,
@@ -1382,7 +1381,7 @@ impl RepoMap {
         let mut seed_symbols: HashSet<String> = HashSet::new();
         for entry in self.files.values() {
             for sym in &entry.symbols {
-                if sym.name.len() >= 3 && contains_word(task, &sym.name) {
+                if task_mentions_symbol(task, &sym.name) {
                     seed_symbols.insert(sym.name.clone());
                 }
             }
@@ -1654,7 +1653,7 @@ impl RepoMap {
         let mut mentioned: BTreeSet<String> = BTreeSet::new();
         for entry in self.files.values() {
             for sym in &entry.symbols {
-                if sym.name.len() >= 3 && contains_word(task, &sym.name) {
+                if task_mentions_symbol(task, &sym.name) {
                     mentioned.insert(sym.name.clone());
                 }
             }
@@ -3040,6 +3039,89 @@ fn graph_group(path: &Path) -> String {
     }
 }
 
+/// Whether the task mentions a symbol (ADR-129): verbatim, or
+/// flag-adjacently — the task asks for a `--flag` on a command
+/// it names in prose ("`runs --limit <N>`") and the symbol is
+/// that command's definition type (`RunsCommand`, `RunsArgs`).
+/// Wave 43's dogfood never got `RunsCommand` into the Boss map
+/// or the coder slice (ranked 68th): nothing in the task spells
+/// the type name, so verbatim mention could not fire, and
+/// token overlap alone drowned in incidental matches. A
+/// command-suffixed type whose stem token the task names as a
+/// word is mentioned for ranking/seed purposes; ambiguous
+/// identity still claims nothing downstream.
+/// The stem of a command-definition type name (`RunsCommand`
+/// -> `Runs`, `run_eval_command` -> `run_eval`), or `None`
+/// when the name carries no command suffix (ADR-129).
+pub(crate) fn command_type_stem(name: &str) -> Option<&str> {
+    const SUFFIXES: [&str; 8] = [
+        "Command", "Args", "Options", "Cli", "_command", "_args", "_options", "_cli",
+    ];
+    SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .filter(|stem| stem.len() >= 3)
+}
+
+pub(crate) fn task_mentions_symbol(task: &str, name: &str) -> bool {
+    if name.len() >= 3 && contains_word(task, name) {
+        return true;
+    }
+    // A flag task: `--` followed by a letter.
+    let bytes = task.as_bytes();
+    let has_flag = bytes
+        .windows(3)
+        .any(|w| w[0] == b'-' && w[1] == b'-' && w[2].is_ascii_alphabetic());
+    if !has_flag {
+        return false;
+    }
+    let Some(stem) = command_type_stem(name) else {
+        return false;
+    };
+    // Stem tokens, camelCase and snake_case split, lowercased:
+    // `Runs` -> ["runs"], `run_eval` -> ["run", "eval"].
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+    for ch in stem.chars() {
+        if ch == '_' {
+            if current.len() >= 3 {
+                tokens.push(current.to_lowercase());
+            }
+            current = String::new();
+            prev_lower = false;
+        } else if ch.is_uppercase() && prev_lower && !current.is_empty() {
+            if current.len() >= 3 {
+                tokens.push(current.to_lowercase());
+            }
+            current = String::new();
+            current.push(ch);
+            prev_lower = false;
+        } else {
+            prev_lower = ch.is_lowercase() || ch.is_numeric();
+            current.push(ch);
+        }
+    }
+    if current.len() >= 3 {
+        tokens.push(current.to_lowercase());
+    }
+    tokens.iter().any(|token| {
+        contains_word(task, token)
+            || contains_word(
+                task,
+                &format!(
+                    "{}{}",
+                    token
+                        .chars()
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_uppercase(),
+                    &token[1..]
+                ),
+            )
+    })
+}
+
 pub(crate) fn contains_word(haystack: &str, word: &str) -> bool {
     let bytes = haystack.as_bytes();
     let w = word.as_bytes();
@@ -4327,6 +4409,28 @@ mod edge_tests {
             parse_rename_task("rename the helper; `calc` and `compute_total` are involved"),
             None
         );
+    }
+
+    #[test]
+    fn flag_task_mentions_command_definition_type() {
+        // ADR-129: `runs --limit <N>` mentions RunsCommand
+        // for Boss-map ranking and blast seeds even though
+        // the task never spells the type name.
+        let task = "Add a `--limit <N>` flag: `runs --limit <N>` prints the newest N runs";
+        assert!(task_mentions_symbol(task, "RunsCommand"));
+        assert!(task_mentions_symbol(task, "RunsArgs"));
+        assert!(!task_mentions_symbol(task, "PlanCommand"));
+        assert!(!task_mentions_symbol(task, "list_runs"));
+        // No flag: stem alone is not a mention.
+        assert!(!task_mentions_symbol(
+            "Tidy the runs listing output",
+            "RunsCommand"
+        ));
+        // Verbatim still mentions without any flag.
+        assert!(task_mentions_symbol(
+            "Add a RunsCommand variant",
+            "RunsCommand"
+        ));
     }
 
     #[test]

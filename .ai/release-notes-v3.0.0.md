@@ -101,14 +101,39 @@ and the MCP-first agent binary.
   preview resolves unmapped roles from the live Router assignment
   instead of reporting empty models; stated Router tier/quality/latency
   fields are consumed when published.
+- **Declared scope and slice coverage (ADR-127, ADR-128)** — a sliced
+  plan's deferred remainder survives the first patch until the gate
+  judges it (the parallel-fixture stagnation root cause), and a coder
+  abort proving the slice omitted needed blocks converts to a bounded
+  Boss replan with the named identifiers riding relevance ranking,
+  instead of resume replanning the identical slice into the identical
+  abort.
+- **Flag tasks, atomic coverage, bounded baseline (ADR-129)** — a task
+  asking for a `--flag` on a command it names in prose now tiers that
+  command's definition, variant, and dispatch blocks into the slice
+  deterministically (the `runs --limit` dogfood shape); atomic steps
+  show import/definition/call-site blocks for the atomic symbol;
+  illustrative example literals in a task no longer count as required
+  workspace literals in completion review; and gate-baseline capture
+  is bounded by the run deadline with a checkpoint first — sandbox
+  timeouts kill the whole process group, so a grandchild holding the
+  output pipes cannot unbound execution.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
   (243 calls; both failures the parallel fixture stagnating on an
-  identical assertion, stopped with a diagnosis). Earlier baselines
-  (41/45 at 29,085 B/pass, 15 fixtures; v2.9.0-era 10/12 at
-  31,454 B/pass) used different fixture sets/pairs — new baselines,
-  not harness-only claims.
+  identical assertion, stopped with a diagnosis). Wave 43 repeat 3:
+  43/48 (90%), 36,415 B/pass — four step-1 transport exhaustions
+  upstream plus one import-line coverage abort, since fixed. Wave 44:
+  the two fixed fixtures repeat 3 at **3/3 each** (graph-signature
+  21,080 B/attempt, was 0/3 complete at 76,928) and a full repeat 1
+  at **16/16, 31,255 B/pass**, and the wave-44 repeat-3 confirmation
+  at **47/48 (98%), 32,197 B/pass** (234 calls; sole failure a debug
+  abort misreading the fixture's word-boundary grep — the rename
+  itself was complete). Earlier baselines (41/45 at 29,085
+  B/pass, 15 fixtures; v2.9.0-era 10/12 at 31,454 B/pass) used
+  different fixture sets/pairs — new baselines, not harness-only
+  claims. Small-n variance applies throughout.
 
 ## Known limits (honest labels)
 
@@ -129,6 +154,11 @@ and the MCP-first agent binary.
   models and latency on 15/45; tier derivation still falls back to
   heuristics where no stated data exists, and free-upstream health
   (not Assembly) is what currently blocks a task run through Router.
+- **Completion review is evidence-based, not proof** — it can accept
+  a flag that parses but is not yet applied in the handler (wave-44
+  dogfood, caught by independent diff verification and fixed in a
+  corrective segment). The gate proves the code compiles and tests
+  pass; it does not prove every demanded behaviour is wired.
 - **Upstream latency is the remaining wall** — free-model calls can take
   60–180 s; the harness bounds, adapts, and resumes, but cannot make a
   slow provider fast. Cold gate compiles on large repos take minutes

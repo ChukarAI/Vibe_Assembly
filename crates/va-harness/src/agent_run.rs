@@ -1928,13 +1928,18 @@ pub fn preview_agent_run(
 /// `baseline: "off"` — off disables auto-detection, not the
 /// operator's explicit list); `baseline: "off"` next; a resume
 /// reuses the recorded baseline and never captures on a
-/// possibly patched workspace; an offline-mock fresh run
+/// possibly patched workspace — unless the run provably
+/// landed no patch and touched no file (ADR-129: the first
+/// segment died inside the capture itself, before any work,
+/// so the workspace is as untouched as a fresh run's and
+/// capture/cache is safe); an offline-mock fresh run
 /// skips the capture cost, stated; otherwise capture/cache.
 fn gate_baseline_setting(
     roles: &AgentRoles,
     resumed: bool,
     recorded: Option<&GateBaseline>,
     offline_mock: bool,
+    unpatched_resume: bool,
 ) -> GateBaselineSetting {
     if !roles.limits.known_failing_tests.is_empty() {
         return GateBaselineSetting::Config;
@@ -1945,6 +1950,7 @@ fn gate_baseline_setting(
     if resumed {
         return match recorded {
             Some(baseline) => GateBaselineSetting::Resumed(Box::new(baseline.clone())),
+            None if unpatched_resume && !offline_mock => GateBaselineSetting::Auto,
             None => GateBaselineSetting::Skipped(
                 "resume segment without a recorded baseline; not capturing on a                  workspace that may already carry this run's patches"
                     .to_string(),
@@ -2568,6 +2574,7 @@ fn execute_run(
             resumed,
             recorded_baseline.as_ref(),
             req.offline_mock,
+            base.patches == 0 && base.files_touched.is_empty(),
         ))
         .with_profile(mode, LanguageLens::Auto)
         .with_context_window(context)
@@ -2927,32 +2934,38 @@ mod tests {
         };
         let mut roles = AgentRoles::default();
         assert_eq!(
-            gate_baseline_setting(&roles, false, None, false),
+            gate_baseline_setting(&roles, false, None, false, false),
             GateBaselineSetting::Auto
         );
         assert!(matches!(
-            gate_baseline_setting(&roles, false, None, true),
+            gate_baseline_setting(&roles, false, None, true, false),
             GateBaselineSetting::Skipped(_)
         ));
         assert!(matches!(
-            gate_baseline_setting(&roles, true, Some(&recorded), false),
+            gate_baseline_setting(&roles, true, Some(&recorded), false, false),
             GateBaselineSetting::Resumed(_)
         ));
         // Resume without a recorded baseline never captures
-        // mid-run.
+        // mid-run — but a resume that provably landed no
+        // patch (died inside the first capture, ADR-129)
+        // captures like a fresh run.
         assert!(matches!(
-            gate_baseline_setting(&roles, true, None, false),
+            gate_baseline_setting(&roles, true, None, false, false),
             GateBaselineSetting::Skipped(_)
         ));
+        assert_eq!(
+            gate_baseline_setting(&roles, true, None, false, true),
+            GateBaselineSetting::Auto
+        );
         roles.limits.baseline_off = true;
         assert_eq!(
-            gate_baseline_setting(&roles, true, Some(&recorded), false),
+            gate_baseline_setting(&roles, true, Some(&recorded), false, false),
             GateBaselineSetting::Off
         );
         // A declared list wins over off and resume alike.
         roles.limits.known_failing_tests = vec!["old".to_string()];
         assert_eq!(
-            gate_baseline_setting(&roles, true, Some(&recorded), false),
+            gate_baseline_setting(&roles, true, Some(&recorded), false, false),
             GateBaselineSetting::Config
         );
     }

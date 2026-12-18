@@ -47,8 +47,9 @@ use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
 use crate::recipes::{discover_recipes, recipe_names, render_catalog, Recipe};
 use crate::repomap::{
-    contains_word, extract_symbols, load_graph_cache, parse_rename_task, rust_analyzer_edges,
-    store_graph_cache, EdgeConfidence, GraphQuery, GraphQueryKind, RepoEdge, RepoMap,
+    command_type_stem, contains_word, extract_symbols, load_graph_cache, parse_rename_task,
+    rust_analyzer_edges, store_graph_cache, EdgeConfidence, GraphQuery, GraphQueryKind, RepoEdge,
+    RepoMap,
 };
 use crate::session::{hash_str, ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
 
@@ -4949,7 +4950,7 @@ impl LiveRouterPlanner {
             } else {
                 Vec::new()
             };
-            let wanted: Vec<&Block> = if large_file && specific.is_empty() {
+            let mut wanted: Vec<&Block> = if large_file && specific.is_empty() {
                 let cap = match tier {
                     StrengthTier::Weak => 6,
                     StrengthTier::Standard => 4,
@@ -5020,6 +5021,69 @@ impl LiveRouterPlanner {
                     .take(24)
                     .collect()
             };
+            // Atomic block coverage (ADR-129): in an atomic
+            // step every block in a declared file that
+            // references the atomic symbol must be patchable
+            // from the slice — definition, call sites, and
+            // the import line. Wave 43's refactor-rename
+            // attempt aborted because the Boss targeted the
+            // call block in main.rs but the `use ...::calc;`
+            // import sat under no listed block, so the coder
+            // had no hash to patch it with. Coverage blocks
+            // join the core (elision spends on them before
+            // adjacency), import lines first, bounded per
+            // file; the note states they were added.
+            let mut atomic_coverage_hashes: BTreeSet<u64> = BTreeSet::new();
+            if let Some(atomic) = &self.plan_atomic {
+                if atomic.files.iter().any(|f| f == file) {
+                    let file_lines: Vec<&str> = content.lines().collect();
+                    let mut candidates: Vec<(u8, usize, &Block)> = blocks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, block)| !wanted.iter().any(|w| w.hash == block.hash))
+                        .filter_map(|(i, block)| {
+                            let start = block.start_line.saturating_sub(1).min(file_lines.len());
+                            let end = block.end_line.min(file_lines.len());
+                            let body = file_lines[start..end.max(start)].join("\n");
+                            if !contains_word(&body, &atomic.symbol) {
+                                return None;
+                            }
+                            let is_import = body.lines().any(|line| {
+                                let trimmed = line.trim_start();
+                                (trimmed.starts_with("use ")
+                                    || trimmed.starts_with("pub use ")
+                                    || trimmed.starts_with("import "))
+                                    && contains_word(trimmed, &atomic.symbol)
+                            });
+                            let is_definition = defined_names(&file_lines[start..end.max(start)])
+                                .iter()
+                                .any(|name| name == &atomic.symbol);
+                            let priority = if is_import {
+                                0
+                            } else if is_definition {
+                                1
+                            } else {
+                                2
+                            };
+                            Some((priority, i, block))
+                        })
+                        .collect();
+                    candidates.sort_by_key(|(priority, i, _)| (*priority, *i));
+                    let added: Vec<&Block> =
+                        candidates.into_iter().take(8).map(|(_, _, b)| b).collect();
+                    if !added.is_empty() {
+                        large_note.push_str(&format!(
+                            "[atomic step: {} block(s) referencing `{}` shown for coverage — import, definition, and call sites must change together]\n",
+                            added.len(),
+                            atomic.symbol
+                        ));
+                        for block in added {
+                            atomic_coverage_hashes.insert(block.hash);
+                            wanted.push(block);
+                        }
+                    }
+                }
+            }
             // ADR-109 adjacency: segmentation splits a match
             // arm / call across blocks, so a shown definition
             // can end mid-call with its continuation unshown —
@@ -5053,7 +5117,22 @@ impl LiveRouterPlanner {
                 for block in &wanted {
                     if let Some(i) = blocks.iter().position(|b| b.hash == block.hash) {
                         let parent_rank = relevant_ranked.iter().position(|h| *h == block.hash);
-                        for offset in [-2isize, -1, 0, 1, 2, 3, 4, 5, 6] {
+                        // Top-ranked blocks reach further
+                        // forward (ADR-129): a flag task's
+                        // dispatch arm is fragmented into many
+                        // blocks (one per subcommand if-let)
+                        // and the listing tail it must edit sat
+                        // past +14 (three subcommand branches
+                        // fragment between arm head and tail),
+                        // so the coder aborted naming it twice.
+                        // Budget elision still spends by
+                        // inherited rank, so the wider window
+                        // cannot starve the core.
+                        let forward: isize = match parent_rank {
+                            Some(rank) if rank < 5 => 24,
+                            _ => 6,
+                        };
+                        for offset in -2isize..=forward {
                             let j = i as isize + offset;
                             if j >= 0 && (j as usize) < blocks.len() {
                                 indices.insert(j as usize);
@@ -5072,7 +5151,11 @@ impl LiveRouterPlanner {
                 wanted
             };
             let index_section = if large_file {
-                let targeted: BTreeSet<u64> = wanted.iter().map(|b| b.hash).collect();
+                // Core blocks only: targeted entries render past
+                // the index cap by design, and adjacency-expanded
+                // wanted (ADR-129 reach +24) blew the cap with
+                // neighbour lines marked targeted.
+                let targeted: BTreeSet<u64> = core_hashes.clone();
                 // ADR-107 diet: index caps cut by a third; the
                 // compact index line below fits more blocks per
                 // byte than the old full-hash line did.
@@ -5158,6 +5241,10 @@ impl LiveRouterPlanner {
                 "\nFILE {}\nfile_hash={file_hash:016X}\n",
                 display_rel_path(file)
             );
+            // The note also rides the full-file form: atomic
+            // coverage (ADR-129) states itself there too, or a
+            // small file's added import block arrives unexplained.
+            refs.push_str(&large_note);
             if wanted.is_empty() {
                 refs.push_str("[no matching block - re-read the file map]\n");
             }
@@ -5223,6 +5310,10 @@ impl LiveRouterPlanner {
                 let rank_of = |hash: u64| {
                     if let Some(at) = relevant_ranked.iter().position(|h| *h == hash) {
                         (0usize, at)
+                    } else if atomic_coverage_hashes.contains(&hash) {
+                        // ADR-129: coverage blocks are core,
+                        // ahead of adjacency neighbours.
+                        (0usize, usize::MAX)
                     } else if let Some(at) = neighbour_rank.get(&hash) {
                         (1, *at)
                     } else if core_hashes.contains(&hash) {
@@ -9474,6 +9565,36 @@ fn interpret_completion_review(value: &Value) -> (bool, Vec<String>) {
     }
 }
 
+/// Whether the code span opening at `open` is marked
+/// illustrative by the task text just before it (ADR-129):
+/// an example marker within the preceding 120 bytes, with no
+/// sentence boundary between the marker and the span. The
+/// `e.g.` marker carries its own dots, so the boundary check
+/// looks past the marker's end, not the raw prefix.
+fn literal_span_is_example(task: &str, open: usize) -> bool {
+    const MARKERS: [&str; 6] = [
+        "for example",
+        "for instance",
+        "e.g.",
+        "e.g",
+        "example:",
+        "such as",
+    ];
+    let prefix = &task[..open.min(task.len())];
+    let window_start = prefix.len().saturating_sub(120);
+    let mut start = window_start;
+    while start < prefix.len() && !prefix.is_char_boundary(start) {
+        start += 1;
+    }
+    let window = prefix[start..].to_lowercase();
+    MARKERS.iter().any(|marker| {
+        window.rfind(marker).is_some_and(|at| {
+            let after_marker = &window[at + marker.len()..];
+            !after_marker.contains(['.', ';', '\n'])
+        })
+    })
+}
+
 /// ADR-126: concrete literal criteria the TASK itself states
 /// in code spans — a construction with literal field values
 /// (`Triangle { base: 4.0, height: 3.0 }`), a call with literal
@@ -9487,15 +9608,28 @@ fn interpret_completion_review(value: &Value) -> (bool, Vec<String>) {
 /// Deliberately narrow to avoid false rejections: file paths,
 /// commands, placeholders (`{base}`, `<name>`, `...`), bare
 /// identifiers and type-only spans (`Triangle { base: f64 }`
-/// carries no digit) are not criteria. Capped at 12.
+/// carries no digit) are not criteria. Neither are spans the
+/// task itself marks illustrative ("for example
+/// `format_price(1250, \"EUR \")` returns ...", ADR-129): an
+/// example call's literal arguments need never appear in the
+/// workspace — callers pass variables — so treating it as a
+/// criterion made the graph-signature fixture uncompletable,
+/// every accepting review overridden by an absent example.
+/// A false negative here only leaves the judgement to the
+/// Boss review; a false positive burns the rejection bound.
+/// Capped at 12.
 fn task_literal_criteria(task: &str) -> Vec<String> {
     let mut criteria: Vec<String> = Vec::new();
     let mut rest = task;
     while let Some(open) = rest.find('`') {
+        let absolute_open = task.len() - rest.len() + open;
         let after = &rest[open + 1..];
         let Some(close) = after.find('`') else { break };
         let span = after[..close].trim();
         rest = &after[close + 1..];
+        if literal_span_is_example(task, absolute_open) {
+            continue;
+        }
         if span.is_empty() || span.len() > 160 || criteria.iter().any(|c| c == span) {
             continue;
         }
@@ -11119,6 +11253,31 @@ fn task_line_ranges(task_text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// Flag names a task asks for (`--limit <N>` -> `limit`,
+/// `--run-timeout-ms` -> `run_timeout_ms`), ADR-129.
+fn task_flag_names(task_text: &str) -> Vec<String> {
+    let mut flags: Vec<String> = Vec::new();
+    let bytes = task_text.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2].is_ascii_alphabetic() {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
+                end += 1;
+            }
+            let flag = task_text[start..end].replace('-', "_");
+            if !flags.contains(&flag) {
+                flags.push(flag);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    flags
+}
+
 /// Ranked task-relevant blocks (ADR-109): score by distinct
 /// task words matched in the signature, weighted by rarity
 /// across the file (a word in 200 signatures locates nothing;
@@ -11213,13 +11372,90 @@ fn ranked_task_relevant_blocks(content: &str, task_text: &str) -> Vec<u64> {
         })
         .map(|name| (format!("{name}::"), format!("{name}(")))
         .collect();
+    // Flag-adjacent definitions (ADR-129): a task asking for
+    // a `--flag` on a command it names in prose (`runs
+    // --limit <N>`) needs that command's definition type
+    // (`RunsCommand`), its variant block in the parent enum
+    // (`Runs { action, json }` — where the flag field lands),
+    // and its dispatch arm (`AgentCommand::Runs { .. }`),
+    // none of which the task spells verbatim. Wave 43 ranked
+    // the definition 68th, outside every supplement cap, and
+    // the coder correctly aborted. These blocks form a tier
+    // above score ranking, so they enter the slice
+    // deterministically instead of by accumulated boosts.
+    let flag_names = task_flag_names(task_text);
+    let mut flag_defining: BTreeSet<usize> = BTreeSet::new();
+    let mut flag_stems: Vec<String> = Vec::new();
+    if !flag_names.is_empty() {
+        for (i, block) in blocks.iter().enumerate() {
+            for name in defined_names(block_lines(block)) {
+                let Some(stem) = command_type_stem(&name) else {
+                    continue;
+                };
+                if signature_tokens(stem).iter().any(|t| words.contains(t)) {
+                    flag_defining.insert(i);
+                    // Variant/dispatch spelling: `Runs` for
+                    // `RunsCommand`, `RunEval` for
+                    // `run_eval_command` stays unmatched —
+                    // snake stems have no variant shape.
+                    if stem.chars().next().is_some_and(|c| c.is_uppercase())
+                        && !flag_stems.iter().any(|s| s == stem)
+                    {
+                        flag_stems.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let flag_adjacent = |i: usize, block: &Block| -> bool {
+        if flag_names.is_empty() {
+            return false;
+        }
+        if flag_defining.contains(&i) {
+            return true;
+        }
+        let lines = block_lines(block);
+        // No existing-flag tier: a task mentioning `--json`
+        // as a form would tier every variant carrying a json
+        // field (wave-44 dogfood: dozens of blocks flooded
+        // the supplement and the definition fell out again).
+        // The command's own variant block below is the edit
+        // site for its flags, new or existing.
+        flag_stems.iter().any(|stem| {
+            // Variant definition inside the parent enum: a
+            // `Runs {` line in a block carrying clap fields.
+            let variant = lines.iter().any(|line| {
+                let trimmed = line.trim_start();
+                trimmed.strip_prefix(stem.as_str()).is_some_and(|rest| {
+                    rest.starts_with(" {") || rest.starts_with('(') || rest == ","
+                })
+            }) && lines.iter().any(|line| line.contains("#[arg"));
+            // Dispatch arm: `AgentCommand::Runs { .. }`. The
+            // stem must end at a word boundary: `::Agent`
+            // substring-matching `::AgentCommand::` tiered
+            // every dispatch arm in the file (wave-44).
+            let needle = format!("::{stem}");
+            let dispatch = lines.iter().any(|line| {
+                line.match_indices(&needle).any(|(at, _)| {
+                    line[at + needle.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+                })
+            });
+            variant || dispatch
+        })
+    };
     let line_ranges = task_line_ranges(task_text);
     let token_sets: Vec<BTreeSet<String>> = blocks
         .iter()
         .map(|b| signature_tokens(&b.signature))
         .collect();
     let total = blocks.len().max(1) as f64;
-    let mut scored: Vec<(usize, f64, u64)> = Vec::new();
+    // (tier, index, score, hash): tier decides first
+    // (ADR-129 flag-adjacent, then verbatim, then token),
+    // score only inside a tier.
+    let mut scored: Vec<(u8, usize, f64, u64)> = Vec::new();
     for (i, block) in blocks.iter().enumerate() {
         let mut score = 0.0f64;
         for word in &words {
@@ -11275,15 +11511,24 @@ fn ranked_task_relevant_blocks(content: &str, task_text: &str) -> Vec<u64> {
                         .any(|(path, call)| line.contains(path) || line.contains(call))
                 })
         };
-        if defining_verbatim.contains(&i) {
+        let tier = if flag_adjacent(i, block) {
+            score += 24.0;
+            3
+        } else if defining_verbatim.contains(&i) {
             score += 12.0;
+            2
         } else if uses(&verbatim_needles) {
             score += 11.0;
+            2
         } else if defining.contains(&i) {
             score += 6.0;
+            1
         } else if uses(&usage_needles) {
             score += 5.0;
-        }
+            1
+        } else {
+            0
+        };
         if line_ranges
             .iter()
             .any(|(lo, hi)| block.start_line <= *hi && block.end_line >= *lo)
@@ -11291,15 +11536,15 @@ fn ranked_task_relevant_blocks(content: &str, task_text: &str) -> Vec<u64> {
             score += 6.0;
         }
         if score > 0.0 {
-            scored.push((i, score, block.hash));
+            scored.push((tier, i, score, block.hash));
         }
     }
     scored.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
+        b.0.cmp(&a.0)
+            .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.1.cmp(&b.1))
     });
-    scored.into_iter().map(|(_, _, hash)| hash).collect()
+    scored.into_iter().map(|(_, _, _, hash)| hash).collect()
 }
 
 /// Block index with an explicit byte cap and targeted blocks
@@ -13272,6 +13517,86 @@ mod tests {
         assert!(
             usage_at <= 2,
             "rare usage site must stay at the top despite the common              verbatim identifier's arms: {signatures:?}"
+        );
+    }
+
+    #[test]
+    fn ranked_relevance_flag_task_definition_variant_dispatch_lead() {
+        // ADR-129, wave-43 dogfood shape: `runs --limit <N>`
+        // never spells `RunsCommand`, so verbatim mention
+        // cannot fire and token overlap ranked the definition
+        // 68th — outside every supplement cap. The definition,
+        // the parent-enum variant block (where the flag field
+        // lands), and the dispatch arm form a tier above score
+        // ranking and enter the slice deterministically.
+        let mut content = String::new();
+        // Incidental rare-word definitions first in the file.
+        for n in 0..20 {
+            content.push_str(&format!(
+                "pub fn limit_listing_rows_{n}() -> u64 {{\n    {n}\n}}\n"
+            ));
+        }
+        // Flood shapes from the wave-44 dogfood: every other
+        // variant carries a `--json` field and every dispatch
+        // arm spells `AgentCommand::` — neither may tier.
+        for n in 0..12 {
+            content.push_str(&format!(
+                "pub enum Other{n}Command {{\n    Go {{\n        #[arg(long)]\n        json: bool,\n    }},\n}}\n"
+            ));
+            content.push_str(&format!(
+                "pub fn arm_{n}(cmd: AgentCommand) -> i32 {{\n    match cmd {{ AgentCommand::Other{n} {{ json }} => json as i32, _ => 0 }}\n}}\n"
+            ));
+        }
+        content.push_str(
+            "#[derive(Subcommand)]\npub enum RunsCommand {\n    Show {\n        run_id: String,\n    },\n}\n",
+        );
+        content.push_str(
+            "pub enum AgentCommand {\n    Runs {\n        action: Option<RunsCommand>,\n        #[arg(long)]\n        json: bool,\n    },\n}\n",
+        );
+        content.push_str(
+            "pub fn route(cmd: AgentCommand) -> i32 {\n    match cmd {\n        AgentCommand::Runs { action, json } => list_runs(action, json),\n        _ => 1,\n    }\n}\n",
+        );
+        let ranked = ranked_task_relevant_blocks(
+            &content,
+            "Add a `--limit <N>` flag to the `runs` listing in va-agent: \
+             `runs --limit <N>` prints only the newest N runs, plain and `--json` forms",
+        );
+        let blocks = segment_blocks(&content);
+        let bodies: Vec<String> = ranked
+            .iter()
+            .filter_map(|hash| blocks.iter().find(|b| b.hash == *hash))
+            .map(|b| {
+                content
+                    .lines()
+                    .skip(b.start_line - 1)
+                    .take(b.end_line - b.start_line + 1)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        // Supplement cap is 5 (Weak): all three must sit inside.
+        let top = &bodies[..5.min(bodies.len())];
+        assert!(
+            top.iter().any(|b| b.contains("enum RunsCommand")),
+            "definition must rank into the supplement: {bodies:?}"
+        );
+        assert!(
+            top.iter().any(|b| b.contains("json: bool")),
+            "variant block must rank into the supplement: {bodies:?}"
+        );
+        assert!(
+            top.iter().any(|b| b.contains("AgentCommand::Runs")),
+            "dispatch arm must rank into the supplement: {bodies:?}"
+        );
+        // No flag in the task: no tier, definition does not
+        // lead on stem alone.
+        let unflagged =
+            ranked_task_relevant_blocks(&content, "Tidy the runs listing output in va-agent");
+        let first = blocks.iter().find(|b| b.hash == unflagged[0]).unwrap();
+        assert!(
+            !first.signature.contains("RunsCommand"),
+            "stem alone must not tier without a flag: {}",
+            first.signature
         );
     }
 
@@ -20903,6 +21228,68 @@ mod tests {
     }
 
     #[test]
+    fn atomic_slice_covers_import_line_block() {
+        // ADR-129, wave-43 refactor shape: the Boss targets
+        // the call block; the import line sits under no listed
+        // block, so the coder has no hash to patch it with and
+        // aborts. An atomic slice covers every symbol-
+        // referencing block in the declared files, import
+        // first, stated in the prompt.
+        let (root, _targets) = atomic_fixture("atomic-import-coverage");
+        let cart = std::fs::read_to_string(root.join("src/cart.rs")).unwrap();
+        let cart_lines: Vec<&str> = cart.lines().collect();
+        let block_with = |needle: &str| {
+            segment_blocks(&cart)
+                .into_iter()
+                .find(|b| {
+                    cart_lines[b.start_line - 1..b.end_line]
+                        .join("\n")
+                        .contains(needle)
+                })
+                .unwrap_or_else(|| panic!("no block containing {needle}"))
+        };
+        let call_block = block_with("pub fn cart");
+        let import_block = block_with("use crate::pricing::format_price;");
+        assert_ne!(call_block.hash, import_block.hash);
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig {
+            task_prompt: Some(
+                "Change format_price to take a currency and update callers".to_string(),
+            ),
+            ..LivePlannerConfig::default_for(&root)
+        });
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/cart.rs"),
+            block_hash: Some(call_block.hash),
+        }];
+        planner.plan_atomic = Some(AtomicStep {
+            symbol: "format_price".to_string(),
+            files: vec![
+                PathBuf::from("src/pricing.rs"),
+                PathBuf::from("src/cart.rs"),
+            ],
+            targets: planner.plan_targets.clone(),
+            snapshot: Vec::new(),
+            patched_files: BTreeSet::new(),
+            gate_failures: 0,
+            done_refusals: 0,
+        });
+        let session = Session::new();
+        let prompt = planner.code_prompt(&session).expect("code prompt");
+        assert!(
+            prompt.contains("shown for coverage"),
+            "coverage stated: {prompt}"
+        );
+        assert!(
+            prompt.contains(&format!(
+                "BLOCK hash={:04X}",
+                (import_block.hash >> 48) as u16
+            )),
+            "import block hash listed for patching: {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn atomic_declaration_raises_caps_for_one_step_only() {
         // ADR-098: a justified atomic plan keeps all 4 files
         // under Standard (ordinary cap 2); the next ordinary
@@ -22475,6 +22862,30 @@ mod tests {
                 "\"triangle\"".to_string(),
                 "base * height / 2.0".to_string(),
             ]
+        );
+
+        // ADR-129, graph-signature shape: an illustrative
+        // example call is not a criterion (callers pass
+        // variables, so its literal arguments never appear),
+        // while the demanded quoted literal after it still is.
+        // Before this, the absent example overrode every
+        // accepting completion review (check-pass 3/3,
+        // complete 0/3, wave 43).
+        let graph_task = "Change `format_price` so it takes a currency symbol, \
+            and prefixes the amount with that symbol (for example \
+            `format_price(1250, \"EUR \")` returns `EUR 12.50`). \
+            Update every caller in the workspace to pass `\"EUR \"`.";
+        assert_eq!(
+            task_literal_criteria(graph_task),
+            vec!["\"EUR \"".to_string()]
+        );
+        // An example marker in a previous sentence does not
+        // exempt a later demanded literal.
+        let demanded = "For example, shapes print their area. \
+            Print a `Triangle { base: 4.0, height: 3.0 }` line.";
+        assert_eq!(
+            task_literal_criteria(demanded),
+            vec!["Triangle { base: 4.0, height: 3.0 }".to_string()]
         );
     }
 

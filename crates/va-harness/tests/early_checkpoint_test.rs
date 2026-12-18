@@ -218,7 +218,10 @@ fn death_at_first_code_call_is_unparseable_and_resumable() {
     );
     let record = load_record(&repo, &first.run_id).unwrap();
     assert_eq!(record.stop_reason, Some(StopReason::UnparseableOutput));
-    assert_eq!(record.checkpoints.len(), 1, "record: {record:?}");
+    // ADR-129: a checkpoint also precedes gate-baseline
+    // resolution, so a step-1 death records two step-0
+    // checkpoints (baseline, then plan) — either resumes.
+    assert_eq!(record.checkpoints.len(), 2, "record: {record:?}");
     assert_eq!(record.checkpoints[0].step, 0);
     let summary = summarize_run(&repo, &first.run_id).unwrap();
     assert_eq!(summary.stop_reason, StopReason::UnparseableOutput);

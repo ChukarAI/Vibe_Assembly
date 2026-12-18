@@ -135,6 +135,12 @@ impl SandboxExecutor {
         Self { config }
     }
 
+    /// The configured per-command timeout, for callers that
+    /// size a bound of their own against it (ADR-129).
+    pub fn config_timeout(&self) -> Duration {
+        self.config.timeout
+    }
+
     /// Check if target_dir is strictly inside config.root.
     pub fn check_confinement(&self, target_dir: &Path) -> Result<PathBuf, SandboxError> {
         let canonical_root = self
@@ -156,11 +162,32 @@ impl SandboxExecutor {
         }
     }
 
-    /// Execute a command line in cwd, confined and bounded.
+    /// Execute a command line in cwd, confined and bounded
+    /// by the configured timeout.
     pub fn execute(
         &self,
         command: &str,
         cwd: Option<&Path>,
+    ) -> Result<SandboxResult, SandboxError> {
+        self.execute_with_timeout(command, cwd, self.config.timeout)
+    }
+
+    /// Execute with a caller-chosen wall-clock bound instead
+    /// of the configured timeout (ADR-129): the gate-baseline
+    /// capture sizes each command to the run deadline's
+    /// remaining budget, so a cold capture can never eat the
+    /// whole segment. The bound is real even when the command
+    /// spawns grandchildren (`cargo test` under `sh`): the
+    /// child runs in its own process group, a timeout kills
+    /// the group, and output collection waits only a bounded
+    /// grace for pipes a surviving grandchild still holds —
+    /// joining the drain threads unboundedly is how a 300 s
+    /// timeout produced a 1,381 s baseline capture (wave 43).
+    pub fn execute_with_timeout(
+        &self,
+        command: &str,
+        cwd: Option<&Path>,
+        timeout: Duration,
     ) -> Result<SandboxResult, SandboxError> {
         let work_dir = match cwd {
             Some(d) => self.check_confinement(d)?,
@@ -227,6 +254,15 @@ impl SandboxExecutor {
         }
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
+        // ADR-129: own process group on Unix, so a timeout can
+        // kill the whole tree (shell + cargo + test binaries),
+        // not just the shell whose grandchildren then hold the
+        // output pipes open past the bound.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         let mut child = cmd.spawn().map_err(SandboxError::SpawnFailed)?;
 
@@ -236,25 +272,26 @@ impl SandboxExecutor {
         // as a "timeout" even though it was healthy. Keep the first
         // max_output_bytes and discard the rest so capture stays bounded.
         let max = self.config.max_output_bytes;
-        let out_handle = child
-            .stdout
-            .take()
-            .map(|pipe| std::thread::spawn(move || drain_bounded(pipe, max)));
-        let err_handle = child
-            .stderr
-            .take()
-            .map(|pipe| std::thread::spawn(move || drain_bounded(pipe, max)));
-        let join = |handle: Option<std::thread::JoinHandle<Vec<u8>>>| -> Vec<u8> {
-            handle.and_then(|h| h.join().ok()).unwrap_or_default()
+        let out_drain = child.stdout.take().map(|pipe| spawn_drain(pipe, max));
+        let err_drain = child.stderr.take().map(|pipe| spawn_drain(pipe, max));
+        // Bounded collection (ADR-129): after the child exits
+        // or is killed, pipes normally reach EOF at once; a
+        // grandchild that outlives the child can hold them
+        // open indefinitely, so collection waits a short grace
+        // and then snapshots what arrived. The drain threads
+        // are detached and end when the pipes finally close.
+        let collect = |drain: &Option<std::sync::Arc<std::sync::Mutex<DrainState>>>| -> Vec<u8> {
+            match drain {
+                Some(state) => collect_drain(state, max, Duration::from_secs(1)),
+                None => Vec::new(),
+            }
         };
-
-        let timeout = self.config.timeout;
 
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    let stdout_buf = join(out_handle);
-                    let stderr_buf = join(err_handle);
+                    let stdout_buf = collect(&out_drain);
+                    let stderr_buf = collect(&err_drain);
                     let stdout = truncate_output(&stdout_buf, self.config.max_output_bytes);
                     let stderr = truncate_output(&stderr_buf, self.config.max_output_bytes);
 
@@ -270,11 +307,13 @@ impl SandboxExecutor {
                 }
                 Ok(None) => {
                     if start.elapsed() >= timeout {
-                        let _ = child.kill();
+                        kill_child_tree(&mut child);
                         let _ = child.wait();
-                        // Killing closes the pipes, so the drain threads finish.
-                        let stdout_buf = join(out_handle);
-                        let stderr_buf = join(err_handle);
+                        // The group kill closes the pipes in the
+                        // normal case; collection is bounded
+                        // either way (ADR-129).
+                        let stdout_buf = collect(&out_drain);
+                        let stderr_buf = collect(&err_drain);
                         return Ok(SandboxResult {
                             success: false,
                             exit_code: None,
@@ -483,34 +522,110 @@ fn cargo_home() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".cargo"))
 }
 
-/// Read a pipe to EOF, retaining at most `max_bytes + 1` (the extra byte
-/// lets the caller detect and report overflow) and discarding the rest so a
-/// chatty child never blocks on a full pipe.
-fn drain_bounded(mut reader: impl Read, max_bytes: usize) -> Vec<u8> {
-    // Head+tail (ADR-109): head-only capture lost the failure
-    // summary at the end of a long `cargo test` run, so the
-    // baseline gate and diagnostics never saw which tests
-    // failed. Memory stays bounded: once the buffer passes
-    // twice the cap, the middle is dropped.
-    let head_cap = max_bytes / 2;
-    let tail_cap = max_bytes - head_cap;
-    let mut kept = Vec::new();
-    let mut total = 0usize;
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                total += n;
-                kept.extend_from_slice(&chunk[..n]);
-                if kept.len() > max_bytes.saturating_mul(2) {
-                    let tail_start = kept.len() - tail_cap;
-                    kept.drain(head_cap..tail_start);
+/// Kill a timed-out child and, on Unix, its whole process
+/// group (ADR-129): `sh -c "cargo test"` killed alone leaves
+/// cargo and its test binaries running — holding the output
+/// pipes, the target-dir lock, and the CPU — long past the
+/// timeout that was supposed to bound them. Best-effort: the
+/// external `kill` is the std-only route to `killpg`; any
+/// failure falls back to killing the child itself.
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // `--` is load-bearing: without it procps kill parses
+        // `-<pgid>` as a signal spec and the group survives
+        // (wave-44 test: 30 s sleep outlived the timeout).
+        let group = format!("-{}", child.id());
+        let killed = std::process::Command::new("kill")
+            .args(["-KILL", "--", &group])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if killed {
+            return;
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Shared state of one pipe drain (ADR-129): the drain thread
+/// appends as bytes arrive, so the executor can snapshot what
+/// it has after a bounded grace instead of joining a thread
+/// whose pipe a surviving grandchild still holds open.
+struct DrainState {
+    kept: Vec<u8>,
+    total: usize,
+    done: bool,
+}
+
+/// Spawn a detached drain thread for one pipe, retaining a
+/// bounded head+tail (ADR-109): head-only capture lost the
+/// failure summary at the end of a long `cargo test` run, so
+/// the baseline gate and diagnostics never saw which tests
+/// failed. Memory stays bounded: once the buffer passes
+/// twice the cap, the middle is dropped. The thread ends at
+/// pipe EOF; nothing joins it.
+fn spawn_drain(
+    mut reader: impl Read + Send + 'static,
+    max_bytes: usize,
+) -> std::sync::Arc<std::sync::Mutex<DrainState>> {
+    let state = std::sync::Arc::new(std::sync::Mutex::new(DrainState {
+        kept: Vec::new(),
+        total: 0,
+        done: false,
+    }));
+    let thread_state = std::sync::Arc::clone(&state);
+    std::thread::spawn(move || {
+        let head_cap = max_bytes / 2;
+        let tail_cap = max_bytes - head_cap;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = thread_state.lock() {
+                        guard.total += n;
+                        guard.kept.extend_from_slice(&chunk[..n]);
+                        if guard.kept.len() > max_bytes.saturating_mul(2) {
+                            let tail_start = guard.kept.len() - tail_cap;
+                            guard.kept.drain(head_cap..tail_start);
+                        }
+                    }
                 }
             }
         }
+        if let Ok(mut guard) = thread_state.lock() {
+            guard.done = true;
+        }
+    });
+    state
+}
+
+/// Snapshot a drain's retained bytes, waiting at most
+/// `grace` for pipe EOF (ADR-129). Applies the head+tail
+/// elision marker exactly as the old join-based drain did.
+fn collect_drain(
+    state: &std::sync::Arc<std::sync::Mutex<DrainState>>,
+    max_bytes: usize,
+    grace: Duration,
+) -> Vec<u8> {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        let done = state.lock().map(|guard| guard.done).unwrap_or(true);
+        if done || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
+    let (mut kept, total) = match state.lock() {
+        Ok(guard) => (guard.kept.clone(), guard.total),
+        Err(_) => return Vec::new(),
+    };
     if kept.len() > max_bytes {
+        let head_cap = max_bytes / 2;
+        let tail_cap = max_bytes - head_cap;
         let tail_start = kept.len() - tail_cap;
         let marker = format!(
             "\n[... {} bytes elided ...]\n",
@@ -602,6 +717,46 @@ mod tests {
         assert!(res.success, "chatty command must succeed: {}", res.stderr);
         assert!(!res.timed_out, "pipe deadlock masqueraded as a timeout");
         assert!(res.stdout.contains("output truncated"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grandchild_holding_pipes_cannot_unbound_execution() {
+        // ADR-129, wave-43 baseline shape: the shell exits (or
+        // is killed at the timeout) while a grandchild keeps
+        // the output pipes open. Joining the drain threads
+        // blocked until the grandchild finished — a 300 s
+        // timeout produced a 1,381 s capture. Collection is
+        // grace-bounded and a timeout kills the process group.
+        let temp = std::env::temp_dir();
+        let sandbox = SandboxExecutor::new(SandboxConfig::default_for(&temp));
+
+        // Child exits at once; the background grandchild holds
+        // stdout open for 30 s.
+        let started = std::time::Instant::now();
+        let res = sandbox
+            .execute_with_timeout("sleep 30 & echo hi", None, Duration::from_secs(10))
+            .unwrap();
+        assert!(res.success, "{}", res.stderr);
+        assert!(res.stdout.contains("hi"), "{}", res.stdout);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "collection waited on the grandchild: {:?}",
+            started.elapsed()
+        );
+
+        // Timeout path: shell waits on the grandchild; the
+        // group kill must bound the whole execution.
+        let started = std::time::Instant::now();
+        let res = sandbox
+            .execute_with_timeout("sleep 30 & wait", None, Duration::from_secs(1))
+            .unwrap();
+        assert!(res.timed_out, "{res:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "timeout did not bound the tree: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

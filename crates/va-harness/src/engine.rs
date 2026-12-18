@@ -811,6 +811,40 @@ pub enum StagnationPolicy {
     EscalateTournament,
 }
 
+/// How much wall clock a gate-baseline capture may spend
+/// (ADR-129). Wave 43's cold capture ran 1,381 s against a
+/// 900 s run deadline: the sandbox timeout did not bound the
+/// process tree, and nothing sized capture to the deadline,
+/// so the segment died `deadline_exceeded` with zero model
+/// calls. Capture is an aid, not the work: it may spend at
+/// most half of what remains, reserving the rest for
+/// planning, patching, and the gate itself (which capture
+/// leaves warm). Under a minute of budget it is not worth
+/// starting — the skip is stated in the baseline event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaselineCaptureBudget {
+    /// No run deadline: the sandbox's per-command timeout
+    /// is the only bound.
+    Unbounded,
+    /// Total budget across all capture commands.
+    Bounded(std::time::Duration),
+    /// Too little deadline remains; skip capture, stated.
+    Skip,
+}
+
+fn baseline_capture_budget(deadline: Option<std::time::Instant>) -> BaselineCaptureBudget {
+    let Some(deadline) = deadline else {
+        return BaselineCaptureBudget::Unbounded;
+    };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let budget = remaining / 2;
+    if budget < std::time::Duration::from_secs(30) {
+        BaselineCaptureBudget::Skip
+    } else {
+        BaselineCaptureBudget::Bounded(budget)
+    }
+}
+
 pub struct Engine {
     repo: PathBuf,
     reviewer: Reviewer,
@@ -1040,7 +1074,9 @@ impl Engine {
     /// step — hence before the first patch — and state the
     /// decision as a `GateBaseline` event (ADR-118). Capture
     /// cost counts against the run deadline like any other
-    /// gate run; the event states it.
+    /// gate run; the event states it. Capture itself is
+    /// bounded by that deadline (ADR-129, see
+    /// `baseline_capture_budget`).
     fn resolve_gate_baseline(&mut self, session: &Session) {
         if self.baseline_setting == GateBaselineSetting::Disabled {
             return;
@@ -1126,38 +1162,74 @@ impl Engine {
                         detail: "baseline skipped: cancellation was already                                  requested, so the gate was not run for a baseline"
                             .to_string(),
                     }
-                } else if self
-                    .deadline
-                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-                {
-                    GateBaseline {
-                        source: BaselineSource::Skipped,
-                        commands: commands.clone(),
-                        failing_tests: Vec::new(),
-                        check_signature: None,
-                        test_signature: None,
-                        duration_ms: 0,
-                        fingerprint: String::new(),
-                        detail: "baseline skipped: the run deadline is already                                  spent, so the gate was not run for a baseline"
-                            .to_string(),
-                    }
                 } else {
+                    // Cache reuse is free and never gated by
+                    // the capture budget (ADR-129): only
+                    // running the gate for a capture is.
                     let fingerprint = workspace_fingerprint(&self.repo, &commands);
                     match load_baseline_cache(&self.repo, &fingerprint, &commands) {
                         Ok(cached) => cached,
+                        Err(reason)
+                            if baseline_capture_budget(self.deadline)
+                                == BaselineCaptureBudget::Skip =>
+                        {
+                            // Capture is bounded by the run
+                            // deadline with at least half of
+                            // what remains reserved for the
+                            // actual work; too little left (or
+                            // the deadline already spent) skips
+                            // the capture, stated, instead of
+                            // starting a gate the segment
+                            // cannot afford.
+                            GateBaseline {
+                                source: BaselineSource::Skipped,
+                                commands: commands.clone(),
+                                failing_tests: Vec::new(),
+                                check_signature: None,
+                                test_signature: None,
+                                duration_ms: 0,
+                                fingerprint: String::new(),
+                                detail: format!(
+                                    "{reason}; baseline skipped: too little of the run deadline remains to capture a baseline and still do the work, so the gate was not run for a baseline"
+                                ),
+                            }
+                        }
                         Err(reason) => {
+                            // Each command's timeout is the
+                            // capture budget still unspent
+                            // (ADR-129), so check + test together
+                            // cannot exceed the budget however
+                            // they split it. No deadline: the
+                            // sandbox's own per-command timeout
+                            // stands, now actually enforced on
+                            // the whole process tree.
+                            let budget = baseline_capture_budget(self.deadline);
+                            let capture_started = std::time::Instant::now();
                             let sandbox = &self.sandbox;
                             let captured =
                                 capture_baseline(&commands, fingerprint, |command| {
-                                    sandbox.execute(command, None).map(|res| {
-                                        BaselineCommandOutcome {
+                                    let timeout = match budget {
+                                        BaselineCaptureBudget::Bounded(budget) => budget
+                                            .saturating_sub(capture_started.elapsed())
+                                            .max(std::time::Duration::from_secs(1)),
+                                        // Skip never reaches capture
+                                        // (checked above); Unbounded
+                                        // keeps the sandbox timeout.
+                                        BaselineCaptureBudget::Unbounded
+                                        | BaselineCaptureBudget::Skip => {
+                                            sandbox.config_timeout()
+                                        }
+                                    };
+                                    sandbox
+                                        .execute_with_timeout(command, None, timeout)
+                                        .map(|res| BaselineCommandOutcome {
                                             success: res.success,
                                             stdout: res.stdout,
                                             stderr: res.stderr,
                                             timed_out: res.timed_out,
                                             duration_ms: res.duration.as_millis() as u64,
-                                        }
-                                    }).map_err(|e| e.to_string())
+                                        })
+                                        .map_err(|e| e.to_string())
                                 });
                             let mut captured = captured;
                             // The capture gate itself can create
@@ -1375,6 +1447,26 @@ impl Engine {
         // front (ADR-036); a planner that never calls a model ignores
         // it via the trait default.
         planner.set_deadline(self.deadline);
+
+        // Checkpoint before the baseline (ADR-129): a cold
+        // capture is the longest pre-step work a segment does,
+        // and wave 43's segment died inside it with no
+        // checkpoint at all, so resume refused
+        // `run_checkpoint_missing` and the run was lost. The
+        // run layer persists the session on this event exactly
+        // as on a plan checkpoint (ADR-070); a death during
+        // capture now resumes (and, with no patches landed,
+        // may capture then). Only when baseline handling is
+        // enabled — other callers' event streams are unchanged.
+        if self.baseline_setting != GateBaselineSetting::Disabled {
+            self.emit(
+                AgentEventKind::Checkpoint {
+                    session_head: session.head(),
+                },
+                self.stats.steps,
+                session,
+            );
+        }
 
         // Gate baseline (ADR-118): resolved before the first
         // step, hence before the first patch, so pre-existing
@@ -3390,6 +3482,68 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&repo);
         }
+    }
+
+    #[test]
+    fn baseline_capture_is_deadline_bounded_and_checkpointed_first() {
+        // ADR-129: budget is half of what remains (the rest is
+        // reserved for the work), too little skips, no deadline
+        // is unbounded-by-deadline.
+        assert_eq!(
+            baseline_capture_budget(None),
+            BaselineCaptureBudget::Unbounded
+        );
+        let now = std::time::Instant::now();
+        match baseline_capture_budget(Some(now + std::time::Duration::from_secs(900))) {
+            BaselineCaptureBudget::Bounded(budget) => {
+                assert!(budget <= std::time::Duration::from_secs(450), "{budget:?}");
+                assert!(budget > std::time::Duration::from_secs(440), "{budget:?}");
+            }
+            other => panic!("expected bounded budget, got {other:?}"),
+        }
+        assert_eq!(
+            baseline_capture_budget(Some(now + std::time::Duration::from_secs(40))),
+            BaselineCaptureBudget::Skip
+        );
+        assert_eq!(
+            baseline_capture_budget(Some(now - std::time::Duration::from_secs(1))),
+            BaselineCaptureBudget::Skip
+        );
+
+        // A segment whose deadline cannot afford capture skips
+        // it, stated — and the checkpoint event precedes the
+        // baseline decision, so a death in either is resumable
+        // (wave 43 died in capture with no checkpoint at all).
+        let repo = temp_crate("deadline-skip", FAILING_CRATE);
+        let (events, sink) = collect_events();
+        let mut engine = Engine::new(&repo)
+            .with_gate_baseline(GateBaselineSetting::Auto)
+            .with_deadline(std::time::Duration::from_secs(40))
+            .with_event_sink(sink)
+            .with_run_id("run-baseline-deadline-skip");
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![Action::Done],
+            index: 0,
+        };
+        engine.run(&mut session, &mut planner).unwrap();
+        let kinds = events.borrow();
+        let checkpoint_at = kinds
+            .iter()
+            .position(|kind| matches!(kind, AgentEventKind::Checkpoint { .. }))
+            .expect("checkpoint before baseline");
+        let baseline_at = kinds
+            .iter()
+            .position(|kind| matches!(kind, AgentEventKind::GateBaseline { .. }))
+            .expect("baseline decision stated");
+        assert!(checkpoint_at < baseline_at, "{kinds:?}");
+        assert_eq!(baseline_sources(&kinds), vec!["skipped"]);
+        assert!(
+            !repo.join(".ai/agent_runs/gate-baseline.json").exists(),
+            "skipped capture must not write a cache"
+        );
+        drop(kinds);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
