@@ -1843,8 +1843,11 @@ impl RepoMap {
     /// Boss-prompt blast-radius section (ADR-099), byte
     /// bounded. Empty when no unique seed is near the task.
     /// When the radius spans more files than the ordinary
-    /// tier cap but fits the atomic cap, the section carries
-    /// a deterministic atomic suggestion with the file set
+    /// tier cap but fits the atomic cap — or the task is a
+    /// conservatively parsed rename of the single seed
+    /// spanning at least two files at depth <= 1, even inside
+    /// the tier cap (ADR-122) — the section carries a
+    /// deterministic atomic suggestion with the file set
     /// pre-filled; the Boss still declares, validation is
     /// unchanged.
     pub fn render_blast_radius(
@@ -1903,16 +1906,37 @@ impl RepoMap {
         // validator refuses (live wave-17 finding).
         let atomic_files: Vec<&BlastFile> = radius.files.iter().filter(|f| f.depth <= 1).collect();
         let n = atomic_files.len();
-        if n > tier_file_cap && n <= atomic_file_cap && radius.seed_symbols.len() == 1 {
+        // ADR-122: a rename whose old symbol is the single seed
+        // earns the suggestion even inside the tier cap. Split
+        // across steps, the definition renames first and every
+        // import/call site left behind fails verification
+        // (E0432) in a file the debug slice does not target —
+        // wave 35's refactor-rename-calc burned identical debug
+        // rounds on exactly that. The cap was never the point;
+        // landing together is.
+        let rename = parse_rename_task(task)
+            .filter(|(old, _)| radius.seed_symbols.len() == 1 && &radius.seed_symbols[0] == old);
+        let rename_atomic = rename.is_some() && n >= 2;
+        if n <= atomic_file_cap
+            && radius.seed_symbols.len() == 1
+            && (n > tier_file_cap || rename_atomic)
+        {
             let files: Vec<String> = atomic_files
                 .iter()
                 .map(|f| format!("\"{}\"", crate::display_rel_path(&f.path)))
                 .collect();
-            out.push_str(&format!(
-                "ATOMIC SUGGESTION (graph): radius spans {n} files, over the {tier_file_cap}-file step cap; declare \"atomic\":{{\"symbol\":\"{}\",\"files\":[{}]}} and target every file in this plan\n",
-                radius.seed_symbols[0],
-                files.join(",")
-            ));
+            match &rename {
+                Some((old, new)) => out.push_str(&format!(
+                    "ATOMIC SUGGESTION (graph): rename `{old}` to `{new}` spans {n} files (definition + direct dependents); split across steps it leaves stale imports/call sites that fail verification — declare \"atomic\":{{\"symbol\":\"{}\",\"files\":[{}]}} with \"recipe\":\"rename-symbol\" and target every file in this plan\n",
+                    radius.seed_symbols[0],
+                    files.join(",")
+                )),
+                None => out.push_str(&format!(
+                    "ATOMIC SUGGESTION (graph): radius spans {n} files, over the {tier_file_cap}-file step cap; declare \"atomic\":{{\"symbol\":\"{}\",\"files\":[{}]}} and target every file in this plan\n",
+                    radius.seed_symbols[0],
+                    files.join(",")
+                )),
+            }
         }
         out
     }
@@ -3016,7 +3040,7 @@ fn graph_group(path: &Path) -> String {
     }
 }
 
-fn contains_word(haystack: &str, word: &str) -> bool {
+pub(crate) fn contains_word(haystack: &str, word: &str) -> bool {
     let bytes = haystack.as_bytes();
     let w = word.as_bytes();
     if w.is_empty() || bytes.len() < w.len() {
@@ -3028,6 +3052,111 @@ fn contains_word(haystack: &str, word: &str) -> bool {
             && (i + w.len() == bytes.len()
                 || !(bytes[i + w.len()].is_ascii_alphanumeric() || bytes[i + w.len()] == b'_'))
     })
+}
+
+/// Conservative rename-task parse (ADR-122): `(old, new)` only
+/// when the task says rename/renaming as a whole word AND names
+/// both symbols in one of the unambiguous shapes —
+/// `` `old` to `new` `` / `` `old` -> `new` `` (backticked,
+/// joined by `to` or an arrow), or `rename [the function|fn|…]
+/// old to new` unbackticked. Identifiers are plain
+/// `[A-Za-z_][A-Za-z0-9_]*`, at least two characters, and
+/// distinct. Anything looser returns `None`: a guessed rename
+/// would aim the atomic suggestion and the stale-reference scan
+/// at the wrong symbol, which is worse than no suggestion.
+pub(crate) fn parse_rename_task(task: &str) -> Option<(String, String)> {
+    let lower = task.to_lowercase();
+    if !contains_word(&lower, "rename") && !contains_word(&lower, "renaming") {
+        return None;
+    }
+    let is_ident = |s: &str| {
+        s.len() >= 2
+            && s.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    // Backticked pair joined by `to` or an arrow. The gap check
+    // is what makes this conservative: two backticked names that
+    // merely co-occur in a rename task are not claimed as the
+    // old/new pair.
+    let ticks: Vec<(usize, usize, &str)> = {
+        let mut spans = Vec::new();
+        let mut rest = task;
+        let mut offset = 0usize;
+        while let Some((open, close)) = rest
+            .find('`')
+            .and_then(|open| rest[open + 1..].find('`').map(|close| (open, close)))
+        {
+            let inner = &rest[open + 1..open + 1 + close];
+            spans.push((offset + open, offset + open + 1 + close, inner));
+            let advance = open + 1 + close + 1;
+            offset += advance;
+            rest = &rest[advance..];
+        }
+        spans
+    };
+    for pair in ticks.windows(2) {
+        let (_, old_end, old) = pair[0];
+        let (new_start, _, new) = pair[1];
+        if !is_ident(old) || !is_ident(new) || old == new {
+            continue;
+        }
+        let gap = task[old_end + 1..new_start].trim().to_lowercase();
+        if matches!(gap.as_str(), "to" | "->" | "=>" | "\u{2192}") {
+            return Some((old.to_string(), new.to_string()));
+        }
+    }
+    // Unbackticked: `rename [filler] old to|-> new`, or an
+    // `old -> new` arrow pair after the rename word.
+    let tokens: Vec<&str> = task
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c| matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';' | ':')))
+        .collect();
+    let rename_at = tokens
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("rename") || t.eq_ignore_ascii_case("renaming"))?;
+    const FILLER: &[&str] = &[
+        "the",
+        "a",
+        "an",
+        "function",
+        "fn",
+        "method",
+        "symbol",
+        "type",
+        "variable",
+        "identifier",
+        "field",
+        "const",
+        "struct",
+        "enum",
+        "trait",
+        "class",
+    ];
+    let mut i = rename_at + 1;
+    while i < tokens.len() && FILLER.iter().any(|f| tokens[i].eq_ignore_ascii_case(f)) {
+        i += 1;
+    }
+    if i + 2 < tokens.len()
+        && is_ident(tokens[i])
+        && (tokens[i + 1].eq_ignore_ascii_case("to")
+            || matches!(tokens[i + 1], "->" | "=>" | "\u{2192}"))
+        && is_ident(tokens[i + 2])
+        && tokens[i] != tokens[i + 2]
+    {
+        return Some((tokens[i].to_string(), tokens[i + 2].to_string()));
+    }
+    for pair in tokens[rename_at..].windows(3) {
+        if is_ident(pair[0])
+            && matches!(pair[1], "->" | "=>" | "\u{2192}")
+            && is_ident(pair[2])
+            && pair[0] != pair[2]
+        {
+            return Some((pair[0].to_string(), pair[2].to_string()));
+        }
+    }
+    None
 }
 
 /// Render graph data as compact text (CLI `graph`).
@@ -4130,6 +4259,74 @@ mod edge_tests {
         assert!(map
             .render_blast_radius("write prose", &[], 1024, 2, 6)
             .is_empty());
+    }
+
+    #[test]
+    fn rename_blast_radius_suggests_atomic_within_tier_cap() {
+        // ADR-122: format_price spans price.rs + cart.rs at
+        // depth <= 1 — inside a 2-file tier cap, so the old
+        // over-cap-only rule suggested nothing and the Boss
+        // split the rename, leaving cart.rs's import stale.
+        let map = radius_map();
+        let rendered = map.render_blast_radius(
+            "Rename the function `format_price` to `render_price` everywhere.",
+            &[],
+            1024,
+            2,
+            6,
+        );
+        assert!(rendered.contains("ATOMIC SUGGESTION"), "{rendered}");
+        assert!(
+            rendered.contains("rename `format_price` to `render_price`"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("\"recipe\":\"rename-symbol\""),
+            "{rendered}"
+        );
+        let suggestion = rendered.split("ATOMIC SUGGESTION").nth(1).unwrap();
+        assert!(suggestion.contains("\"src/price.rs\""), "{rendered}");
+        assert!(suggestion.contains("\"src/cart.rs\""), "{rendered}");
+        // Depth-2 report.rs stays out of the atomic set.
+        assert!(!suggestion.contains("report.rs"), "{rendered}");
+        // Same radius, non-rename task, inside the cap: no
+        // suggestion (the over-cap rule is unchanged).
+        let plain = map.render_blast_radius("change format_price", &[], 1024, 2, 6);
+        assert!(!plain.contains("ATOMIC SUGGESTION"), "{plain}");
+        // Rename of a symbol that is not the seed: no claim.
+        let other = map.render_blast_radius(
+            "Rename `shared` to `common` and change format_price",
+            &[],
+            1024,
+            2,
+            6,
+        );
+        assert!(!other.contains("ATOMIC SUGGESTION"), "{other}");
+    }
+
+    #[test]
+    fn rename_task_parse_is_conservative() {
+        assert_eq!(
+            parse_rename_task("Rename the function `calc` to `compute_total` everywhere"),
+            Some(("calc".to_string(), "compute_total".to_string()))
+        );
+        assert_eq!(
+            parse_rename_task("rename calc to compute_total in src/"),
+            Some(("calc".to_string(), "compute_total".to_string()))
+        );
+        assert_eq!(
+            parse_rename_task("Renaming `calc` -> `compute_total`"),
+            Some(("calc".to_string(), "compute_total".to_string()))
+        );
+        // No rename word, no pair joined by to/arrow, identical
+        // names, and co-occurring backticks: all refused.
+        assert_eq!(parse_rename_task("change `calc` to `compute_total`"), None);
+        assert_eq!(parse_rename_task("rename `calc` everywhere"), None);
+        assert_eq!(parse_rename_task("rename `calc` to `calc`"), None);
+        assert_eq!(
+            parse_rename_task("rename the helper; `calc` and `compute_total` are involved"),
+            None
+        );
     }
 
     #[test]

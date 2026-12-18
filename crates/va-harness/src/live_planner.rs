@@ -47,8 +47,8 @@ use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
 use crate::recipes::{discover_recipes, recipe_names, render_catalog, Recipe};
 use crate::repomap::{
-    extract_symbols, load_graph_cache, rust_analyzer_edges, store_graph_cache, EdgeConfidence,
-    GraphQuery, GraphQueryKind, RepoEdge, RepoMap,
+    contains_word, extract_symbols, load_graph_cache, parse_rename_task, rust_analyzer_edges,
+    store_graph_cache, EdgeConfidence, GraphQuery, GraphQueryKind, RepoEdge, RepoMap,
 };
 use crate::session::{hash_str, ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
 
@@ -715,6 +715,15 @@ pub struct LiveRouterPlanner {
     /// prompt that carries it is placed. `None` on every ordinary
     /// round, so those prompts stay byte-identical to before.
     stagnation_strategy: Option<String>,
+    /// ADR-122 stale-reference / error-named-files section for
+    /// the next debug prompt: set by `on_failure` when a parsed
+    /// rename's old symbol still appears in workspace source
+    /// files, or the verification output names files outside
+    /// the debug slice; those files are added to `plan_targets`
+    /// (within the atomic caps) so the coder can actually patch
+    /// them. `None` on every ordinary round, so those prompts
+    /// stay byte-identical to before.
+    stale_reference_section: Option<String>,
     /// API-shaped tokens (`Command::factory`, `.try_parse_from(`)
     /// from the most recent patch/rewrite this planner produced:
     /// the "patch shape" a strategy-change round forbids repeating
@@ -1159,6 +1168,7 @@ impl LiveRouterPlanner {
             response_files: std::collections::HashSet::new(),
             last_failure_detail: None,
             stagnation_strategy: None,
+            stale_reference_section: None,
             last_patch_shape: Vec::new(),
             experience,
             run_experience: None,
@@ -1653,6 +1663,7 @@ impl LiveRouterPlanner {
         self.offline_patched = false;
         self.last_failure_detail = None;
         self.stagnation_strategy = None;
+        self.stale_reference_section = None;
         self.last_patch_shape.clear();
         self.action_role = None;
         self.format_failure_streak = 0;
@@ -3575,7 +3586,7 @@ impl LiveRouterPlanner {
              - Step size: at most {max_targets} targets across at most {max_files} file(s) in one step (coder tier: {code_tier}). Plan finer steps than that when the work allows; targets past the cap are deferred to later steps, not executed now.\n\
              - When BLAST RADIUS is present, its must-consider files are the graph-decided scope: keep them in the same step when the cap allows, follow its ATOMIC SUGGESTION when present, and never guess an ambiguous target.\n\
              - Orient via graph first: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries); plan from the bounded answer. Ambiguous claims no target. For flow questions (how A reaches B) use {{\"kind\":\"path\",\"target\":\"A\",\"to\":\"B\",\"depth\":4}} (exact/resolved hops only).\n\
-             - Atomic change: if the TASK changes a function signature or an enum variant (definition + sites must compile together), declare \"atomic\":{{\"symbol\":\"<defined function/type name>\",\"files\":[definition file + EVERY caller/match-site file]}} and target every atomic file in this one plan; caps raise for this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Every atomic file must be linked to the symbol (graph edge or reference); an unrelated or over-cap atomic declaration is rejected. Otherwise reply \"atomic\":null. Graph_query first only if you do not know the sites. A partial signature/variant change does not compile, so never plan only some of the sites.\n\
+             - Atomic change: if the TASK changes a function signature, an enum variant, or renames a symbol used in other files (definition + sites must compile together; a split rename leaves stale imports), declare \"atomic\":{{\"symbol\":\"<defined function/type name>\",\"files\":[definition file + EVERY caller/match-site file]}} and target every atomic file in this one plan; caps raise for this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Every atomic file must be linked to the symbol (graph edge or reference); an unrelated or over-cap atomic declaration is rejected. Otherwise reply \"atomic\":null. Graph_query first only if you do not know the sites. A partial signature/variant change does not compile, so never plan only some of the sites.\n\
              - Parallel independent step: when this step's targets sit in different files that do not depend on each other (no shared symbols, neither file uses the other), reply \"parallel\":true and the coder calls run concurrently, one per file; the graph verifies independence and an unproven mark simply stays serial. Otherwise reply \"parallel\":false. Never mark an atomic step parallel.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
@@ -4410,6 +4421,133 @@ impl LiveRouterPlanner {
         !self.last_diagnostics.is_empty() || self.last_failure_detail.is_some()
     }
 
+    /// ADR-122: widen the debug slice after a failure to the
+    /// files the failure actually lives in, and state why in
+    /// the prompt. Two sources, both deterministic:
+    /// - a conservatively parsed rename task whose old symbol
+    ///   still appears as a whole word in workspace source
+    ///   files (bounded scan, ADR-042 denylist) — the stale
+    ///   import/call-site shape;
+    /// - files named by the verification output itself (pinned
+    ///   diagnostic paths, then path-shaped tokens in the raw
+    ///   detail that exist in the workspace) — generic, no
+    ///   rename needed.
+    ///
+    /// Added files become whole-file targets within the code
+    /// tier's atomic caps (targets and distinct files); a stale
+    /// file already targeted by one block still gains a
+    /// whole-file target, because every occurrence must change,
+    /// not just the shown block. Overflow is stated, never
+    /// silently dropped. When nothing was targeted (no patch
+    /// yet) and expansion adds files, the debug round runs
+    /// directly instead of replanning blind.
+    fn expand_debug_targets(&mut self, failure: &StepFailure) {
+        let root = self.config.repo_root.clone();
+        let rename = parse_rename_task(&self.task_text());
+        let stale: Vec<PathBuf> = match &rename {
+            Some((old, _)) => stale_reference_files(&root, old),
+            None => Vec::new(),
+        };
+        let mut error_named: Vec<PathBuf> = Vec::new();
+        for diag in &self.last_diagnostics {
+            let rel = diag.file_path.clone();
+            if inventory_path_allowed(&rel)
+                && root.join(&rel).is_file()
+                && !error_named.contains(&rel)
+            {
+                error_named.push(rel);
+            }
+        }
+        for rel in error_named_files(&failure.detail, &root) {
+            if !error_named.contains(&rel) {
+                error_named.push(rel);
+            }
+        }
+        if stale.is_empty() && error_named.is_empty() {
+            return;
+        }
+        let (max_targets, max_files) = self.role_tier("code").atomic_step_caps();
+        let mut added: Vec<PathBuf> = Vec::new();
+        let mut omitted = 0usize;
+        // Error-named first (compiler truth), then stale files.
+        let candidates: Vec<(PathBuf, bool)> = error_named
+            .iter()
+            .map(|f| (f.clone(), stale.contains(f)))
+            .chain(
+                stale
+                    .iter()
+                    .filter(|f| !error_named.contains(f))
+                    .map(|f| (f.clone(), true)),
+            )
+            .collect();
+        for (file, is_stale) in candidates {
+            let whole_file = self
+                .plan_targets
+                .iter()
+                .any(|t| t.file == file && t.block_hash.is_none());
+            let targeted = self.plan_targets.iter().any(|t| t.file == file);
+            if whole_file || (targeted && !is_stale) {
+                continue;
+            }
+            let distinct_files: BTreeSet<&PathBuf> =
+                self.plan_targets.iter().map(|t| &t.file).collect();
+            let new_file = !distinct_files.contains(&file);
+            if self.plan_targets.len() >= max_targets
+                || (new_file && distinct_files.len() >= max_files)
+            {
+                omitted += 1;
+                continue;
+            }
+            self.plan_targets.push(Target {
+                file: file.clone(),
+                block_hash: None,
+            });
+            if !added.contains(&file) {
+                added.push(file);
+            }
+        }
+        if !added.is_empty() && !self.boss_done {
+            self.boss_done = true;
+            self.plan_remainder_files.clear();
+        }
+        let list = |files: &[PathBuf]| {
+            files
+                .iter()
+                .take(12)
+                .map(|f| display_rel_path(f))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut section = String::new();
+        if let Some((old, new)) = &rename {
+            if !stale.is_empty() {
+                section.push_str(&format!(
+                    "\nSTALE REFERENCES (rename `{old}` to `{new}`): the old name `{old}` still appears as a whole word in: {}. Update every occurrence in the targeted files below to `{new}` — imports and re-exports included (`use …::{old};`, `pub use …::{old};`, qualified `…::{old}(…)`) — and do not rename unrelated symbols that merely contain it as a substring.\n",
+                    list(&stale)
+                ));
+            }
+        }
+        let named_outside: Vec<PathBuf> = error_named
+            .iter()
+            .filter(|f| added.contains(f))
+            .cloned()
+            .collect();
+        if !named_outside.is_empty() {
+            section.push_str(&format!(
+                "\nERROR-NAMED FILES: the verification output names {}, outside the previous slice; targeted whole-file in this debug round below — fix the failure there, not only in the last patched block.\n",
+                list(&named_outside)
+            ));
+        }
+        if omitted > 0 {
+            section.push_str(&format!(
+                "[{omitted} more stale/error-named file(s) not targeted this round: debug slice cap reached; they surface again if the failure repeats]\n"
+            ));
+        }
+        if !section.is_empty() {
+            self.stale_reference_section = Some(section);
+        }
+    }
+
     /// Files Debug may rewrite whole in the next call: files within
     /// the rewrite cap (see `REWRITE_MAX_BYTES`) whose verification has already
     /// failed at least `REWRITE_AFTER_FAILED_VERIFICATIONS` times in
@@ -5009,6 +5147,17 @@ impl LiveRouterPlanner {
                 diagnostics.push('\n');
             }
         }
+        // ADR-122: stale references / error-named files ride
+        // after the raw evidence, before the stagnation
+        // instruction: they name files this round targets
+        // because the failure lives there, not in the last
+        // patched block.
+        if let Some(section) = &self.stale_reference_section {
+            diagnostics.push_str(section);
+            if !section.ends_with('\n') {
+                diagnostics.push('\n');
+            }
+        }
         // ADR-117: the stagnation-breaker instruction rides last
         // (recency), after the evidence it refers to.
         if let Some(strategy) = &self.stagnation_strategy {
@@ -5427,6 +5576,7 @@ impl LiveRouterPlanner {
         self.last_diagnostics.clear();
         self.last_failure_detail = None;
         self.stagnation_strategy = None;
+        self.stale_reference_section = None;
         // Read rounds are bounded per `code_action` call (ADR-037)
         // and per candidate model within it (ADR-046): the counter
         // is created here, keyed by answering model, and shared by
@@ -8077,6 +8227,7 @@ impl Planner for LiveRouterPlanner {
         // previous streak left behind; the repeat/escalation
         // hooks set theirs after calling this (ADR-117).
         self.stagnation_strategy = None;
+        self.stale_reference_section = None;
         self.pending_parallel_failure = None;
         // ADR-099: a selected-test failure forces the full
         // suite on the next gate pass (after the fix), so the
@@ -8275,6 +8426,11 @@ impl Planner for LiveRouterPlanner {
         // ADR-098: an atomic failure already re-targeted above.
         if atomic_handled {
             // Targets and boss_done set by the atomic routing.
+            // ADR-122 expansion deliberately does not reach into
+            // an atomic step: its debug round already targets
+            // the whole declared set, and a file outside the set
+            // is outside the rollback snapshot too — the set is
+            // re-declared whole on replan instead.
         } else if let Some((file, signature)) = self.last_patch.clone() {
             let full = self.config.repo_root.join(&file);
             let retargeted = match signature {
@@ -8295,6 +8451,16 @@ impl Planner for LiveRouterPlanner {
         } else {
             self.plan_remainder_files.clear();
             self.boss_done = false;
+        }
+        // ADR-122: widen the debug slice to where the failure
+        // actually lives — files still carrying a renamed-away
+        // symbol, and files the verification output names.
+        // Without this the debug round re-targets only the last
+        // patched block and cannot patch the stale import that
+        // failed the gate, so identical rounds burn full
+        // prompts (wave 35 refactor-rename-calc).
+        if !atomic_handled {
+            self.expand_debug_targets(failure);
         }
         if !atomic_expected_progress {
             let evidence = failure.detail.lines().take(5).collect::<Vec<_>>().join(" ");
@@ -9283,6 +9449,129 @@ fn task_named_files(task: &str, root: &Path) -> Vec<PathBuf> {
         }
     }
     found.sort();
+    found
+}
+
+/// Workspace source files still carrying `old` as a whole word
+/// (ADR-122 stale-reference scan). Bounded like the inventory
+/// walk: at most `MAX_INVENTORY_ENTRIES_VISITED` entries
+/// visited, `target/`/`.ai/`/`.git/`/`node_modules/` and
+/// secret-looking paths (ADR-042 denylist) never entered or
+/// read, symlinks not followed, prose (`.md`/`.txt`) excluded
+/// — a changelog recording the rename is not a stale
+/// reference. Per-file and total read caps keep a huge
+/// workspace from turning one failure into a full-tree read;
+/// the result is sorted and capped, overflow surfacing again
+/// on the next failure if it still matters.
+fn stale_reference_files(root: &Path, old: &str) -> Vec<PathBuf> {
+    const MAX_STALE_FILE_BYTES: u64 = 256 * 1024;
+    const MAX_STALE_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_STALE_FILES: usize = 64;
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut visited = 0usize;
+    let mut read_total = 0u64;
+    let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&dir)) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_INVENTORY_ENTRIES_VISITED || read_total > MAX_STALE_TOTAL_BYTES {
+                found.sort();
+                return found;
+            }
+            let rel = dir.join(entry.file_name());
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !matches!(name.as_str(), "target" | ".ai" | ".git" | "node_modules")
+                    && !is_secret_read_path(&rel)
+                {
+                    stack.push(rel);
+                }
+            } else if file_type.is_file()
+                && !is_secret_read_path(&rel)
+                && is_source_like_path(&rel)
+                && !matches!(rel.extension().and_then(|e| e.to_str()), Some("md" | "txt"))
+            {
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.len() > MAX_STALE_FILE_BYTES {
+                    continue;
+                }
+                read_total += meta.len();
+                if let Ok(content) = std::fs::read_to_string(root.join(&rel)) {
+                    if contains_word(&content, old) {
+                        found.push(rel);
+                        if found.len() >= MAX_STALE_FILES {
+                            found.sort();
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Files the verification output names that exist in the
+/// workspace (ADR-122): path-shaped tokens with any
+/// `:line[:col]` suffix stripped (rustc's `--> src/main.rs:2:5`
+/// shape), absolute paths relativised only when they sit under
+/// the workspace root. Fail-closed like `task_named_files`:
+/// `..` escapes, excluded trees, secret-looking names and
+/// symlinks never qualify, and only source-like paths count —
+/// the debug slice targets files a coder can patch, not
+/// lockfiles or binaries the output happened to mention.
+fn error_named_files(detail: &str, root: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for token in detail.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+    }) {
+        let mut token = token.trim_matches(|c| matches!(c, '.' | ',' | ';' | ':'));
+        // Strip trailing :line and :line:col groups.
+        while let Some((head, tail)) = token.rsplit_once(':') {
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                token = head;
+            } else {
+                break;
+            }
+        }
+        let token = token.strip_prefix("./").unwrap_or(token);
+        if token.is_empty() || token.contains("..") {
+            continue;
+        }
+        let rel = if let Some(abs) = token.strip_prefix('/') {
+            // Absolute path: only under the workspace root.
+            let root_str = root.to_string_lossy();
+            let root_str = root_str.trim_end_matches('/');
+            match format!("/{abs}").strip_prefix(&format!("{root_str}/")) {
+                Some(rel) => PathBuf::from(rel),
+                None => continue,
+            }
+        } else {
+            PathBuf::from(token)
+        };
+        if !is_source_like_path(&rel) || !inventory_path_allowed(&rel) || found.contains(&rel) {
+            continue;
+        }
+        let is_file = std::fs::symlink_metadata(root.join(&rel))
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if is_file {
+            found.push(rel);
+        }
+    }
     found
 }
 
@@ -17490,6 +17779,98 @@ mod tests {
         );
         // Chain exhausted: a further escalation declines.
         assert!(!planner.on_stagnation_escalation(&invented_api_failure(), 3, &session));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn debug_targets_expand_to_stale_and_error_named_files() {
+        // ADR-122, the wave-35 refactor-rename-calc shape: lib.rs
+        // was renamed in the previous step, main.rs still imports
+        // the old name, verification fails E0432 naming main.rs.
+        // The debug round must target main.rs whole-file and say
+        // why — before this it re-targeted only lib.rs and the
+        // coder could not patch the stale import at all.
+        let root = temp_root("stale-rename");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn compute_total(values: &[i64]) -> i64 {\n    values.iter().sum()\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            "use renamecalc::calc;\n\nfn main() {\n    println!(\"{}\", calc(&[10, 20, 12]));\n}\n",
+        )
+        .unwrap();
+        // Prose mentioning the old name is not a stale reference.
+        std::fs::write(root.join("CHANGELOG.md"), "renamed calc to compute_total\n").unwrap();
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig {
+            task_prompt: Some(
+                "Rename the function `calc` to `compute_total` everywhere in src/lib.rs and src/main.rs."
+                    .to_string(),
+            ),
+            ..LivePlannerConfig::default_for(&root)
+        });
+        planner.last_patch = Some((PathBuf::from("src/lib.rs"), None));
+        let session = Session::new();
+        let failure = StepFailure {
+            language: "rust".into(),
+            domain: "code".into(),
+            file: None,
+            block_hash: None,
+            command: "cargo test".into(),
+            detail: "error[E0432]: unresolved import `renamecalc::calc`\n --> src/main.rs:1:5\nerror: could not compile `renamecalc` due to 1 previous error\n"
+                .to_string(),
+        };
+        assert!(planner.on_failure(&failure, &session));
+        assert!(
+            planner
+                .plan_targets
+                .iter()
+                .any(|t| t.file == Path::new("src/main.rs") && t.block_hash.is_none()),
+            "main.rs targeted whole-file: {:?}",
+            planner
+                .plan_targets
+                .iter()
+                .map(|t| display_rel_path(&t.file))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !planner
+                .plan_targets
+                .iter()
+                .any(|t| t.file == Path::new("CHANGELOG.md")),
+            "prose is not targeted"
+        );
+        let prompt = planner.code_prompt(&session).expect("debug prompt");
+        for needle in [
+            "STALE REFERENCES (rename `calc` to `compute_total`)",
+            "src/main.rs",
+            "imports and re-exports included",
+            "ERROR-NAMED FILES",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
+        }
+
+        // Generic shape, no rename: a verification error naming
+        // a file outside the slice expands the debug targets to
+        // it, with no stale-reference claim.
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig {
+            task_prompt: Some("Fix the greeting.".to_string()),
+            ..LivePlannerConfig::default_for(&root)
+        });
+        planner.last_patch = Some((PathBuf::from("src/lib.rs"), None));
+        assert!(planner.on_failure(&failure, &session));
+        assert!(
+            planner
+                .plan_targets
+                .iter()
+                .any(|t| t.file == Path::new("src/main.rs") && t.block_hash.is_none()),
+            "error-named main.rs targeted without a rename task"
+        );
+        let prompt = planner.code_prompt(&session).expect("debug prompt");
+        assert!(prompt.contains("ERROR-NAMED FILES"), "{prompt}");
+        assert!(!prompt.contains("STALE REFERENCES"), "{prompt}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

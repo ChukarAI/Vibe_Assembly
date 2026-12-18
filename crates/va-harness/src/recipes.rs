@@ -279,6 +279,24 @@ mod tests {
                 recipe.name
             );
         }
+        // ADR-122: the rename recipe parses (discovery above is
+        // fail-closed) and its body carries the import/re-export
+        // and graph-callers-first guidance the wave-35 failure
+        // shape needed.
+        let rename = recipes.iter().find(|r| r.name == "rename-symbol").unwrap();
+        for needle in [
+            "Graph callers first",
+            "import and re-export",
+            "pub use crate::mod::old;",
+            "keeps its alias",
+        ] {
+            assert!(
+                rename.body.contains(needle),
+                "missing {needle:?}: {}",
+                rename.body
+            );
+        }
+        assert!(rename.body.len() <= RECIPE_BODY_MAX_BYTES);
         let _ = std::fs::remove_dir_all(&root);
     }
 
