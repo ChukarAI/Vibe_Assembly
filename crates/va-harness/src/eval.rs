@@ -323,6 +323,11 @@ pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalRepor
     if fixtures.is_empty() {
         return Err("eval needs at least one fixture".to_string());
     }
+    // Fail fast on a missing check toolchain: without this, a PATH
+    // that lacks e.g. cargo burns every attempt (and its model
+    // calls) on `sh: cargo: not found` stagnation instead of
+    // refusing before the first attempt (wave 35).
+    preflight_check_programs(fixtures, std::env::var_os("PATH").as_deref())?;
     let mut fixture_reports = Vec::new();
     for fixture in fixtures {
         let mut runs = Vec::new();
@@ -601,6 +606,81 @@ struct CheckOutcome {
     passed: bool,
     exit: Option<i32>,
     output_tail: String,
+}
+
+/// Programs a check command invokes: the first word of each
+/// `&&`/`||`/`;`/`|` segment, skipping a leading `!` negation and
+/// `NAME=value` environment assignments. Quoting inside a segment
+/// is fixture data this deliberately does not parse — only the
+/// segment-leading program matters for the preflight.
+fn check_programs(command: &str) -> Vec<String> {
+    let mut programs = Vec::new();
+    for segment in command.split(['&', '|', ';']) {
+        for word in segment.split_whitespace() {
+            if word == "!" {
+                continue;
+            }
+            if word.contains('=')
+                && word.split('=').next().is_some_and(|name| {
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+            {
+                continue;
+            }
+            programs.push(word.trim_matches(['"', '\'']).to_string());
+            break;
+        }
+    }
+    programs
+}
+
+/// Whether `program` resolves the way the check shell would find
+/// it: a path containing `/` must exist as written, a bare name
+/// must exist in some `PATH` directory. Shell builtins resolve
+/// without a file.
+fn program_resolves(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
+    const BUILTINS: &[&str] = &[
+        "cd", "echo", "exit", "export", "false", "pwd", "set", "test", "true", "[",
+    ];
+    if BUILTINS.contains(&program) {
+        return true;
+    }
+    if program.contains('/') {
+        return Path::new(program).is_file();
+    }
+    let Some(path) = path else {
+        return false;
+    };
+    std::env::split_paths(path).any(|dir| dir.join(program).is_file())
+}
+
+/// Refuse the eval before any attempt when a fixture check names a
+/// program the scrubbed check environment cannot resolve. The
+/// check shell inherits this process's `PATH` (ADR-087 allowlist),
+/// so resolving against it here is the same lookup the check
+/// would do — only earlier, before model calls are spent.
+/// Windows `cmd` resolution (PATHEXT, builtins) is not modelled;
+/// the preflight is Unix-only and a no-op there.
+fn preflight_check_programs(
+    fixtures: &[Fixture],
+    path: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    for fixture in fixtures {
+        for program in check_programs(&fixture.check_command) {
+            if !program_resolves(&program, path) {
+                return Err(format!(
+                    "eval preflight: fixture `{}` check command `{}` needs `{program}`, \
+                     which does not resolve on PATH; fix PATH (the check environment \
+                     inherits it) and re-run — no attempts were run",
+                    fixture.name, fixture.check_command
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Run the fixture's deterministic check in the attempt workspace.
@@ -996,6 +1076,43 @@ mod tests {
         assert_eq!(report.run_count, 2);
         assert_eq!(report.passes, 2, "report: {}", render_human(&report));
         assert_eq!(report.fixtures[0].pass_rate, 1.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_programs_extracts_segment_leading_programs() {
+        assert_eq!(
+            check_programs("cargo test --quiet && grep -q 'pub fn greet' src/lib.rs"),
+            vec!["cargo", "grep"]
+        );
+        assert_eq!(
+            check_programs("cargo check --all-targets && cargo test && ! grep -rnw 'calc' src/"),
+            vec!["cargo", "cargo", "grep"]
+        );
+        assert_eq!(
+            check_programs("FOO=1 ./run.sh; cat out.txt"),
+            vec!["./run.sh", "cat"]
+        );
+        assert_eq!(check_programs("true"), vec!["true"]);
+    }
+
+    #[test]
+    fn preflight_refuses_missing_check_toolchain_before_attempts() {
+        // Wave 35: an eval launched without cargo on PATH burned
+        // all 48 attempts on `cargo: not found`. The preflight
+        // must refuse up front, naming the fixture and program.
+        let root = temp_dir("preflight");
+        write_greet_fixture(&root);
+        let fixtures = load_fixtures(&root).unwrap();
+        let empty = std::ffi::OsString::from("");
+        let err = preflight_check_programs(&fixtures, Some(empty.as_os_str())).unwrap_err();
+        assert!(err.contains("greet-fn"), "err: {err}");
+        assert!(err.contains("`cargo`"), "err: {err}");
+        assert!(err.contains("no attempts were run"), "err: {err}");
+        // Builtins resolve with no PATH at all; a real PATH with
+        // the toolchain passes.
+        assert!(program_resolves("true", None));
+        assert!(!program_resolves("cargo", None));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
