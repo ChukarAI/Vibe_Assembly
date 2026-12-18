@@ -83,6 +83,27 @@ pub trait Planner {
         false
     }
 
+    /// Called when verification failures keep arriving with
+    /// *different* signatures (ADR-135): the identical-failure
+    /// breaker never fires, yet the gate has now failed
+    /// `consecutive` times in a row with no terminal gate pass
+    /// between them — each repair changed the failure without
+    /// clearing it. Return `true` only if the planner escalated
+    /// the recovery (a different model from the debug role's
+    /// fallback chain) and set up one more Debug round. The
+    /// default declines; unlike the identical ladder a decline
+    /// does not stop the run here — distinct failures are a
+    /// progress signal, so ordinary Debug continues until the
+    /// consecutive-failure cap stops it with a diagnosis.
+    fn on_gate_pressure_escalation(
+        &mut self,
+        _failure: &StepFailure,
+        _consecutive: u32,
+        _session: &Session,
+    ) -> bool {
+        false
+    }
+
     /// The planner role that produced the last action (`boss` / `code` /
     /// `debug` / `chat`), when the planner tracks one. The engine uses it
     /// for per-role tool scoping; the default (`None`) means "unscoped"
@@ -535,6 +556,12 @@ pub enum EngineError {
         /// stop reason can say `verification_failed` honestly
         /// (ADR-061) instead of guessing from the signature text.
         verification_failure: bool,
+        /// Whether the stop is the identical-failure ladder
+        /// (ADR-117/125, `attempts` repeats of one signature)
+        /// or the consecutive gate-failure cap (ADR-135,
+        /// `attempts` failures in a row, signatures distinct).
+        /// Rendered wording must not call the second identical.
+        identical: bool,
         /// Structured diagnosis (ADR-117): the normalized failure
         /// core and which breaker rounds were spent (strategy
         /// change, model escalation, or why neither was earned),
@@ -646,11 +673,17 @@ impl std::fmt::Display for EngineError {
                 signature,
                 attempts,
                 escalate_tournament,
+                identical,
                 diagnosis,
                 ..
             } => write!(
                 f,
-                "stagnation detected after {attempts} identical failures ({signature}); escalate_tournament={escalate_tournament}; diagnosis: {diagnosis}"
+                "stagnation detected after {attempts} {} failures ({signature}); escalate_tournament={escalate_tournament}; diagnosis: {diagnosis}",
+                if *identical {
+                    "identical"
+                } else {
+                    "consecutive gate"
+                }
             ),
         }
     }
@@ -783,6 +816,12 @@ pub struct EngineStats {
     pub context_tokens: usize,
     /// Identical-failure streaks detected.
     pub stagnation_events: u32,
+    /// Consecutive gate-failure escalations accepted
+    /// (ADR-135): distinct-signature failures reached the
+    /// escalation threshold and the planner advanced the
+    /// debug model. Declines are not counted here; the cap
+    /// stop they lead to is a stagnation event.
+    pub gate_pressure_escalations: u32,
     /// Wall-clock milliseconds this segment spent capturing
     /// the gate baseline (ADR-118). Zero when the baseline
     /// was reused, declared, off, or skipped — the stated
@@ -864,6 +903,29 @@ fn baseline_capture_budget(deadline: Option<std::time::Instant>) -> BaselineCapt
     }
 }
 
+/// Consecutive verification failures (any signature, no
+/// terminal gate pass between them) at which the recovery
+/// escalates to a different debug model (ADR-135). The
+/// research shape is Goose's fallback after 2 consecutive
+/// failures; locally, passing eval runs have used three
+/// failure rounds before the gate cleared, and a changed
+/// signature is a progress signal the identical ladder does
+/// not have — so escalation lands on the third failure,
+/// aligned with the identical ladder's escalation round,
+/// instead of burning the fallback chain on the second.
+const GATE_PRESSURE_ESCALATION_AT: u32 = 3;
+
+/// Consecutive verification failures at which the run stops
+/// with a structured diagnosis (ADR-135): the total
+/// repair-round cap per gate sequence. Four repair rounds
+/// (after failures 1-4) is one more than the identical
+/// ladder allows, for the same progress-signal reason; a
+/// round already earned by the identical ladder (strategy
+/// change or its escalation) is never pre-empted by the cap,
+/// so alternating signatures stop at the first failure at or
+/// past the cap that earns no identical round.
+const GATE_PRESSURE_CAP: u32 = 5;
+
 pub struct Engine {
     repo: PathBuf,
     reviewer: Reviewer,
@@ -889,6 +951,25 @@ pub struct Engine {
     /// every switch. A streak leaves when its own command passes
     /// (verification) or a write to its file succeeds (write).
     failure_streaks: Vec<FailureStreak>,
+    /// Consecutive verification failures since the last
+    /// terminal gate pass (ADR-135), any signature. The
+    /// identical streaks above cannot see a repair loop that
+    /// changes the failure every round; this counts it.
+    /// Write failures do not count (ADR-125 per-target
+    /// pressure already bounds them), and a passing check
+    /// does not reset it — check-pass/test-fail is one failed
+    /// gate round, not progress to zero.
+    gate_failure_pressure: u32,
+    /// The one gate-pressure model escalation (ADR-135) has
+    /// been offered this pressure window, accepted or
+    /// declined; reset with the pressure on a terminal pass.
+    gate_pressure_escalation_offered: bool,
+    /// The offered escalation was accepted (the debug model
+    /// advanced); named in the cap diagnosis.
+    gate_pressure_escalation_accepted: bool,
+    /// Normalized cores of this window's failures, bounded,
+    /// for the cap diagnosis — the stop names what cycled.
+    gate_failure_cores: Vec<String>,
     /// Fresh block hashes for files modified during this run.
     working_set: Vec<WorkingSetEntry>,
     /// Live event stream (agent runs only). `None` keeps the historical
@@ -952,6 +1033,10 @@ impl Engine {
             context: ContextWindowConfig::default(),
             stagnation_policy: StagnationPolicy::EscalateTournament,
             failure_streaks: Vec::new(),
+            gate_failure_pressure: 0,
+            gate_pressure_escalation_offered: false,
+            gate_pressure_escalation_accepted: false,
+            gate_failure_cores: Vec::new(),
             working_set: Vec::new(),
             event_sink: None,
             snapshot_sink: None,
@@ -1067,6 +1152,21 @@ impl Engine {
             commands.push(test);
         }
         commands
+    }
+
+    /// Whether a passing `command` completes the canonical
+    /// gate (ADR-135): the last canonical command (test when
+    /// the language has one, else check), or a selected-test
+    /// variant of it (`cargo test -- <names>`).
+    fn is_terminal_gate_command(&self, command: &str) -> bool {
+        let commands = self.canonical_gate_commands();
+        let Some(terminal) = commands.last() else {
+            return false;
+        };
+        command == terminal
+            || command
+                .strip_prefix(terminal.as_str())
+                .is_some_and(|rest| rest.starts_with(" --"))
     }
 
     /// Whether the workspace carries the manifest the
@@ -1973,6 +2073,19 @@ impl Engine {
                     // identical-failure stagnation (wave 24).
                     self.failure_streaks
                         .retain(|streak| streak.command != command);
+                    // ADR-135: only a terminal gate pass ends
+                    // the consecutive-failure window — the
+                    // test command when the language has one
+                    // (a selected-test variant of it counts),
+                    // else the check command. A passing check
+                    // before a failing test is the same gate
+                    // round failing, so it must not reset.
+                    if self.is_terminal_gate_command(&command) {
+                        self.gate_failure_pressure = 0;
+                        self.gate_pressure_escalation_offered = false;
+                        self.gate_pressure_escalation_accepted = false;
+                        self.gate_failure_cores.clear();
+                    }
                 }
             }
         }
@@ -2285,6 +2398,26 @@ impl Engine {
     ) -> Result<bool, EngineError> {
         let key = failure.signature();
         let verification_failure = !matches!(failure.command.as_str(), "patch" | "rewrite");
+        // ADR-135: count consecutive gate failures across
+        // signatures. A repair loop that changes the failure
+        // every round (fix A, break B, break C) never repeats
+        // a signature, so the identical streaks below stay at
+        // attempt 1 forever and only the step cap, deadline,
+        // or cost cap ends it. This window ends only on a
+        // terminal gate pass (see the Verify pass arm).
+        if verification_failure {
+            self.gate_failure_pressure += 1;
+            let core = crate::experience::failure_core(&failure.detail);
+            self.gate_failure_cores.push(if core.is_empty() {
+                "(no error output)".to_string()
+            } else {
+                core
+            });
+            while self.gate_failure_cores.len() > 8 {
+                self.gate_failure_cores.remove(0);
+            }
+        }
+        let gate_pressure = self.gate_failure_pressure;
         // ADR-125: write pressure is per target (file + block),
         // not only per shape. The same shape repeated is the
         // clearest stagnation, but a coder cycling through
@@ -2397,6 +2530,7 @@ impl Engine {
                 attempts,
                 escalate_tournament: self.stagnation_policy == StagnationPolicy::EscalateTournament,
                 verification_failure,
+                identical: true,
                 diagnosis: stagnation_diagnosis(
                     failure,
                     attempts,
@@ -2408,7 +2542,12 @@ impl Engine {
             });
         }
         if earns_escalation {
+            // The debug model advancing here is this window's
+            // one escalation (ADR-135); do not offer a second
+            // for the same pressure window.
+            self.gate_pressure_escalation_offered = true;
             if planner.on_stagnation_escalation(failure, attempts, session) {
+                self.gate_pressure_escalation_accepted = true;
                 return Ok(true);
             }
             // No candidate to escalate to (or the planner
@@ -2420,6 +2559,7 @@ impl Engine {
                 attempts,
                 escalate_tournament: self.stagnation_policy == StagnationPolicy::EscalateTournament,
                 verification_failure,
+                identical: true,
                 diagnosis: format!(
                     "{}; model escalation unavailable or declined",
                     stagnation_diagnosis(
@@ -2435,6 +2575,48 @@ impl Engine {
         }
         if earns_second_chance {
             return Ok(planner.on_failure_repeat(failure, attempts, session));
+        }
+        // ADR-135 cap: the total repair-round bound per gate
+        // sequence. Reached only when this failure earned no
+        // identical-ladder round above, so an earned strategy
+        // or escalation round is never pre-empted; the next
+        // unearned failure at or past the cap stops here with
+        // the cycled cores named, instead of burning rounds
+        // until the step cap. Resume/Boss re-slice is the
+        // caller's move, exactly as for identical stagnation.
+        if verification_failure && gate_pressure >= GATE_PRESSURE_CAP {
+            self.stats.stagnation_events += 1;
+            return Err(EngineError::StagnationDetected {
+                signature: key,
+                attempts: gate_pressure,
+                escalate_tournament: self.stagnation_policy == StagnationPolicy::EscalateTournament,
+                verification_failure,
+                identical: false,
+                diagnosis: consecutive_gate_diagnosis(
+                    gate_pressure,
+                    &self.gate_failure_cores,
+                    self.gate_pressure_escalation_offered,
+                    self.gate_pressure_escalation_accepted,
+                ),
+            });
+        }
+        // ADR-135 escalation: distinct failures have piled up
+        // without a terminal pass, so the next Debug round
+        // goes to a different model if the planner can advance
+        // the chain. A decline (pinned/external/exhausted)
+        // falls through to ordinary Debug — distinct failures
+        // are progress-shaped, so the cap above, not this
+        // threshold, is the stop.
+        if verification_failure
+            && gate_pressure >= GATE_PRESSURE_ESCALATION_AT
+            && !self.gate_pressure_escalation_offered
+        {
+            self.gate_pressure_escalation_offered = true;
+            if planner.on_gate_pressure_escalation(failure, gate_pressure, session) {
+                self.gate_pressure_escalation_accepted = true;
+                self.stats.gate_pressure_escalations += 1;
+                return Ok(true);
+            }
         }
         Ok(planner.on_failure(failure, session))
     }
@@ -2505,6 +2687,29 @@ fn stagnation_diagnosis(
         diagnosis.push_str("; no code changed since the previous failure");
     }
     diagnosis
+}
+
+/// The consecutive gate-failure diagnosis (ADR-135): how
+/// many failures in a row, which cores cycled, and whether
+/// the model escalation was spent — so the stop reads as a
+/// repair budget exhausted, never as an identical repeat.
+fn consecutive_gate_diagnosis(
+    pressure: u32,
+    cores: &[String],
+    escalation_offered: bool,
+    escalation_accepted: bool,
+) -> String {
+    let escalation = if escalation_accepted {
+        "model-escalation round spent"
+    } else if escalation_offered {
+        "model escalation unavailable or declined"
+    } else {
+        "model escalation never earned"
+    };
+    format!(
+        "gate failed {pressure} time(s) in a row with no terminal gate pass between them (repair-round cap {GATE_PRESSURE_CAP}); failure cores in order: {}; tried: debug rounds, {escalation}; re-slice or resume with a different approach instead of another repair round",
+        cores.join(" | ")
+    )
 }
 
 fn describe(action: &Action) -> String {
@@ -3235,6 +3440,347 @@ mod tests {
             std::fs::read_to_string(repo.join("lib.rs")).unwrap(),
             "fn a() {\n    let x = 1;\n    x\n}\n",
             "file untouched by every rejected shape"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A scripted planner recording every recovery round the
+    /// engine grants, including the ADR-135 gate-pressure
+    /// escalation, optionally accepting that escalation.
+    struct PressurePlanner {
+        script: Vec<Action>,
+        index: usize,
+        rounds: Vec<&'static str>,
+        accept_pressure_escalation: bool,
+    }
+
+    impl Planner for PressurePlanner {
+        fn next_action(&mut self, _session: &Session) -> Result<Action, EngineError> {
+            let action = self.script.get(self.index).cloned().unwrap_or(Action::Done);
+            self.index += 1;
+            Ok(action)
+        }
+
+        fn on_failure(&mut self, _failure: &StepFailure, _session: &Session) -> bool {
+            self.rounds.push("debug");
+            true
+        }
+
+        fn on_failure_repeat(
+            &mut self,
+            _failure: &StepFailure,
+            _attempts: u32,
+            _session: &Session,
+        ) -> bool {
+            self.rounds.push("strategy_change");
+            true
+        }
+
+        fn on_stagnation_escalation(
+            &mut self,
+            _failure: &StepFailure,
+            _attempts: u32,
+            _session: &Session,
+        ) -> bool {
+            self.rounds.push("model_escalation");
+            true
+        }
+
+        fn on_gate_pressure_escalation(
+            &mut self,
+            _failure: &StepFailure,
+            consecutive: u32,
+            _session: &Session,
+        ) -> bool {
+            assert_eq!(
+                consecutive, 3,
+                "gate-pressure escalation fires on the third consecutive failure"
+            );
+            self.rounds.push("gate_pressure_escalation");
+            self.accept_pressure_escalation
+        }
+    }
+
+    /// A verification that fails with a distinct named error:
+    /// each repair round changes the failure, so no identical
+    /// streak ever reaches attempt 2 (ADR-135's gap).
+    fn distinct_failure(name: &str) -> Action {
+        Action::Verify {
+            command: format!("echo 'error: {name} broke' >&2; exit 1"),
+        }
+    }
+
+    #[test]
+    fn distinct_gate_failures_escalate_at_third_and_cap_at_fifth() {
+        // ADR-135: five different gate failures in a row used
+        // to earn five ordinary Debug rounds and keep going to
+        // the step cap. Now the third escalates the model and
+        // the fifth stops with the cycled cores named — never
+        // called identical.
+        let repo = temp_repo("gate-pressure-cap");
+        let mut planner = PressurePlanner {
+            script: vec![
+                distinct_failure("alpha"),
+                distinct_failure("beta"),
+                distinct_failure("gamma"),
+                distinct_failure("delta"),
+                distinct_failure("epsilon"),
+                distinct_failure("zeta"),
+            ],
+            index: 0,
+            rounds: Vec::new(),
+            accept_pressure_escalation: true,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected {
+                attempts,
+                identical,
+                verification_failure,
+                diagnosis,
+                ..
+            }) => {
+                assert_eq!(attempts, 5, "the fifth consecutive failure must stop");
+                assert!(!identical, "distinct failures, stated as distinct");
+                assert!(verification_failure);
+                for core in [
+                    "alpha broke",
+                    "beta broke",
+                    "gamma broke",
+                    "delta broke",
+                    "epsilon broke",
+                ] {
+                    assert!(diagnosis.contains(core), "diagnosis: {diagnosis}");
+                }
+                assert!(
+                    diagnosis.contains("model-escalation round spent"),
+                    "diagnosis: {diagnosis}"
+                );
+            }
+            other => panic!("expected fifth-failure gate-pressure stop, got {other:?}"),
+        }
+        assert_eq!(
+            planner.rounds,
+            vec!["debug", "debug", "gate_pressure_escalation", "debug"]
+        );
+        assert_eq!(engine.stats().gate_pressure_escalations, 1);
+        assert_eq!(engine.stats().stagnation_events, 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn declined_gate_pressure_escalation_continues_to_the_cap() {
+        // ADR-135: no fallback candidate at the third distinct
+        // failure is not an immediate abort (unlike the
+        // identical ladder) — distinct failures are
+        // progress-shaped, so ordinary Debug continues and the
+        // cap at five is the stop, diagnosis stating the
+        // decline.
+        let repo = temp_repo("gate-pressure-declines");
+        let mut planner = PressurePlanner {
+            script: vec![
+                distinct_failure("alpha"),
+                distinct_failure("beta"),
+                distinct_failure("gamma"),
+                distinct_failure("delta"),
+                distinct_failure("epsilon"),
+            ],
+            index: 0,
+            rounds: Vec::new(),
+            accept_pressure_escalation: false,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected {
+                attempts,
+                identical,
+                diagnosis,
+                ..
+            }) => {
+                assert_eq!(attempts, 5);
+                assert!(!identical);
+                assert!(
+                    diagnosis.contains("model escalation unavailable or declined"),
+                    "diagnosis: {diagnosis}"
+                );
+            }
+            other => panic!("expected fifth-failure gate-pressure stop, got {other:?}"),
+        }
+        assert_eq!(
+            planner.rounds,
+            vec![
+                "debug",
+                "debug",
+                "gate_pressure_escalation",
+                "debug",
+                "debug"
+            ]
+        );
+        assert_eq!(engine.stats().gate_pressure_escalations, 0);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn terminal_gate_pass_resets_gate_pressure() {
+        // ADR-135: a completed gate ends the window, so two
+        // failures, a terminal pass, and two more failures is
+        // ordinary repair — no escalation, no cap. The C lens
+        // has no test command, so its check is the terminal
+        // gate; a selected-test variant counts for Rust.
+        let repo = temp_repo("gate-pressure-reset");
+        let engine = Engine::new(&repo);
+        assert!(engine.is_terminal_gate_command("cargo test"));
+        assert!(engine.is_terminal_gate_command("cargo test -- some_test"));
+        assert!(!engine.is_terminal_gate_command("cargo check --all-targets"));
+        assert!(!engine.is_terminal_gate_command("cargo testx"));
+        std::fs::write(repo.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+        let mut planner = PressurePlanner {
+            script: vec![
+                distinct_failure("alpha"),
+                distinct_failure("beta"),
+                Action::Verify {
+                    command: "cc -fsyntax-only *.c".to_string(),
+                },
+                distinct_failure("gamma"),
+                distinct_failure("delta"),
+                Action::Done,
+            ],
+            index: 0,
+            rounds: Vec::new(),
+            accept_pressure_escalation: true,
+        };
+        let mut engine = Engine::new(&repo)
+            .with_max_steps(20)
+            .with_profile(ExecutionMode::Code, LanguageLens::C);
+        let mut session = Session::new();
+        engine
+            .run(&mut session, &mut planner)
+            .expect("reset window must complete");
+        assert_eq!(planner.rounds, vec!["debug", "debug", "debug", "debug"]);
+        assert_eq!(engine.stats().gate_pressure_escalations, 0);
+        assert_eq!(engine.stats().stagnation_events, 0);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn non_terminal_pass_does_not_reset_gate_pressure() {
+        // ADR-135: check-pass/test-fail is one failed gate
+        // round. A passing non-terminal verification between
+        // failures must not reset the window — the third
+        // failure still escalates.
+        let repo = temp_repo("gate-pressure-check-pass");
+        let mut planner = PressurePlanner {
+            script: vec![
+                distinct_failure("alpha"),
+                distinct_failure("beta"),
+                Action::Verify {
+                    command: "true".to_string(),
+                },
+                distinct_failure("gamma"),
+                Action::Done,
+            ],
+            index: 0,
+            rounds: Vec::new(),
+            accept_pressure_escalation: true,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        engine
+            .run(&mut session, &mut planner)
+            .expect("escalated round then Done completes");
+        assert_eq!(
+            planner.rounds,
+            vec!["debug", "debug", "gate_pressure_escalation"]
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn alternating_signatures_earn_identical_rounds_past_the_cap() {
+        // ADR-135: A B A B A B A — the cap never pre-empts a
+        // round the identical ladder earned (strategy at each
+        // signature's second failure, escalation at its
+        // third, even past five consecutive), and the stop is
+        // the identical ladder's fourth repeat of A.
+        let repo = temp_repo("gate-pressure-alternating");
+        let mut planner = PressurePlanner {
+            script: vec![
+                distinct_failure("alpha"),
+                distinct_failure("beta"),
+                distinct_failure("alpha"),
+                distinct_failure("beta"),
+                distinct_failure("alpha"),
+                distinct_failure("beta"),
+                distinct_failure("alpha"),
+            ],
+            index: 0,
+            rounds: Vec::new(),
+            accept_pressure_escalation: true,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected {
+                attempts,
+                identical,
+                ..
+            }) => {
+                assert_eq!(attempts, 4, "fourth repeat of one signature stops");
+                assert!(identical);
+            }
+            other => panic!("expected identical stagnation, got {other:?}"),
+        }
+        assert_eq!(
+            planner.rounds,
+            vec![
+                "debug",
+                "debug",
+                "strategy_change",
+                "strategy_change",
+                "model_escalation",
+                "model_escalation"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn write_failures_do_not_count_toward_gate_pressure() {
+        // ADR-135 + ADR-125: write failures have their own
+        // per-target pressure; they must not inflate the gate
+        // window. Two write failures then three distinct gate
+        // failures escalate on the third gate failure, not
+        // cap on the fifth failure overall.
+        let repo = temp_repo("gate-pressure-writes");
+        let mut planner = PressurePlanner {
+            script: vec![
+                unbalanced_patch("fn a() {\n    let x = 2;\n    x\n"),
+                unbalanced_patch("fn a() {\n    let z = 99;\n    z\n"),
+                distinct_failure("alpha"),
+                distinct_failure("beta"),
+                distinct_failure("gamma"),
+                Action::Done,
+            ],
+            index: 0,
+            rounds: Vec::new(),
+            accept_pressure_escalation: true,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        engine
+            .run(&mut session, &mut planner)
+            .expect("gate escalation then Done completes");
+        assert_eq!(
+            planner.rounds,
+            vec![
+                "debug",
+                "strategy_change",
+                "debug",
+                "debug",
+                "gate_pressure_escalation"
+            ]
         );
         let _ = std::fs::remove_dir_all(&repo);
     }

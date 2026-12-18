@@ -2631,12 +2631,18 @@ fn apply_terminal_error(r: &mut AgentRunResult, e: &EngineError) {
             signature,
             attempts,
             escalate_tournament,
+            identical,
             diagnosis,
             ..
         } => {
             r.status = "stagnation".to_string();
             r.error = Some(format!(
-                "stagnation detected after {attempts} identical failures ({signature}); diagnosis: {diagnosis}"
+                "stagnation detected after {attempts} {} failures ({signature}); diagnosis: {diagnosis}",
+                if *identical {
+                    "identical"
+                } else {
+                    "consecutive gate"
+                }
             ));
             r.escalate_tournament = *escalate_tournament;
         }
@@ -4250,6 +4256,7 @@ mod tests {
                     attempts: 3,
                     escalate_tournament: true,
                     verification_failure: true,
+                    identical: true,
                     diagnosis: "boom; tried: debug round".to_string(),
                 }),
                 StopReason::VerificationFailed,

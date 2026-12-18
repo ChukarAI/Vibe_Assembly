@@ -9210,6 +9210,55 @@ impl Planner for LiveRouterPlanner {
         );
         true
     }
+
+    /// ADR-135 consecutive gate-failure escalation: the gate
+    /// keeps failing with a different signature each round,
+    /// so no identical streak ever fires, yet the repair loop
+    /// is not converging. Advance the debug role along its
+    /// fallback chain (sticky, `FallbackUsed` announced) and
+    /// give the new model a Debug round whose section states
+    /// the consecutive count and orders a root-cause re-read
+    /// instead of another local fix. No candidate declines;
+    /// the engine then continues ordinary Debug until its
+    /// consecutive-failure cap.
+    fn on_gate_pressure_escalation(
+        &mut self,
+        failure: &StepFailure,
+        consecutive: u32,
+        session: &Session,
+    ) -> bool {
+        if !self.is_live() {
+            return false;
+        }
+        let Some(next_model) = self.advance_role_fallback(
+            "debug",
+            session,
+            "gate pressure: consecutive gate failures with distinct signatures",
+            &[],
+        ) else {
+            return false;
+        };
+        if !self.on_failure(failure, session) {
+            return false;
+        }
+        let context = self.stagnation_context(failure);
+        self.stagnation_strategy = Some(gate_pressure_section(
+            consecutive,
+            &next_model,
+            failure,
+            &self.last_diagnostics,
+            &context,
+        ));
+        self.emit(
+            AgentEventKind::StagnationBreak {
+                attempts: consecutive,
+                action: "gate_pressure_escalation".to_string(),
+                signature: failure.signature(),
+            },
+            session,
+        );
+        true
+    }
 }
 
 /// Whether a completion failure may try the next model in the role's
@@ -11640,6 +11689,59 @@ struct StagnationContext {
 /// wave-38 shape was a whole-function replacement pasted over a
 /// sub-block, so the section states the block extent and the
 /// lines that remain after it.
+/// ADR-135 prompt section for the consecutive-failure
+/// escalation round: states the count honestly (the failures
+/// were distinct, not identical), names the escalated model,
+/// and orders the root-cause re-read the local-fix loop was
+/// skipping — including checking that earlier repairs did
+/// not regress each other.
+fn gate_pressure_section(
+    consecutive: u32,
+    escalated_to: &str,
+    failure: &StepFailure,
+    diagnostics: &[PinnedDiagnostic],
+    context: &StagnationContext,
+) -> String {
+    let core = crate::experience::failure_core(&failure.detail);
+    let mut section = format!(
+        "\nCONSECUTIVE GATE FAILURES #{consecutive} — MODEL ESCALATION (repair budget)\n\
+         The verification `{}` has now failed {consecutive} times in a row, each time with a different failure: the repairs changed the error without clearing the gate. Latest failure: {core}\n\
+         The previous model could not converge, so this round was escalated to a different model ({escalated_to}). Do not repeat its local-fix approach.\n",
+        failure.command
+    );
+    if !context.task.trim().is_empty() {
+        section.push_str(&format!(
+            "Exact expected behaviour (the task): {}\n",
+            context.task.trim()
+        ));
+    }
+    if let Some(tests) = &context.tests_verbatim {
+        section.push_str(tests);
+    }
+    if let Some(target) = &context.target {
+        section.push_str(target);
+    }
+    for diagnostic in diagnostics.iter().take(3) {
+        section.push_str(&format!(
+            "Exact error span: {} lines {}-{} (block {}): {}{}\n",
+            display_rel_path(&diagnostic.file_path),
+            diagnostic.span_lines.0,
+            diagnostic.span_lines.1,
+            diagnostic.block_short_hash,
+            diagnostic
+                .error_code
+                .as_deref()
+                .map(|code| format!("[{code}] "))
+                .unwrap_or_default(),
+            diagnostic.message,
+        ));
+    }
+    section.push_str(
+        "Change approach, in this order: (1) re-read the expected behaviour above and the current code at the span — name the root cause before patching; (2) check that the earlier repairs did not regress each other (a fix that breaks the previous fix is the usual shape here) and keep every earlier correct fix; (3) make the smallest change that satisfies the whole task, not only the latest error. Do not emit a near-copy of the previous patch.\n",
+    );
+    section
+}
+
 fn stagnation_strategy_section(
     attempts: u32,
     escalated_to: Option<&str>,
@@ -19821,6 +19923,57 @@ mod tests {
         );
         // Chain exhausted: a further escalation declines.
         assert!(!planner.on_stagnation_escalation(&invented_api_failure(), 3, &session));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gate_pressure_escalation_switches_model_and_states_distinct_failures() {
+        // ADR-135: consecutive distinct gate failures advance
+        // the debug role along its fallback chain; the prompt
+        // states the consecutive count and that the failures
+        // differed — never "identical" — and orders the
+        // root-cause re-read. No chain left declines (the
+        // engine then continues to its cap).
+        let (root, _short, _valid) = patch_lib_root("gate-pressure-escalation");
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("debug".to_string(), vec!["stronger-model".to_string()]);
+        let session = Session::new();
+        assert!(planner.on_gate_pressure_escalation(&invented_api_failure(), 3, &session));
+        assert_eq!(planner.active_model("debug"), "stronger-model");
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(models_of(&bodies), vec!["stronger-model".to_string()]);
+        let prompt = user_prompt_of(&bodies[0]);
+        for needle in [
+            "CONSECUTIVE GATE FAILURES #3",
+            "each time with a different failure",
+            "stronger-model",
+            "name the root cause before patching",
+            "did not regress each other",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
+        }
+        assert!(
+            !prompt.contains("IDENTICAL FAILURE"),
+            "distinct failures must not be called identical: {prompt}"
+        );
+        assert!(
+            events.borrow().iter().any(|k| matches!(
+                k,
+                AgentEventKind::StagnationBreak { attempts: 3, action, .. }
+                    if action == "gate_pressure_escalation"
+            )),
+            "events: {:?}",
+            events.borrow()
+        );
+        // Chain exhausted: a further escalation declines.
+        assert!(!planner.on_gate_pressure_escalation(&invented_api_failure(), 3, &session));
         let _ = std::fs::remove_dir_all(&root);
     }
 
