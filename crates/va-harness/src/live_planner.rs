@@ -4916,6 +4916,88 @@ impl LiveRouterPlanner {
         )
     }
 
+    /// The recency reminder closing an ordinary repair prompt
+    /// (ADR-137, research item 8): slice spec + checklist +
+    /// gate criteria repeated at the prompt end, after the
+    /// failure evidence. Evaluation against what already
+    /// existed: ADR-054 follow-ups repeat the original prompt
+    /// with the correction last; ADR-117/125/135 strategy and
+    /// gate-pressure sections already ride last with the task
+    /// and a diagnostic checklist — but only from the second
+    /// identical failure / third consecutive failure. The
+    /// ordinary first (or distinct-second) repair round ended
+    /// on raw failure output, with TASK, STEP SCOPE and the
+    /// allowlist thousands of bytes earlier, behind the blocks
+    /// and session context — exactly the recency gap Factory's
+    /// operational reminders address. So this renders only
+    /// when repair evidence is present AND no stagnation
+    /// section already does the re-injection; a first-pass
+    /// code prompt and a stagnation prompt stay byte-identical.
+    /// It appends after the volatile diagnostics tail, so the
+    /// ADR-107 stable head (TASK + schema + rules) and its
+    /// byte pin are untouched and prefix caching still hits.
+    /// Bounded hard: task capped, file lists capped, whole
+    /// section capped — a reminder that grows into a second
+    /// prompt defeats its own purpose.
+    fn repair_reminder_section(&self) -> String {
+        if self.stagnation_strategy.is_some()
+            || (self.last_diagnostics.is_empty() && self.last_failure_detail.is_none())
+        {
+            return String::new();
+        }
+        fn capped_list(items: &[String]) -> String {
+            if items.is_empty() {
+                return "none named".to_string();
+            }
+            let shown = items.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+            if items.len() > 8 {
+                format!("{shown}, +{} more", items.len() - 8)
+            } else {
+                shown
+            }
+        }
+        let task = self.task_text();
+        let task_one_line = task.split_whitespace().collect::<Vec<_>>().join(" ");
+        let task_capped: String = task_one_line.chars().take(240).collect();
+        let allowed: Vec<String> = self.slice_allowlist().into_iter().collect();
+        let mut checklist: Vec<String> = Vec::new();
+        for diagnostic in &self.last_diagnostics {
+            let file = display_rel_path(&diagnostic.file_path);
+            if !checklist.contains(&file) {
+                checklist.push(file);
+            }
+        }
+        if checklist.is_empty() {
+            checklist = allowed.clone();
+        }
+        let gate = match self.canonical_test_command() {
+            Some(test) => format!(
+                "`{}` and `{test}` must both pass",
+                self.canonical_verification_command()
+            ),
+            None => format!("`{}` must pass", self.canonical_verification_command()),
+        };
+        let section = format!(
+            "\nREPAIR REMINDER (the slice spec, repeated last — fix the failure above inside it)\n\
+             - Task: {task_capped}\n\
+             - This step may patch only: {}. Patches to other files are rejected.\n\
+             - Checklist: address every file the failure names in this reply: {}.\n\
+             - Gate: {gate} on the final file state; do not weaken or delete the failing check unless it contradicts the task.\n\
+             - Reply with JSON only per the schema at the top; done:true only if the failure above is already fixed.\n",
+            capped_list(&allowed),
+            capped_list(&checklist),
+        );
+        // Hard cap, char-counted so a multi-byte task or path
+        // is never split; truncation is stated, never silent.
+        if section.chars().count() > 1024 {
+            let mut cut: String = section.chars().take(1000).collect();
+            cut.push_str("\n[repair reminder truncated]\n");
+            cut
+        } else {
+            section
+        }
+    }
+
     fn code_prompt(&mut self, session: &Session) -> Result<String, EngineError> {
         // ADR-076: one content form per file, never both. When the
         // whole file is shown (reference inline or rewrite offer)
@@ -5515,6 +5597,13 @@ impl LiveRouterPlanner {
                 diagnostics.push('\n');
             }
         }
+        // ADR-137: on an ordinary repair round (evidence above,
+        // no stagnation section to do it) the slice spec +
+        // checklist + gate criteria repeat at the very end.
+        // Empty otherwise, so first-pass and stagnation prompts
+        // stay byte-identical; appended after the volatile
+        // tail, so the ADR-107 stable prefix is untouched.
+        diagnostics.push_str(&self.repair_reminder_section());
         let test_section = if adds_tests {
             test_guidance_section(
                 test_template
@@ -20658,6 +20747,115 @@ mod tests {
             prompt.contains("bytes elided"),
             "elision must be stated: {prompt}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repair_prompt_closes_with_recency_reminder() {
+        // ADR-137: the ordinary repair round (failure evidence,
+        // no stagnation section yet) closes with the slice spec
+        // + checklist + gate criteria repeated last, after the
+        // raw failure — not buried behind blocks/session.
+        let root = broken_lib_root("repair-reminder");
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        fail_verification(&mut planner, RUSTC_UNCLOSED);
+        let session = Session::new();
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        let prompt = user_prompt_of(&bodies[0]);
+        for needle in [
+            "REPAIR REMINDER (the slice spec, repeated last",
+            "- Task: Add a greet function.",
+            "- This step may patch only: src/lib.rs. Patches to other files are rejected.",
+            "- Checklist: address every file the failure names in this reply: src/lib.rs.",
+            "- Gate: `cargo check --all-targets` and `cargo test` must both pass",
+            "done:true only if the failure above is already fixed.",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
+        }
+        // Recency: the reminder is the prompt's tail, after the
+        // failure evidence it refers to.
+        let evidence_at = prompt.find("unclosed delimiter").expect("evidence");
+        let reminder_at = prompt.find("REPAIR REMINDER").expect("reminder");
+        assert!(evidence_at < reminder_at, "{prompt}");
+        assert!(
+            prompt.trim_end().ends_with("already fixed."),
+            "reminder closes the prompt: {prompt}"
+        );
+        // ADR-107 ordering untouched: the stable head still
+        // precedes the volatile blocks, the reminder follows
+        // the session context (the 2048-byte head pin itself
+        // is asserted by the large-slice test, whose fixture
+        // carries no rewrite rules in the head).
+        let schema_at = prompt.find("Reply with JSON only").unwrap();
+        let blocks_at = prompt.find("EXACT BLOCKS TO EDIT").unwrap();
+        let session_at = prompt.find("SESSION CONTEXT").unwrap();
+        assert!(schema_at < blocks_at && blocks_at < session_at);
+        assert!(session_at < reminder_at, "{prompt}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_pass_and_stagnation_prompts_carry_no_repair_reminder() {
+        // ADR-137 renders only on an ordinary repair round: a
+        // first-pass prompt has no failure to repair, and a
+        // stagnation prompt's strategy section already repeats
+        // task + checklist last (ADR-117) — a second reminder
+        // there is pure duplication cost.
+        let root = broken_lib_root("repair-reminder-absent");
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        let session = Session::new();
+        let first_pass = planner.code_prompt(&session).expect("code prompt");
+        assert!(
+            !first_pass.contains("REPAIR REMINDER"),
+            "first pass must stay byte-identical: {first_pass}"
+        );
+        assert!(planner.repair_reminder_section().is_empty());
+        // Stagnation round: evidence present, strategy set.
+        fail_verification(&mut planner, RUSTC_UNCLOSED);
+        planner.stagnation_strategy = Some("\nSTRATEGY CHANGE — test double\n".to_string());
+        assert!(
+            planner.repair_reminder_section().is_empty(),
+            "stagnation section already re-injects"
+        );
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        let prompt = user_prompt_of(&bodies[0]);
+        assert!(prompt.contains("STRATEGY CHANGE"), "{prompt}");
+        assert!(!prompt.contains("REPAIR REMINDER"), "{prompt}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repair_reminder_is_hard_capped() {
+        // ADR-137: a huge task and many changed files cannot
+        // grow the reminder into a second prompt; truncation
+        // is stated, never silent.
+        let root = broken_lib_root("repair-reminder-cap");
+        let (port, _server, _bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        planner.config.task_prompt = Some("word ".repeat(400));
+        for n in 0..40 {
+            planner
+                .changed_files
+                .insert(PathBuf::from(format!("src/module_{n}_with_a_long_name.rs")));
+        }
+        fail_verification(&mut planner, RUSTC_UNCLOSED);
+        let section = planner.repair_reminder_section();
+        assert!(!section.is_empty());
+        assert!(
+            section.chars().count() <= 1024 + 32,
+            "reminder {} chars over cap: {section}",
+            section.chars().count()
+        );
+        assert!(section.contains("+33 more"), "{section}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
