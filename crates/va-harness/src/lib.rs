@@ -87,7 +87,7 @@ pub(crate) fn display_rel_path(path: &Path) -> String {
 /// `.ppk`, `.keystore`, `.jks`, `.kdbx`, or `.secret`. It is a
 /// denylist of obvious shapes, not a proof: a
 /// secret under an unlisted name can still be inlined if asked.
-pub(crate) fn is_secret_path(relative: &Path) -> bool {
+pub fn is_secret_path(relative: &Path) -> bool {
     relative.components().any(|component| {
         let name = component.as_os_str().to_string_lossy().to_lowercase();
         matches!(

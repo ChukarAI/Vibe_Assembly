@@ -740,7 +740,16 @@ works; otherwise it returns the full event log in the result; `dry_run: true`
 returns a side-effect-free preview instead of running),
 `vibe_assembly_agent_runs` (list / status / logs / summary / cancel / resume),
 `vibe_assembly_plan` (create / run / step / status / cancel / preview),
-`vibe_assembly_agent_doctor`, plus the fixed
+`vibe_assembly_agent_doctor`,
+`vibe_assembly_chat_list` / `vibe_assembly_chat_show` /
+`vibe_assembly_chat_ask` (read-only chat over the persisted
+conversations; ask appends to a new or continued thread and returns
+the model/latency/prompt-bytes call record),
+`vibe_assembly_sync_export` / `vibe_assembly_sync_inspect` /
+`vibe_assembly_sync_import` (the sync bundle; import requires an
+explicit `confirm: true` and never overwrites),
+`vibe_assembly_graph_health` (dependency cycles and dead-code
+candidates — candidates only, never claimed dead), plus the fixed
 `vibe_assembly_auto_combo` (now allocates from the real pool — live Router
 models, else `.ai/model_combo.txt`, plus Vibe Local when the Router is
 offline — and reports `source` + `models_available`) and

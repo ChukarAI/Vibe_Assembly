@@ -28,6 +28,18 @@
 //! * `vibe_assembly_auto_combo`: returns optimal 6-role allocations from models or router.
 //! * `vibe_assembly_computer_use_dry_run`: read-only pre-flight + dry-run of a
 //!   Computer Use action batch against the fail-closed safety policy.
+//!
+//! ADR-120 additions: the chat, sync, and graph-health surfaces that
+//! were CLI/desktop only reach MCP — `vibe_assembly_chat_list` /
+//! `vibe_assembly_chat_show` / `vibe_assembly_chat_ask` (read-only
+//! chat over the ADR-112 `.ai/chats/` store; ask appends to the
+//! conversation and never writes workspace files),
+//! `vibe_assembly_sync_export` / `vibe_assembly_sync_inspect` /
+//! `vibe_assembly_sync_import` (the ADR-114 bundle, same denylist /
+//! checksum / append-only rules; import requires an explicit
+//! `confirm: true`), and `vibe_assembly_graph_health` (ADR-100
+//! import-edge cycles + dead-code candidates, bounded, candidates
+//! never claimed dead).
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -41,11 +53,12 @@ use va_core::agent_roles::{
     validate_against_router, validate_local_targets, AgentRoles, RoleModel, RoleScope,
 };
 use va_core::knowledge::{auto_combo, Role};
+use va_core::local_node::accepted_local_node;
 use va_core::model_recommend::{metadata_for, recommend};
-use va_core::modes::{ExecutionMode, ReasoningEffort};
+use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::router_client::{
     available_model_pool, fetch_v1_models_detailed_default, resolve_models_timeout_ms,
-    resolve_router_endpoint, RouterAuth,
+    resolve_router_endpoint, strip_think_blocks, RouterAuth,
 };
 use va_core::runtime::AtomicStateSync;
 use va_harness::agent_events::AgentEvent;
@@ -60,16 +73,25 @@ use va_harness::agent_runs::{
     load_record, now_ms, read_events, read_run_lock, request_cancel, run_diff, summarize_run,
     CancelOutcome,
 };
+use va_harness::chat_store::{
+    append_message, conversation_path, create_conversation, list_conversations, load_conversation,
+    new_conversation_id, title_from_text, valid_conversation_id, ChatCall, ChatMessage, ChatRole,
+    Conversation,
+};
 use va_harness::computer_use::{
     ComputerAction, ComputerUseRunner, DryRunDriver, PolicyDecision, SafetyPolicy, ScreenRect,
     ScreenshotScale, TargetContext,
 };
 use va_harness::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use va_harness::judge::{Judge, Verdict};
+use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use va_harness::patcher::{apply_patch, segment_blocks, short_hash, PatchOp};
 use va_harness::repomap::RepoMap;
 use va_harness::review::parse_unified_diff;
 use va_harness::session::{NodeKind, Session};
+use va_harness::sync_bundle::{
+    export_bundle, import_bundle, inspect_bundle, ExportOptions, ImportOptions, SyncError,
+};
 
 use crate::doctor::{
     apply_local_offer_action, run_doctor_checks, run_doctor_probe, validate_probe_timeout_ms,
@@ -486,6 +508,93 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                         },
                         "required": ["actions"]
                     }
+                },
+                {
+                    "name": "vibe_assembly_chat_list",
+                    "description": "List persisted chat conversations (.ai/chats/, ADR-112), newest activity first: id, title, created/updated ms, user turns, message count. Corrupt conversation files are named in `errors`, never silently dropped. Read-only.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "limit": { "type": "integer", "description": "Max conversations returned (1..=500, default 50); the total and any omission are stated" }
+                        }
+                    }
+                },
+                {
+                    "name": "vibe_assembly_chat_show",
+                    "description": "Show one persisted conversation by id: header plus messages in append order, each assistant reply carrying its model/latency/prompt-bytes call record when one was measured. Unknown or corrupt ids fail closed with a structured error. Read-only.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "chat_id": { "type": "string", "description": "Conversation id from vibe_assembly_chat_list" },
+                            "tail": { "type": "integer", "description": "Only the last N messages (1..=1000); totals are stated either way" }
+                        },
+                        "required": ["chat_id"]
+                    }
+                },
+                {
+                    "name": "vibe_assembly_chat_ask",
+                    "description": "Ask one read-only chat question (ADR-112): appends the question and the answer to a conversation (a new one, or `chat_id` to continue an existing thread with its turns as context) and returns the answer with the model/latency/prompt-bytes call record when measured (null for the offline mock — unknown, never invented). Chat never writes workspace files; the only write is the conversation file. The role map's chat model/fallbacks/effort apply; an external chat role is refused (the caller does that role itself). A failed query persists a system notice in the thread, like the CLI, and returns a structured error naming the conversation.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string", "description": "The question (required, non-empty)" },
+                            "chat_id": { "type": "string", "description": "Continue this existing conversation instead of starting a new one (unknown/corrupt ids refuse before any model call)" },
+                            "offline_mock": { "type": "boolean", "description": "Deterministic offline answer; never calls the Router (default false)" },
+                            "max_tokens": { "type": "integer", "description": "Output cap in tokens for this call (1..=131072; wins over the role map's chat value)" },
+                            "call_timeout_ms": { "type": "integer", "description": "Completion timeout in milliseconds for this call (10000..=600000; wins over the role map's chat value)" },
+                            "router_token": { "type": "string", "description": "Router bearer <redacted> for THIS call only (same handling as run_task router_token)" },
+                            "router_api_key": { "type": "string", "description": "Router API key for THIS call only (same handling as run_task router_api_key)" }
+                        },
+                        "required": ["question"]
+                    }
+                },
+                {
+                    "name": "vibe_assembly_sync_export",
+                    "description": "Export a sync bundle (ADR-114, beta): conversations, run records (metadata only), and a workspace manifest (paths/sizes/SHA-256) in one checksummed JSONL file at `path` (workspace-relative, confined to the workspace; secret-denied paths are never read or listed, and the bundle target itself may not be a secret path or inside .ai/). File contents travel only with include_contents: true (per-file/total caps stated in the report). Refuses to overwrite an existing bundle without force: true. Returns the export report.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Bundle path inside the workspace (suggested suffix .va-sync.jsonl)" },
+                            "include_contents": { "type": "boolean", "description": "Carry workspace file contents, not just the manifest (default false)" },
+                            "force": { "type": "boolean", "description": "Overwrite an existing bundle file at `path` (default false)" }
+                        },
+                        "required": ["path"]
+                    }
+                },
+                {
+                    "name": "vibe_assembly_sync_inspect",
+                    "description": "Verify a sync bundle (ADR-114) without importing: schema version and every entry + trailer checksum are checked, and the report states origin, section counts, and whether contents are carried. Imports nothing. A corrupt, truncated, edited, or wrong-schema bundle fails closed with a structured error naming the line or entry.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Bundle path inside the workspace" }
+                        },
+                        "required": ["path"]
+                    }
+                },
+                {
+                    "name": "vibe_assembly_sync_import",
+                    "description": "Import a sync bundle (ADR-114, beta) into this workspace: append-only merge — new chats/runs are added, existing chats gain only messages they lack, conflicts are stated with the local side kept, nothing is ever overwritten, and re-importing the same bundle is a stated no-change. Workspace files are written only when the bundle carries contents AND apply_contents: true, and then only to paths that do not exist yet. Secret-denied or escaping manifest paths reject the whole bundle before any write. REQUIRES confirm: true — without it the call is refused and nothing is read or written; inspect first with vibe_assembly_sync_inspect.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Bundle path inside the workspace" },
+                            "confirm": { "type": "boolean", "description": "Must be exactly true to import; anything else is a structured refusal" },
+                            "apply_contents": { "type": "boolean", "description": "Also write carried file contents to missing paths (default false; never overwrites)" }
+                        },
+                        "required": ["path", "confirm"]
+                    }
+                },
+                {
+                    "name": "vibe_assembly_graph_health",
+                    "description": "Graph health (ADR-100) over text edges: dependency cycles (strongly connected file sets over exact/resolved import edges) and dead-code CANDIDATES (zero exact/resolved inbound, not an entry point — candidates only, never claimed dead; macros, reflection, FFI, trait dispatch, and external callers are invisible to text edges). Ambiguous edges are counted, never given a target; per-candidate ambiguous inbound is stated. Output is bounded with totals and omissions stated. SCIP-resolved edges are not consulted.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "max_cycles": { "type": "integer", "description": "Max cycles returned (1..=200, default 20)" },
+                            "max_candidates": { "type": "integer", "description": "Max dead-code candidates returned (1..=500, default 50)" }
+                        }
+                    }
                 }
             ]
         })),
@@ -686,6 +795,175 @@ fn tool_text(doc: &Value) -> Value {
 /// surfaces cannot drift.
 fn agent_roles_json(roles: &AgentRoles) -> Value {
     va_core::agent_roles::to_json(roles)
+}
+
+/// The workspace root every ADR-120 tool needs (chat/sync/graph
+/// state lives under it), refused the same way the run/plan/doctor
+/// tools refuse a missing root.
+fn workspace_root(root: Option<&Path>) -> Result<&Path, Value> {
+    root.ok_or_else(|| {
+        json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
+    })
+}
+
+/// A structured tool refusal in the `agent_error_json` shape: the
+/// JSON-RPC `message` for humans, `{kind, message, fix?}` in
+/// `data` for callers that branch on it. `kind` is stable.
+fn structured_error(kind: &str, message: String, fix: Option<&str>) -> Value {
+    let mut data = json!({ "kind": kind, "message": message });
+    if let Some(fix) = fix {
+        data["fix"] = json!(fix);
+    }
+    json!({ "code": -32602, "message": message, "data": data })
+}
+
+/// A sync failure as a structured MCP error: `data` is exactly
+/// the CLI `--json` error document (`{kind, message}`), so the
+/// two surfaces cannot drift.
+fn sync_error_json(error: &SyncError) -> Value {
+    json!({
+        "code": -32602,
+        "message": error.to_string(),
+        "data": { "kind": error.kind, "message": error.message },
+    })
+}
+
+/// An optional boolean MCP argument, fail-closed like the doctor
+/// `probe` flag: a non-boolean is an error, never a truthy guess.
+fn mcp_bool_arg(args: &Value, key: &str) -> Result<bool, Value> {
+    match args.get(key) {
+        None => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(
+            || json!({"code": -32602, "message": format!("`{key}` must be a boolean")}),
+        ),
+    }
+}
+
+/// An optional bounded-count MCP argument (`limit`, `tail`,
+/// `max_cycles`, …): an integer inside `1..=max`, else a refusal
+/// — never a silent clamp that hides how much was dropped.
+fn mcp_bounded_count_arg(
+    args: &Value,
+    key: &str,
+    default: usize,
+    max: usize,
+) -> Result<usize, Value> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                json!({"code": -32602, "message": format!("`{key}` must be an integer in 1..={max}")})
+            })?;
+            let n = usize::try_from(n).unwrap_or(usize::MAX);
+            if n == 0 || n > max {
+                return Err(
+                    json!({"code": -32602, "message": format!("`{key}` must be an integer in 1..={max}")}),
+                );
+            }
+            Ok(n)
+        }
+    }
+}
+
+/// Load one conversation for the chat tools, distinguishing the
+/// three refusal shapes a caller branches on: a malformed id, an
+/// id with no conversation behind it, and a corrupt file.
+fn load_chat_for_tool(root: &Path, chat_id: &str) -> Result<Conversation, Value> {
+    if !valid_conversation_id(chat_id) {
+        return Err(structured_error(
+            "invalid_chat_id",
+            format!("invalid conversation id `{chat_id}`"),
+            Some("pass an id from vibe_assembly_chat_list"),
+        ));
+    }
+    let path = conversation_path(root, chat_id)
+        .map_err(|e| structured_error("invalid_chat_id", e, None))?;
+    if !path.exists() {
+        return Err(structured_error(
+            "unknown_chat",
+            format!("no conversation `{chat_id}` in this workspace"),
+            Some("list conversations with vibe_assembly_chat_list, or omit chat_id to start a new one"),
+        ));
+    }
+    load_conversation(root, chat_id).map_err(|e| {
+        structured_error(
+            "corrupt_chat",
+            e,
+            Some(
+                "fix or remove the corrupt conversation file; history is never partially invented",
+            ),
+        )
+    })
+}
+
+/// One conversation as the chat tools state it (the CLI
+/// `chat list|show --json` fields, plus the message count).
+fn chat_summary_json(conversation: &Conversation) -> Value {
+    json!({
+        "id": conversation.id,
+        "title": conversation.display_title(),
+        "created_ms": conversation.created_ms,
+        "updated_ms": conversation.updated_ms(),
+        "user_turns": conversation.user_turns(),
+        "messages": conversation.messages.len(),
+        "workspace_id": conversation.workspace_id,
+    })
+}
+
+/// The per-reply call record as chat_ask states it: the stored
+/// fields plus the derived prompt-byte total and caption, so a
+/// caller never re-derives observability numbers.
+fn chat_call_json(call: &ChatCall) -> Value {
+    json!({
+        "role": call.role,
+        "model": call.model,
+        "system_bytes": call.system_bytes,
+        "user_bytes": call.user_bytes,
+        "prompt_bytes": call.prompt_bytes(),
+        "completion_bytes": call.completion_bytes,
+        "latency_ms": call.latency_ms,
+        "succeeded": call.succeeded,
+        "label": call.label(),
+    })
+}
+
+/// Resolve a sync bundle path for the MCP tools: confined to the
+/// workspace like every other MCP file path, and never a
+/// secret-denied path (ADR-042) in either direction — a bundle is
+/// not read from `.env`, and export never overwrites one.
+fn resolve_bundle_path(path_arg: &str, root: &Path) -> Result<PathBuf, Value> {
+    let path = resolve_path(path_arg, Some(root))?;
+    let relative = path.strip_prefix(root).unwrap_or(&path);
+    if va_harness::is_secret_path(relative) {
+        return Err(structured_error(
+            "secret_path",
+            format!(
+                "bundle path `{path_arg}` matches the ADR-042 secret denylist and is never read or written as a sync bundle"
+            ),
+            Some("choose a bundle path outside secret-looking locations, e.g. `sync.va-sync.jsonl`"),
+        ));
+    }
+    Ok(path)
+}
+
+/// Read one bundle file for inspect/import, with the CLI's
+/// structured `io` / `corrupt_bundle` kinds.
+fn read_bundle_for_tool(path: &Path) -> Result<String, Value> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        sync_error_json(&SyncError {
+            kind: "io".to_string(),
+            message: format!("cannot read bundle {}: {e}", path.display()),
+        })
+    })?;
+    String::from_utf8(bytes).map_err(|_| {
+        sync_error_json(&SyncError {
+            kind: "corrupt_bundle".to_string(),
+            message: format!(
+                "bundle {} is not UTF-8 text; a sync bundle is JSONL",
+                path.display()
+            ),
+        })
+    })
 }
 
 fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, Value> {
@@ -2055,6 +2333,386 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 "isError": false
             }))
         }
+        // ADR-120: chat / sync / graph-health MCP surface. Every
+        // handler reuses the harness store/bundle/graph code the
+        // CLI and desktop already speak — no second implementation
+        // of merge, denylist, checksum, or candidate rules.
+        "vibe_assembly_chat_list" => {
+            let r = workspace_root(root)?;
+            let limit = mcp_bounded_count_arg(args, "limit", 50, 500)?;
+            let list = list_conversations(r);
+            let total = list.conversations.len();
+            let rows: Vec<Value> = list
+                .conversations
+                .iter()
+                .take(limit)
+                .map(chat_summary_json)
+                .collect();
+            Ok(tool_text(&json!({
+                "conversations": rows,
+                "total": total,
+                "shown": rows.len(),
+                "omitted": total - rows.len(),
+                // Corrupt files are reported, never dropped
+                // (the CLI exits non-zero on the same list).
+                "errors": list.errors,
+            })))
+        }
+        "vibe_assembly_chat_show" => {
+            let r = workspace_root(root)?;
+            let chat_id = args.get("chat_id").and_then(|v| v.as_str()).ok_or_else(
+                || json!({"code": -32602, "message": "Missing required argument `chat_id`"}),
+            )?;
+            let tail = match args.get("tail") {
+                None => None,
+                Some(_) => Some(mcp_bounded_count_arg(args, "tail", 1, 1000)?),
+            };
+            let conversation = load_chat_for_tool(r, chat_id)?;
+            let total = conversation.messages.len();
+            let shown: &[ChatMessage] = match tail {
+                Some(n) => &conversation.messages[total.saturating_sub(n)..],
+                None => &conversation.messages,
+            };
+            let mut doc = chat_summary_json(&conversation);
+            doc["messages"] = serde_json::to_value(shown).unwrap_or(Value::Null);
+            doc["messages_total"] = json!(total);
+            doc["messages_shown"] = json!(shown.len());
+            Ok(tool_text(&doc))
+        }
+        "vibe_assembly_chat_ask" => {
+            let r = workspace_root(root)?;
+            let question = args
+                .get("question")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .ok_or_else(|| {
+                    json!({"code": -32602, "message": "Missing required argument `question` (non-empty)"})
+                })?
+                .to_string();
+            let offline_mock = mcp_bool_arg(args, "offline_mock")?;
+            let max_tokens = mcp_max_tokens(args)?;
+            if let Some(n) = max_tokens {
+                if n == 0 || n > 131_072 {
+                    return Err(
+                        json!({"code": -32602, "message": "max_tokens must be an integer in 1..=131072"}),
+                    );
+                }
+            }
+            let call_timeout_ms = mcp_call_timeout_ms(args)?;
+            if let Some(n) = call_timeout_ms {
+                if !(10_000..=600_000).contains(&n) {
+                    return Err(
+                        json!({"code": -32602, "message": "call_timeout_ms must be an integer in 10000..=600000"}),
+                    );
+                }
+            }
+            // The role map decides the chat model, exactly as a
+            // chat-mode run resolves it. A corrupt map or an
+            // external chat role refuses before anything is
+            // appended — chat_ask never guesses a model.
+            let roles = load_agent_roles(r).map_err(|e| {
+                structured_error(
+                    "invalid_role_map",
+                    e,
+                    Some("fix .ai/agent_roles.json, or inspect it with vibe_assembly_agent_roles"),
+                )
+            })?;
+            if let Some(entry) = roles.as_ref().and_then(|roles| roles.roles.get("chat")) {
+                if entry.is_external() {
+                    return Err(structured_error(
+                        "external_chat_role",
+                        "the chat role is external — the caller does this role itself, so chat_ask has no model to ask".to_string(),
+                        Some("map the chat role to a model with vibe_assembly_agent_roles, or answer in the caller"),
+                    ));
+                }
+            }
+            // Continue an existing thread or start a new one. An
+            // unknown/corrupt id refuses here, before any model
+            // call or append.
+            let mut conversation = match args.get("chat_id") {
+                None => {
+                    let conversation = Conversation::new(
+                        new_conversation_id(&question),
+                        title_from_text(&question),
+                        None,
+                    );
+                    create_conversation(r, &conversation)
+                        .map_err(|e| structured_error("chat_store", e, None))?;
+                    conversation
+                }
+                Some(v) => {
+                    let chat_id = v.as_str().ok_or_else(
+                        || json!({"code": -32602, "message": "`chat_id` must be a string"}),
+                    )?;
+                    load_chat_for_tool(r, chat_id)?
+                }
+            };
+            // Seed the session from the thread, like CLI
+            // `chat --continue`: prior turns are context, system
+            // notices are not.
+            let mut session = Session::new();
+            for message in &conversation.messages {
+                match message.role {
+                    ChatRole::User => {
+                        session.push(NodeKind::Prompt {
+                            role: "user".to_string(),
+                            text: message.text.clone(),
+                        });
+                    }
+                    ChatRole::Assistant => {
+                        session.push(NodeKind::Thought {
+                            text: message.text.clone(),
+                        });
+                    }
+                    ChatRole::System => {}
+                }
+            }
+            let _ = session.commit();
+            let user_message = ChatMessage::new(ChatRole::User, question.clone());
+            append_message(r, &conversation.id, &user_message)
+                .map_err(|e| structured_error("chat_store", e, None))?;
+            conversation.messages.push(user_message);
+
+            let mut config = LivePlannerConfig::default_for(r);
+            config.mode = ExecutionMode::Chat;
+            config.language = LanguageLens::Auto;
+            config.offline_mock = offline_mock;
+            config.auth = mcp_router_auth(args).unwrap_or_else(|| RouterAuth::discover(Some(r)));
+            config.max_tokens = max_tokens;
+            config.call_timeout_ms = call_timeout_ms;
+            if let Some(roles) = &roles {
+                config.max_cost_micros = roles.limits.max_cost_micros;
+                for (role, entry) in &roles.roles {
+                    if let Some(cap) = roles.role_cap(role) {
+                        config.role_cost_caps.insert(role.clone(), cap);
+                    }
+                    config.role_models.insert(role.clone(), entry.model.clone());
+                    if !entry.fallbacks.is_empty() {
+                        config
+                            .role_fallbacks
+                            .insert(role.clone(), entry.fallbacks.clone());
+                    }
+                    if entry.effort != ReasoningEffort::Auto {
+                        config.role_effort.insert(role.clone(), entry.effort);
+                    }
+                    if let Some(n) = roles.role_max_tokens(role) {
+                        config.role_max_tokens.insert(role.clone(), n);
+                    }
+                    if let Some(n) = roles.role_call_timeout_ms(role) {
+                        config.role_call_timeout_ms.insert(role.clone(), n);
+                    }
+                }
+                // ADR-113: a `local:` chat target routes only to
+                // the accepted endpoint; without one the planner
+                // fails closed before any wire attempt.
+                let chat_is_local = roles
+                    .roles
+                    .get("chat")
+                    .is_some_and(|entry| entry.local_model_id().is_some());
+                if chat_is_local {
+                    config.local_endpoint =
+                        accepted_local_node(r, 400).map(|node| (node.host, node.port));
+                }
+            }
+            let mut planner = LiveRouterPlanner::with_config(config);
+            planner.begin_task();
+            session.push(NodeKind::Prompt {
+                role: "user".to_string(),
+                text: question.clone(),
+            });
+            let _ = session.commit();
+            match planner.ask(&question, &session) {
+                Ok(answer) => {
+                    let cleaned = strip_think_blocks(&answer);
+                    let call = planner.last_model_call.clone();
+                    let reply = ChatMessage::new(ChatRole::Assistant, cleaned.clone())
+                        .with_call(call.clone());
+                    append_message(r, &conversation.id, &reply)
+                        .map_err(|e| structured_error("chat_store", e, None))?;
+                    Ok(tool_text(&json!({
+                        "chat_id": conversation.id,
+                        "title": conversation.display_title(),
+                        "answer": cleaned,
+                        // Null when no wire call produced the reply
+                        // (offline mock): unknown, never invented.
+                        "call": call.as_ref().map(chat_call_json),
+                        "read_only": true,
+                        "note": "chat is read-only: the only write was the conversation file under .ai/chats/",
+                    })))
+                }
+                Err(e) => {
+                    // CLI parity: the failure is a system notice
+                    // in the thread, not a silent gap.
+                    let notice =
+                        ChatMessage::new(ChatRole::System, format!("Read-only query failed: {e}"))
+                            .with_call(planner.last_model_call.clone());
+                    let _ = append_message(r, &conversation.id, &notice);
+                    Err(structured_error(
+                        "chat_failed",
+                        format!("{e} (question and failure notice persisted in conversation {})", conversation.id),
+                        Some("check the Router with vibe_assembly_agent_doctor, then ask again in the same conversation"),
+                    ))
+                }
+            }
+        }
+        "vibe_assembly_sync_export" => {
+            let r = workspace_root(root)?;
+            let path_arg = args.get("path").and_then(|v| v.as_str()).ok_or_else(
+                || json!({"code": -32602, "message": "Missing required argument `path`"}),
+            )?;
+            let include_contents = mcp_bool_arg(args, "include_contents")?;
+            let force = mcp_bool_arg(args, "force")?;
+            let path = resolve_bundle_path(path_arg, r)?;
+            // Export never writes into `.ai/`: that tree is the
+            // workspace's own agent state (chats, runs, role
+            // map), and an external caller overwriting it with a
+            // bundle — force or not — is exactly the footgun the
+            // denylist exists to prevent.
+            let relative = path.strip_prefix(r).unwrap_or(&path);
+            if relative
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == ".ai")
+            {
+                return Err(structured_error(
+                    "invalid_bundle_path",
+                    format!("bundle path `{path_arg}` is inside .ai/, the workspace agent-state tree; export refuses to write there"),
+                    Some("choose a bundle path outside .ai/, e.g. `sync.va-sync.jsonl`"),
+                ));
+            }
+            if path.exists() && !force {
+                return Err(sync_error_json(&SyncError {
+                    kind: "io".to_string(),
+                    message: format!(
+                        "bundle file {} already exists; pass force: true to overwrite it",
+                        path.display()
+                    ),
+                }));
+            }
+            let (bundle, report) = export_bundle(
+                r,
+                &ExportOptions {
+                    include_contents,
+                    exported_at_ms: None,
+                },
+            )
+            .map_err(|e| sync_error_json(&e))?;
+            std::fs::write(&path, &bundle).map_err(|e| {
+                sync_error_json(&SyncError {
+                    kind: "io".to_string(),
+                    message: format!("cannot write bundle {}: {e}", path.display()),
+                })
+            })?;
+            let mut doc = serde_json::to_value(&report).unwrap_or(Value::Null);
+            doc["bundle_path"] = json!(path.display().to_string());
+            doc["beta"] = json!(true);
+            Ok(tool_text(&doc))
+        }
+        "vibe_assembly_sync_inspect" => {
+            let r = workspace_root(root)?;
+            let path_arg = args.get("path").and_then(|v| v.as_str()).ok_or_else(
+                || json!({"code": -32602, "message": "Missing required argument `path`"}),
+            )?;
+            let path = resolve_bundle_path(path_arg, r)?;
+            let text = read_bundle_for_tool(&path)?;
+            let report = inspect_bundle(&text).map_err(|e| sync_error_json(&e))?;
+            let mut doc = serde_json::to_value(&report).unwrap_or(Value::Null);
+            doc["bundle_path"] = json!(path.display().to_string());
+            doc["beta"] = json!(true);
+            Ok(tool_text(&doc))
+        }
+        "vibe_assembly_sync_import" => {
+            let r = workspace_root(root)?;
+            // Confirmation gate first, before the bundle is even
+            // read: import is the one sync tool that writes, so
+            // an unconfirmed call changes nothing and learns
+            // nothing. A non-boolean confirm is a type error; a
+            // missing/false one is the structured refusal.
+            match args.get("confirm") {
+                Some(v) if v.as_bool() == Some(true) => {}
+                Some(v) if v.as_bool().is_none() => {
+                    return Err(json!({"code": -32602, "message": "`confirm` must be a boolean"}));
+                }
+                _ => {
+                    return Err(structured_error(
+                        "confirmation_required",
+                        "sync import requires explicit confirmation: pass \"confirm\": true to import (nothing was read or written)".to_string(),
+                        Some("inspect the bundle first with vibe_assembly_sync_inspect, then re-call with confirm: true"),
+                    ));
+                }
+            }
+            let path_arg = args.get("path").and_then(|v| v.as_str()).ok_or_else(
+                || json!({"code": -32602, "message": "Missing required argument `path`"}),
+            )?;
+            let apply_contents = mcp_bool_arg(args, "apply_contents")?;
+            let path = resolve_bundle_path(path_arg, r)?;
+            let text = read_bundle_for_tool(&path)?;
+            let report = import_bundle(r, &text, &ImportOptions { apply_contents })
+                .map_err(|e| sync_error_json(&e))?;
+            let mut doc = serde_json::to_value(&report).unwrap_or(Value::Null);
+            doc["bundle_path"] = json!(path.display().to_string());
+            doc["beta"] = json!(true);
+            Ok(tool_text(&doc))
+        }
+        "vibe_assembly_graph_health" => {
+            let r = workspace_root(root)?;
+            let max_cycles = mcp_bounded_count_arg(args, "max_cycles", 20, 200)?;
+            let max_candidates = mcp_bounded_count_arg(args, "max_candidates", 50, 500)?;
+            let repomap = RepoMap::scan(r);
+            // Text edges only, like CLI `graph` without
+            // --resolved: no rust-analyzer probe is spawned from
+            // an MCP call, and the report says so.
+            let graph = repomap.graph(&[]);
+            let cycles_total = graph.cycles.len();
+            let cycles: Vec<Value> = graph
+                .cycles
+                .iter()
+                .take(max_cycles)
+                .map(|cycle| json!(cycle))
+                .collect();
+            let candidates_total = graph.dead_candidates.len();
+            let ambiguous_inbound_total: usize = graph
+                .dead_candidates
+                .iter()
+                .map(|candidate| candidate.ambiguous_inbound)
+                .sum();
+            let candidates: Vec<Value> = graph
+                .dead_candidates
+                .iter()
+                .take(max_candidates)
+                .map(|candidate| {
+                    json!({
+                        "name": candidate.name,
+                        "file": candidate.file,
+                        "kind": candidate.kind,
+                        "ambiguous_inbound": candidate.ambiguous_inbound,
+                    })
+                })
+                .collect();
+            Ok(tool_text(&json!({
+                "files": repomap.total_files(),
+                "symbols": repomap.total_symbols(),
+                "ambiguous_edges": graph.ambiguous_edges,
+                "edges": "text edges only; SCIP-resolved edges not consulted",
+                "stale_reason": graph.stale_reason,
+                "cycles": {
+                    "total": cycles_total,
+                    "shown": cycles.len(),
+                    "omitted": cycles_total - cycles.len(),
+                    "basis": "strongly connected file sets over exact/resolved import edges only",
+                    "items": cycles,
+                },
+                "dead_code_candidates": {
+                    "total": candidates_total,
+                    "shown": candidates.len(),
+                    "omitted": candidates_total - candidates.len(),
+                    "ambiguous_inbound_total": ambiguous_inbound_total,
+                    "note": "candidates only — never claimed dead; macros, reflection, FFI, trait dispatch, and external callers are invisible to text edges, and ambiguous inbound targets are counted, not claimed",
+                    "items": candidates,
+                },
+            })))
+        }
         unknown => Err(json!({
             "code": -32601,
             "message": format!("Unknown tool: {unknown}")
@@ -2181,6 +2839,13 @@ mod tests {
         assert!(names.contains(&"vibe_assembly_diagnose_blocks"));
         assert!(names.contains(&"vibe_assembly_tournament_step"));
         assert!(names.contains(&"vibe_assembly_computer_use_dry_run"));
+        assert!(names.contains(&"vibe_assembly_chat_list"));
+        assert!(names.contains(&"vibe_assembly_chat_show"));
+        assert!(names.contains(&"vibe_assembly_chat_ask"));
+        assert!(names.contains(&"vibe_assembly_sync_export"));
+        assert!(names.contains(&"vibe_assembly_sync_inspect"));
+        assert!(names.contains(&"vibe_assembly_sync_import"));
+        assert!(names.contains(&"vibe_assembly_graph_health"));
     }
 
     #[test]
@@ -3075,6 +3740,479 @@ mod tests {
         let doc = tool_doc(&resp);
         assert!(doc.get("files").is_some(), "json repomap must carry files");
         let bad = call_tool(&root, "vibe_assembly_repomap", json!({"format": "yaml"}));
+        assert_eq!(bad["error"]["code"], -32602);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ADR-120: chat / sync / graph-health MCP surface.
+
+    fn seed_chat(root: &Path, id: &str) {
+        let conversation = Conversation::new(id.to_string(), "Gate speed".to_string(), None);
+        create_conversation(root, &conversation).unwrap();
+        append_message(
+            root,
+            id,
+            &ChatMessage::new(ChatRole::User, "why is the gate slow?"),
+        )
+        .unwrap();
+        append_message(
+            root,
+            id,
+            &ChatMessage::new(ChatRole::Assistant, "compile dominates").with_call(Some(ChatCall {
+                role: "chat".to_string(),
+                model: "deepseek-flash-free".to_string(),
+                system_bytes: 1_024,
+                user_bytes: 2_560,
+                completion_bytes: 512,
+                latency_ms: 1_250,
+                succeeded: true,
+            })),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn mcp_chat_list_show_and_refusal_shapes() {
+        let root = mcp_temp_root("chat-list");
+        seed_chat(&root, "chat-alpha");
+
+        let resp = call_tool(&root, "vibe_assembly_chat_list", json!({}));
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["total"], 1);
+        assert_eq!(doc["conversations"][0]["id"], "chat-alpha");
+        assert_eq!(doc["conversations"][0]["title"], "Gate speed");
+        assert_eq!(doc["conversations"][0]["user_turns"], 1);
+        assert_eq!(doc["errors"].as_array().unwrap().len(), 0);
+
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_chat_show",
+            json!({"chat_id": "chat-alpha"}),
+        );
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["messages_total"], 2);
+        assert_eq!(doc["messages"][1]["call"]["model"], "deepseek-flash-free");
+        assert_eq!(doc["messages"][1]["call"]["latency_ms"], 1_250);
+
+        // Tail bounds the messages and states the total.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_chat_show",
+            json!({"chat_id": "chat-alpha", "tail": 1}),
+        );
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["messages_shown"], 1);
+        assert_eq!(doc["messages_total"], 2);
+        assert_eq!(doc["messages"][0]["role"], "assistant");
+
+        // Unknown, malformed, and out-of-range refusals are
+        // structured, with stable kinds.
+        let unknown = call_tool(
+            &root,
+            "vibe_assembly_chat_show",
+            json!({"chat_id": "chat-nope"}),
+        );
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert_eq!(unknown["error"]["data"]["kind"], "unknown_chat");
+        let invalid = call_tool(
+            &root,
+            "vibe_assembly_chat_show",
+            json!({"chat_id": "../escape"}),
+        );
+        assert_eq!(invalid["error"]["data"]["kind"], "invalid_chat_id");
+        let bad_limit = call_tool(&root, "vibe_assembly_chat_list", json!({"limit": 0}));
+        assert_eq!(bad_limit["error"]["code"], -32602);
+
+        // A corrupt conversation is named in list errors and
+        // refused by show — never dropped, never half-read.
+        let chats = root.join(".ai").join("chats");
+        std::fs::write(chats.join("chat-broken.jsonl"), "{not json\n").unwrap();
+        let resp = call_tool(&root, "vibe_assembly_chat_list", json!({}));
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["total"], 1);
+        assert_eq!(doc["errors"].as_array().unwrap().len(), 1);
+        let corrupt = call_tool(
+            &root,
+            "vibe_assembly_chat_show",
+            json!({"chat_id": "chat-broken"}),
+        );
+        assert_eq!(corrupt["error"]["data"]["kind"], "corrupt_chat");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_chat_ask_offline_mock_creates_continues_and_never_writes_workspace() {
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = mcp_temp_root("chat-ask");
+        let lib_before = std::fs::read_to_string(root.join("lib.rs")).unwrap();
+
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_chat_ask",
+            json!({"question": "what does this repo do?", "offline_mock": true}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        assert!(doc["answer"].as_str().unwrap().contains("Offline mock"));
+        // No wire call: observability is null, never invented.
+        assert!(doc["call"].is_null(), "{doc}");
+        assert_eq!(doc["read_only"], true);
+        let chat_id = doc["chat_id"].as_str().unwrap().to_string();
+
+        // Continuing appends to the same thread.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_chat_ask",
+            json!({"question": "and the gate?", "chat_id": chat_id, "offline_mock": true}),
+        );
+        assert_eq!(tool_doc(&resp)["chat_id"], chat_id);
+        let shown = tool_doc(&call_tool(
+            &root,
+            "vibe_assembly_chat_show",
+            json!({"chat_id": chat_id}),
+        ));
+        assert_eq!(shown["messages_total"], 4);
+        assert_eq!(shown["user_turns"], 2);
+
+        // Unknown id refuses before any append or model call, and
+        // creates nothing.
+        let unknown = call_tool(
+            &root,
+            "vibe_assembly_chat_ask",
+            json!({"question": "hi", "chat_id": "chat-nope", "offline_mock": true}),
+        );
+        assert_eq!(unknown["error"]["data"]["kind"], "unknown_chat");
+        let list = tool_doc(&call_tool(&root, "vibe_assembly_chat_list", json!({})));
+        assert_eq!(list["total"], 1);
+
+        // Empty question and out-of-range caps refuse.
+        let empty = call_tool(
+            &root,
+            "vibe_assembly_chat_ask",
+            json!({"question": "  ", "offline_mock": true}),
+        );
+        assert_eq!(empty["error"]["code"], -32602);
+        let bad_cap = call_tool(
+            &root,
+            "vibe_assembly_chat_ask",
+            json!({"question": "hi", "offline_mock": true, "max_tokens": 0}),
+        );
+        assert_eq!(bad_cap["error"]["code"], -32602);
+
+        // Chat never wrote a workspace file.
+        assert_eq!(
+            std::fs::read_to_string(root.join("lib.rs")).unwrap(),
+            lib_before
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_chat_ask_external_role_is_refused_before_appending() {
+        let root = mcp_temp_root("chat-external");
+        std::fs::write(
+            root.join(".ai").join("agent_roles.json"),
+            r#"{ "version": 3, "roles": { "chat": { "model": "external" } } }"#,
+        )
+        .unwrap();
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_chat_ask",
+            json!({"question": "hi", "offline_mock": true}),
+        );
+        assert_eq!(resp["error"]["data"]["kind"], "external_chat_role");
+        let list = tool_doc(&call_tool(&root, "vibe_assembly_chat_list", json!({})));
+        assert_eq!(list["total"], 0, "refusal must not create a conversation");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_sync_export_inspect_import_round_trip_with_confirm_gate() {
+        let source = mcp_temp_root("sync-src");
+        seed_chat(&source, "chat-alpha");
+        std::fs::write(source.join(".env"), "TOKEN=secret-value\n").unwrap();
+
+        let resp = call_tool(
+            &source,
+            "vibe_assembly_sync_export",
+            json!({"path": "sync.va-sync.jsonl"}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["chats"], 1);
+        assert_eq!(doc["includes_contents"], false);
+        assert!(
+            doc["denied_paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == ".env"),
+            "denied paths stated locally: {doc}"
+        );
+        let bundle = std::fs::read_to_string(source.join("sync.va-sync.jsonl")).unwrap();
+        assert!(!bundle.contains("secret-value"), "secret content travelled");
+        assert!(
+            !bundle.contains(".env"),
+            "bundle advertises the secret path"
+        );
+
+        // Overwrite refuses without force; secret and .ai targets
+        // refuse outright.
+        let again = call_tool(
+            &source,
+            "vibe_assembly_sync_export",
+            json!({"path": "sync.va-sync.jsonl"}),
+        );
+        assert_eq!(again["error"]["data"]["kind"], "io");
+        let secret_target = call_tool(
+            &source,
+            "vibe_assembly_sync_export",
+            json!({"path": ".env", "force": true}),
+        );
+        assert_eq!(secret_target["error"]["data"]["kind"], "secret_path");
+        assert_eq!(
+            std::fs::read_to_string(source.join(".env")).unwrap(),
+            "TOKEN=secret-value\n",
+            "secret file untouched"
+        );
+        let ai_target = call_tool(
+            &source,
+            "vibe_assembly_sync_export",
+            json!({"path": ".ai/bundle.va-sync.jsonl", "force": true}),
+        );
+        assert_eq!(ai_target["error"]["data"]["kind"], "invalid_bundle_path");
+
+        let resp = call_tool(
+            &source,
+            "vibe_assembly_sync_inspect",
+            json!({"path": "sync.va-sync.jsonl"}),
+        );
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["checksums_verified"], true);
+        assert_eq!(doc["chats"], 1);
+
+        // Import into a fresh workspace: no confirm, no import.
+        let target = mcp_temp_root("sync-dst");
+        std::fs::copy(
+            source.join("sync.va-sync.jsonl"),
+            target.join("sync.va-sync.jsonl"),
+        )
+        .unwrap();
+        let unconfirmed = call_tool(
+            &target,
+            "vibe_assembly_sync_import",
+            json!({"path": "sync.va-sync.jsonl"}),
+        );
+        assert_eq!(
+            unconfirmed["error"]["data"]["kind"],
+            "confirmation_required"
+        );
+        let false_confirm = call_tool(
+            &target,
+            "vibe_assembly_sync_import",
+            json!({"path": "sync.va-sync.jsonl", "confirm": false}),
+        );
+        assert_eq!(
+            false_confirm["error"]["data"]["kind"],
+            "confirmation_required"
+        );
+        let typed = call_tool(
+            &target,
+            "vibe_assembly_sync_import",
+            json!({"path": "sync.va-sync.jsonl", "confirm": "yes"}),
+        );
+        assert_eq!(typed["error"]["code"], -32602);
+        let list = tool_doc(&call_tool(&target, "vibe_assembly_chat_list", json!({})));
+        assert_eq!(list["total"], 0, "unconfirmed import wrote something");
+
+        let resp = call_tool(
+            &target,
+            "vibe_assembly_sync_import",
+            json!({"path": "sync.va-sync.jsonl", "confirm": true}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["chats_added"], 1);
+        assert_eq!(doc["changed"], true);
+        let shown = tool_doc(&call_tool(
+            &target,
+            "vibe_assembly_chat_show",
+            json!({"chat_id": "chat-alpha"}),
+        ));
+        assert_eq!(shown["messages_total"], 2);
+
+        // Re-import is a stated no-change (append-only, idempotent).
+        let resp = call_tool(
+            &target,
+            "vibe_assembly_sync_import",
+            json!({"path": "sync.va-sync.jsonl", "confirm": true}),
+        );
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["changed"], false);
+        assert_eq!(doc["chats_added"], 0);
+        let _ = std::fs::remove_dir_all(&source);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn mcp_sync_import_rejects_secret_manifest_and_corrupt_bundle() {
+        use va_harness::sync_bundle::{canonical_json, sha256_hex};
+        let root = mcp_temp_root("sync-crafted");
+        // A checksum-valid bundle whose manifest aims at `.env`:
+        // every digest is correct, so only the denylist can stop
+        // it — and it must, before any write.
+        let payload = json!({
+            "path": ".env",
+            "size": 4,
+            "sha256": "0".repeat(64),
+        });
+        let header = json!({
+            "type": "sync_bundle_header",
+            "format": "vibe-assembly-sync-bundle",
+            "schema_version": 1,
+            "exported_at_ms": 1,
+            "origin": "crafted",
+            "includes_contents": false,
+            "counts": {"chats": 0, "runs": 0, "manifest_files": 1},
+        });
+        let entry = json!({
+            "type": "manifest_file",
+            "id": ".env",
+            "checksum": format!("sha256:{}", sha256_hex(canonical_json(&payload).as_bytes())),
+            "payload": payload,
+        });
+        let body = format!("{header}\n{entry}\n");
+        let trailer = json!({
+            "type": "sync_bundle_trailer",
+            "entry_count": 1,
+            "bundle_checksum": format!("sha256:{}", sha256_hex(body.as_bytes())),
+        });
+        std::fs::write(
+            root.join("crafted.va-sync.jsonl"),
+            format!("{body}{trailer}\n"),
+        )
+        .unwrap();
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_sync_import",
+            json!({"path": "crafted.va-sync.jsonl", "confirm": true, "apply_contents": true}),
+        );
+        assert_eq!(resp["error"]["data"]["kind"], "invalid_entry", "{resp}");
+        assert!(
+            resp["error"]["data"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("secret denylist"),
+            "{resp}"
+        );
+        assert!(!root.join(".env").exists(), "crafted bundle wrote .env");
+
+        // Corrupt/truncated and edited bundles fail closed with
+        // the CLI's structured kinds.
+        std::fs::write(root.join("truncated.va-sync.jsonl"), "{\"type\":").unwrap();
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_sync_inspect",
+            json!({"path": "truncated.va-sync.jsonl"}),
+        );
+        assert_eq!(resp["error"]["data"]["kind"], "corrupt_bundle");
+
+        let exported = call_tool(
+            &root,
+            "vibe_assembly_sync_export",
+            json!({"path": "real.va-sync.jsonl"}),
+        );
+        assert_eq!(exported["result"]["isError"], false, "{exported}");
+        let text = std::fs::read_to_string(root.join("real.va-sync.jsonl")).unwrap();
+        std::fs::write(
+            root.join("edited.va-sync.jsonl"),
+            text.replacen("lib.rs", "lib.rx", 1),
+        )
+        .unwrap();
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_sync_inspect",
+            json!({"path": "edited.va-sync.jsonl"}),
+        );
+        assert_eq!(resp["error"]["data"]["kind"], "checksum_mismatch");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_graph_health_cycles_candidates_bounded_and_labelled() {
+        let root = mcp_temp_root("graph-health");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("a.rs"),
+            "use crate::b::bee;\npub fn aye() { bee(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("b.rs"),
+            "use crate::c::cee;\npub fn bee() { cee(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("c.rs"),
+            "use crate::a::aye;\npub fn cee() { aye(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("e.rs"),
+            "fn orphan_helper() {}\nfn dup() {}\npub fn call_dup() { dup(); }\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("f.rs"), "fn dup() {}\n").unwrap();
+
+        let resp = call_tool(&root, "vibe_assembly_graph_health", json!({}));
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["cycles"]["total"], 1, "{doc}");
+        assert_eq!(
+            doc["cycles"]["items"][0],
+            json!(["src/a.rs", "src/b.rs", "src/c.rs"])
+        );
+        let candidates = &doc["dead_code_candidates"];
+        assert!(
+            candidates["note"]
+                .as_str()
+                .unwrap()
+                .contains("never claimed dead"),
+            "{candidates}"
+        );
+        let names: Vec<&str> = candidates["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert!(names.contains(&"orphan_helper"), "{names:?}");
+        // Ambiguous inbound is counted, its target never claimed.
+        assert!(doc["ambiguous_edges"].as_u64().unwrap() >= 1, "{doc}");
+        assert!(
+            candidates["ambiguous_inbound_total"].as_u64().unwrap() >= 1,
+            "{candidates}"
+        );
+
+        // Bounded output states what it omitted; bad bounds refuse.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_graph_health",
+            json!({"max_candidates": 1}),
+        );
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["dead_code_candidates"]["shown"], 1);
+        assert!(
+            doc["dead_code_candidates"]["omitted"].as_u64().unwrap() >= 1,
+            "{doc}"
+        );
+        let bad = call_tool(
+            &root,
+            "vibe_assembly_graph_health",
+            json!({"max_cycles": 0}),
+        );
         assert_eq!(bad["error"]["code"], -32602);
         let _ = std::fs::remove_dir_all(&root);
     }
