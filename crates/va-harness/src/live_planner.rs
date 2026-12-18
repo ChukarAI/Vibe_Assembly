@@ -7892,18 +7892,24 @@ impl LiveRouterPlanner {
         // workspace. An accepting review cannot override an
         // absent literal — that is exactly how the variant
         // fixture finished ok without its demanded main line.
-        let deterministic_missing: Vec<String> =
+        // ADR-134: the same override for a task-named flag
+        // whose parsed value is never read in non-test code
+        // (wave 44's `--limit`); ambiguous mappings stay
+        // unknown and are judged by the reviewer.
+        let flag_evidence = task_flag_evidence(&self.task_text(), &self.config.repo_root);
+        let mut deterministic_missing: Vec<String> =
             missing_task_literal_criteria(&self.task_text(), &self.config.repo_root)
                 .into_iter()
                 .map(|criterion| {
                     format!("task literal `{criterion}` is absent from the workspace source")
                 })
                 .collect();
+        deterministic_missing.extend(missing_task_flag_criteria(&flag_evidence));
         let mut expanded = false;
         let (complete, missing) = loop {
             self.completion_reviews += 1;
             let attempt = self.completion_reviews;
-            let prompt = self.completion_review_prompt(session, expanded);
+            let prompt = self.completion_review_prompt(session, expanded, &flag_evidence);
             let (complete, missing, judged) = match self.complete_json(
                 "boss",
                 &prompt,
@@ -8040,7 +8046,12 @@ impl LiveRouterPlanner {
     /// head the TASK names means incomplete even when the file's
     /// size looks plausible; do not demand quality beyond the
     /// TASK.
-    fn completion_review_prompt(&self, session: &Session, expanded: bool) -> String {
+    fn completion_review_prompt(
+        &self,
+        session: &Session,
+        expanded: bool,
+        flag_evidence: &[TaskFlagEvidence],
+    ) -> String {
         // ADR-126: name the deterministic literal criteria and
         // their presence so the reviewer judges with the same
         // evidence the override enforces.
@@ -8064,6 +8075,29 @@ impl LiveRouterPlanner {
                 "DETERMINISTIC TASK LITERALS (checked in workspace source; an ABSENT literal means the task is incomplete):\n{lines}\n\n"
             )
         };
+        // ADR-134: the applied-flag evidence the override
+        // enforces, in the same present/ABSENT terms; unknown
+        // mappings are stated as unknown, not absent.
+        let flag_section = if flag_evidence.is_empty() {
+            String::new()
+        } else {
+            let lines = flag_evidence
+                .iter()
+                .map(|item| {
+                    let state = match item.verdict {
+                        TaskFlagVerdict::Applied => "applied",
+                        TaskFlagVerdict::Absent => "ABSENT",
+                        TaskFlagVerdict::Unknown => "unknown",
+                    };
+                    format!("- `--{}`: {state} — {}", item.flag, item.detail)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "DETERMINISTIC TASK FLAGS (checked in workspace source; ABSENT means the flag is parsed but its value is never read in non-test code, so the task is incomplete; unknown means the flag-to-field mapping could not be determined deterministically — judge it from the evidence):\n{lines}\n\n"
+            )
+        };
+        let deterministic_sections = format!("{criteria_section}{flag_section}");
         format!(
             "COMPLETION REVIEW — judge whether the TASK below is complete in the workspace as it stands now.\n\n\
              TASK\n{}\n\n\
@@ -8089,7 +8123,7 @@ impl LiveRouterPlanner {
                 },
             ),
             self.verification_summary(),
-            criteria_section,
+            deterministic_sections,
             COMPLETION_REVIEW_SCHEMA,
         )
     }
@@ -9861,6 +9895,777 @@ fn missing_task_literal_criteria(task: &str, root: &Path) -> Vec<String> {
         }
     }
     remaining
+}
+
+/// ADR-134: deterministic applied-flag evidence for flags the
+/// TASK itself names (`--limit`). Wave 44's dogfood completed
+/// with `--limit` parsed but its value never applied to the
+/// listing, and the completion review accepted on symbol
+/// evidence: the gate proves the code compiles, the review
+/// sees the flag exists, and neither proves the parsed value
+/// is read anywhere. Like ADR-126's task literals, the check
+/// is deterministic and shown present/ABSENT/unknown in the
+/// review prompt, and an accepting review cannot override an
+/// ABSENT flag.
+///
+/// The mapping must be clear before absence is claimed
+/// (fail-closed, but a false ABSENT burns the rejection
+/// bound exactly like a false literal did in wave 43):
+/// - A clap-style field declaration (`#[arg(long)] limit: ..`
+///   or an explicit `#[arg(long = "max-rows")] rows: ..`) is
+///   a clear flag-to-field mapping. Declared and never read
+///   in non-test code (no `.field` access, no bare use of the
+///   destructured/renamed binding beyond the pattern itself)
+///   is ABSENT. Reads in `#[cfg(test)]` modules, test files,
+///   comments, strings, and parse tests do not count: a parse
+///   test reading the field is precisely the wave-44 shape.
+/// - No declaration, a manual parse site (`"--limit"` matched
+///   by hand, argparse/commander shapes), several declaration
+///   sites with reads that cannot be attributed to one of
+///   them, or a scan cut by its bounds is unknown — stated
+///   in the prompt, judged by the reviewer, never ABSENT.
+/// - Several declaration sites and zero reads anywhere is
+///   still ABSENT: whichever command the task meant, none of
+///   them applies the value.
+///
+/// Known limit, stated honestly: a value read only for
+/// validation (the wave-44 `--limit 0` check) but not applied
+/// to the behaviour it controls reads as applied here. This
+/// catches parsed-but-never-read, not partially applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TaskFlagVerdict {
+    Applied,
+    Absent,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+struct TaskFlagEvidence {
+    /// Flag name without the leading `--`.
+    flag: String,
+    verdict: TaskFlagVerdict,
+    detail: String,
+}
+
+/// Long flags the TASK names, de-duplicated, capped at 8.
+/// `--help`/`--version` are parser-provided, never the task's
+/// to implement, so they are not criteria.
+fn task_flag_criteria(task: &str) -> Vec<String> {
+    let bytes = task.as_bytes();
+    let mut flags: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'-'
+            && bytes[i + 1] == b'-'
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_')))
+            && bytes.get(i + 2).is_some_and(|b| b.is_ascii_lowercase())
+        {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_lowercase()
+                    || bytes[end].is_ascii_digit()
+                    || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            let name = task[start..end].trim_end_matches('-');
+            if name.len() >= 2
+                && !name.contains("--")
+                && !matches!(name, "help" | "version")
+                && !flags.iter().any(|f| f == name)
+            {
+                flags.push(name.to_string());
+                if flags.len() >= 8 {
+                    break;
+                }
+            }
+            i = end.max(i + 2);
+        } else {
+            i += 1;
+        }
+    }
+    flags
+}
+
+/// Blank comments (and, unless `keep_strings`, string/char
+/// literals) to spaces, preserving char count and newlines so
+/// line shapes and spans stay aligned between the two forms.
+/// A `.limit` mentioned in a doc comment or help string is
+/// not a read; a `"--limit"` parse literal must survive in
+/// the keep-strings form for declaration detection.
+fn strip_comments(source: &str, keep_strings: bool) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let blank = |out: &mut Vec<char>, c: char| out.push(if c == '\n' { '\n' } else { ' ' });
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                blank(&mut out, chars[i]);
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            let mut depth = 0usize;
+            while i < chars.len() {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    blank(&mut out, chars[i]);
+                    blank(&mut out, chars[i + 1]);
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    blank(&mut out, chars[i]);
+                    blank(&mut out, chars[i + 1]);
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    blank(&mut out, chars[i]);
+                    i += 1;
+                }
+            }
+        } else if c == '"'
+            || (c == 'r'
+                && (next == Some('"')
+                    || (next == Some('#')
+                        && chars[i + 1..].iter().take_while(|&&h| h == '#').count() >= 1
+                        && chars.get(
+                            i + 1 + chars[i + 1..].iter().take_while(|&&h| h == '#').count(),
+                        ) == Some(&'"')))
+                && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_')))
+        {
+            // String or raw string literal.
+            let hashes = if c == 'r' {
+                chars[i + 1..].iter().take_while(|&&h| h == '#').count()
+            } else {
+                0
+            };
+            let mut j = i + if c == 'r' { 1 + hashes + 1 } else { 1 };
+            let mut closed = false;
+            while j < chars.len() {
+                if hashes == 0 && chars[j] == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '"' && (0..hashes).all(|h| chars.get(j + 1 + h) == Some(&'#')) {
+                    j += 1 + hashes;
+                    closed = true;
+                    break;
+                }
+                if hashes == 0 && chars[j] == '\n' {
+                    break;
+                }
+                j += 1;
+            }
+            let end = if closed { j } else { j.min(chars.len()) };
+            for &ch in &chars[i..end] {
+                if keep_strings {
+                    out.push(ch);
+                } else {
+                    blank(&mut out, ch);
+                }
+            }
+            i = end;
+        } else if c == '\'' && (next == Some('\\') || chars.get(i + 2) == Some(&'\'')) {
+            // Char literal (a lifetime `'a` has no closing
+            // quote in this position and falls through).
+            let mut j = i + 1;
+            while j < chars.len() && j <= i + 12 {
+                if chars[j] == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '\'' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            let end = j.min(chars.len());
+            for &ch in &chars[i..end] {
+                if keep_strings {
+                    out.push(ch);
+                } else {
+                    blank(&mut out, ch);
+                }
+            }
+            i = end;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Char spans of `#[cfg(test)] mod ... { ... }` bodies in
+/// string-stripped code, so test-only reads and declarations
+/// can be blanked from both stripped forms (they share char
+/// positions).
+fn test_module_spans(code_no_strings: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = code_no_strings.chars().collect();
+    let text: String = chars.iter().collect();
+    let mut spans = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(found) = text[search_from..].find("#[cfg(test)]") {
+        let attr_at = search_from + found;
+        // Char index of the attribute (byte offsets differ
+        // only where non-ASCII precedes it).
+        let attr_char = text[..attr_at].chars().count();
+        search_from = attr_at + "#[cfg(test)]".len();
+        // The module must follow closely: `mod name {`.
+        let window_end = (attr_char + 240).min(chars.len());
+        let window: String = chars[attr_char..window_end].iter().collect();
+        let Some(mod_at) = window.find("mod ") else {
+            continue;
+        };
+        let after_mod = &window[mod_at + 4..];
+        let Some(brace_rel) = after_mod.find('{') else {
+            continue;
+        };
+        // Only an identifier (and whitespace) may sit between
+        // `mod` and the brace, or this is some other item.
+        if !after_mod[..brace_rel]
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c.is_whitespace())
+        {
+            continue;
+        }
+        let brace_char = attr_char + window[..mod_at + 4 + brace_rel].chars().count();
+        let mut depth = 0usize;
+        let mut end = chars.len();
+        for (offset, &ch) in chars[brace_char..].iter().enumerate() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = brace_char + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        spans.push((attr_char, end));
+    }
+    spans
+}
+
+fn blank_char_spans(text: &str, spans: &[(usize, usize)]) -> String {
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    text.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            if c != '\n' && spans.iter().any(|(start, end)| i >= *start && i < *end) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Whether `word` occurs in `text` on identifier boundaries.
+fn word_present(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        let before_ok = at == 0
+            || !text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let after = &text[at + word.len()..];
+        let after_ok = !after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        before_ok && after_ok
+    })
+}
+
+/// The field identifier a declaration line declares
+/// (`pub limit: Option<usize>,` -> `limit`), or `None` when
+/// the line is not a `name: Type` field shape.
+fn declared_field_name(line: &str) -> Option<String> {
+    let mut rest = line.trim_start();
+    if let Some(after_pub) = rest.strip_prefix("pub") {
+        if after_pub.starts_with(|c: char| c.is_whitespace() || c == '(') {
+            rest = after_pub.trim_start();
+            if let Some(paren) = rest.strip_prefix('(') {
+                rest = paren.split_once(')')?.1.trim_start();
+            }
+        }
+    }
+    let ident_len = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .map(char::len_utf8)
+        .sum::<usize>();
+    if ident_len == 0
+        || !rest[..ident_len]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+    {
+        return None;
+    }
+    let after = rest[ident_len..].trim_start();
+    if after.starts_with(':') && !after.starts_with("::") {
+        Some(rest[..ident_len].to_string())
+    } else {
+        None
+    }
+}
+
+/// Clap-style declaration sites for one flag in one file:
+/// the field name each `#[arg(long)]` / `#[clap(long)]`
+/// attribute maps the flag to. A bare `long` maps only when
+/// the field is the flag's snake_case name; an explicit
+/// `long = "name"` maps to whatever field follows it.
+/// Several attributes may share a line (inline enum-variant
+/// fields), so each attribute occurrence is judged on its
+/// own bracket-balanced span.
+fn flag_declaration_fields(code_with_strings: &str, flag: &str, field: &str) -> Vec<String> {
+    let mut declarations = Vec::new();
+    let mut search_from = 0usize;
+    while search_from < code_with_strings.len() {
+        let next_arg = code_with_strings[search_from..]
+            .find("#[arg(")
+            .map(|at| search_from + at);
+        let next_clap = code_with_strings[search_from..]
+            .find("#[clap(")
+            .map(|at| search_from + at);
+        let Some(attr_at) = [next_arg, next_clap].into_iter().flatten().min() else {
+            break;
+        };
+        // Bracket-balanced attribute span, strings honoured
+        // so a `]` in help text cannot close it early.
+        let bytes = code_with_strings.as_bytes();
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut attr_end = code_with_strings.len();
+        for (offset, &byte) in bytes[attr_at..].iter().enumerate() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => in_string = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        attr_end = attr_at + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let attr = &code_with_strings[attr_at..attr_end];
+        search_from = attr_end;
+        if !word_present(attr, "long") {
+            continue;
+        }
+        // Explicit `long = "name"` wins over the field name.
+        let explicit = attr.find("long").and_then(|at| {
+            let after = attr[at + 4..].trim_start();
+            let after_eq = after.strip_prefix('=')?.trim_start();
+            let quoted = after_eq.strip_prefix('"')?;
+            let close = quoted.find('"')?;
+            Some(quoted[..close].to_string())
+        });
+        // The field follows the attribute, past any further
+        // attributes and blanked doc-comment lines.
+        let mut rest = code_with_strings[attr_end..].trim_start();
+        while let Some(after_attr) = rest.strip_prefix("#[") {
+            let Some(close) = after_attr.find(']') else {
+                break;
+            };
+            rest = after_attr[close + 1..].trim_start();
+        }
+        let Some(declared) = declared_field_name(rest.lines().next().unwrap_or("")) else {
+            continue;
+        };
+        match &explicit {
+            Some(name) if name == flag => declarations.push(declared),
+            Some(_) => {}
+            None if declared == field => declarations.push(declared),
+            None => {}
+        }
+    }
+    declarations
+}
+
+/// Reads of one identifier in string/comment-stripped,
+/// test-blanked code. With `field_access`, `.name` counts
+/// (a `.name(` method call does not: that is some other
+/// type's method, not this field). Bare `name` counts except
+/// where it only binds or labels: the declaration itself,
+/// struct-init/pattern labels (`name:`), pattern bindings
+/// before `=>`, `let`/`for` bindings, and fn-signature
+/// parameters. A destructured-but-unused binding therefore
+/// reads as zero, which is the point.
+fn identifier_read_count(code_no_strings: &str, name: &str, field_access: bool) -> usize {
+    let mut reads = 0usize;
+    for line in code_no_strings.lines() {
+        let trimmed = line.trim_start();
+        // Binding region of `let ... =` / `if let ... =`:
+        // occurrences before the `=` bind, they do not read.
+        let let_at = if trimmed.starts_with("let ")
+            || trimmed.starts_with("if let ")
+            || trimmed.starts_with("while let ")
+        {
+            Some(0)
+        } else {
+            line.find(" let ").map(|at| at + 1)
+        };
+        let binding_span = let_at.and_then(|start| {
+            line[start..]
+                .char_indices()
+                .find(|(offset, c)| {
+                    let at = start + offset;
+                    *c == '='
+                        && !line[..at].ends_with(['=', '!', '<', '>'])
+                        && !line[at + 1..].starts_with(['=', '>'])
+                })
+                .map(|(offset, _)| (start, start + offset))
+        });
+        let arrow_at = line.find("=>");
+        let fn_signature = [
+            "fn ",
+            "pub fn ",
+            "pub(crate) fn ",
+            "async fn ",
+            "pub async fn ",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix));
+        for (at, _) in line.match_indices(name) {
+            let before = &line[..at];
+            let after = &line[at + name.len()..];
+            if before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                || after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            // An assignment target (`self.limit = ..`,
+            // `limit = ..`) stores a value; it does not read
+            // the parsed one.
+            let assignment_target = {
+                let after_trimmed = after.trim_start();
+                after_trimmed.starts_with('=')
+                    && !after_trimmed.starts_with("==")
+                    && !after_trimmed.starts_with("=>")
+            };
+            if before.ends_with('.') {
+                // `.name` field access (not `..name`, not a
+                // `.name(` method call on another type).
+                if field_access
+                    && !before.ends_with("..")
+                    && !after.trim_start().starts_with('(')
+                    && !assignment_target
+                {
+                    reads += 1;
+                }
+                continue;
+            }
+            if assignment_target {
+                continue;
+            }
+            // `name:` labels (declaration, struct init,
+            // pattern rename) and `name::` paths never read
+            // the parsed value.
+            if after.starts_with(':') {
+                continue;
+            }
+            if binding_span.is_some_and(|(start, end)| at >= start && at < end) {
+                continue;
+            }
+            // Pattern bindings before `=>` bind; a guard
+            // (`if name > 0 =>`) reads.
+            if arrow_at.is_some_and(|arrow| at < arrow) && !before.contains(" if ") {
+                continue;
+            }
+            // `let name` / `for name` / `mut name` bind.
+            let before_trimmed = before.trim_end();
+            if ["let", "for", "mut"]
+                .iter()
+                .any(|kw| before_trimmed == *kw || before_trimmed.ends_with(&format!(" {kw}")))
+            {
+                continue;
+            }
+            // Fn-signature parameters bind; a one-line body
+            // after `{` reads.
+            if fn_signature && !before.contains('{') {
+                continue;
+            }
+            reads += 1;
+        }
+    }
+    reads
+}
+
+/// Reads of a flag's field: `.field` accesses plus bare uses
+/// of the destructured binding and of any pattern rename
+/// (`Runs { limit: max_rows, .. }` then `max_rows`).
+fn flag_field_read_count(code_no_strings: &str, field: &str) -> usize {
+    let mut reads = identifier_read_count(code_no_strings, field, true);
+    let mut aliases: Vec<String> = Vec::new();
+    for line in code_no_strings.lines() {
+        let trimmed = line.trim_start();
+        let pattern_shaped = line.contains("=>")
+            || trimmed.starts_with("let ")
+            || trimmed.starts_with("if let ")
+            || trimmed.starts_with("while let ")
+            || line.contains(" let ");
+        if !pattern_shaped || declared_field_name(line).as_deref() == Some(field) {
+            continue;
+        }
+        for (at, _) in line.match_indices(field) {
+            let after = line[at + field.len()..].trim_start();
+            let Some(after_colon) = after.strip_prefix(':') else {
+                continue;
+            };
+            if after_colon.starts_with(':') {
+                continue;
+            }
+            let alias = after_colon.trim_start();
+            let alias_len = alias
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if alias_len == 0 {
+                continue;
+            }
+            let alias = &alias[..alias_len];
+            // A type (`limit: Option<..>`) is a declaration,
+            // not a rename; bindings are lowercase/`_`-led.
+            if alias
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                && alias != field
+                && !aliases.iter().any(|a| a == alias)
+            {
+                aliases.push(alias.to_string());
+            }
+        }
+    }
+    for alias in &aliases {
+        reads += identifier_read_count(code_no_strings, alias, false);
+    }
+    reads
+}
+
+/// ADR-134 evidence for every flag the TASK names, from a
+/// bounded workspace walk with the inventory rules (excluded
+/// trees, secret denylist, no symlinks, prose and test files
+/// excluded). A scan cut by its bounds can only downgrade an
+/// ABSENT to unknown, never invent one.
+fn task_flag_evidence(task: &str, root: &Path) -> Vec<TaskFlagEvidence> {
+    let flags = task_flag_criteria(task);
+    if flags.is_empty() {
+        return Vec::new();
+    }
+    // (keep-strings form, no-strings form), test modules
+    // blanked from both.
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut complete = true;
+    let mut visited = 0usize;
+    let mut read_total = 0u64;
+    let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&dir)) else {
+            complete = false;
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_INVENTORY_ENTRIES_VISITED || read_total > 16 * 1024 * 1024 {
+                complete = false;
+                break;
+            }
+            let rel = dir.join(entry.file_name());
+            let Ok(file_type) = entry.file_type() else {
+                complete = false;
+                continue;
+            };
+            if file_type.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !matches!(
+                    name.as_str(),
+                    "target" | ".ai" | ".git" | "node_modules" | "tests"
+                ) && !is_secret_read_path(&rel)
+                {
+                    stack.push(rel);
+                }
+            } else if file_type.is_file()
+                && !is_secret_read_path(&rel)
+                && is_source_like_path(&rel)
+                && !matches!(rel.extension().and_then(|e| e.to_str()), Some("md" | "txt"))
+            {
+                let file_name = entry.file_name().to_string_lossy().to_string();
+                if file_name.ends_with("_test.rs") || file_name.starts_with("test_") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    complete = false;
+                    continue;
+                };
+                if meta.len() > 4 * 1024 * 1024 {
+                    // A declaration or read could hide in the
+                    // skipped file; absence cannot be claimed.
+                    complete = false;
+                    continue;
+                }
+                read_total += meta.len();
+                match std::fs::read_to_string(root.join(&rel)) {
+                    Ok(content) => {
+                        let with_strings = strip_comments(&content, true);
+                        let no_strings = strip_comments(&content, false);
+                        let spans = test_module_spans(&no_strings);
+                        files.push((
+                            blank_char_spans(&with_strings, &spans),
+                            blank_char_spans(&no_strings, &spans),
+                        ));
+                    }
+                    Err(_) => complete = false,
+                }
+            }
+        }
+    }
+
+    flags
+        .into_iter()
+        .map(|flag| {
+            let field = flag.replace('-', "_");
+            let mut declarations: Vec<String> = Vec::new();
+            let mut manual_parse = false;
+            for (with_strings, _) in &files {
+                declarations.extend(flag_declaration_fields(with_strings, &flag, &field));
+                if !manual_parse {
+                    manual_parse = ["\"", "'"].iter().any(|quote| {
+                        with_strings.contains(&format!("{quote}--{flag}{quote}"))
+                            || with_strings.contains(&format!("{quote}--{flag}="))
+                    });
+                }
+            }
+            let mut declared_fields: Vec<String> = Vec::new();
+            for declared in &declarations {
+                if !declared_fields.contains(declared) {
+                    declared_fields.push(declared.clone());
+                }
+            }
+            let reads: usize = declared_fields
+                .iter()
+                .map(|declared| {
+                    files
+                        .iter()
+                        .map(|(_, no_strings)| flag_field_read_count(no_strings, declared))
+                        .sum::<usize>()
+                })
+                .sum();
+            let (verdict, detail) = if declarations.is_empty() {
+                if manual_parse {
+                    (
+                        TaskFlagVerdict::Unknown,
+                        "parsed manually (no clap-style field declaration), so the \
+                         flag-to-field mapping is unclear"
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        TaskFlagVerdict::Unknown,
+                        "no declaration found in workspace source, so it cannot be \
+                         told deterministically whether this flag is this \
+                         workspace's to implement"
+                            .to_string(),
+                    )
+                }
+            } else if reads == 0 && complete {
+                (
+                    TaskFlagVerdict::Absent,
+                    format!(
+                        "field `{}` is declared/parsed but never read in non-test code",
+                        declared_fields.join("`, `")
+                    ),
+                )
+            } else if reads == 0 {
+                (
+                    TaskFlagVerdict::Unknown,
+                    format!(
+                        "field `{}` has no read in the scanned source, but the \
+                         scan was cut by its bounds, so absence cannot be claimed",
+                        declared_fields.join("`, `")
+                    ),
+                )
+            } else if declarations.len() > 1 {
+                (
+                    TaskFlagVerdict::Unknown,
+                    format!(
+                        "declared in {} places with {reads} read(s) that cannot be \
+                         attributed to one declaration",
+                        declarations.len()
+                    ),
+                )
+            } else {
+                (
+                    TaskFlagVerdict::Applied,
+                    format!(
+                        "field `{}` is read in non-test code ({reads} read(s))",
+                        declared_fields.join("`, `")
+                    ),
+                )
+            };
+            TaskFlagEvidence {
+                flag,
+                verdict,
+                detail,
+            }
+        })
+        .collect()
+}
+
+/// ADR-134: the deterministic missing items an accepting
+/// completion review cannot override — task-named flags
+/// whose parsed value is never read in non-test code.
+fn missing_task_flag_criteria(evidence: &[TaskFlagEvidence]) -> Vec<String> {
+    evidence
+        .iter()
+        .filter(|item| item.verdict == TaskFlagVerdict::Absent)
+        .map(|item| {
+            format!(
+                "task flag `--{}` is parsed but its value is never read in \
+                 non-test code ({}) — apply the parsed value in the code path \
+                 it controls, not only in the parser or its tests",
+                item.flag, item.detail
+            )
+        })
+        .collect()
 }
 
 /// Whether a completion-review prompt's evidence was cut by the
@@ -22992,6 +23797,153 @@ mod tests {
     }
 
     #[test]
+    fn task_flag_parsed_but_unapplied_is_absent_until_read() {
+        // ADR-134, the wave-44 shape: `--limit` declared and
+        // parsed, a parse test reads the field, the listing
+        // path never does. That is ABSENT, and an accepting
+        // review cannot override it. Destructuring the binding
+        // without using it is still absent; applying it (bare
+        // use, `.field` access, or a pattern rename) is not.
+        let root = temp_root("flag-applied");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let task = "Add a `--limit <N>` flag to `runs` that shows only the last N runs; `--json` keeps working.";
+        assert_eq!(task_flag_criteria(task), vec!["limit", "json"]);
+        assert_eq!(
+            task_flag_criteria("run with --help or --version, then --limit=2 --limit 3"),
+            vec!["limit"]
+        );
+        let write_main = |body: &str| {
+            std::fs::write(root.join("src/main.rs"), body).unwrap();
+        };
+        let verdict = |flag: &str| {
+            task_flag_evidence(task, &root)
+                .into_iter()
+                .find(|item| item.flag == flag)
+                .unwrap()
+                .verdict
+        };
+
+        // Parsed, parse-tested, never applied.
+        write_main(
+            "enum Cmd { Runs { #[arg(long)] limit: Option<usize>, #[arg(long)] json: bool } }\n\
+             fn dispatch(cmd: Cmd) -> usize { match cmd { Cmd::Runs { json, .. } => json as usize } }\n\
+             #[cfg(test)]\nmod tests { #[test] fn parses() { let c = parse(); assert_eq!(c.limit, Some(2)); } }\n",
+        );
+        assert_eq!(verdict("limit"), TaskFlagVerdict::Absent);
+        assert_eq!(verdict("json"), TaskFlagVerdict::Applied);
+        let missing = missing_task_flag_criteria(&task_flag_evidence(task, &root));
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].contains("--limit"), "{missing:?}");
+
+        // Destructured but unused: still absent.
+        write_main(
+            "enum Cmd { Runs { #[arg(long)] limit: Option<usize>, #[arg(long)] json: bool } }\n\
+             fn dispatch(cmd: Cmd) -> usize { match cmd { Cmd::Runs { limit, json } => json as usize } }\n",
+        );
+        assert_eq!(verdict("limit"), TaskFlagVerdict::Absent);
+
+        // Applied through the destructured binding.
+        write_main(
+            "enum Cmd { Runs { #[arg(long)] limit: Option<usize>, #[arg(long)] json: bool } }\n\
+             fn dispatch(cmd: Cmd, rows: &mut Vec<i32>) { match cmd { Cmd::Runs { limit, json } => { if json {} if let Some(n) = limit { rows.truncate(n); } } } }\n",
+        );
+        assert_eq!(verdict("limit"), TaskFlagVerdict::Applied);
+        assert!(missing_task_flag_criteria(&task_flag_evidence(task, &root)).is_empty());
+
+        // Applied through a pattern rename and `.field` access.
+        write_main(
+            "struct Args { #[arg(long)] limit: Option<usize>, #[arg(long)] json: bool }\n\
+             fn dispatch(args: Args, rows: &mut Vec<i32>) { let Args { limit: max_rows, json } = args; if json {} rows.truncate(max_rows.unwrap_or(usize::MAX)); }\n",
+        );
+        assert_eq!(verdict("limit"), TaskFlagVerdict::Applied);
+        write_main(
+            "struct Args { #[arg(long)] limit: Option<usize>, #[arg(long)] json: bool }\n\
+             fn dispatch(args: &Args, rows: &mut Vec<i32>) { if args.json {} rows.truncate(args.limit.unwrap_or(usize::MAX)); }\n",
+        );
+        assert_eq!(verdict("limit"), TaskFlagVerdict::Applied);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_flag_ambiguous_mapping_is_unknown_not_absent() {
+        // ADR-134 fail-closed boundary: only a clear
+        // flag-to-field mapping can be ABSENT. Manual parsing,
+        // no declaration, and several declarations with
+        // unattributable reads are stated unknown; an explicit
+        // `long = "..."` rename is a clear mapping.
+        let root = temp_root("flag-ambiguous");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let write_main = |body: &str| {
+            std::fs::write(root.join("src/main.rs"), body).unwrap();
+        };
+        let verdict = |task: &str, flag: &str| {
+            task_flag_evidence(task, &root)
+                .into_iter()
+                .find(|item| item.flag == flag)
+                .unwrap()
+                .verdict
+        };
+
+        // Manual parse: no field declaration to map to.
+        write_main(
+            "fn main() { let mut n = 0; for arg in std::env::args() { if arg == \"--limit\" { n = 1; } } println!(\"{n}\"); }\n",
+        );
+        assert_eq!(
+            verdict("Add `--limit <N>`", "limit"),
+            TaskFlagVerdict::Unknown
+        );
+        // No trace at all: may not be this workspace's flag.
+        assert_eq!(
+            verdict("Pass `--frobnicate` to the tool", "frobnicate"),
+            TaskFlagVerdict::Unknown
+        );
+        assert!(missing_task_flag_criteria(&task_flag_evidence(
+            "Add `--limit <N>` and `--frobnicate`",
+            &root
+        ))
+        .is_empty());
+
+        // Two declarations, reads exist but cannot be
+        // attributed to one command: unknown, not applied.
+        write_main(
+            "enum Cmd { A { #[arg(long)] json: bool }, B { #[arg(long)] json: bool } }\n\
+             fn dispatch(cmd: Cmd) -> bool { match cmd { Cmd::A { json } => json, Cmd::B { .. } => false } }\n",
+        );
+        assert_eq!(
+            verdict("Keep `--json` working", "json"),
+            TaskFlagVerdict::Unknown
+        );
+        // Two declarations, zero reads anywhere: absent.
+        write_main(
+            "enum Cmd { A { #[arg(long)] json: bool }, B { #[arg(long)] json: bool } }\n\
+             fn dispatch(cmd: Cmd) -> bool { match cmd { Cmd::A { .. } => false, Cmd::B { .. } => false } }\n",
+        );
+        assert_eq!(
+            verdict("Keep `--json` working", "json"),
+            TaskFlagVerdict::Absent
+        );
+
+        // Explicit rename: `--max-rows` maps to field `rows`.
+        write_main(
+            "struct Args { #[arg(long = \"max-rows\")] rows: Option<usize> }\n\
+             fn dispatch(args: &Args) -> usize { 0 }\n",
+        );
+        assert_eq!(
+            verdict("Add `--max-rows <N>`", "max-rows"),
+            TaskFlagVerdict::Absent
+        );
+        write_main(
+            "struct Args { #[arg(long = \"max-rows\")] rows: Option<usize> }\n\
+             fn dispatch(args: &Args) -> usize { args.rows.unwrap_or(usize::MAX) }\n",
+        );
+        assert_eq!(
+            verdict("Add `--max-rows <N>`", "max-rows"),
+            TaskFlagVerdict::Applied
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn scope_abort_outside_files_requires_phrase_and_outside_file() {
         // ADR-126: both halves required.
         let root = temp_root("scope-abort");
@@ -23611,7 +24563,7 @@ mod tests {
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
         let plan_prompt = user_prompt_of(&bodies[0]);
-        let review_prompt = planner.completion_review_prompt(&session, false);
+        let review_prompt = planner.completion_review_prompt(&session, false, &[]);
         // The reviewer sees the placeholder head and the real
         // file's head, and is told to judge on them.
         assert!(
