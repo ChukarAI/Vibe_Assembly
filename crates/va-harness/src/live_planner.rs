@@ -777,6 +777,12 @@ pub struct LiveRouterPlanner {
     /// (ADR-098): eval reports it so an atomic-mechanism
     /// effect is measured, not assumed from pass rates.
     atomic_step_count: u32,
+    /// Well-formedness counters (ADR-131): envelope coercions
+    /// and JSON extractions the harness had to perform on
+    /// model replies. Eval reports them per attempt so format
+    /// compliance is measured per model, not assumed.
+    envelope_repair_count: u32,
+    json_extraction_count: u32,
     /// Consecutive format failures in the current step (ADR-083):
     /// unparseable/truncated replies counted in `complete_json`,
     /// empty actions and malformed reads counted in
@@ -1202,6 +1208,8 @@ impl LiveRouterPlanner {
             code_read_count: 0,
             duplicate_orientation_count: 0,
             atomic_step_count: 0,
+            envelope_repair_count: 0,
+            json_extraction_count: 0,
             format_failure_streak: 0,
             format_failure_step: 0,
             transport_retry_spent_ms: 0,
@@ -1553,6 +1561,25 @@ impl LiveRouterPlanner {
     /// Parallel steps declared so far (ADR-119).
     pub fn parallel_step_count(&self) -> u32 {
         self.parallel_step_count
+    }
+
+    /// Well-formedness counters (ADR-131): (envelope repairs,
+    /// JSON extractions) across every role.
+    pub fn well_formedness_counts(&self) -> (u32, u32) {
+        (self.envelope_repair_count, self.json_extraction_count)
+    }
+
+    /// The edit format dispatched for the code role
+    /// (ADR-131 registry): Weak coders are offered whole-file
+    /// rewrites first-pass for in-cap target files.
+    pub fn code_edit_format(&self) -> crate::edit_format::EditFormat {
+        let model = self
+            .models
+            .get("code")
+            .map(String::as_str)
+            .or_else(|| self.config.role_models.get("code").map(String::as_str))
+            .unwrap_or("");
+        crate::edit_format::edit_format_for(model, self.role_tier("code"))
     }
 
     /// Last graph test-selection decision (ADR-099):
@@ -3169,6 +3196,7 @@ impl LiveRouterPlanner {
         match parse_envelope_reply(kind, &cleaned) {
             ReplyParse::Strict(value) => Some(value),
             ReplyParse::Extracted(extraction) => {
+                self.json_extraction_count += 1;
                 self.emit(
                     AgentEventKind::JsonExtraction {
                         role: role.to_string(),
@@ -3200,6 +3228,7 @@ impl LiveRouterPlanner {
         session: &Session,
     ) -> Value {
         for repair in repair_envelope(kind, &mut value) {
+            self.envelope_repair_count += 1;
             self.emit(
                 AgentEventKind::InputRepair {
                     role: role.to_string(),
@@ -4748,7 +4777,14 @@ impl LiveRouterPlanner {
     /// first-pass Code role never gets a rewrite offer, so the normal
     /// path is unchanged.
     fn rewrite_candidates(&self) -> Vec<PathBuf> {
-        if !self.is_debug_round() {
+        // ADR-131: a Weak coder's registry format is
+        // whole-file, so the rewrite offer is first-pass for
+        // in-cap target files — bounded slices already inline
+        // them whole, and weak-model well-formedness is far
+        // higher whole-file than block/diff (Aider). Other
+        // tiers keep the debug-only offer below.
+        let whole_file = self.code_edit_format() == crate::edit_format::EditFormat::WholeFile;
+        if !whole_file && !self.is_debug_round() {
             return Vec::new();
         }
         let mut files: Vec<PathBuf> = self
@@ -4762,8 +4798,9 @@ impl LiveRouterPlanner {
         files
             .into_iter()
             .filter(|f| {
-                self.failed_verifications.get(f).copied().unwrap_or(0)
-                    >= REWRITE_AFTER_FAILED_VERIFICATIONS
+                (whole_file
+                    || self.failed_verifications.get(f).copied().unwrap_or(0)
+                        >= REWRITE_AFTER_FAILED_VERIFICATIONS)
                     && std::fs::metadata(self.config.repo_root.join(f))
                         .map(|m| m.len() as usize <= REWRITE_MAX_BYTES)
                         .unwrap_or(false)
@@ -5219,7 +5256,7 @@ impl LiveRouterPlanner {
             let is_rewrite = rewrite_files.contains(file);
             let full_section = if content.len() <= REFERENCE_MAX_BYTES {
                 let note = if is_rewrite {
-                    "rewrite mode: block patches already failed on this file, so you may return the complete corrected file in \"rewrite\" instead"
+                    "rewrite mode: you may return the complete corrected file in \"rewrite\" instead of block patches"
                 } else {
                     "full content for reference: struct fields, method signatures, and dispatch code the patch must reuse"
                 };
@@ -7547,8 +7584,16 @@ impl LiveRouterPlanner {
                 REWRITE_MAX_BYTES
             )));
         }
+        // Offered = Weak-tier first-pass whole-file
+        // (ADR-131 candidate set), or debug-eligible after
+        // repeated verification failures. The failure count
+        // is checked directly, not via the candidate set:
+        // a debug round's targets may already have rotated
+        // by the time the rewrite reply lands.
         let failures = self.failed_verifications.get(&file).copied().unwrap_or(0);
-        if failures < REWRITE_AFTER_FAILED_VERIFICATIONS {
+        if failures < REWRITE_AFTER_FAILED_VERIFICATIONS
+            && !self.rewrite_candidates().contains(&file)
+        {
             return Err(EngineError::Aborted(format!(
                 "rewrite for {} was not offered: block patches have not failed on it yet ({} failed verifications)",
                 display_rel_path(&file),

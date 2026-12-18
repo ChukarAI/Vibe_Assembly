@@ -253,6 +253,25 @@ pub struct EvalRunReport {
     /// model change. `standard` in reports written before ADR-081.
     #[serde(default)]
     pub code_tier: va_core::model_profile::StrengthTier,
+    /// Edit format dispatched for the code role (ADR-131
+    /// registry): `block` or `whole_file`.
+    #[serde(default)]
+    pub edit_format: String,
+    /// Well-formedness (ADR-131): patch attempts emitted,
+    /// attempts that never landed (anchor/hash failure or
+    /// edit-time compile rejection), whole-file rewrites
+    /// applied, envelope coercions, and JSON extractions.
+    /// Well-formed rate = (attempts - failures) / attempts.
+    #[serde(default)]
+    pub patch_attempts: u32,
+    #[serde(default)]
+    pub patch_apply_failures: u32,
+    #[serde(default)]
+    pub rewrites_applied: u32,
+    #[serde(default)]
+    pub envelope_repairs: u32,
+    #[serde(default)]
+    pub json_extractions: u32,
     pub cost_micros: u64,
     /// Engine wall time (check command excluded).
     pub wall_ms: u64,
@@ -545,6 +564,12 @@ fn run_attempt_in(
         .with_context_window(ContextWindowConfig::default())
         .with_stagnation_policy(StagnationPolicy::EscalateTournament)
         .with_deadline(Duration::from_millis(run_timeout_ms))
+        // Production configuration: real runs capture a gate
+        // baseline (ADR-118), which also arms the edit-time
+        // compile check (ADR-130). Eval measuring a
+        // baseline-less engine would not measure the shipped
+        // harness.
+        .with_gate_baseline(crate::baseline::GateBaselineSetting::Auto)
         .with_tool_scopes(scopes);
     let mut session = Session::new();
     let started = Instant::now();
@@ -593,6 +618,12 @@ fn run_attempt_in(
         completion_bytes: total.completion_bytes,
         usage_by_role: usage,
         code_tier: planner.role_tier("code"),
+        edit_format: planner.code_edit_format().as_str().to_string(),
+        patch_attempts: stats.patch_attempts,
+        patch_apply_failures: stats.patch_apply_failures,
+        rewrites_applied: stats.rewrites_applied,
+        envelope_repairs: planner.well_formedness_counts().0,
+        json_extractions: planner.well_formedness_counts().1,
         cost_micros: planner.total_cost_micros(),
         wall_ms,
         check_exit: check.exit,
@@ -897,6 +928,33 @@ pub fn render_human(report: &EvalReport) -> String {
     match report.prompt_bytes_per_pass {
         Some(per_pass) => out.push_str(&format!("  prompt bytes per pass: {per_pass:.0}\n")),
         None => out.push_str("  prompt bytes per pass: n/a (no passes)\n"),
+    }
+    let attempts: u64 = report
+        .fixtures
+        .iter()
+        .flat_map(|f| &f.runs)
+        .map(|r| r.patch_attempts as u64)
+        .sum();
+    let apply_failures: u64 = report
+        .fixtures
+        .iter()
+        .flat_map(|f| &f.runs)
+        .map(|r| r.patch_apply_failures as u64)
+        .sum();
+    let repairs: u64 = report
+        .fixtures
+        .iter()
+        .flat_map(|f| &f.runs)
+        .map(|r| (r.envelope_repairs + r.json_extractions) as u64)
+        .sum();
+    if attempts > 0 {
+        out.push_str(&format!(
+            "  edit well-formedness: {}/{} patch attempts landed ({:.1}%), {} envelope repairs/extractions\n",
+            attempts - apply_failures,
+            attempts,
+            100.0 * (attempts - apply_failures) as f64 / attempts as f64,
+            repairs
+        ));
     }
     let reasons: Vec<String> = report
         .stop_reasons

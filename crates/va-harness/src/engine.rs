@@ -765,6 +765,15 @@ pub struct StepRecord {
 pub struct EngineStats {
     pub steps: u32,
     pub patches_applied: u32,
+    /// Patch/rewrite attempts the coder emitted (ADR-131
+    /// well-formedness denominator): applied + apply-failed +
+    /// edit-rejected.
+    pub patch_attempts: u32,
+    /// Attempts that never landed: unresolvable anchor/hash
+    /// or an edit-time compile rejection (ADR-130).
+    pub patch_apply_failures: u32,
+    /// Whole-file rewrites applied (ADR-131 format mix).
+    pub rewrites_applied: u32,
     pub verifications_run: u32,
     pub judge_rejections: u32,
     pub retries_used: u32,
@@ -1684,6 +1693,7 @@ impl Engine {
                     return Err(EngineError::from_abort(reason, stop_reason));
                 }
                 Action::Patch { path, op } => {
+                    self.stats.patch_attempts += 1;
                     self.check_write(&path, session)?;
                     let full = self.repo.join(&path);
                     let before = std::fs::read_to_string(&full)?;
@@ -1747,6 +1757,7 @@ impl Engine {
                     content,
                     expected_file_hash,
                 } => {
+                    self.stats.patch_attempts += 1;
                     self.check_write(&path, session)?;
                     let full = self.repo.join(&path);
                     let before = std::fs::read_to_string(&full)?;
@@ -2025,6 +2036,7 @@ impl Engine {
         planner: &mut P,
         session: &mut Session,
     ) -> Result<bool, EngineError> {
+        self.stats.patch_apply_failures += 1;
         self.emit(
             AgentEventKind::StepFinished {
                 action: label.to_string(),
@@ -2166,6 +2178,9 @@ impl Engine {
         let full = self.repo.join(path);
         va_core::runtime::AtomicStateSync::write_atomic(full.as_path(), after.as_bytes())?;
         self.stats.patches_applied += 1;
+        if edit_tier == "rewrite" {
+            self.stats.rewrites_applied += 1;
+        }
         self.refresh_working_set(path);
         // ADR-125: a successful write to a file ends that file's
         // write-stagnation streaks — the shape landed. Remaining
