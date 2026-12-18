@@ -1459,7 +1459,10 @@ pub struct PreviewTools {
 pub struct PreviewValidation {
     pub role: String,
     pub model: String,
-    /// `ok` | `unknown` | `external` | `local` | `unvalidated` | `mock`.
+    /// `ok` | `unknown` | `external` | `local` | `assignment` |
+    /// `unvalidated` | `mock`. `assignment` (ADR-123): the role had
+    /// no mapped model and the preview resolved it from the live
+    /// Router assignment, exactly as a run would.
     pub status: String,
 }
 
@@ -1486,9 +1489,11 @@ pub struct PreviewRefusal {
 
 /// A dry-run preview (ADR-026): everything a run WOULD do, computed
 /// without executing anything, writing anything, or calling any model.
-/// The only network call a preview may make is the read-only
-/// `GET /v1/models` metadata fetch for validation — never a chat
-/// completion. No run record is created, no lock is taken, no session
+/// The only network calls a preview may make are the read-only
+/// `GET /v1/models` metadata fetch for validation and, when a used
+/// role has no mapped model, the read-only `GET /v1/assignment`
+/// fetch that resolves it the way a run would (ADR-123) — never a
+/// chat completion. No run record is created, no lock is taken, no session
 /// is written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRunPreview {
@@ -1509,6 +1514,34 @@ pub struct AgentRunPreview {
     pub files: PreviewFiles,
     pub would_call_models: bool,
     pub refusal: Option<PreviewRefusal>,
+}
+
+/// Fill preview roles that have no mapped model from the live Router
+/// assignment (ADR-123): a run with no role map resolves each role
+/// from the assignment in `resolve_model`, so a preview that left
+/// those rows empty reported `would_run` with no model, no
+/// validation, and unknown cost for exactly the Router-path shape.
+/// Only empty, non-external rows fill, only from an assignment entry
+/// naming that role; anything else stays empty and is reported
+/// `unvalidated` as before. Returns how many rows filled.
+fn fill_preview_from_assignment(
+    preview_roles: &mut [PreviewRole],
+    assignment_roles: &[(String, String)],
+) -> usize {
+    let mut filled = 0;
+    for row in preview_roles.iter_mut() {
+        if row.external || !row.model.is_empty() {
+            continue;
+        }
+        if let Some((_, model)) = assignment_roles
+            .iter()
+            .find(|(mode, model)| mode == &row.role && !model.trim().is_empty())
+        {
+            row.model = model.clone();
+            filled += 1;
+        }
+    }
+    filled
 }
 
 /// Build a dry-run preview for a run request. Hard input errors (bad
@@ -1689,6 +1722,49 @@ pub fn preview_agent_run(
         match fetch_v1_models_detailed_with_auth(&auth, models_timeout_ms) {
             Ok(list) => {
                 advertised = list;
+                // ADR-123: roles with no mapped model resolve from
+                // the live assignment at run time; resolve them here
+                // too (read-only fetch, best-effort — an offline or
+                // malformed assignment leaves the rows empty and
+                // `unvalidated`, exactly as before).
+                let mut assignment_filled: Vec<String> = Vec::new();
+                if preview_roles
+                    .iter()
+                    .any(|r| !r.external && r.model.is_empty())
+                {
+                    if let Ok(endpoint) = resolve_router_endpoint() {
+                        let ctx = RequestContext {
+                            role: None,
+                            node_id: None,
+                            profile: Some(mode.as_str().to_string()),
+                            is_retry: false,
+                            reasoning_effort: ReasoningEffort::Auto,
+                        };
+                        let assignment = fetch_assignment_with_context(
+                            &endpoint.host,
+                            endpoint.port,
+                            &endpoint.assignment_path,
+                            &auth,
+                            &ctx,
+                            DEFAULT_CHAT_TIMEOUT_MS.min(2_000),
+                        );
+                        if assignment.status == RouterStatus::Live {
+                            let pairs: Vec<(String, String)> = assignment
+                                .roles
+                                .iter()
+                                .map(|r| (r.mode.clone(), r.model.clone()))
+                                .collect();
+                            let before: Vec<bool> =
+                                preview_roles.iter().map(|r| r.model.is_empty()).collect();
+                            fill_preview_from_assignment(&mut preview_roles, &pairs);
+                            for (row, was_empty) in preview_roles.iter().zip(before.iter()) {
+                                if *was_empty && !row.model.is_empty() {
+                                    assignment_filled.push(row.role.clone());
+                                }
+                            }
+                        }
+                    }
+                }
                 for outcome in validate_against_router(&roles, &advertised) {
                     let (role, model, status) = match outcome {
                         va_core::agent_roles::RoleValidation::Ok { role, model } => {
@@ -1724,6 +1800,16 @@ pub fn preview_agent_run(
                             role: row.role.clone(),
                             model: row.model.clone(),
                             status: "external".to_string(),
+                        });
+                    } else if assignment_filled.contains(&row.role) {
+                        // ADR-123: resolved from the live assignment,
+                        // stated as such — not `ok` (the map never
+                        // named it) and not a refusal (a run would
+                        // call exactly this model).
+                        validated.push(PreviewValidation {
+                            role: row.role.clone(),
+                            model: row.model.clone(),
+                            status: "assignment".to_string(),
                         });
                     } else if row.model.is_empty() {
                         validated.push(PreviewValidation {
@@ -1779,7 +1865,23 @@ pub fn preview_agent_run(
             }
         }
     }
-    let (estimate, basis) = estimate_cost(req, &roles, &advertised);
+    let (mut estimate, mut basis) = estimate_cost(req, &roles, &advertised);
+    // ADR-123: when the map named no model but the preview resolved
+    // every used role from the assignment and each resolved model is
+    // free or external, the cost is known ($0) — say so with its
+    // basis instead of the map-only "unknown".
+    if estimate.is_none()
+        && !preview_roles.is_empty()
+        && preview_roles
+            .iter()
+            .all(|r| r.external || (!r.model.is_empty() && is_free_model(&r.model, &advertised)))
+        && preview_roles.iter().any(|r| !r.external)
+    {
+        estimate = Some(0);
+        basis =
+            "every model this run will use is free via the Router (assignment-resolved in preview)"
+                .to_string();
+    }
     let would_call_models = !req.offline_mock
         && preview_roles
             .iter()
@@ -3228,6 +3330,48 @@ mod tests {
         assert!(preview.files.note.contains("cannot be known"));
         assert!(!crate::agent_runs::runs_dir(&root).exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_assignment_fill_only_fills_empty_unmapped_roles() {
+        // ADR-123: the Router-path preview shape — no role map, the
+        // assignment names boss/code/debug. Mapped and external rows
+        // never fill; a role the assignment does not name stays
+        // empty (reported `unvalidated`, never invented).
+        let row = |role: &str, model: &str, external: bool| PreviewRole {
+            role: role.to_string(),
+            model: model.to_string(),
+            external,
+            local: false,
+            local_tier: None,
+            fallbacks: Vec::new(),
+            tools: PreviewTools {
+                patch: false,
+                verify: false,
+            },
+            role_cap_micros: None,
+            max_tokens: 8192,
+            call_timeout_ms: DEFAULT_CHAT_TIMEOUT_MS,
+        };
+        let mut rows = vec![
+            row("boss", "", false),
+            row("code", "mapped/model", false),
+            row("debug", "", true),
+            row("judge", "", false),
+        ];
+        let assignment = vec![
+            (
+                "boss".to_string(),
+                "openrouter/z-ai/glm-5.3:free".to_string(),
+            ),
+            ("code".to_string(), "other/model".to_string()),
+            ("debug".to_string(), "other/model".to_string()),
+        ];
+        assert_eq!(fill_preview_from_assignment(&mut rows, &assignment), 1);
+        assert_eq!(rows[0].model, "openrouter/z-ai/glm-5.3:free");
+        assert_eq!(rows[1].model, "mapped/model");
+        assert!(rows[2].model.is_empty());
+        assert!(rows[3].model.is_empty());
     }
 
     #[test]
