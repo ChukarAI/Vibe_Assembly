@@ -118,6 +118,24 @@ and the MCP-first agent binary.
   is bounded by the run deadline with a checkpoint first — sandbox
   timeouts kill the whole process group, so a grandchild holding the
   output pipes cannot unbound execution.
+- **Edit-time compile check (ADR-130)** — a patch that breaks
+  compilation is rejected and rolled back immediately with the pinned
+  compiler evidence, instead of cascading into later steps; deferred
+  for multi-file intermediate states, armed only on a passing gate
+  baseline.
+- **Edit-format registry (ADR-131)** — weak coders are offered
+  whole-file rewrites first-pass for in-cap target files (their
+  measured well-formedness is far higher whole-file than block/diff);
+  every eval run now reports edit well-formedness (patch attempts
+  landed, envelope repairs/extractions).
+- **Observation masking (ADR-132)** — old session observations render
+  as one-line placeholders instead of verbatim stale output; no LLM
+  summarisation anywhere in the loop. Repro-test-first was evaluated
+  and deferred: local failures are transport/gate-shape, not
+  candidate-selection.
+- **Gate errors as fixes (ADR-133)** — every pinned diagnostic carries
+  a deterministic `fix:` remediation line for its error shape; patch
+  errors state the corrective action.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
@@ -133,7 +151,9 @@ and the MCP-first agent binary.
   itself was complete). Earlier baselines (41/45 at 29,085
   B/pass, 15 fixtures; v2.9.0-era 10/12 at 31,454 B/pass) used
   different fixture sets/pairs — new baselines, not harness-only
-  claims. Small-n variance applies throughout.
+  claims. Waves 45–48 each held target fixtures 9/9 at repeat 3;
+  full repeat-1 ranged 15/16–16/16. Small-n variance applies
+  throughout.
 
 ## Known limits (honest labels)
 

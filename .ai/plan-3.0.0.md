@@ -79,6 +79,12 @@ sync stays labelled beta and the bundle moves as a file.
   unapplied-limit acceptance). Release notes and this plan brought
   current to ADR-129; eval repeat-3 confirmation recorded in the
   changelog.
+- **Waves 45–48 — DONE (ADR-130…133):** harness-research adopt queue —
+  edit-time compile rejection, edit-format registry + well-formedness
+  measurement, deterministic observation masking (repro-first
+  evaluated and deferred on local evidence), gate errors phrased as
+  fixes. Each wave target fixtures 9/9 repeat 3, full repeat 1
+  15/16–16/16. Release notes and this plan current to ADR-133.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.
