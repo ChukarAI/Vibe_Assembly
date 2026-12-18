@@ -694,6 +694,14 @@ pub struct LiveRouterPlanner {
     /// refusal — but only twice, so a Boss that keeps planning
     /// the wrong scope still aborts honestly.
     scope_replans: u32,
+    /// ADR-128: identifiers a slice-coverage abort named as
+    /// missing from the shown slice (`RunsCommand` in the
+    /// wave-43 dogfood). They ride the relevance ranking as
+    /// verbatim mentions on later code prompts, so the
+    /// defining and usage blocks the coder proved it needs
+    /// enter the supplement instead of the same slice being
+    /// replanned verbatim.
+    slice_expansion_identifiers: Vec<String>,
     /// Patch actions produced by one Code response.
     pending_actions: VecDeque<Action>,
     /// The last block we patched, as `(file, signature)`. The signature lets
@@ -1176,6 +1184,7 @@ impl LiveRouterPlanner {
             completion_review_rejections: 0,
             pending_completion_missing: Vec::new(),
             scope_replans: 0,
+            slice_expansion_identifiers: Vec::new(),
             pending_actions: VecDeque::new(),
             last_patch: None,
             failed_verifications: BTreeMap::new(),
@@ -1671,6 +1680,7 @@ impl LiveRouterPlanner {
         self.completion_review_rejections = 0;
         self.pending_completion_missing.clear();
         self.scope_replans = 0;
+        self.slice_expansion_identifiers.clear();
         self.pending_actions.clear();
         self.last_diagnostics.clear();
         self.last_patch = None;
@@ -1934,6 +1944,20 @@ impl LiveRouterPlanner {
         std::fs::read_to_string(path).unwrap_or_else(|_| {
             "No .ai/active_task.md found. Inspect the repository and report done.".to_string()
         })
+    }
+
+    /// Task text for relevance ranking: the task plus any
+    /// identifiers a slice-coverage abort proved missing
+    /// (ADR-128), appended as verbatim mentions so their
+    /// defining/usage blocks earn the verbatim boost. The
+    /// prompt's TASK section itself is untouched.
+    fn ranking_task_text(&self) -> String {
+        let mut text = self.task_text();
+        for identifier in &self.slice_expansion_identifiers {
+            text.push(' ');
+            text.push_str(identifier);
+        }
+        text
     }
 
     /// Whether the TASK section of the code prompt carried a real
@@ -4921,7 +4945,7 @@ impl LiveRouterPlanner {
             let specific: Vec<u64> = hashes.iter().flatten().copied().collect();
             let mut large_note = String::new();
             let relevant_ranked = if large_file {
-                ranked_task_relevant_blocks(&content, &self.task_text())
+                ranked_task_relevant_blocks(&content, &self.ranking_task_text())
             } else {
                 Vec::new()
             };
@@ -6228,7 +6252,16 @@ impl LiveRouterPlanner {
                 // rollback contract, parallel children stay
                 // slice-local, and an abort naming no outside
                 // file is respected verbatim.
-                if self.plan_atomic.is_none()
+                // ADR-128: an atomic step that has patched
+                // nothing yet has nothing to roll back, so a
+                // coverage/scope abort may still convert
+                // (wave-43 dogfood: Boss planned atomic, the
+                // coder aborted on the unshown definition,
+                // and the exclusion made it terminal).
+                if self
+                    .plan_atomic
+                    .as_ref()
+                    .is_none_or(|a| a.patched_files.is_empty())
                     && !self.parallel_child
                     && self.scope_replans < 2
                 {
@@ -6237,23 +6270,51 @@ impl LiveRouterPlanner {
                         &self.config.repo_root,
                         &self.plan_targets,
                     );
-                    if !outside.is_empty() {
+                    // ADR-128: the in-scope twin — the coder
+                    // proves blocks it needs were not shown
+                    // (wave-43 dogfood: the `RunsCommand`
+                    // definition never entered the supplement,
+                    // and resume replanned the identical slice
+                    // into the identical abort). The named
+                    // identifiers ride the ranking as verbatim
+                    // mentions and the Boss replans with the
+                    // proof, under the same two-per-segment cap.
+                    let coverage = if outside.is_empty() {
+                        abort_coverage_identifiers(&reason)
+                    } else {
+                        Vec::new()
+                    };
+                    if !outside.is_empty() || !coverage.is_empty() {
                         self.scope_replans += 1;
-                        self.pending_completion_missing = vec![format!(
-                            "the previous step's scope excluded {} — the coder proved the root cause lives there: {}; plan a step that targets {}",
-                            outside
-                                .iter()
-                                .map(|f| display_rel_path(f))
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            truncate_chars(&reason, 400),
-                            outside
-                                .iter()
-                                .map(|f| display_rel_path(f))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )];
+                        for identifier in &coverage {
+                            if !self.slice_expansion_identifiers.contains(identifier) {
+                                self.slice_expansion_identifiers.push(identifier.clone());
+                            }
+                        }
+                        self.pending_completion_missing = vec![if outside.is_empty() {
+                            format!(
+                                "the previous step's slice did not show the blocks defining {} — the coder proved it cannot patch without them: {}; plan a step that targets those definition blocks",
+                                coverage.join(", "),
+                                truncate_chars(&reason, 400),
+                            )
+                        } else {
+                            format!(
+                                "the previous step's scope excluded {} — the coder proved the root cause lives there: {}; plan a step that targets {}",
+                                outside
+                                    .iter()
+                                    .map(|f| display_rel_path(f))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                truncate_chars(&reason, 400),
+                                outside
+                                    .iter()
+                                    .map(|f| display_rel_path(f))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        }];
                         self.boss_done = false;
+                        self.plan_atomic = None;
                         self.plan_targets.clear();
                         self.plan_parallel_groups.clear();
                         self.verification_emitted = false;
@@ -6869,7 +6930,7 @@ impl LiveRouterPlanner {
                                 ),
                                 2048,
                                 &BTreeSet::new(),
-                                &ranked_task_relevant_blocks(&content, &self.task_text()),
+                                &ranked_task_relevant_blocks(&content, &self.ranking_task_text()),
                             ),
                             key: format!("index:{label}:{:016X}", hash_file(&content)),
                             file: label,
@@ -6900,7 +6961,7 @@ impl LiveRouterPlanner {
                             ),
                             2048,
                             &BTreeSet::new(),
-                            &ranked_task_relevant_blocks(&content, &self.task_text()),
+                            &ranked_task_relevant_blocks(&content, &self.ranking_task_text()),
                         ),
                         key: format!("index:{label}:{:016X}", hash_file(&content)),
                         file: label,
@@ -10131,6 +10192,83 @@ fn scope_abort_outside_files(reason: &str, root: &Path, targets: &[Target]) -> V
         .into_iter()
         .filter(|file| !targets.iter().any(|t| &t.file == file))
         .collect()
+}
+
+/// ADR-128: identifiers a slice-coverage abort names as
+/// missing from the shown slice. Both halves are required —
+/// a coverage phrase ("not in the shown slice", "not shown",
+/// "not covered by any listed block", "reads are denied")
+/// and at least one backticked identifier-shaped name
+/// (camelCase or snake_case, the ranking's verbatim shape;
+/// `path::Name` contributes `Name`). An ordinary refusal
+/// returns empty and is respected verbatim. Bounded to six
+/// identifiers so a verbose abort cannot flood the ranking.
+fn abort_coverage_identifiers(reason: &str) -> Vec<String> {
+    let lower = reason.to_lowercase();
+    let coverage_phrase = [
+        "not in the shown slice",
+        "not in the slice",
+        "outside the slice",
+        "not shown",
+        "not covered by any listed block",
+        "not among the shown",
+        "not in the shown",
+        "reads are denied",
+        "reads/graph queries are denied",
+        "no further reads are permitted",
+        "within the shown blocks",
+        "none of those blocks appear",
+        "not in the targeted set",
+        "no valid block hash",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    // Structural fallback (wave-43 retries kept inventing
+    // new phrasings: "the slice omits ...", "needs the
+    // block ... to be shown"): a shown/slice/targeted
+    // reference plus a cannot/needs/omits/missing verb is
+    // the same claim in other words. The identifier
+    // requirement below still gates conversion.
+    let structural =
+        (lower.contains("shown") || lower.contains("slice") || lower.contains("targeted"))
+            && (lower.contains("cannot")
+                || lower.contains("needs")
+                || lower.contains("omits")
+                || lower.contains("missing")
+                || lower.contains("not "));
+    if !coverage_phrase && !structural {
+        return Vec::new();
+    }
+    let mut found: Vec<String> = Vec::new();
+    // Backticked names first (the coder's usual quoting),
+    // then unquoted names under a stricter shape — at
+    // least two uppercase letters or an underscore — so
+    // sentence-initial words (`Cannot`, `Adding`) never
+    // qualify while `RunsCommand` still does (wave-43
+    // dogfood retry aborted without any backticks).
+    let spans: Vec<&str> = reason.split('`').skip(1).step_by(2).collect();
+    for (strict, text) in [(false, spans.join(" ")), (true, reason.to_string())] {
+        for token in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            let uppercase = token.chars().filter(|c| c.is_uppercase()).count();
+            let identifier_shaped = token.len() >= 3
+                && token
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || c == '_')
+                && if strict {
+                    uppercase >= 2 || token.contains('_')
+                } else {
+                    uppercase >= 1 || token.contains('_')
+                };
+            if identifier_shaped && !found.iter().any(|f| f == token) {
+                found.push(token.to_string());
+                if found.len() >= 6 {
+                    return found;
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Files the verification output names that exist in the
@@ -22415,6 +22553,59 @@ mod tests {
         )
         .is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn abort_coverage_identifiers_requires_phrase_and_backticked_names() {
+        // ADR-128, wave-43 dogfood shape: the definition
+        // block never entered the supplement and resume
+        // replanned the identical slice.
+        let reason = "Cannot implement --limit for `runs` from the shown blocks.                       The `RunsCommand` enum definition is not in the shown                       slice and reads/graph queries are denied for this step;                       the `--json` listing block is not shown either.";
+        assert_eq!(
+            abort_coverage_identifiers(reason),
+            vec!["RunsCommand".to_string()]
+        );
+        // `path::Name` contributes its segments; plain
+        // lowercase words are not identifier-shaped (the
+        // ranking's verbatim shape), so they extract nothing.
+        assert_eq!(
+            abort_coverage_identifiers(
+                "`use renamecalc::compute_total;` is not covered by any listed block"
+            ),
+            vec!["compute_total".to_string()]
+        );
+        // The retry's phrasing: no "not shown", but the
+        // targeted-set claim plus named definitions.
+        assert_eq!(
+            abort_coverage_identifiers(
+                "Cannot implement --limit within the shown blocks: it requires                  editing the `AgentCommand::Runs { action, json }` variant                  and the `RunsCommand` enum. None of those blocks appear in                  the targeted set, and no further reads are permitted."
+            ),
+            vec![
+                "AgentCommand".to_string(),
+                "Runs".to_string(),
+                "RunsCommand".to_string()
+            ]
+        );
+        // Unquoted names under the stricter shape.
+        assert_eq!(
+            abort_coverage_identifiers(
+                "Cannot implement from the shown blocks. The RunsCommand enum                  definition and the listing code are not among the shown                  blocks, and no further reads are permitted this step."
+            ),
+            vec!["RunsCommand".to_string()]
+        );
+        // Structural phrasing without any listed phrase.
+        assert_eq!(
+            abort_coverage_identifiers(
+                "Cannot implement from the shown blocks: the slice omits the                  `RunsCommand` enum definition. Needs the block containing                  it to be shown."
+            ),
+            vec!["RunsCommand".to_string()]
+        );
+        // No coverage phrase: respected verbatim.
+        assert!(
+            abort_coverage_identifiers("I cannot do this; `RunsCommand` looks wrong.").is_empty()
+        );
+        // Coverage phrase but no identifier-shaped name.
+        assert!(abort_coverage_identifiers("the block is not shown").is_empty());
     }
 
     #[test]
