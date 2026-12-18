@@ -42,6 +42,7 @@ pub mod recipes;
 pub mod recursive;
 pub mod repomap;
 pub mod review;
+pub mod rules;
 pub mod sandbox;
 pub mod session;
 pub mod sync_bundle;

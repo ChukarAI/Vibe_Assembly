@@ -2320,9 +2320,19 @@ impl Engine {
             session,
         );
 
+        // ADR-136 summary-only coder return: the patch record the
+        // Boss replans from carries the size and line delta, never
+        // the patch body — enough to tell a stub fill from a
+        // one-line fix without re-reading the file.
         session.push(NodeKind::Patch {
             path: display_rel_path(path),
-            summary: format!("{} bytes → {}", before.len(), after.len()),
+            summary: format!(
+                "{} bytes → {}, {} lines → {}",
+                before.len(),
+                after.len(),
+                before.lines().count(),
+                after.lines().count()
+            ),
         });
         session.commit()?;
 

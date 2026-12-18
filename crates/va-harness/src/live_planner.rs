@@ -893,6 +893,19 @@ enum CodeOutcome {
     /// depth outside 1..=2: one corrective re-prompt, like
     /// `MalformedRead`, naming the sanctioned shape.
     MalformedGraphQuery(String),
+    /// A well-formed reply whose return breaks the slice
+    /// capability (ADR-136): a patch/rewrite aimed at a file
+    /// outside this step's allowlist, or more patches than the
+    /// return cap. Nothing from the reply is applied. One
+    /// corrective re-prompt names the bound; a repeat becomes an
+    /// abort carrying `abort_reason` — for a scope escape that
+    /// reason uses the ADR-126 planning-scope phrasing, so the
+    /// Boss replans around the named file instead of the run
+    /// dying on a capability the coder was told about.
+    ReturnViolation {
+        detail: String,
+        abort_reason: String,
+    },
 }
 
 /// Orientation budget per answering model in one code call
@@ -917,6 +930,23 @@ const MAX_FREE_DUPLICATE_ORIENTATION: u32 = 3;
 /// (ADR-102): trimmed, forward slashes, no leading `./`, no
 /// trailing slash. Symbol case is preserved — `Add` and `add`
 /// are different symbols and never dedupe into each other.
+/// Canonical spelling of a patch target for the ADR-136 slice
+/// allowlist: forward slashes, no leading `./`, and an absolute
+/// path inside the workspace reduced to its relative form (the
+/// engine's write check rejects absolute spellings later; the
+/// allowlist judges the file, not the spelling). `..` segments
+/// are kept, so a traversal spelling never matches an allowlist
+/// entry and is refused as a scope escape instead of reaching
+/// the engine's terminal path error.
+fn canonical_slice_path(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let mut out = display_rel_path(relative);
+    while let Some(rest) = out.strip_prefix("./") {
+        out = rest.to_string();
+    }
+    out
+}
+
 fn canonical_graph_target(text: &str) -> String {
     let mut out = text.trim().replace('\\', "/");
     while let Some(rest) = out.strip_prefix("./") {
@@ -4870,7 +4900,7 @@ impl LiveRouterPlanner {
             files.join(", ")
         };
         let deferred = if self.plan_remainder_files.is_empty() {
-            "The TASK may name more files than this step shows — the remaining files are handled in later steps.".to_string()
+            "Files the TASK names beyond this step are handled in later steps.".to_string()
         } else {
             format!(
                 "Files from the Boss plan deferred to later steps: {}.",
@@ -4882,7 +4912,7 @@ impl LiveRouterPlanner {
             )
         };
         format!(
-            "STEP SCOPE: This step edits only the blocks below (files: {current}). {deferred} Do not abort because other files are not shown here; patch this step's blocks, read a workspace file if you need context, or reply {{\"done\":true}}."
+            "STEP SCOPE: This step edits only the blocks below (files: {current}). {deferred} Patches to other files are rejected. Do not abort because other files are not shown here; patch this step's blocks, read a workspace file if you need context, or reply {{\"done\":true}}."
         )
     }
 
@@ -5514,6 +5544,16 @@ impl LiveRouterPlanner {
             // byte-identical to before ADR-086.
             None => "\n".to_string(),
         };
+        // ADR-136 glob-scoped workspace rules: `.ai/rules/*.md`
+        // guidance rides this slice only when a target file
+        // matches the rule's globs — deterministic, no Boss
+        // choice, no catalog. No rules dir or no match renders
+        // empty and the prompt stays byte-identical; a malformed
+        // rule refuses fail-closed naming the file, like recipes.
+        let slice_files: Vec<PathBuf> = files.iter().map(|(file, _)| file.clone()).collect();
+        let rules_section =
+            crate::rules::render_rules_section(&self.config.repo_root, &slice_files)
+                .map_err(EngineError::Aborted)?;
         // ADR-096 slice-from-graph: neighbour signatures (not
         // bodies) ride the slice so the coder orients without
         // reading neighbouring files whole. Tier-aware: weak
@@ -5570,12 +5610,13 @@ impl LiveRouterPlanner {
              - A FULL FILE marked \"for reference\" is context to reuse (structs, methods, dispatch), not a rewrite offer — patch the EXACT BLOCKS.\n\
              - Orient via graph before reading: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2, path takes \"to\" + hop bound; ambiguous claims no target; half a read round).\n\
              - Need unseen content? {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches; it is inlined and you are asked again. Non-empty workspace path only, secret-looking files refused, at most {MAX_READ_ROUNDS} read rounds per step. Files ≤{REFERENCE_MAX_BYTES} bytes inline whole; reads stay inlined later this step, so never re-ask.\n\
-             - No change needed: {{\"done\":true}}.\n{}\n{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
+             - No change needed: {{\"done\":true}}.\n{}\n{}{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
             self.task_text(),
             self.patch_schema(),
             rewrite_rules,
             self.step_scope_line(),
             recipe_section,
+            rules_section,
             block_sections,
             full_sections,
             neighbor_section,
@@ -5968,6 +6009,7 @@ impl LiveRouterPlanner {
         let mut empty_reprompt_used = false;
         let mut malformed_read_reprompt_used = false;
         let mut malformed_graph_reprompt_used = false;
+        let mut return_violation_reprompt_used = false;
         let mut abort_reprompt_spent_for: Vec<String> = Vec::new();
         let mut refused_models: Vec<String> = Vec::new();
         // ADR-061: set when the terminal abort is the last
@@ -6003,6 +6045,54 @@ impl LiveRouterPlanner {
                     "Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
                      Return either one or more patches (or a whole-file rewrite where one was offered), a graph_query, a \"read\" request naming a non-empty \"file\", or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
+                    self.patch_schema(),
+                ));
+                let reprompt = follow_up_prompt(&prompt, &follow_up);
+                value = self.complete_json(
+                    role,
+                    &reprompt,
+                    self.patch_schema(),
+                    session,
+                    EnvelopeKind::CodePatch,
+                )?;
+                outcome = self.interpret_code_value(&value, session)?;
+                outcome =
+                    self.handle_read_rounds(role, session, &prompt, outcome, &mut orientation)?;
+                continue;
+            }
+            if matches!(outcome, CodeOutcome::ReturnViolation { .. })
+                && !return_violation_reprompt_used
+            {
+                // ADR-136: the reply broke the slice capability
+                // (patch outside the allowlist, or over the return
+                // cap) and nothing from it was applied. One
+                // corrective re-prompt names the bound — the coder
+                // re-issues inside scope, or aborts naming the
+                // outside file, which the ADR-126 arm converts to
+                // a Boss replan. A second violation falls through
+                // to the match below and aborts with the same
+                // routing. No orientation budget is spent.
+                return_violation_reprompt_used = true;
+                let detail = match &outcome {
+                    CodeOutcome::ReturnViolation { detail, .. } => detail.clone(),
+                    _ => unreachable!(),
+                };
+                self.emit(
+                    AgentEventKind::EnvelopeRejected {
+                        role: role.to_string(),
+                        field: "patches".to_string(),
+                        detail: detail.clone(),
+                    },
+                    session,
+                );
+                let mut follow_up = format!(
+                    "Your previous reply was rejected: {detail}. Patch only the files this step shows, in at most the stated number of patches. If the root cause genuinely lives in a file outside this step's scope, reply with an \\\"abort\\\" string naming that file instead of patching it — the Boss will replan around it. "
+                );
+                follow_up.push_str(&reads_reminder(&orientation.sections));
+                follow_up.push_str(&format!(
+                    "Reply with ONLY JSON using exactly this schema:\n\
+                     {}\n\
+                     Return either one or more patches (or a whole-file rewrite where one was offered), a \\\"read\\\" request naming a non-empty \\\"file\\\", or {{\\\"done\\\":true}} if the ticket is already complete, or an \\\"abort\\\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
                     self.patch_schema(),
                 ));
                 let reprompt = follow_up_prompt(&prompt, &follow_up);
@@ -6294,6 +6384,14 @@ impl LiveRouterPlanner {
                 session,
             );
         }
+        // ADR-136: a second return violation in this call aborts
+        // through the ordinary abort arm, so a scope escape gets
+        // the ADR-126 Boss-replan conversion and an atomic step
+        // keeps its rollback contract.
+        let outcome = match outcome {
+            CodeOutcome::ReturnViolation { abort_reason, .. } => CodeOutcome::Abort(abort_reason),
+            other => other,
+        };
         match outcome {
             CodeOutcome::Done => {
                 // ADR-119: a parallel child's done is slice-local;
@@ -6623,7 +6721,99 @@ impl LiveRouterPlanner {
                 ),
                 stop_reason: None,
             }),
+            // Converted to Abort above (ADR-136); unreachable.
+            CodeOutcome::ReturnViolation { abort_reason, .. } => Ok(Action::Abort {
+                reason: abort_reason,
+                stop_reason: None,
+            }),
         }
+    }
+
+    /// The files this step's coder may patch (ADR-136): the
+    /// slice's target files, the declared atomic set, and files
+    /// this run already changed (a debug fix-up to an earlier
+    /// slice's file is not a scope escape — it was declared when
+    /// first patched). The sliced remainder is deliberately NOT
+    /// in the list: STEP SCOPE defers it to later steps, and a
+    /// coder that proves the root cause lives there aborts into
+    /// the ADR-126 replan, which absorbs it into scope properly.
+    /// A parallel child is narrower still — its own group's file
+    /// only (its remainder list holds the other groups' files,
+    /// ADR-119) — so the parent's conflict check becomes a
+    /// backstop instead of the only enforcement.
+    fn slice_allowlist(&self) -> BTreeSet<String> {
+        let mut allowed: BTreeSet<String> = self
+            .plan_targets
+            .iter()
+            .map(|t| canonical_slice_path(&self.config.repo_root, &t.file))
+            .collect();
+        if !self.parallel_child {
+            if let Some(atomic) = &self.plan_atomic {
+                allowed.extend(
+                    atomic
+                        .files
+                        .iter()
+                        .map(|f| canonical_slice_path(&self.config.repo_root, f)),
+                );
+            }
+            allowed.extend(
+                self.changed_files
+                    .iter()
+                    .map(|f| canonical_slice_path(&self.config.repo_root, f)),
+            );
+        }
+        allowed
+    }
+
+    /// Judge a parsed coder return against the slice capability
+    /// (ADR-136): allowlist first (the escape that matters), then
+    /// the patch-count cap — twice the tier's atomic target cap,
+    /// generous for a multi-block fix inside the shown files,
+    /// finite against a runaway return. `None` is a clean return.
+    fn return_violation(&self, patches: &[Action]) -> Option<CodeOutcome> {
+        let allowed = self.slice_allowlist();
+        let mut escaping: Vec<String> = Vec::new();
+        for action in patches {
+            let path = match action {
+                Action::Patch { path, .. } | Action::Rewrite { path, .. } => path,
+                _ => continue,
+            };
+            let canonical = canonical_slice_path(&self.config.repo_root, path);
+            if !allowed.contains(&canonical) && !escaping.contains(&canonical) {
+                escaping.push(canonical);
+            }
+        }
+        if !escaping.is_empty() {
+            let allowed_list = allowed.iter().cloned().collect::<Vec<_>>().join(", ");
+            let escaping_list = escaping.join(", ");
+            return Some(CodeOutcome::ReturnViolation {
+                detail: format!(
+                    "patch target(s) {escaping_list} are outside this step's scope; this step may only patch: {allowed_list}. Nothing from that reply was applied"
+                ),
+                // ADR-126 phrasing on purpose: the abort arm
+                // converts a scope abort naming an existing
+                // outside file into a bounded Boss replan.
+                abort_reason: format!(
+                    "patch target {escaping_list} is outside this step's scope (allowed: {allowed_list}); the root cause may live in {}",
+                    escaping[0]
+                ),
+            });
+        }
+        let role = self.action_role.as_deref().unwrap_or("code");
+        let cap = self.role_tier(role).atomic_step_caps().0 * 2;
+        if patches.len() > cap {
+            return Some(CodeOutcome::ReturnViolation {
+                detail: format!(
+                    "the reply carried {} patches, over this step's {cap}-patch return cap; nothing from that reply was applied",
+                    patches.len()
+                ),
+                abort_reason: format!(
+                    "coder return carried {} patches, over the {cap}-patch return cap for this step",
+                    patches.len()
+                ),
+            });
+        }
+        None
     }
 
     /// Interpret one code/debug reply: done, an explicit abort, the
@@ -6646,7 +6836,16 @@ impl LiveRouterPlanner {
         if let Some(reason) = value.get("abort").and_then(Value::as_str) {
             if !reason.trim().is_empty() {
                 self.note_format_success();
-                return Ok(CodeOutcome::Abort(reason.to_string()));
+                // ADR-136 summary-only return: the abort reason is
+                // the one free-text payload that rides back to the
+                // Boss/session, so it is capped like every other
+                // summary the harness renders (missing items ride
+                // at 400 chars); an unbounded reason would tax
+                // every later prompt that carries it.
+                return Ok(CodeOutcome::Abort(truncate_chars(
+                    reason,
+                    ABORT_REASON_MAX_CHARS,
+                )));
             }
         }
 
@@ -6681,6 +6880,25 @@ impl LiveRouterPlanner {
                     _ => true,
                 });
                 patches.insert(0, rewrite.clone());
+            }
+        }
+
+        // ADR-136 slice capability, enforced in the harness, not
+        // just stated in STEP SCOPE: every patch/rewrite in the
+        // return must aim at this step's allowlist (see
+        // `slice_allowlist`), and the return's patch count is
+        // capped. Before this, the serial path accepted a patch
+        // to any existing workspace file — only the parallel
+        // groups conflict-checked their file (ADR-119) — so a
+        // coder could edit outside the Boss-declared scope and
+        // the first evidence was the gate judging a file nobody
+        // planned. A violation applies nothing from the reply;
+        // the code_action loop gives one corrective re-prompt,
+        // then the abort reason routes a scope escape into the
+        // ADR-126 Boss replan.
+        if !patches.is_empty() {
+            if let Some(violation) = self.return_violation(&patches) {
+                return Ok(violation);
             }
         }
 
@@ -9345,6 +9563,11 @@ const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative
 /// context instead of patching. The counter resets on every new
 /// `code_action` call, so a later step gets its own four rounds.
 const MAX_READ_ROUNDS: u32 = 4;
+
+/// ADR-136 summary-only coder return: cap on the free-text abort
+/// reason, the one coder payload that rides back into the Boss
+/// prompt and the session record verbatim.
+const ABORT_REASON_MAX_CHARS: usize = 1000;
 
 /// Orientation budget units per answering model in one code
 /// call (ADR-096): read = 2, graph query = 1, cap 8, so the
@@ -20873,6 +21096,175 @@ mod tests {
         assert!(
             prompt.contains("Do not abort because other files are not shown here"),
             "step scope must forbid the missing-context abort: {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slice_allowlist_rejects_patch_outside_declared_scope() {
+        // ADR-136: the serial coder's capability is the slice
+        // allowlist, enforced by the harness — before this a patch
+        // to any existing workspace file was accepted and only
+        // STEP SCOPE prose said otherwise.
+        let root = temp_root("slice-allowlist");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for file in ["lib.rs", "other.rs", "deferred.rs", "touched.rs"] {
+            std::fs::write(
+                root.join("src").join(file),
+                "pub fn placeholder() -> u64 { 0 }\n",
+            )
+            .unwrap();
+        }
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        planner.plan_remainder_files = vec![PathBuf::from("src/deferred.rs")];
+        planner
+            .changed_files
+            .insert(PathBuf::from("src/touched.rs"));
+        let session = Session::new();
+        let patch_to = |file: &str| {
+            serde_json::json!({"patches": [{
+                "file": file,
+                "anchor": "pub fn placeholder() -> u64 { 0 }",
+                "replacement": "pub fn placeholder() -> u64 { 1 }",
+            }]})
+        };
+        // In-scope target and already-changed file: clean returns.
+        for file in ["src/lib.rs", "src/touched.rs", "./src/lib.rs"] {
+            let outcome = planner
+                .interpret_code_value(&patch_to(file), &session)
+                .expect("interpret");
+            assert!(
+                matches!(outcome, CodeOutcome::Actions(_)),
+                "{file} must be patchable"
+            );
+        }
+        // Undeclared file and the deferred remainder: violations
+        // naming the escape and the allowed set, with the ADR-126
+        // abort phrasing for the replan route.
+        for file in ["src/other.rs", "src/deferred.rs"] {
+            let outcome = planner
+                .interpret_code_value(&patch_to(file), &session)
+                .expect("interpret");
+            match outcome {
+                CodeOutcome::ReturnViolation {
+                    detail,
+                    abort_reason,
+                } => {
+                    assert!(detail.contains(file), "detail: {detail}");
+                    assert!(detail.contains("src/lib.rs"), "detail: {detail}");
+                    assert!(
+                        abort_reason.contains("outside this step's scope"),
+                        "abort reason: {abort_reason}"
+                    );
+                }
+                _ => panic!("{file} must be a return violation"),
+            }
+        }
+        // A parallel child may patch only its own group's file:
+        // the remainder list holds the other groups' files.
+        planner.parallel_child = true;
+        planner.plan_remainder_files = vec![PathBuf::from("src/other.rs")];
+        let outcome = planner
+            .interpret_code_value(&patch_to("src/other.rs"), &session)
+            .expect("interpret");
+        assert!(
+            matches!(outcome, CodeOutcome::ReturnViolation { .. }),
+            "parallel child escape must violate"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn coder_return_is_capped_in_shape_and_abort_text() {
+        // ADR-136 summary-only return: patch count per reply and
+        // the free-text abort reason are both bounded.
+        let root = temp_root("return-cap");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn placeholder() -> u64 { 0 }\n",
+        )
+        .unwrap();
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        let session = Session::new();
+        let cap = planner.role_tier("code").atomic_step_caps().0 * 2;
+        let patches: Vec<_> = (0..=cap)
+            .map(|_| {
+                serde_json::json!({
+                    "file": "src/lib.rs",
+                    "anchor": "pub fn placeholder() -> u64 { 0 }",
+                    "replacement": "pub fn placeholder() -> u64 { 1 }",
+                })
+            })
+            .collect();
+        let outcome = planner
+            .interpret_code_value(&serde_json::json!({"patches": patches}), &session)
+            .expect("interpret");
+        match outcome {
+            CodeOutcome::ReturnViolation { detail, .. } => {
+                assert!(detail.contains("return cap"), "detail: {detail}");
+            }
+            _ => panic!("over-cap return must violate"),
+        }
+        let long_abort = "x".repeat(ABORT_REASON_MAX_CHARS * 2);
+        let outcome = planner
+            .interpret_code_value(&serde_json::json!({"abort": long_abort}), &session)
+            .expect("interpret");
+        match outcome {
+            CodeOutcome::Abort(reason) => {
+                assert!(
+                    reason.chars().count() <= ABORT_REASON_MAX_CHARS + 1,
+                    "abort reason capped: {} chars",
+                    reason.chars().count()
+                );
+            }
+            _ => panic!("abort expected"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_prompt_carries_only_glob_matching_rules() {
+        // ADR-136: `.ai/rules` guidance rides the slice only when
+        // a target file matches its globs.
+        let root = temp_root("glob-rules");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".ai/rules")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+        std::fs::write(
+            root.join(".ai/rules/rust.md"),
+            "---\nglobs: src/**/*.rs\n---\nNever unwrap in library code.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".ai/rules/manifest.md"),
+            "---\nglobs: Cargo.toml\n---\nPin exact versions.\n",
+        )
+        .unwrap();
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        let prompt = planner
+            .code_prompt(&Session::new())
+            .expect("code prompt renders");
+        assert!(
+            prompt.contains("RULES for this slice"),
+            "rules section: {prompt}"
+        );
+        assert!(prompt.contains("Never unwrap"), "matched rule: {prompt}");
+        assert!(
+            !prompt.contains("Pin exact"),
+            "non-matching rule must not ride the slice: {prompt}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
