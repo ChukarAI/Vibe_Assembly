@@ -4599,13 +4599,21 @@ impl LiveRouterPlanner {
                 error_named.push(rel);
             }
         }
-        if stale.is_empty() && error_named.is_empty() {
+        // ADR-127: files the TASK itself names are declared
+        // scope even when the Boss plan never targeted them
+        // (wave-42 eval: Boss sliced alpha+lib, beta was in
+        // neither targets nor remainder, and Debug stagnated
+        // on beta's assertion). Same conservative existing-
+        // source-file parse as error-named files.
+        let task_named = error_named_files(&self.task_text(), &root);
+        if stale.is_empty() && error_named.is_empty() && task_named.is_empty() {
             return;
         }
         let (max_targets, max_files) = self.role_tier("code").atomic_step_caps();
         let mut added: Vec<PathBuf> = Vec::new();
         let mut omitted = 0usize;
-        // Error-named first (compiler truth), then stale files.
+        // Error-named first (compiler truth), then stale files,
+        // then task-named scope the plan missed.
         let candidates: Vec<(PathBuf, bool)> = error_named
             .iter()
             .map(|f| (f.clone(), stale.contains(f)))
@@ -4614,6 +4622,12 @@ impl LiveRouterPlanner {
                     .iter()
                     .filter(|f| !error_named.contains(f))
                     .map(|f| (f.clone(), true)),
+            )
+            .chain(
+                task_named
+                    .iter()
+                    .filter(|f| !error_named.contains(f) && !stale.contains(f))
+                    .map(|f| (f.clone(), false)),
             )
             .collect();
         for (file, is_stale) in candidates {
@@ -4680,9 +4694,20 @@ impl LiveRouterPlanner {
                 list(&named_outside)
             ));
         }
+        let task_outside: Vec<PathBuf> = task_named
+            .iter()
+            .filter(|f| added.contains(f) && !error_named.contains(f))
+            .cloned()
+            .collect();
+        if !task_outside.is_empty() {
+            section.push_str(&format!(
+                "\nTASK-NAMED FILES: the TASK names {}, outside the previous slice; targeted whole-file in this debug round below — the failure may live there even though the verification output does not name it.\n",
+                list(&task_outside)
+            ));
+        }
         if omitted > 0 {
             section.push_str(&format!(
-                "[{omitted} more stale/error-named file(s) not targeted this round: debug slice cap reached; they surface again if the failure repeats]\n"
+                "[{omitted} more stale/error/task-named file(s) not targeted this round: debug slice cap reached; they surface again if the failure repeats]\n"
             ));
         }
         if !section.is_empty() {
@@ -5616,7 +5641,20 @@ impl LiveRouterPlanner {
             }
         }
         self.plan_targets.clear();
-        self.plan_remainder_files.clear();
+        // ADR-127: a sliced remainder beyond the parallel
+        // groups survives the batch, same as the serial path.
+        let queued_files: BTreeSet<PathBuf> = queued
+            .iter()
+            .filter_map(|action| match action {
+                Action::Patch { path, .. } | Action::Rewrite { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        self.plan_remainder_files
+            .retain(|file| !queued_files.contains(file));
+        if !self.plan_remainder_files.is_empty() {
+            self.boss_done = false;
+        }
         self.repomap_dirty = true;
         let group_names: Vec<Vec<String>> = groups
             .iter()
@@ -5699,12 +5737,12 @@ impl LiveRouterPlanner {
                 return self.parallel_code_action(session);
             }
         }
+        // Capture before the call: diagnostics clear once the
+        // reply lands, but the Actions arm still needs to know
+        // this was a debug round (ADR-127 deferred targets).
+        let debug_round = self.is_debug_round();
         let prompt = self.code_prompt(session)?;
-        let role = if self.is_debug_round() {
-            "debug"
-        } else {
-            "code"
-        };
+        let role = if debug_round { "debug" } else { "code" };
         // The patches (and the terminal action) this call produces act as
         // this role — the engine scopes them accordingly.
         self.action_role = Some(role.to_string());
@@ -6169,7 +6207,12 @@ impl LiveRouterPlanner {
                     }
                 }
                 self.plan_targets.clear();
-                self.plan_remainder_files.clear();
+                // ADR-127: a sliced plan's remainder survives
+                // done:true. The terminal gate still judges the
+                // whole workspace; if it fails on a deferred
+                // file, `on_failure` must be able to absorb that
+                // file into Debug instead of re-targeting only
+                // the last patched block until stagnation.
                 self.next_terminal_action(session)
             }
             CodeOutcome::Abort(reason) => {
@@ -6280,8 +6323,45 @@ impl LiveRouterPlanner {
                     }
                 }
                 if remainder_files.is_empty() {
+                    // ADR-127: declared scope survives the patch
+                    // that lands before the gate. A sliced plan's
+                    // remainder (and, in a debug round, targeted
+                    // files this reply did not patch) stays
+                    // deferred: on gate failure `on_failure`
+                    // absorbs it into Debug; on gate success the
+                    // Boss replans it. Clearing it here was the
+                    // wave-41 parallel-fixture stagnation — alpha
+                    // landed, beta was forgotten, and every debug
+                    // round re-targeted alpha alone.
+                    let patched: BTreeSet<PathBuf> = patches
+                        .iter()
+                        .filter_map(|action| match action {
+                            Action::Patch { path, .. } | Action::Rewrite { path, .. } => {
+                                Some(path.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let mut deferred: Vec<PathBuf> = self
+                        .plan_remainder_files
+                        .iter()
+                        .filter(|file| !patched.contains(*file))
+                        .cloned()
+                        .collect();
+                    if debug_round || !deferred.is_empty() {
+                        for target in &self.plan_targets {
+                            if !patched.contains(&target.file)
+                                && !deferred.contains(&target.file)
+                            {
+                                deferred.push(target.file.clone());
+                            }
+                        }
+                    }
                     self.plan_targets.clear();
-                    self.plan_remainder_files.clear();
+                    self.plan_remainder_files = deferred;
+                    if !self.plan_remainder_files.is_empty() && self.plan_atomic.is_none() {
+                        self.boss_done = false;
+                    }
                 } else {
                     let (symbol, files) = self
                         .plan_atomic
@@ -22339,16 +22419,25 @@ mod tests {
 
     #[test]
     fn sliced_remainder_joins_debug_targets_on_failure() {
-        // ADR-126: the parallel-fixture shape — Boss sliced to
-        // alpha, beta deferred, gate fails after alpha lands.
-        // The remainder must join the debug slice instead of
-        // being cleared, so Debug can patch beta.
+        // ADR-126/127: the parallel-fixture shape through the
+        // real code path — Boss sliced to alpha, beta deferred,
+        // the coder patches alpha, then the gate fails on beta.
+        // The remainder must survive the Actions arm (wave 41:
+        // it was cleared there, so Debug re-targeted alpha
+        // alone until stagnation) and join the debug slice.
         let root = temp_root("remainder-debug");
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/alpha.rs"), "pub fn a() -> i32 { 10 }").unwrap();
-        std::fs::write(root.join("src/beta.rs"), "pub fn b() -> i32 { 2 }").unwrap();
+        let alpha = "pub fn a() -> i32 {\n    1\n}\n";
+        std::fs::write(root.join("src/alpha.rs"), alpha).unwrap();
+        std::fs::write(root.join("src/beta.rs"), "pub fn b() -> i32 {\n    2\n}\n").unwrap();
         std::fs::write(root.join(".ai/active_task.md"), "alpha 10, beta 20").unwrap();
-        let (port, server, _bodies) = run_fake_router_capturing(vec![]);
+        let block = segment_blocks(alpha).first().cloned().unwrap();
+        let short = format!("{:04X}", (block.hash >> 48) as u16);
+        let reply = format!(
+            "{{\"patches\":[{{\"file\":\"src/alpha.rs\",\"target_hash\":\"{short}\",\"replacement\":\"pub fn a() -> i32 {{\\n    10\\n}}\\n\"}}],\"done\":false}}"
+        );
+        let (port, server, _bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&reply)), (200, chat_body(&reply))]);
         let mut planner = gate_planner(&root, port);
         planner.plan_targets = vec![Target {
             file: PathBuf::from("src/alpha.rs"),
@@ -22356,6 +22445,14 @@ mod tests {
         }];
         planner.plan_remainder_files = vec![PathBuf::from("src/beta.rs")];
         planner.boss_done = false;
+        let session = Session::new();
+        let action = planner.code_action(&session).expect("alpha patch");
+        assert!(matches!(action, Action::Patch { .. }), "{action:?}");
+        assert_eq!(
+            planner.plan_remainder_files,
+            vec![PathBuf::from("src/beta.rs")],
+            "remainder survives the patch that precedes the gate"
+        );
         planner.last_patch = Some((PathBuf::from("src/alpha.rs"), None));
         let failure = StepFailure {
             language: "rust".to_string(),
@@ -22366,8 +22463,7 @@ mod tests {
             detail: "assertion failed: left 2 right 20".to_string(),
             write_shape: None,
         };
-        assert!(planner.on_failure(&failure, &Session::new()));
-        server.join().expect("fake Router thread");
+        assert!(planner.on_failure(&failure, &session));
         let files: Vec<PathBuf> = planner
             .plan_targets
             .iter()
@@ -22379,6 +22475,68 @@ mod tests {
         );
         assert!(planner.plan_remainder_files.is_empty());
         assert!(planner.boss_done);
+        // Second cycle: Debug is shown alpha+beta but patches
+        // alpha only. Beta must stay deferred, not be forgotten
+        // again before the next gate failure.
+        let action = planner.code_action(&session).expect("debug alpha patch");
+        assert!(matches!(action, Action::Patch { .. }), "{action:?}");
+        assert_eq!(
+            planner.plan_remainder_files,
+            vec![PathBuf::from("src/beta.rs")],
+            "unpatched debug target stays deferred"
+        );
+        assert!(!planner.boss_done);
+        server.join().expect("fake Router thread");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_named_file_joins_debug_targets_on_failure() {
+        // ADR-127: Boss planned alpha only; beta is named by
+        // the TASK but in neither targets nor remainder. The
+        // gate failure must still widen Debug to beta.
+        let root = temp_root("task-named-debug");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/alpha.rs"), "pub fn a() -> i32 { 10 }").unwrap();
+        std::fs::write(root.join("src/beta.rs"), "pub fn b() -> i32 { 2 }").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub mod alpha;\npub mod beta;").unwrap();
+        let (port, server, _bodies) = run_fake_router_capturing(vec![]);
+        let mut planner = gate_planner(&root, port);
+        planner.config.task_prompt =
+            Some("In src/alpha.rs return 10. In src/beta.rs return 20.".to_string());
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/alpha.rs"),
+            block_hash: None,
+        }];
+        planner.last_patch = Some((PathBuf::from("src/alpha.rs"), None));
+        let failure = StepFailure {
+            language: "rust".to_string(),
+            domain: "code".to_string(),
+            file: None,
+            block_hash: None,
+            command: "cargo test".to_string(),
+            detail: "panicked at src/lib.rs:7:5: assertion failed: left 2 right 20".to_string(),
+            write_shape: None,
+        };
+        assert!(planner.on_failure(&failure, &Session::new()));
+        server.join().expect("fake Router thread");
+        let files: Vec<PathBuf> = planner
+            .plan_targets
+            .iter()
+            .map(|t| t.file.clone())
+            .collect();
+        assert!(
+            files.contains(&PathBuf::from("src/beta.rs")),
+            "task-named beta must join debug targets: {files:?}"
+        );
+        assert!(
+            planner
+                .stale_reference_section
+                .as_deref()
+                .is_some_and(|s| s.contains("TASK-NAMED FILES")),
+            "section states why: {:?}",
+            planner.stale_reference_section
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
