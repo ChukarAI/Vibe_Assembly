@@ -687,6 +687,13 @@ pub struct LiveRouterPlanner {
     /// appended to the task text itself, so the code prompt's TASK
     /// section and `task_inlined()` are untouched.
     pending_completion_missing: Vec<String>,
+    /// ADR-126: planning-scope aborts converted into a bounded
+    /// Boss replan in this segment. A coder/debug abort that
+    /// proves the root cause lives in an existing file outside
+    /// the step scope is planning evidence, not a terminal
+    /// refusal — but only twice, so a Boss that keeps planning
+    /// the wrong scope still aborts honestly.
+    scope_replans: u32,
     /// Patch actions produced by one Code response.
     pending_actions: VecDeque<Action>,
     /// The last block we patched, as `(file, signature)`. The signature lets
@@ -1168,6 +1175,7 @@ impl LiveRouterPlanner {
             completion_reviews: 0,
             completion_review_rejections: 0,
             pending_completion_missing: Vec::new(),
+            scope_replans: 0,
             pending_actions: VecDeque::new(),
             last_patch: None,
             failed_verifications: BTreeMap::new(),
@@ -1662,6 +1670,7 @@ impl LiveRouterPlanner {
         self.completion_reviews = 0;
         self.completion_review_rejections = 0;
         self.pending_completion_missing.clear();
+        self.scope_replans = 0;
         self.pending_actions.clear();
         self.last_diagnostics.clear();
         self.last_patch = None;
@@ -4512,6 +4521,42 @@ impl LiveRouterPlanner {
         !self.last_diagnostics.is_empty() || self.last_failure_detail.is_some()
     }
 
+    /// ADR-126: absorb a sliced plan's deferred remainder into
+    /// the debug slice. The Boss already declared these files
+    /// as this task's scope; a verification failure after the
+    /// first slice is exactly when they matter, because the
+    /// gate judges the whole workspace, not the slice. Files
+    /// join whole-file within the code tier's atomic caps
+    /// (the failure-driven expansion bound ADR-122 uses);
+    /// overflow stays in `plan_remainder_files` and
+    /// `boss_done` stays false so the Boss re-plans it after
+    /// this round instead of the run ending over it.
+    fn absorb_remainder_into_debug_targets(&mut self) {
+        if self.plan_remainder_files.is_empty() {
+            self.boss_done = true;
+            return;
+        }
+        let (max_targets, max_files) = self.role_tier("code").atomic_step_caps();
+        let mut overflow: Vec<PathBuf> = Vec::new();
+        for file in std::mem::take(&mut self.plan_remainder_files) {
+            if self.plan_targets.iter().any(|t| t.file == file) {
+                continue;
+            }
+            let distinct_files: BTreeSet<&PathBuf> =
+                self.plan_targets.iter().map(|t| &t.file).collect();
+            if self.plan_targets.len() >= max_targets || distinct_files.len() >= max_files {
+                overflow.push(file);
+                continue;
+            }
+            self.plan_targets.push(Target {
+                file,
+                block_hash: None,
+            });
+        }
+        self.boss_done = overflow.is_empty();
+        self.plan_remainder_files = overflow;
+    }
+
     /// ADR-122: widen the debug slice after a failure to the
     /// files the failure actually lives in, and state why in
     /// the prompt. Two sources, both deterministic:
@@ -4597,9 +4642,15 @@ impl LiveRouterPlanner {
                 added.push(file);
             }
         }
-        if !added.is_empty() && !self.boss_done {
-            self.boss_done = true;
-            self.plan_remainder_files.clear();
+        if !added.is_empty() {
+            // ADR-126: expansion absorbs only the remainder
+            // files it actually targeted; the rest stay deferred
+            // and the Boss still owes a replan for them.
+            self.plan_remainder_files
+                .retain(|f| !self.plan_targets.iter().any(|t| &t.file == f));
+            if self.plan_remainder_files.is_empty() {
+                self.boss_done = true;
+            }
         }
         let list = |files: &[PathBuf]| {
             files
@@ -6122,6 +6173,54 @@ impl LiveRouterPlanner {
                 self.next_terminal_action(session)
             }
             CodeOutcome::Abort(reason) => {
+                // ADR-126: a planning-scope abort — the coder
+                // proves the root cause lives in an existing
+                // workspace file outside this step's editable
+                // scope — is planning evidence, not a terminal
+                // refusal. The Boss planned the wrong scope;
+                // hand the proof back as a missing item and
+                // replan, bounded to two conversions per segment
+                // so a Boss that keeps missing the file still
+                // aborts honestly. Atomic steps keep their
+                // rollback contract, parallel children stay
+                // slice-local, and an abort naming no outside
+                // file is respected verbatim.
+                if self.plan_atomic.is_none()
+                    && !self.parallel_child
+                    && self.scope_replans < 2
+                {
+                    let outside = scope_abort_outside_files(
+                        &reason,
+                        &self.config.repo_root,
+                        &self.plan_targets,
+                    );
+                    if !outside.is_empty() {
+                        self.scope_replans += 1;
+                        self.pending_completion_missing = vec![format!(
+                            "the previous step's scope excluded {} — the coder proved the root cause lives there: {}; plan a step that targets {}",
+                            outside
+                                .iter()
+                                .map(|f| display_rel_path(f))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            truncate_chars(&reason, 400),
+                            outside
+                                .iter()
+                                .map(|f| display_rel_path(f))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )];
+                        self.boss_done = false;
+                        self.plan_targets.clear();
+                        self.plan_parallel_groups.clear();
+                        self.verification_emitted = false;
+                        self.boss_plan(session)?;
+                        if self.plan_targets.is_empty() {
+                            return self.next_terminal_action(session);
+                        }
+                        return self.code_action(session);
+                    }
+                }
                 // ADR-098: an abort mid-atomic-step must not
                 // leave a half-applied set as workspace state.
                 if self
@@ -7511,6 +7610,18 @@ impl LiveRouterPlanner {
         // invisibility it caused with its own caps. An accepting
         // review, an unparseable reply, and a rejection on
         // untruncated evidence never spend the extra call.
+        // ADR-126: concrete literals the TASK states in code
+        // spans are checked deterministically against the
+        // workspace. An accepting review cannot override an
+        // absent literal — that is exactly how the variant
+        // fixture finished ok without its demanded main line.
+        let deterministic_missing: Vec<String> =
+            missing_task_literal_criteria(&self.task_text(), &self.config.repo_root)
+                .into_iter()
+                .map(|criterion| {
+                    format!("task literal `{criterion}` is absent from the workspace source")
+                })
+                .collect();
         let mut expanded = false;
         let (complete, missing) = loop {
             self.completion_reviews += 1;
@@ -7527,8 +7638,17 @@ impl LiveRouterPlanner {
                     // ADR-083: a parsed review judgment is a usable
                     // envelope, accepting or rejecting.
                     self.note_format_success();
-                    let (complete, missing) = interpret_completion_review(&value);
-                    (complete, missing, true)
+                    let (complete, mut missing) = interpret_completion_review(&value);
+                    if complete && !deterministic_missing.is_empty() {
+                        (false, deterministic_missing.clone(), true)
+                    } else {
+                        for item in &deterministic_missing {
+                            if !missing.contains(item) {
+                                missing.push(item.clone());
+                            }
+                        }
+                        (complete, missing, true)
+                    }
                 }
                 // `complete_json` signals a reply that stayed unparseable
                 // after its one JSON repair with the typed
@@ -7590,7 +7710,12 @@ impl LiveRouterPlanner {
                 },
                 session,
             );
-            if complete || expanded || !judged || !review_evidence_truncated(&prompt) {
+            if complete
+                || expanded
+                || !judged
+                || !deterministic_missing.is_empty()
+                || !review_evidence_truncated(&prompt)
+            {
                 break (complete, missing);
             }
             expanded = true;
@@ -7639,11 +7764,35 @@ impl LiveRouterPlanner {
     /// size looks plausible; do not demand quality beyond the
     /// TASK.
     fn completion_review_prompt(&self, session: &Session, expanded: bool) -> String {
+        // ADR-126: name the deterministic literal criteria and
+        // their presence so the reviewer judges with the same
+        // evidence the override enforces.
+        let criteria = task_literal_criteria(&self.task_text());
+        let criteria_section = if criteria.is_empty() {
+            String::new()
+        } else {
+            let missing = missing_task_literal_criteria(&self.task_text(), &self.config.repo_root);
+            let lines = criteria
+                .iter()
+                .map(|criterion| {
+                    if missing.contains(criterion) {
+                        format!("- `{criterion}`: ABSENT from workspace source")
+                    } else {
+                        format!("- `{criterion}`: present in workspace source")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "DETERMINISTIC TASK LITERALS (checked in workspace source; an ABSENT literal means the task is incomplete):\n{lines}\n\n"
+            )
+        };
         format!(
             "COMPLETION REVIEW — judge whether the TASK below is complete in the workspace as it stands now.\n\n\
              TASK\n{}\n\n\
              WORKSPACE INVENTORY (source file paths with byte/line counts; a listed file may be followed by its first lines prefixed \"    | \" — its head, capped per file and in total; \"[head truncated]\" marks a cut head)\n{}\n\n\
              VERIFICATION RESULTS\n{}\n\n\
+             {}\
              Rules:\n\
              - Judge only whether the TASK's stated requirements are present in the workspace. The verification results prove the code compiles and its tests pass; they do not prove the TASK is complete.\n\
              - Use the symbol index and file heads as evidence, not only the counts: the symbol index covers the whole file, so an implementation or test named there is present even when it sits below the head. A placeholder/stub head named by the TASK (for example a TODO/placeholder comment, an empty body, or a 1-line `fn main() {{}}` where the TASK demands a CLI) means the task is incomplete even if its byte/line counts look plausible, and evidence showing the TASK's demanded behaviour is evidence it is present. A truncated or omitted head or symbol index proves nothing by itself — never reject solely because evidence was cut; judge by the counts, symbols, verification, and the rest of the inventory, and name a concrete missing requirement if you reject.\n\
@@ -7663,6 +7812,7 @@ impl LiveRouterPlanner {
                 },
             ),
             self.verification_summary(),
+            criteria_section,
             COMPLETION_REVIEW_SCHEMA,
         )
     }
@@ -8543,10 +8693,20 @@ impl Planner for LiveRouterPlanner {
                 file,
                 block_hash: retargeted,
             }];
-            self.plan_remainder_files.clear();
-            self.boss_done = true;
+            // ADR-126: a sliced plan's remainder is Boss-declared
+            // scope, not disposable bookkeeping. Clearing it here
+            // (the pre-wave-40 shape) left Debug scoped to the
+            // last patched file while the gate failed on a
+            // deferred file the output never named — live, the
+            // parallel fixture's beta.rs — and the only honest
+            // reply left was a scope abort. The remainder joins
+            // the debug slice whole-file within the atomic caps;
+            // overflow stays deferred and re-plans after.
+            self.absorb_remainder_into_debug_targets();
         } else {
-            self.plan_remainder_files.clear();
+            // No patch yet: the remainder is still declared
+            // scope for the replan; keep it for the STEP SCOPE
+            // line and the Boss round that follows.
             self.boss_done = false;
         }
         // ADR-122: widen the debug slice to where the failure
@@ -9173,6 +9333,191 @@ fn interpret_completion_review(value: &Value) -> (bool, Vec<String>) {
     }
 }
 
+/// ADR-126: concrete literal criteria the TASK itself states
+/// in code spans — a construction with literal field values
+/// (`Triangle { base: 4.0, height: 3.0 }`), a call with literal
+/// arguments, an arithmetic expression with a literal, or a
+/// quoted string (`"triangle"`). These are checkable in the
+/// workspace deterministically, so the completion review does
+/// not have to take the Boss's word for them: live, the
+/// variant fixture's review accepted a run whose `main` never
+/// printed the demanded triangle line, because nothing in the
+/// gate or the review prompt named that literal as evidence.
+/// Deliberately narrow to avoid false rejections: file paths,
+/// commands, placeholders (`{base}`, `<name>`, `...`), bare
+/// identifiers and type-only spans (`Triangle { base: f64 }`
+/// carries no digit) are not criteria. Capped at 12.
+fn task_literal_criteria(task: &str) -> Vec<String> {
+    let mut criteria: Vec<String> = Vec::new();
+    let mut rest = task;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else { break };
+        let span = after[..close].trim();
+        rest = &after[close + 1..];
+        if span.is_empty() || span.len() > 160 || criteria.iter().any(|c| c == span) {
+            continue;
+        }
+        let quoted = span.len() >= 5
+            && span.starts_with('"')
+            && span.ends_with('"')
+            && !span[1..span.len() - 1].contains('"');
+        // A literal number, not a digit inside a type name
+        // (`f64`): a digit whose predecessor is not alphanumeric.
+        let concrete = span.bytes().enumerate().any(|(i, b)| {
+            b.is_ascii_digit()
+                && (i == 0
+                    || !span.as_bytes()[i - 1].is_ascii_alphanumeric()
+                        && span.as_bytes()[i - 1] != b'_')
+        }) && (span.contains('{')
+            || span.contains('(')
+            || span.contains("::")
+            || span.contains('*')
+            || span.contains('/'));
+        let placeholder = span.contains("...")
+            || span.contains('<')
+            || span.contains('>')
+            || span.split('{').skip(1).any(|tail| {
+                let inner = tail.split('}').next().unwrap_or("");
+                !inner.is_empty()
+                    && inner
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+        let path_or_command = span.contains('/')
+            && !span.contains('*')
+            && span
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+            || span.starts_with("cargo ")
+            || span.starts_with("git ");
+        if (quoted || concrete) && !placeholder && !path_or_command {
+            criteria.push(span.to_string());
+            if criteria.len() >= 12 {
+                break;
+            }
+        }
+    }
+    criteria
+}
+
+/// Whitespace-free, numeric-normalised form for literal
+/// comparison: `4.0` and `4` are the same literal, spacing
+/// never matters.
+fn normalize_literal(text: &str) -> String {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut out = String::with_capacity(compact.len());
+    let bytes = compact.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Collapse a trailing `.0` on a number (4.0 -> 4,
+        // 2.00 -> 2) when followed by a non-digit.
+        if bytes[i] == b'.'
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && bytes.get(i + 1) == Some(&b'0')
+            && bytes.get(i + 2).is_none_or(|b| !b.is_ascii_digit())
+        {
+            i += 2;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Whether one literal criterion is present in one file's
+/// normalised text. A struct construction also counts when
+/// the head identifier and every `field:value` pair appear in
+/// the same file (field order and spacing are not the
+/// criterion); everything else is a normalised substring.
+fn literal_present(criterion: &str, normalized_file: &str) -> bool {
+    let needle = normalize_literal(criterion);
+    if normalized_file.contains(&needle) {
+        return true;
+    }
+    if let Some((head, tail)) = criterion.split_once('{') {
+        let head = normalize_literal(head);
+        let inner = tail.trim_end_matches('}');
+        let pairs: Vec<String> = inner
+            .split(',')
+            .map(normalize_literal)
+            .filter(|pair| pair.contains(':'))
+            .collect();
+        if !head.is_empty()
+            && !pairs.is_empty()
+            && normalized_file.contains(&head)
+            && pairs.iter().all(|pair| normalized_file.contains(pair))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// ADR-126: task literal criteria absent from every workspace
+/// source file. Bounded walk with the inventory rules
+/// (excluded trees, secret denylist, no symlinks, prose
+/// excluded so a README quoting the task cannot satisfy a
+/// code criterion).
+fn missing_task_literal_criteria(task: &str, root: &Path) -> Vec<String> {
+    let criteria = task_literal_criteria(task);
+    if criteria.is_empty() {
+        return Vec::new();
+    }
+    let mut remaining: Vec<String> = criteria;
+    let mut visited = 0usize;
+    let mut read_total = 0u64;
+    let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
+    while let Some(dir) = stack.pop() {
+        if remaining.is_empty() {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(root.join(&dir)) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_INVENTORY_ENTRIES_VISITED || read_total > 4 * 1024 * 1024 {
+                return remaining;
+            }
+            let rel = dir.join(entry.file_name());
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !matches!(name.as_str(), "target" | ".ai" | ".git" | "node_modules")
+                    && !is_secret_read_path(&rel)
+                {
+                    stack.push(rel);
+                }
+            } else if file_type.is_file()
+                && !is_secret_read_path(&rel)
+                && is_source_like_path(&rel)
+                && !matches!(rel.extension().and_then(|e| e.to_str()), Some("md" | "txt"))
+            {
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.len() > 256 * 1024 {
+                    continue;
+                }
+                read_total += meta.len();
+                if let Ok(content) = std::fs::read_to_string(root.join(&rel)) {
+                    let normalized = normalize_literal(&content);
+                    remaining.retain(|criterion| !literal_present(criterion, &normalized));
+                    if remaining.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    remaining
+}
+
 /// Whether a completion-review prompt's evidence was cut by the
 /// harness's own caps (ADR-090): a truncated head, omitted
 /// evidence/symbols, or a truncated inventory listing. A parsed
@@ -9667,6 +10012,45 @@ fn stale_reference_files(root: &Path, old: &str) -> Vec<PathBuf> {
     }
     found.sort();
     found
+}
+
+/// ADR-126: existing workspace files a planning-scope abort
+/// names as the root cause outside the step's editable scope.
+/// Both halves are required — a scope phrase ("not in this
+/// step's scope", "not listed in this step's editable files",
+/// "outside this step's scope", "cannot be patched here") and
+/// at least one named file that exists, is inventory-allowed,
+/// and is not already targeted. An ordinary refusal, a
+/// missing-context claim, or an abort naming only in-scope
+/// files returns empty and is respected verbatim.
+fn scope_abort_outside_files(reason: &str, root: &Path, targets: &[Target]) -> Vec<PathBuf> {
+    let lower = reason.to_lowercase();
+    let scope_phrase = [
+        "not in this step's scope",
+        "not in the step's scope",
+        "outside this step's scope",
+        "outside the step's scope",
+        "not listed in this step's editable",
+        "not among this step's editable",
+        "not in this step's editable",
+        "cannot be patched or rewritten here",
+        "cannot be patched here",
+        "could not be patched",
+        "no valid block hash",
+        "not in the slice",
+        "outside the slice",
+        "not shown in this step",
+        "root cause is not in",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    if !scope_phrase {
+        return Vec::new();
+    }
+    error_named_files(reason, root)
+        .into_iter()
+        .filter(|file| !targets.iter().any(|t| &t.file == file))
+        .collect()
 }
 
 /// Files the verification output names that exist in the
@@ -21858,6 +22242,144 @@ mod tests {
         assert_eq!(MAX_COMPLETION_REVIEW_REJECTIONS, 2);
         assert_eq!(MAX_COMPLETION_MISSING_ITEMS, 20);
         assert_eq!(MAX_INVENTORY_FILES, 200);
+    }
+
+    #[test]
+    fn task_literal_criteria_extracts_only_concrete_literals() {
+        // ADR-126: constructions/calls/quoted strings with
+        // literals are criteria; paths, commands, placeholders
+        // and type-only spans are not.
+        let task = "Add `Triangle { base: f64, height: f64 }`, print a                     `Triangle { base: 4.0, height: 3.0 }` line, kind                     `\"triangle\"`, desc `triangle {base}x{height}`,                     area `base * height / 2.0`, edit `src/main.rs`,                     run `cargo run --quiet`.";
+        assert_eq!(
+            task_literal_criteria(task),
+            vec![
+                "Triangle { base: 4.0, height: 3.0 }".to_string(),
+                "\"triangle\"".to_string(),
+                "base * height / 2.0".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_task_literal_criteria_checks_workspace_source() {
+        // ADR-126: the variant shape — variant handled, main
+        // line absent — reports exactly the absent literal;
+        // numeric/spacing variants and field reordering count
+        // as present; prose cannot satisfy a code criterion.
+        let root = temp_root("literal-criteria");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn kind() -> &'static str { \"triangle\" }\n             pub fn area(base: f64, height: f64) -> f64 { base*height/2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("README.md"),
+            "Triangle { base: 4.0, height: 3.0 }",
+        )
+        .unwrap();
+        let task = "print `Triangle { base: 4.0, height: 3.0 }`, kind                     `\"triangle\"`, area `base * height / 2.0`";
+        assert_eq!(
+            missing_task_literal_criteria(task, &root),
+            vec!["Triangle { base: 4.0, height: 3.0 }".to_string()]
+        );
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() { let _ = Triangle { height: 3, base: 4 }; }",
+        )
+        .unwrap();
+        assert!(missing_task_literal_criteria(task, &root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scope_abort_outside_files_requires_phrase_and_outside_file() {
+        // ADR-126: both halves required.
+        let root = temp_root("scope-abort");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/alpha.rs"), "pub fn a() -> i32 { 10 }").unwrap();
+        std::fs::write(root.join("src/beta.rs"), "pub fn b() -> i32 { 2 }").unwrap();
+        let targets = vec![Target {
+            file: PathBuf::from("src/alpha.rs"),
+            block_hash: None,
+        }];
+        let reason = "Root cause is not in this step's scope: src/beta.rs                       returns 2 and is not listed in this step's editable                       files (only src/alpha.rs).";
+        assert_eq!(
+            scope_abort_outside_files(reason, &root, &targets),
+            vec![PathBuf::from("src/beta.rs")]
+        );
+        // The wave-40 refactor shape: import line with no
+        // block hash in the slice.
+        assert_eq!(
+            scope_abort_outside_files(
+                "src/beta.rs block index lists only one block; the import \
+                 line has no valid block hash, so it could not be patched \
+                 without inventing one.",
+                &root,
+                &targets
+            ),
+            vec![PathBuf::from("src/beta.rs")]
+        );
+        // No scope phrase: respected verbatim.
+        assert!(scope_abort_outside_files(
+            "I cannot do this; src/beta.rs looks wrong.",
+            &root,
+            &targets
+        )
+        .is_empty());
+        // Only in-scope files named: respected verbatim.
+        assert!(scope_abort_outside_files(
+            "not in this step's scope: src/alpha.rs",
+            &root,
+            &targets
+        )
+        .is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sliced_remainder_joins_debug_targets_on_failure() {
+        // ADR-126: the parallel-fixture shape — Boss sliced to
+        // alpha, beta deferred, gate fails after alpha lands.
+        // The remainder must join the debug slice instead of
+        // being cleared, so Debug can patch beta.
+        let root = temp_root("remainder-debug");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/alpha.rs"), "pub fn a() -> i32 { 10 }").unwrap();
+        std::fs::write(root.join("src/beta.rs"), "pub fn b() -> i32 { 2 }").unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "alpha 10, beta 20").unwrap();
+        let (port, server, _bodies) = run_fake_router_capturing(vec![]);
+        let mut planner = gate_planner(&root, port);
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/alpha.rs"),
+            block_hash: None,
+        }];
+        planner.plan_remainder_files = vec![PathBuf::from("src/beta.rs")];
+        planner.boss_done = false;
+        planner.last_patch = Some((PathBuf::from("src/alpha.rs"), None));
+        let failure = StepFailure {
+            language: "rust".to_string(),
+            domain: "code".to_string(),
+            file: None,
+            block_hash: None,
+            command: "cargo test".to_string(),
+            detail: "assertion failed: left 2 right 20".to_string(),
+            write_shape: None,
+        };
+        assert!(planner.on_failure(&failure, &Session::new()));
+        server.join().expect("fake Router thread");
+        let files: Vec<PathBuf> = planner
+            .plan_targets
+            .iter()
+            .map(|t| t.file.clone())
+            .collect();
+        assert!(
+            files.contains(&PathBuf::from("src/beta.rs")),
+            "remainder must join debug targets: {files:?}"
+        );
+        assert!(planner.plan_remainder_files.is_empty());
+        assert!(planner.boss_done);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
