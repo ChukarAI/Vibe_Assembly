@@ -957,6 +957,11 @@ fn run_experience_lesson(stop_reason: StopReason, budget_kind: Option<BudgetKind
         StopReason::TransportRetryBudgetExhausted => {
             "transport retries burned the step's wall-clock budget;              prefer a model that answers, and do not shrink the plan              for an upstream that hangs."
         }
+        StopReason::ContextBudgetExceeded => {
+            "the prompt plus output cap exceeded the model's stated \
+             served window; plan smaller slices for small-window \
+             models, or route the role to a larger-window model."
+        }
         StopReason::Other => {
             "stopped for an unclassified reason; keep the plan small and \
              verifiable."

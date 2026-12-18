@@ -194,6 +194,12 @@ pub enum StopReason {
     /// budget): here the harness stopped the burn itself, and
     /// resuming on the same models repeats it.
     TransportRetryBudgetExhausted,
+    /// The pre-send context-budget assertion fired (ADR-138): the
+    /// estimated prompt plus the output cap exceeded the served
+    /// context window the Router stated for every candidate, so no
+    /// completion was sent rather than letting the provider
+    /// silently truncate the prompt (the Aider lesson).
+    ContextBudgetExceeded,
     /// Anything else, and the default for records/summaries/events
     /// written before ADR-061.
     #[default]
@@ -216,6 +222,7 @@ impl StopReason {
             StopReason::FormatBudgetExhausted => "format_budget_exhausted",
             StopReason::EnvelopeRejected => "envelope_rejected",
             StopReason::TransportRetryBudgetExhausted => "transport_retry_budget_exhausted",
+            StopReason::ContextBudgetExceeded => "context_budget_exceeded",
             StopReason::Other => "other",
         }
     }
@@ -352,7 +359,8 @@ impl NextAction {
             | StopReason::UnparseableOutput
             | StopReason::FormatBudgetExhausted
             | StopReason::EnvelopeRejected
-            | StopReason::TransportRetryBudgetExhausted => NextAction::ResumeWithDifferentModel,
+            | StopReason::TransportRetryBudgetExhausted
+            | StopReason::ContextBudgetExceeded => NextAction::ResumeWithDifferentModel,
             StopReason::ReviewRejected | StopReason::VerificationFailed => {
                 NextAction::FixTaskThenResume
             }
@@ -536,6 +544,15 @@ pub enum EngineError {
     /// `transport_retry_budget_exhausted` (next action:
     /// resume with a different model) without reading it.
     TransportRetryBudgetExhausted(String),
+    /// The pre-send context-budget assertion fired on every
+    /// candidate (ADR-138): estimated prompt tokens plus the
+    /// resolved output cap exceeded each candidate's stated
+    /// served window, so nothing was sent. The message names the
+    /// estimate, the cap, each window, and the sanctioned next
+    /// moves (a larger-window model, a smaller slice, or a lower
+    /// output cap); the variant lets the run layer report
+    /// `context_budget_exceeded` without reading it.
+    ContextBudgetExceeded(String),
     /// The step cap was reached before the planner reported Done
     /// (ADR-061). Distinct from the deadline errors, which name the
     /// wall clock; this one names the step budget.
@@ -635,6 +652,7 @@ impl std::fmt::Display for EngineError {
             EngineError::FormatBudgetExhausted(r) => write!(f, "aborted: {r}"),
             EngineError::EnvelopeRejected(r) => write!(f, "aborted: {r}"),
             EngineError::TransportRetryBudgetExhausted(r) => write!(f, "aborted: {r}"),
+            EngineError::ContextBudgetExceeded(r) => write!(f, "aborted: {r}"),
             EngineError::StepCapExceeded { max_steps } => write!(
                 f,
                 "aborted: step cap ({max_steps}) reached before the planner reported Done"
@@ -709,6 +727,7 @@ impl EngineError {
             EngineError::TransportRetryBudgetExhausted(_) => {
                 (StopReason::TransportRetryBudgetExhausted, None)
             }
+            EngineError::ContextBudgetExceeded(_) => (StopReason::ContextBudgetExceeded, None),
             EngineError::StepCapExceeded { .. } => {
                 (StopReason::BudgetExhausted, Some(BudgetKind::Steps))
             }
@@ -754,6 +773,7 @@ impl EngineError {
             Some(StopReason::TransportRetryBudgetExhausted) => {
                 EngineError::TransportRetryBudgetExhausted(reason)
             }
+            Some(StopReason::ContextBudgetExceeded) => EngineError::ContextBudgetExceeded(reason),
             _ => EngineError::Aborted(reason),
         }
     }

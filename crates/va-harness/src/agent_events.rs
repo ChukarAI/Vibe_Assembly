@@ -356,6 +356,40 @@ pub enum AgentEventKind {
         spent_ms: u64,
         detail: String,
     },
+    /// The pre-send context-budget assertion refused one candidate
+    /// (ADR-138): the estimated prompt tokens plus the resolved
+    /// output cap exceeded the served window the Router stated for
+    /// `model`, so the completion was NOT sent to it — a provider
+    /// silently truncating the prompt is the catastrophic failure
+    /// this prevents (Aider: 71.4% -> 51.9% at 2k context). The
+    /// chain then tries the next candidate (named in `detail`);
+    /// when every candidate is refused the run stops with
+    /// `context_budget_exceeded`. The skip is per call, not sticky:
+    /// a later, smaller prompt may use this model again, and no
+    /// prompt bytes or call are counted for a completion never
+    /// sent. `estimated_prompt_tokens` is the harness estimate
+    /// (prompt bytes / 4 + per-message overhead), stated as an
+    /// estimate, never a tokenizer count.
+    ContextBudgetExceeded {
+        role: String,
+        model: String,
+        prompt_bytes: u64,
+        estimated_prompt_tokens: u64,
+        output_cap_tokens: u32,
+        window_tokens: u64,
+        detail: String,
+    },
+    /// The Router stated no served context window for this
+    /// role/model, so the ADR-138 assertion could not run and the
+    /// completion was sent unchecked. Stated once per role/model
+    /// per segment, never guessed from the model name: an unknown
+    /// window is unknown, and the log says so instead of implying
+    /// the call was verified to fit.
+    ContextWindowUnknown {
+        role: String,
+        model: String,
+        detail: String,
+    },
     RecipeAttached {
         name: String,
         source: String,

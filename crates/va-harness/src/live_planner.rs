@@ -596,6 +596,10 @@ pub struct LiveRouterPlanner {
     /// if the downgraded model later transport-fails and the
     /// fallback chain walks on from it.
     budget_downgraded: BTreeSet<String>,
+    /// (role, model) pairs already told their served window is
+    /// unknown (ADR-138): the `ContextWindowUnknown` event fires
+    /// once per pair per segment, not per call.
+    context_window_unknown_noted: BTreeSet<(String, String)>,
     /// Cumulative Router spend for this planner (micro-dollars), summed
     /// over every completion that reported cost telemetry.
     total_cost_micros: u64,
@@ -1196,6 +1200,7 @@ impl LiveRouterPlanner {
             models: BTreeMap::new(),
             fallback_models: initial_fallbacks,
             budget_downgraded: BTreeSet::new(),
+            context_window_unknown_noted: BTreeSet::new(),
             total_cost_micros: initial_cost,
             role_cost_spent: BTreeMap::new(),
             event_sink: None,
@@ -2703,11 +2708,103 @@ impl LiveRouterPlanner {
             self.transport_retry_spent_ms = 0;
         }
         let mut tried: Vec<String> = Vec::new();
+        // ADR-138: candidates the context-budget assertion refused
+        // before any wire attempt, `model (window N)` each. Kept
+        // apart from `tried`: nothing was sent to them, so they
+        // count no call, no prompt bytes, and no retry budget.
+        let mut context_skipped: Vec<String> = Vec::new();
         let mut candidate = 0;
         let mut attempt_number = 0usize;
         let mut last_transport_error = String::new();
         loop {
             let model = candidates[candidate].clone();
+            // ADR-138 hard context-budget assertion, per candidate
+            // and before any wire attempt: the estimated prompt
+            // plus the resolved output cap must fit the served
+            // window the Router stated for this model
+            // (`context_window`/`context_length` in the assignment
+            // or `/v1/models`, carried in `model_signals`). The
+            // tier slice caps bound block content only, the byte
+            // pins bound prompt diet, and truncation recovery
+            // (ADR-069) repairs a cut-off reply — none of them ever
+            // compared the whole prompt against the window the
+            // provider will actually serve, which is where a
+            // free tier silently truncates (Aider: 71.4% -> 51.9%
+            // at 2k context). An over-budget candidate is skipped
+            // loudly for the next one; the skip is per call, not
+            // sticky, because prompt size varies per step. No
+            // stated window is stated unknown once per role/model
+            // and the call proceeds unchecked — never guessed from
+            // the model name.
+            {
+                let prompt_bytes = (messages[0].content.len() + messages[1].content.len()) as u64;
+                let estimated_prompt_tokens =
+                    estimate_prompt_tokens(&messages[0].content, &messages[1].content);
+                let output_cap_tokens = self.effective_max_tokens(role);
+                let window_tokens = self
+                    .config
+                    .model_signals
+                    .get(&model)
+                    .and_then(|signals| signals.context_window);
+                match context_budget(estimated_prompt_tokens, output_cap_tokens, window_tokens) {
+                    ContextBudget::Exceeds => {
+                        let window = window_tokens.unwrap_or(0);
+                        let detail = if candidate + 1 < candidates.len() {
+                            format!(
+                                "not sent to {model}; trying next candidate {}",
+                                candidates[candidate + 1]
+                            )
+                        } else {
+                            format!("not sent to {model}; no candidate remains")
+                        };
+                        self.emit(
+                            AgentEventKind::ContextBudgetExceeded {
+                                role: role.to_string(),
+                                model: model.clone(),
+                                prompt_bytes,
+                                estimated_prompt_tokens,
+                                output_cap_tokens,
+                                window_tokens: window,
+                                detail,
+                            },
+                            session,
+                        );
+                        context_skipped.push(format!("{model} (window {window})"));
+                        if candidate + 1 < candidates.len() {
+                            candidate += 1;
+                            continue;
+                        }
+                        return Err(EngineError::ContextBudgetExceeded(format!(
+                            "context budget exceeded for role `{role}`: estimated prompt \
+                             {estimated_prompt_tokens} tokens ({prompt_bytes} prompt bytes, \
+                             bytes/4 estimate) + output cap {output_cap_tokens} tokens exceeds \
+                             the stated served window of every candidate ({}); no completion \
+                             was sent — route `{role}` to a larger-window model, plan a \
+                             smaller slice, or lower max_tokens",
+                            context_skipped.join(", ")
+                        )));
+                    }
+                    ContextBudget::Unknown => {
+                        if self
+                            .context_window_unknown_noted
+                            .insert((role.to_string(), model.clone()))
+                        {
+                            self.emit(
+                                AgentEventKind::ContextWindowUnknown {
+                                    role: role.to_string(),
+                                    model: model.clone(),
+                                    detail: "the Router stated no served context window \
+                                             for this model; the context-budget assertion \
+                                             cannot run and this call is sent unchecked"
+                                        .to_string(),
+                                },
+                                session,
+                            );
+                        }
+                    }
+                    ContextBudget::Fits => {}
+                }
+            }
             tried.push(model.clone());
             let mut retried = false;
             // ADR-113 candidate routing, decided before any wire
@@ -12342,6 +12439,54 @@ pub(crate) fn role_default_max_tokens(role: &str) -> u32 {
     }
 }
 
+/// Estimated prompt tokens for one completion (ADR-138): prompt
+/// bytes / 4, rounded up, plus a small per-message overhead — the
+/// same convention the session surface estimate uses
+/// (`ContextSurface::estimate_tokens`), so the two numbers a run
+/// reports cannot disagree about what a token roughly is. It is
+/// an estimate, not a tokenizer count: dense code/JSON can run
+/// denser than 4 bytes/token, so the assertion below is a guard
+/// against gross overflow of a stated served window, not proof a
+/// borderline call fits.
+pub(crate) fn estimate_prompt_tokens(system: &str, user: &str) -> u64 {
+    ((system.len() + user.len()) as u64).div_ceil(4) + 8
+}
+
+/// The ADR-138 verdict for one candidate: does the estimated
+/// prompt plus the resolved output cap fit the served window the
+/// Router stated for this model?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextBudget {
+    /// Stated window, and estimate + cap fits inside it.
+    Fits,
+    /// No stated window: the assertion cannot run. Stated as
+    /// unknown, never guessed from the model name (the
+    /// `context_window_tokens` name heuristic sizes session
+    /// compaction only; it is not evidence about what the
+    /// provider will actually serve).
+    Unknown,
+    /// Stated window, and estimate + cap exceeds it: sending
+    /// would invite silent prompt truncation or a provider
+    /// rejection after the bytes were spent.
+    Exceeds,
+}
+
+pub(crate) fn context_budget(
+    estimated_prompt_tokens: u64,
+    output_cap_tokens: u32,
+    window_tokens: Option<u64>,
+) -> ContextBudget {
+    match window_tokens.filter(|n| *n > 0) {
+        None => ContextBudget::Unknown,
+        Some(window)
+            if estimated_prompt_tokens.saturating_add(output_cap_tokens as u64) <= window =>
+        {
+            ContextBudget::Fits
+        }
+        Some(_) => ContextBudget::Exceeds,
+    }
+}
+
 /// Task words that carry no locating signal. Without this,
 /// "add a flag when passed, print the names" matched import
 /// blocks (`agent_roles`) before the definition being edited.
@@ -13319,6 +13464,166 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    #[test]
+    fn context_budget_verdicts_fit_unknown_and_exceeds() {
+        // ADR-138: estimate + cap against the stated served window.
+        // Equality fits; one token over exceeds; no stated window
+        // (or a stated zero, which the parsers already filter) is
+        // unknown, never guessed.
+        assert_eq!(
+            context_budget(1_000, 8_192, Some(9_192)),
+            ContextBudget::Fits
+        );
+        assert_eq!(
+            context_budget(1_001, 8_192, Some(9_192)),
+            ContextBudget::Exceeds
+        );
+        assert_eq!(context_budget(1_000, 8_192, None), ContextBudget::Unknown);
+        assert_eq!(
+            context_budget(1_000, 8_192, Some(0)),
+            ContextBudget::Unknown
+        );
+        // The estimate is bytes/4 rounded up plus per-message
+        // overhead, the session surface convention.
+        assert_eq!(estimate_prompt_tokens("", ""), 8);
+        assert_eq!(estimate_prompt_tokens("abcd", "efgh"), 10);
+        assert_eq!(estimate_prompt_tokens("abcde", ""), 10);
+    }
+
+    #[test]
+    fn complete_skips_an_over_budget_candidate_without_sending() {
+        // ADR-138: the primary's stated served window cannot hold
+        // the estimated prompt + output cap, so the completion is
+        // never sent to it — the fallback (window unknown, stated
+        // once) answers instead. The skip is per call, not sticky:
+        // a second completion checks the primary again, and the
+        // unknown-window notice does not repeat.
+        let root = temp_root("context-budget-skip");
+        let (port, server, bodies) = run_fake_router_delayed(vec![
+            (200, chat_body("done"), 0),
+            (200, chat_body("done again"), 0),
+        ]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config
+            .role_models
+            .insert("code".to_string(), "small-window-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        config.model_signals.insert(
+            "small-window-model".to_string(),
+            ModelSignals {
+                context_window: Some(4_096),
+                ..ModelSignals::default()
+            },
+        );
+        let events: std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let capture = events.clone();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(Box::new(
+            move |event, _session| {
+                capture.borrow_mut().push(event.kind.clone());
+            },
+        ));
+        let session = Session::new();
+        assert_eq!(
+            planner.complete("code", "do the thing", &session).unwrap(),
+            "done"
+        );
+        assert_eq!(
+            planner.complete("code", "do it again", &session).unwrap(),
+            "done again"
+        );
+        server.join().expect("fake Router thread");
+        // Only the fallback was ever sent the prompt, twice; the
+        // over-budget primary counts no call and no prompt bytes.
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec!["fallback-model".to_string(), "fallback-model".to_string()]
+        );
+        assert_eq!(planner.prompt_usage_total().calls, 2);
+        let kinds = events.borrow();
+        let exceeded: Vec<_> = kinds
+            .iter()
+            .filter(|k| matches!(k, AgentEventKind::ContextBudgetExceeded { .. }))
+            .collect();
+        assert_eq!(exceeded.len(), 2, "one skip per call: {kinds:?}");
+        assert!(matches!(
+            exceeded[0],
+            AgentEventKind::ContextBudgetExceeded {
+                role,
+                model,
+                output_cap_tokens: 8_192,
+                window_tokens: 4_096,
+                ..
+            } if role == "code" && model == "small-window-model"
+        ));
+        let unknown: Vec<_> = kinds
+            .iter()
+            .filter(|k| matches!(k, AgentEventKind::ContextWindowUnknown { .. }))
+            .collect();
+        assert_eq!(unknown.len(), 1, "unknown stated once: {kinds:?}");
+        // Not sticky: the role still resolves to the primary, whose
+        // window a smaller prompt (or lower cap) could fit.
+        assert_eq!(planner.active_model("code"), "small-window-model");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_refuses_when_every_candidate_is_over_budget() {
+        // ADR-138: no candidate fits, so nothing is sent and the
+        // stop is structured — `context_budget_exceeded`, next
+        // action resume-with-different-model — instead of a silent
+        // provider truncation. The fake Router records zero bodies.
+        let root = temp_root("context-budget-refuse");
+        let (port, server, bodies) = run_fake_router_delayed(vec![]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config
+            .role_models
+            .insert("code".to_string(), "small-window-model".to_string());
+        config.model_signals.insert(
+            "small-window-model".to_string(),
+            ModelSignals {
+                context_window: Some(4_096),
+                ..ModelSignals::default()
+            },
+        );
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        let err = planner
+            .complete("code", "do the thing", &session)
+            .expect_err("every candidate over budget refuses");
+        server.join().expect("fake Router thread");
+        assert!(
+            matches!(err, EngineError::ContextBudgetExceeded(_)),
+            "err: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("small-window-model (window 4096)"),
+            "{message}"
+        );
+        assert!(message.contains("no completion was sent"), "{message}");
+        assert!(message.contains("lower max_tokens"), "{message}");
+        let (reason, _) = err.stop_reason();
+        assert_eq!(reason, StopReason::ContextBudgetExceeded);
+        assert_eq!(reason.as_str(), "context_budget_exceeded");
+        assert_eq!(
+            crate::engine::NextAction::derive(reason, None, true, true),
+            crate::engine::NextAction::ResumeWithDifferentModel
+        );
+        assert!(bodies.lock().expect("request recorder").is_empty());
+        assert_eq!(planner.prompt_usage_total().calls, 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
