@@ -1056,8 +1056,45 @@ impl ContextSurface {
     }
 
     fn render_items(&self, exclude_abort_thoughts: bool) -> String {
+        // Deterministic observation masking (ADR-132,
+        // JetBrains shape): items older than the recent
+        // window render as a one-line placeholder naming
+        // their size and node id instead of their full text.
+        // No LLM summarisation — the DAG keeps every byte for
+        // logs/resume, current state rides the blocks and
+        // gate evidence sections, and stale verification
+        // output stops taxing every later prompt (and stops
+        // priming the coder with superseded failures). The
+        // first item (the task prompt) and patch records
+        // always render verbatim; short items are cheaper
+        // verbatim than masked.
+        const RECENT_VERBATIM_ITEMS: usize = 8;
+        const MASK_MIN_BYTES: usize = 240;
+        let mask_before = self.items.len().saturating_sub(RECENT_VERBATIM_ITEMS);
         let mut out = String::new();
-        for item in &self.items {
+        for (index, item) in self.items.iter().enumerate() {
+            if index > 0 && index < mask_before {
+                if let SurfaceItem::Node(node) = item {
+                    let (label, text): (&str, &str) = match &node.kind {
+                        NodeKind::Observation { text } => ("observation", text),
+                        NodeKind::Verification { detail, .. } => ("verification", detail),
+                        NodeKind::ToolCall { arguments, .. } => ("tool_call", arguments),
+                        NodeKind::Thought { text } => ("thought", text),
+                        NodeKind::Prompt { text, .. } => ("prompt", text),
+                        NodeKind::Patch { .. }
+                        | NodeKind::Fork { .. }
+                        | NodeKind::Compacted { .. } => ("", ""),
+                    };
+                    if text.len() > MASK_MIN_BYTES {
+                        out.push_str(&format!(
+                            "[{label} masked: {} bytes at node #{} — superseded, current state is in the blocks and gate evidence]\n\n",
+                            text.len(),
+                            node.id
+                        ));
+                        continue;
+                    }
+                }
+            }
             match item {
                 SurfaceItem::Summary { summary, .. } => {
                     out.push_str(SUMMARY_PREFIX);
@@ -1190,6 +1227,24 @@ mod auto_context_tests {
             s.commit().unwrap();
         }
         s
+    }
+
+    #[test]
+    fn old_observations_mask_recent_stay_verbatim() {
+        // ADR-132: deterministic masking, no summarisation —
+        // old long observations render as placeholders, the
+        // task prompt and recent items stay verbatim, and the
+        // DAG keeps every byte.
+        let session = session_with_steps(20);
+        let rendered = session.context_surface().unwrap().to_prompt_context();
+        assert!(rendered.contains("build the feature"), "{rendered}");
+        assert!(rendered.contains("masked:"), "{rendered}");
+        assert!(rendered.contains("step 19"), "recent verbatim: {rendered}");
+        assert!(
+            !rendered.contains("step 1: detail detail"),
+            "old observation body masked: {rendered}"
+        );
+        assert_eq!(session.len(), 21, "DAG untouched by masking");
     }
 
     #[test]
