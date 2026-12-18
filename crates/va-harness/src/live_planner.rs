@@ -729,6 +729,12 @@ pub struct LiveRouterPlanner {
     /// the "patch shape" a strategy-change round forbids repeating
     /// (ADR-117). Bounded and sorted; empty until the first patch.
     last_patch_shape: Vec<String>,
+    /// The most recent patch/rewrite replacement text, bounded
+    /// (ADR-125): a write-stagnation strategy round shows it
+    /// verbatim as the forbidden shape — API tokens alone say
+    /// nothing for a plain loop patch whose only fault is an
+    /// extra closing brace. `None` until the first write.
+    last_patch_replacement: Option<String>,
     /// Durable lessons.
     experience: ExperienceStore,
     /// The EXPERIENCE section for the Boss plan prompt (ADR-067),
@@ -1170,6 +1176,7 @@ impl LiveRouterPlanner {
             stagnation_strategy: None,
             stale_reference_section: None,
             last_patch_shape: Vec::new(),
+            last_patch_replacement: None,
             experience,
             run_experience: None,
             prompt_usage: BTreeMap::new(),
@@ -1665,6 +1672,7 @@ impl LiveRouterPlanner {
         self.stagnation_strategy = None;
         self.stale_reference_section = None;
         self.last_patch_shape.clear();
+        self.last_patch_replacement = None;
         self.action_role = None;
         self.format_failure_streak = 0;
         self.format_failure_step = 0;
@@ -4414,6 +4422,89 @@ impl LiveRouterPlanner {
         restored
     }
 
+    /// ADR-125 stagnation context for the strategy section: the
+    /// exact target block (and the lines after it that remain in
+    /// the file), the test code in that file verbatim, and the
+    /// previous replacement verbatim. Built from the failure's
+    /// file/block when it carries them (write failures), else
+    /// the first pinned diagnostic / last patched file. Every
+    /// piece is bounded; a missing file simply yields less
+    /// context, never a fabricated one.
+    fn stagnation_context(&self, failure: &StepFailure) -> StagnationContext {
+        let file = failure
+            .file
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| self.last_diagnostics.first().map(|d| d.file_path.clone()))
+            .or_else(|| self.last_patch.as_ref().map(|(f, _)| f.clone()));
+        let mut context = StagnationContext {
+            task: crate::diagnostics::truncate_observation(&self.task_text(), 1200),
+            target: None,
+            tests_verbatim: None,
+            previous_replacement: self.last_patch_replacement.clone(),
+        };
+        let Some(file) = file else {
+            return context;
+        };
+        let Ok(content) = std::fs::read_to_string(self.config.repo_root.join(&file)) else {
+            return context;
+        };
+        let blocks = segment_blocks(&content);
+        let lines: Vec<&str> = content.lines().collect();
+        if let Some(block) = failure
+            .block_hash
+            .and_then(|hash| blocks.iter().find(|b| b.hash == hash))
+        {
+            let body = lines[block.start_line - 1..block.end_line].join("\n");
+            let remaining: Vec<&str> = lines.iter().skip(block.end_line).take(3).copied().collect();
+            let mut target = format!(
+                "Target block in {} is lines {}-{} ONLY, verbatim:\n---\n{}\n---\n",
+                display_rel_path(&file),
+                block.start_line,
+                block.end_line,
+                crate::diagnostics::truncate_observation(&body, 1600)
+            );
+            if !remaining.is_empty() {
+                target.push_str(&format!(
+                    "Lines after the target block that REMAIN in the file unchanged (do not include them in your replacement):\n---\n{}\n---\n",
+                    remaining.join("\n")
+                ));
+            }
+            target.push_str(&format!(
+                "Your replacement replaces ONLY lines {}-{}; everything before and after stays. Close every delimiter you open inside the replacement, and do not add a closing delimiter for a construct that closes in the remaining lines.\n",
+                block.start_line, block.end_line
+            ));
+            context.target = Some(target);
+        }
+        // The expected-behaviour tests in the target file,
+        // verbatim and bounded: the strategy round must aim at
+        // these assertions, not at the model's memory of them.
+        let mut tests = String::new();
+        for block in &blocks {
+            let body = lines[block.start_line - 1..block.end_line].join("\n");
+            if body.lines().any(|line| {
+                let line = line.trim();
+                line.starts_with("#[") && line.contains("test") && !line.starts_with("#[cfg")
+            }) {
+                if !tests.is_empty() {
+                    tests.push('\n');
+                }
+                tests.push_str(&body);
+                if tests.len() > 2000 {
+                    break;
+                }
+            }
+        }
+        if !tests.is_empty() {
+            context.tests_verbatim = Some(format!(
+                "Test code in {} (verbatim; these assertions are the expected behaviour — do not change the tests):\n---\n{}\n---\n",
+                display_rel_path(&file),
+                crate::diagnostics::truncate_observation(&tests, 2000)
+            ));
+        }
+        context
+    }
+
     /// Whether the next call is a Debug round: a previous step failed
     /// and left evidence. The Code role runs the first pass; Debug
     /// runs every retry.
@@ -7074,6 +7165,10 @@ impl LiveRouterPlanner {
         // ADR-117: remember this patch's API shape so a
         // strategy-change round can forbid repeating it.
         self.last_patch_shape = patch_shape_tokens(&op.replacement);
+        self.last_patch_replacement = Some(crate::diagnostics::truncate_observation(
+            &op.replacement,
+            2400,
+        ));
         self.last_patch = Some((file.clone(), signature));
         self.repomap_dirty = true;
         Ok(Some(Action::Patch { path: file, op }))
@@ -7133,6 +7228,8 @@ impl LiveRouterPlanner {
         // re-target afterwards: the next Debug round targets the
         // whole file (see `on_failure`).
         self.last_patch_shape = patch_shape_tokens(&content);
+        self.last_patch_replacement =
+            Some(crate::diagnostics::truncate_observation(&content, 2400));
         self.last_patch = Some((file.clone(), None));
         self.repomap_dirty = true;
         Ok(Some(Action::Rewrite {
@@ -8531,8 +8628,8 @@ impl Planner for LiveRouterPlanner {
         true
     }
 
-    /// ADR-117 strategy-change round: the same normalized
-    /// verification failure repeated after a code change, so the
+    /// ADR-117/125 strategy-change round: the same normalized
+    /// failure repeated, so the
     /// next Debug prompt is deliberately not the previous round
     /// again — exact span + block, previous patch shape
     /// forbidden, simplify-or-remove ordering. The ordinary
@@ -8547,18 +8644,20 @@ impl Planner for LiveRouterPlanner {
         if !self.on_failure(failure, session) {
             return false;
         }
+        let context = self.stagnation_context(failure);
         self.stagnation_strategy = Some(stagnation_strategy_section(
             attempts,
             None,
             failure,
             &self.last_diagnostics,
             &self.last_patch_shape,
+            &context,
         ));
         self.emit(
             AgentEventKind::StagnationBreak {
                 attempts,
                 action: "strategy_change".to_string(),
-                signature: crate::experience::failure_core(&failure.detail),
+                signature: failure.signature(),
             },
             session,
         );
@@ -8588,7 +8687,7 @@ impl Planner for LiveRouterPlanner {
         let Some(next_model) = self.advance_role_fallback(
             "debug",
             session,
-            "stagnation: identical verification failure repeated after a strategy-change round",
+            "stagnation: identical failure repeated after a strategy-change round",
             &[],
         ) else {
             return false;
@@ -8596,18 +8695,20 @@ impl Planner for LiveRouterPlanner {
         if !self.on_failure(failure, session) {
             return false;
         }
+        let context = self.stagnation_context(failure);
         self.stagnation_strategy = Some(stagnation_strategy_section(
             attempts,
             Some(&next_model),
             failure,
             &self.last_diagnostics,
             &self.last_patch_shape,
+            &context,
         ));
         self.emit(
             AgentEventKind::StagnationBreak {
                 attempts,
                 action: "model_escalation".to_string(),
-                signature: crate::experience::failure_core(&failure.detail),
+                signature: failure.signature(),
             },
             session,
         );
@@ -9904,29 +10005,75 @@ fn test_guidance_section(template: Option<(&Path, &str)>) -> String {
     section
 }
 
-/// The stagnation-breaker prompt section (ADR-117): names the
-/// identical failure, the exact pinned span and block when
-/// pinning succeeded, and forbids the previous patch shape. The
-/// ordinary diagnostics/raw sections already carry the evidence;
-/// this section is the instruction to change approach, which is
-/// what the wave-30 loop never received.
+/// Bounded context for one stagnation strategy section
+/// (ADR-125), built by `LiveRouterPlanner::stagnation_context`.
+struct StagnationContext {
+    /// The task text: the exact expected behaviour, repeated at
+    /// the point of failure instead of relying on the prompt head.
+    task: String,
+    /// Target block extent + verbatim body + remaining lines.
+    target: Option<String>,
+    /// Test blocks from the target file, verbatim.
+    tests_verbatim: Option<String>,
+    /// The previous replacement, verbatim: the forbidden shape.
+    previous_replacement: Option<String>,
+}
+
+/// The stagnation-breaker prompt section (ADR-117/125): names the
+/// identical failure, the exact pinned span / target block, the
+/// expected behaviour and its tests verbatim, and forbids the
+/// previous patch shape. The ordinary diagnostics/raw sections
+/// already carry the evidence; this section is the instruction
+/// to change approach, which is what the stuck loops never
+/// received. Write failures get the write-stagnation form: the
+/// wave-38 shape was a whole-function replacement pasted over a
+/// sub-block, so the section states the block extent and the
+/// lines that remain after it.
 fn stagnation_strategy_section(
     attempts: u32,
     escalated_to: Option<&str>,
     failure: &StepFailure,
     diagnostics: &[PinnedDiagnostic],
     previous_shape: &[String],
+    context: &StagnationContext,
 ) -> String {
     let core = crate::experience::failure_core(&failure.detail);
-    let mut section = format!(
-        "\nSTRATEGY CHANGE — IDENTICAL FAILURE #{attempts} (stagnation breaker)\n\
-         The verification `{}` has now failed identically {attempts} times: {core}\n",
-        failure.command
-    );
+    let write_failure = matches!(failure.command.as_str(), "patch" | "rewrite");
+    let mut section = if write_failure {
+        format!(
+            "\nWRITE STAGNATION — REPEATED PATCH SHAPE #{attempts} (stagnation breaker)\n\
+             The `{}` write to {} has now failed {attempts} times against the same target{}: {core}\n",
+            failure.command,
+            failure.file.as_deref().unwrap_or("-"),
+            failure
+                .write_shape
+                .as_ref()
+                .map(|shape| format!(" (patch shape {shape})"))
+                .unwrap_or_default(),
+        )
+    } else {
+        format!(
+            "\nSTRATEGY CHANGE — IDENTICAL FAILURE #{attempts} (stagnation breaker)\n\
+             The verification `{}` has now failed identically {attempts} times: {core}\n",
+            failure.command
+        )
+    };
     if let Some(model) = escalated_to {
         section.push_str(&format!(
             "The previous model could not break this loop, so this round was escalated to a different model ({model}). Do not repeat its approach.\n"
         ));
+    }
+    if !context.task.trim().is_empty() {
+        section.push_str(&format!(
+            "Exact expected behaviour (the task): {}\n",
+            context.task.trim()
+        ));
+    }
+    if let Some(tests) = &context.tests_verbatim {
+        section.push_str(tests);
+    }
+    if let Some(target) = &context.target {
+        section.push_str(target);
     }
     for diagnostic in diagnostics.iter().take(3) {
         section.push_str(&format!(
@@ -9963,11 +10110,26 @@ fn stagnation_strategy_section(
             checklist.push(file);
         }
     }
+    if write_failure {
+        if let Some(file) = &failure.file {
+            if !checklist.contains(file) {
+                checklist.push(file.clone());
+            }
+        }
+    }
     if !checklist.is_empty() {
         section.push_str(&format!(
             "Patch checklist — every file the failure names must be addressed in this reply: {}. A reply with no patch, or a patch touching only one of them while the others still fail, repeats this exact failure.\n",
             checklist.join(", ")
         ));
+    }
+    if let Some(previous) = &context.previous_replacement {
+        if !previous.trim().is_empty() {
+            section.push_str(&format!(
+                "Forbidden previous replacement (verbatim; it was rejected — do not resubmit it, or a whitespace/literal/variable-name-only variant of it):\n---\n{}\n---\n",
+                previous.trim_end()
+            ));
+        }
     }
     if !previous_shape.is_empty() {
         section.push_str(&format!(
@@ -9975,9 +10137,15 @@ fn stagnation_strategy_section(
             previous_shape.join(", ")
         ));
     }
-    section.push_str(
-        "Change approach, in this order: (1) if the failing code is test code you added, simplify it — copy an existing test's shape from this file and use only APIs already used nearby, or delete the invented construct entirely; (2) otherwise fix the root cause at the exact span above, not a neighbouring symptom; (3) if the construct cannot be made to compile with APIs shown in this prompt, remove it and keep the smallest change that still satisfies the task. Do not emit a near-copy of the previous patch.\n",
-    );
+    if write_failure {
+        section.push_str(
+            "Change approach, in this order: (1) make the smallest edit inside the target block above that satisfies the expected behaviour — change the faulty operator/expression/line, keep the rest of the block's structure; (2) count delimiters in your replacement against the target block: same net balance, no closing brace for anything that closes after the block; (3) never paste a whole function over a sub-block — if the whole function must change, target the block that spans it or use a rewrite only when one is offered. Do not emit a near-copy of the forbidden replacement.\n",
+        );
+    } else {
+        section.push_str(
+            "Change approach, in this order: (1) if the failing code is test code you added, simplify it — copy an existing test's shape from this file and use only APIs already used nearby, or delete the invented construct entirely; (2) otherwise fix the root cause at the exact span above, not a neighbouring symptom; (3) if the construct cannot be made to compile with APIs shown in this prompt, remove it and keep the smallest change that still satisfies the task. Do not emit a near-copy of the previous patch.\n",
+        );
+    }
     section
 }
 
@@ -17758,6 +17926,7 @@ mod tests {
             command: "cargo test".into(),
             detail: "error[E0599]: no method named `factory` found for struct `Command` in the current scope\n  --> src/lib.rs:10:34\nerror: could not compile `va-cli` due to 1 previous error\n"
                 .to_string(),
+            write_shape: None,
         }
     }
 
@@ -17854,6 +18023,107 @@ mod tests {
     }
 
     #[test]
+    fn write_stagnation_strategy_reaches_the_debug_prompt() {
+        // ADR-125, the wave-38 fix-off-by-one shape: a
+        // whole-function replacement pasted over the lines 1-7
+        // sub-block, rejected for the extra closing brace, then
+        // repeated. The strategy round must state the exact
+        // expected behaviour, the test verbatim, the target
+        // block extent and remaining lines, and forbid the
+        // previous replacement — not just re-send the error.
+        let root = temp_root("write-stagnation-prompt");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let lib = "pub fn sum_range(start: i64, end: i64) -> i64 {\n    let mut total = 0;\n    let mut n = start;\n    while n < end {\n        total += n;\n        n += 1;\n    }\n    total\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn inclusive() {\n        assert_eq!(sum_range(1, 4), 10);\n        assert_eq!(sum_range(5, 5), 5);\n    }\n}\n";
+        std::fs::write(root.join("src/lib.rs"), lib).unwrap();
+        let block = segment_blocks(lib).first().cloned().unwrap();
+        assert_eq!(
+            (block.start_line, block.end_line),
+            (1, 7),
+            "sub-block extent"
+        );
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner.config.task_prompt = Some(
+            "Fix sum_range: sum every integer from start to end inclusive \
+             (sum_range(1, 4) == 10), return 0 when start > end. Do not change the tests."
+                .to_string(),
+        );
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: Some(block.hash),
+        }];
+        let previous = "pub fn sum_range(start: i64, end: i64) -> i64 {\n    let mut total = 0;\n    let mut n = start;\n    while n <= end {\n        total += n;\n        n += 1;\n    }\n    total\n}\n";
+        planner.last_patch = Some((PathBuf::from("src/lib.rs"), Some(block.signature.clone())));
+        planner.last_patch_replacement = Some(previous.to_string());
+        planner.last_patch_shape = patch_shape_tokens(previous);
+        let failure = StepFailure {
+            language: "rust".into(),
+            domain: "code".into(),
+            file: Some("src/lib.rs".into()),
+            block_hash: Some(block.hash),
+            command: "patch".into(),
+            detail: "patch leaves the file with unbalanced delimiters ({} net -1; target block is lines 1-7 only) - close every block you open; the patch was not applied".into(),
+            write_shape: Some(crate::experience::patch_shape_signature(
+                "src/lib.rs",
+                Some(block.hash),
+                previous,
+            )),
+        };
+        let session = Session::new();
+        // Ordinary first failure: no strategy section.
+        assert!(planner.on_failure(&failure, &session));
+        assert!(planner.stagnation_strategy.is_none());
+        // Second identical write failure: strategy round.
+        assert!(planner.on_failure_repeat(&failure, 2, &session));
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(models_of(&bodies), vec!["debug-model".to_string()]);
+        let prompt = user_prompt_of(&bodies[0]);
+        for needle in [
+            "WRITE STAGNATION — REPEATED PATCH SHAPE #2",
+            "Exact expected behaviour (the task): Fix sum_range",
+            "sum_range(1, 4) == 10",
+            "assert_eq!(sum_range(1, 4), 10);",
+            "Target block in src/lib.rs is lines 1-7 ONLY",
+            "while n < end {",
+            "Lines after the target block that REMAIN",
+            "Your replacement replaces ONLY lines 1-7",
+            "Forbidden previous replacement (verbatim",
+            "while n <= end {",
+            "never paste a whole function over a sub-block",
+            "Patch checklist",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
+        }
+        assert!(
+            events.borrow().iter().any(|k| matches!(
+                k,
+                AgentEventKind::StagnationBreak { attempts: 2, action, signature }
+                    if action == "strategy_change" && signature.contains("shape:")
+            )),
+            "events: {:?}",
+            events.borrow()
+        );
+        // Third write failure escalates the debug model, with
+        // the same write-stagnation section naming it.
+        planner
+            .config
+            .role_fallbacks
+            .insert("debug".to_string(), vec!["stronger-model".to_string()]);
+        assert!(planner.on_stagnation_escalation(&failure, 3, &session));
+        assert_eq!(planner.active_model("debug"), "stronger-model");
+        let strategy = planner.stagnation_strategy.clone().unwrap_or_default();
+        assert!(
+            strategy.contains("WRITE STAGNATION — REPEATED PATCH SHAPE #3")
+                && strategy.contains("stronger-model"),
+            "strategy: {strategy}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn debug_targets_expand_to_stale_and_error_named_files() {
         // ADR-122, the wave-35 refactor-rename-calc shape: lib.rs
         // was renamed in the previous step, main.rs still imports
@@ -17892,6 +18162,7 @@ mod tests {
             command: "cargo test".into(),
             detail: "error[E0432]: unresolved import `renamecalc::calc`\n --> src/main.rs:1:5\nerror: could not compile `renamecalc` due to 1 previous error\n"
                 .to_string(),
+            write_shape: None,
         };
         assert!(planner.on_failure(&failure, &session));
         assert!(
@@ -18025,6 +18296,7 @@ mod tests {
             block_hash: None,
             command: "cargo test".to_string(),
             detail: detail.to_string(),
+            write_shape: None,
         };
         assert!(
             planner.on_failure(&failure, &Session::new()),

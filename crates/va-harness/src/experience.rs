@@ -35,6 +35,13 @@ pub struct StepFailure {
     pub block_hash: Option<u64>,
     pub command: String,
     pub detail: String,
+    /// Normalized patch-shape signature (ADR-125) for write
+    /// failures (`patch` / `rewrite`): target file/block plus the
+    /// replacement's normalized token skeleton. `None` for
+    /// verification failures and for records written before this
+    /// field existed.
+    #[serde(default)]
+    pub write_shape: Option<String>,
 }
 
 impl StepFailure {
@@ -47,6 +54,17 @@ impl StepFailure {
     /// that changes between rounds of the *same* failure (one streak
     /// counted as many, so the debug loop never tripped the guard).
     pub fn signature(&self) -> String {
+        // ADR-125: a write failure's identity is the shape that
+        // was rejected, not the rejection wording — the same
+        // skeleton resubmitted with different literals, variable
+        // names, or whitespace (or failing with a differently
+        // worded error) is the same stagnation, while a genuinely
+        // different skeleton is a new attempt. Verification
+        // failures keep the ADR-117 failure-core identity.
+        let identity = match &self.write_shape {
+            Some(shape) => shape.clone(),
+            None => failure_core(&self.detail),
+        };
         format!(
             "{}|{}|{}|{}",
             self.file.as_deref().unwrap_or("-"),
@@ -54,9 +72,160 @@ impl StepFailure {
                 .map(|h| format!("{h:016x}"))
                 .unwrap_or_else(|| "-".to_string()),
             self.command,
-            failure_core(&self.detail)
+            identity
         )
     }
+}
+
+/// The normalized patch-shape signature of one write attempt
+/// (ADR-125): target file + block plus a hash of the replacement's
+/// token skeleton. Normalization drops what a stuck coder varies
+/// without changing approach — whitespace, comments, blank lines,
+/// numeric/string/char literal contents, plain variable names —
+/// and keeps what makes the shape the shape: keywords, operators
+/// (so `<` vs `<=` differ), delimiters (so a missing or extra
+/// closing brace differs), type/macro/path-segment names. Two
+/// replacements with the same signature are the same patch shape
+/// in different bytes; a different signature is a different shape.
+pub fn patch_shape_signature(file: &str, block_hash: Option<u64>, replacement: &str) -> String {
+    let skeleton = patch_shape_skeleton(replacement);
+    format!(
+        "shape:{}|{}|{:016x}|{}",
+        file,
+        block_hash
+            .map(|h| format!("{h:016x}"))
+            .unwrap_or_else(|| "-".to_string()),
+        crate::session::fnv1a64(skeleton.as_bytes()),
+        skeleton.split(' ').filter(|t| !t.is_empty()).count()
+    )
+}
+
+/// The token skeleton behind [`patch_shape_signature`], kept
+/// separate so tests can assert the normalization directly.
+fn patch_shape_skeleton(replacement: &str) -> String {
+    const KEYWORDS: &[&str] = &[
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+        "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+        "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+        "true", "type", "unsafe", "use", "where", "while",
+    ];
+    let chars: Vec<char> = replacement.chars().collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied().unwrap_or('\0');
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Comments carry no shape.
+        if c == '/' && next == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && next == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        // String literal contents are bytes, not shape.
+        if c == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+            tokens.push("\"\"".to_string());
+            continue;
+        }
+        // Char literal vs lifetime: `'x'` / `'\n'` is a literal,
+        // `'a` a lifetime — both abstract to a fixed token.
+        if c == '\'' {
+            let is_char = next == '\\' || (i + 2 < chars.len() && chars[i + 2] == '\'');
+            if is_char {
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                tokens.push("''".to_string());
+            } else {
+                i += 1;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                tokens.push("'id".to_string());
+            }
+            continue;
+        }
+        // Numeric literals abstract; suffixes (`1u64`) go with them.
+        if c.is_ascii_digit() {
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.')
+            {
+                // `1.method()` — the dot starts a call, not a float.
+                if chars[i] == '.' && !chars.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push("#".to_string());
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let after: String = chars[i..].iter().take(2).collect();
+            let prev_is_path = tokens.last().is_some_and(|t| t == "::");
+            let keep = KEYWORDS.contains(&word.as_str())
+                || word.chars().next().is_some_and(|c| c.is_uppercase())
+                || after.starts_with('!')
+                || after.starts_with("::")
+                || prev_is_path;
+            tokens.push(if keep { word } else { "id".to_string() });
+            continue;
+        }
+        // Operators / punctuation: longest match first so `<=`,
+        // `+=`, `::`, `->`, `=>`, `==` stay distinct from their
+        // single-char prefixes — the operator is the shape.
+        let two: String = chars[i..].iter().take(2).collect();
+        let three: String = chars[i..].iter().take(3).collect();
+        if ["<<=", ">>=", "...", "..="].contains(&three.as_str()) {
+            tokens.push(three);
+            i += 3;
+        } else if [
+            "<=", ">=", "==", "!=", "+=", "-=", "*=", "/=", "%=", "&&", "||", "::", "->", "=>",
+            "..", "<<", ">>", "&=", "|=", "^=",
+        ]
+        .contains(&two.as_str())
+        {
+            tokens.push(two);
+            i += 2;
+        } else {
+            tokens.push(c.to_string());
+            i += 1;
+        }
+    }
+    tokens.join(" ")
 }
 
 /// The normalized identity of a failure detail (ADR-117): up to four
@@ -840,6 +1009,7 @@ mod tests {
             block_hash: None,
             command: "cargo test".into(),
             detail: detail.to_string(),
+            write_shape: None,
         }
     }
 
@@ -887,6 +1057,78 @@ mod tests {
             failure_with(round1).signature(),
             failure_with(other_file).signature()
         );
+    }
+
+    #[test]
+    fn patch_shape_signature_normalizes_bytes_not_shape() {
+        // ADR-125: same skeleton in different bytes — whitespace,
+        // comments, literal contents, variable names — is the
+        // same shape; a changed operator, delimiter, keyword, or
+        // target is a different shape.
+        let a = patch_shape_signature(
+            "src/lib.rs",
+            Some(7),
+            "while n < end {\n    total += n;\n    n += 1;\n}\n",
+        );
+        let b = patch_shape_signature(
+            "src/lib.rs",
+            Some(7),
+            "// retry\nwhile   m<limit{ sum += m; m += 99; } /* done */",
+        );
+        assert_eq!(a, b, "same shape, different bytes");
+        let fixed_operator = patch_shape_signature(
+            "src/lib.rs",
+            Some(7),
+            "while n <= end {\n    total += n;\n    n += 1;\n}\n",
+        );
+        assert_ne!(a, fixed_operator, "`<` vs `<=` is the fix, not a repeat");
+        let extra_brace = patch_shape_signature(
+            "src/lib.rs",
+            Some(7),
+            "while n < end {\n    total += n;\n    n += 1;\n}\n}\n",
+        );
+        assert_ne!(a, extra_brace, "delimiter count is shape");
+        assert_ne!(
+            a,
+            patch_shape_signature(
+                "src/lib.rs",
+                Some(8),
+                "while n < end { total += n; n += 1; }"
+            ),
+            "different target block"
+        );
+        assert_ne!(
+            a,
+            patch_shape_signature(
+                "src/main.rs",
+                Some(7),
+                "while n < end { total += n; n += 1; }"
+            ),
+            "different target file"
+        );
+        // Literal contents abstract; API/type names stay.
+        assert_eq!(
+            patch_shape_signature("src/lib.rs", None, "let s = \"hello\"; Command::factory();"),
+            patch_shape_signature("src/lib.rs", None, "let t = \"bye\"; Command::factory();")
+        );
+        assert_ne!(
+            patch_shape_signature("src/lib.rs", None, "Command::factory();"),
+            patch_shape_signature("src/lib.rs", None, "Command::build();")
+        );
+        // A write failure's signature is its shape: differently
+        // worded rejections of the same shape are one streak.
+        let mut first =
+            failure_with("patch leaves the file with unbalanced delimiters ({} net -1)");
+        first.command = "patch".into();
+        first.file = Some("src/lib.rs".into());
+        first.block_hash = Some(7);
+        first.write_shape = Some(a.clone());
+        let mut second = failure_with("some other rejection wording");
+        second.command = "patch".into();
+        second.file = Some("src/lib.rs".into());
+        second.block_hash = Some(7);
+        second.write_shape = Some(a);
+        assert_eq!(first.signature(), second.signature());
     }
 
     #[test]
@@ -966,6 +1208,7 @@ mod tests {
             block_hash: Some(42),
             command: "cargo check".into(),
             detail: "E0382 use of moved value".into(),
+            write_shape: None,
         };
         let inv = RecoveryCandidate::invariant(
             "clone before moving the value",

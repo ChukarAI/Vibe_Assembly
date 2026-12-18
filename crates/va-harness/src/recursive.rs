@@ -267,6 +267,7 @@ impl RecursiveLoop {
             } else {
                 "verification or judge failed".into()
             },
+            write_shape: None,
         };
         let failure = failure.unwrap_or(&default_failure);
         let (invariant, domain) = self.propose(failure);

@@ -49,7 +49,8 @@ pub trait Planner {
     }
 
     /// Called instead of [`Planner::on_failure`] when the *same*
-    /// normalized verification failure repeats
+    /// normalized failure repeats (verification core, ADR-117;
+    /// write patch shape, ADR-125)
     /// (ADR-117, `attempts` is 2): the recovery round must change
     /// strategy — exact error span and block in the prompt, the
     /// previous patch shape forbidden — never a verbatim repeat of
@@ -64,9 +65,9 @@ pub trait Planner {
         self.on_failure(failure, session)
     }
 
-    /// Called when the same normalized verification failure
+    /// Called when the same normalized failure
     /// repeats a third time, after the strategy-change round also
-    /// changed code and failed identically (ADR-117). Return
+    /// failed identically (ADR-117/125). Return
     /// `true` only if the planner escalated the recovery — a
     /// different model from the debug role's fallback chain — and
     /// set up one more Debug round; that round is the last: a
@@ -779,6 +780,13 @@ pub struct EngineStats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FailureStreak {
     signature: String,
+    /// Target file of a write failure (ADR-125), so a successful
+    /// write to that file clears its write streaks and write
+    /// pressure is counted per target. `None` for verification.
+    file: Option<String>,
+    /// Target block of a write failure (ADR-125); `None` is a
+    /// whole-file rewrite (or a verification failure).
+    block_hash: Option<u64>,
     /// The command whose failure opened the streak. Only a pass of
     /// this same command clears it (wave 24): a passing
     /// `cargo check` interleaved with a failing `cargo test`
@@ -821,11 +829,13 @@ pub struct Engine {
     language: LanguageLens,
     context: ContextWindowConfig,
     stagnation_policy: StagnationPolicy,
-    /// Current identical-failure streak, including whether code
-    /// changed after the latest failure and whether its one
-    /// changed-code second chance has already been spent
-    /// (ADR-060).
-    last_failure: Option<FailureStreak>,
+    /// Identical-failure streaks still open (ADR-060/117/125),
+    /// most recent last, bounded. A history, not just the last
+    /// failure: alternating two failing shapes (A B A B) must
+    /// accumulate each shape's streak instead of resetting it on
+    /// every switch. A streak leaves when its own command passes
+    /// (verification) or a write to its file succeeds (write).
+    failure_streaks: Vec<FailureStreak>,
     /// Fresh block hashes for files modified during this run.
     working_set: Vec<WorkingSetEntry>,
     /// Live event stream (agent runs only). `None` keeps the historical
@@ -888,7 +898,7 @@ impl Engine {
             language: LanguageLens::Auto,
             context: ContextWindowConfig::default(),
             stagnation_policy: StagnationPolicy::EscalateTournament,
-            last_failure: None,
+            failure_streaks: Vec::new(),
             working_set: Vec::new(),
             event_sink: None,
             snapshot_sink: None,
@@ -1585,6 +1595,11 @@ impl Engine {
                                 block_hash: Some(op.target_hash),
                                 command: "patch".to_string(),
                                 detail: e.to_string(),
+                                write_shape: Some(crate::experience::patch_shape_signature(
+                                    &display_rel_path(&path),
+                                    Some(op.target_hash),
+                                    &op.replacement,
+                                )),
                             };
                             if self.note_write_failure(&label, &failure, planner, session)? {
                                 continue;
@@ -1637,6 +1652,11 @@ impl Engine {
                                 block_hash: None,
                                 command: "rewrite".to_string(),
                                 detail: e.to_string(),
+                                write_shape: Some(crate::experience::patch_shape_signature(
+                                    &display_rel_path(&path),
+                                    None,
+                                    &content,
+                                )),
                             };
                             if self.note_write_failure(&label, &failure, planner, session)? {
                                 continue;
@@ -1781,6 +1801,7 @@ impl Engine {
                             block_hash: None,
                             command: command.clone(),
                             detail: err_detail.clone(),
+                            write_shape: None,
                         };
                         if self.note_failure(&failure, planner, session)? {
                             continue;
@@ -1795,13 +1816,8 @@ impl Engine {
                     // clears it; an unrelated passing verification
                     // (check between test failures) must not reset
                     // identical-failure stagnation (wave 24).
-                    if self
-                        .last_failure
-                        .as_ref()
-                        .is_some_and(|streak| streak.command == command)
-                    {
-                        self.last_failure = None;
-                    }
+                    self.failure_streaks
+                        .retain(|streak| streak.command != command);
                 }
             }
         }
@@ -1915,8 +1931,17 @@ impl Engine {
         va_core::runtime::AtomicStateSync::write_atomic(full.as_path(), after.as_bytes())?;
         self.stats.patches_applied += 1;
         self.refresh_working_set(path);
+        // ADR-125: a successful write to a file ends that file's
+        // write-stagnation streaks — the shape landed. Remaining
+        // streaks (verification failures the write may fix) note
+        // that code changed since they opened.
+        let written = display_rel_path(path);
+        self.failure_streaks.retain(|streak| {
+            !(matches!(streak.command.as_str(), "patch" | "rewrite")
+                && streak.file.as_deref() == Some(written.as_str()))
+        });
         if before != after {
-            if let Some(streak) = &mut self.last_failure {
+            for streak in &mut self.failure_streaks {
                 streak.changed_since_failure = true;
             }
         }
@@ -2008,50 +2033,103 @@ impl Engine {
         session: &mut Session,
     ) -> Result<bool, EngineError> {
         let key = failure.signature();
-        let (attempts, changed_since_failure, second_chance_used, escalation_used) =
-            match &self.last_failure {
-                Some(streak) if streak.signature == key => (
-                    streak.attempts + 1,
-                    streak.changed_since_failure,
-                    streak.second_chance_used,
-                    streak.escalation_used,
-                ),
-                _ => (1, false, false, false),
-            };
         let verification_failure = !matches!(failure.command.as_str(), "patch" | "rewrite");
+        // ADR-125: write pressure is per target (file + block),
+        // not only per shape. The same shape repeated is the
+        // clearest stagnation, but a coder cycling through
+        // different wrong shapes for one block — or alternating
+        // two of them — is stagnating too, and the old single
+        // last-failure streak reset on every switch. Streaks are
+        // therefore kept as a bounded history keyed by signature,
+        // and a write failure's effective attempt count is the
+        // total write failures against its target since the last
+        // successful write to that file.
+        let same_target = |streak: &FailureStreak| {
+            !verification_failure
+                && matches!(streak.command.as_str(), "patch" | "rewrite")
+                && streak.file == failure.file
+                && streak.block_hash == failure.block_hash
+        };
+        let prior = self
+            .failure_streaks
+            .iter()
+            .find(|streak| streak.signature == key);
+        let shape_attempts = prior.map_or(1, |streak| streak.attempts + 1);
+        let changed_since_failure = prior.is_some_and(|streak| streak.changed_since_failure);
+        let attempts = if verification_failure {
+            shape_attempts
+        } else {
+            self.failure_streaks
+                .iter()
+                .filter(|streak| same_target(streak))
+                .map(|streak| streak.attempts)
+                .sum::<u32>()
+                + 1
+        };
+        let second_chance_used = self.failure_streaks.iter().any(|streak| {
+            (streak.signature == key || same_target(streak)) && streak.second_chance_used
+        });
+        let escalation_used = self.failure_streaks.iter().any(|streak| {
+            (streak.signature == key || same_target(streak)) && streak.escalation_used
+        });
 
-        // ADR-060 + ADR-117: one identical-failure streak earns at
+        // ADR-060 + ADR-117 + ADR-125: one failure streak earns at
         // most three recovery rounds, and no two are the same
         // round twice. After the first failure, the ordinary Debug
-        // round. A second identical *verification* failure earns
-        // the strategy-change round (`on_failure_repeat`: exact
-        // span + block, previous patch shape forbidden) whether
-        // or not code changed — the wave-31 dogfood shape was a
-        // planner re-running the gate sequence with no patch in
-        // between, and aborting there never gave Debug the
-        // changed instruction. A third identical failure earns
-        // one model-escalation round if the planner can advance
-        // the debug role's fallback chain — including when no
-        // code changed since the strategy round (ADR-124): the
-        // wave-37 eval failures were exactly that shape (the
-        // model emitted no patch across debug rounds), and a
-        // different model is itself the change being tested;
-        // stopping there never exercised escalation. A fourth identical
-        // failure always stagnates. Write failures (`patch` /
-        // `rewrite`) never earn either round: repeating the same
-        // failed write is not evidence that a Debug change was
-        // tested.
-        let earns_second_chance = attempts == 2 && !second_chance_used && verification_failure;
-        let earns_escalation =
-            attempts == 3 && second_chance_used && !escalation_used && verification_failure;
-        self.last_failure = Some(FailureStreak {
-            signature: key.clone(),
-            command: failure.command.clone(),
-            attempts,
-            changed_since_failure: false,
-            second_chance_used: second_chance_used || earns_second_chance,
-            escalation_used: escalation_used || earns_escalation,
-        });
+        // round. A second identical failure earns the
+        // strategy-change round (`on_failure_repeat`: exact span
+        // or target block, previous patch shape forbidden) whether
+        // or not code changed — aborting there never gave Debug
+        // the changed instruction. A third earns one
+        // model-escalation round if the planner can advance the
+        // debug role's fallback chain — including when no code
+        // changed since the strategy round (ADR-124): a different
+        // model is itself the change being tested. A fourth always
+        // stagnates. Write failures earn the same rounds as
+        // verification failures (ADR-125): the wave-38 eval died
+        // at the second identical unbalanced-delimiter patch
+        // because write failures earned no breaker rounds, so the
+        // strategy instruction that names the exact block extent
+        // was never sent.
+        let earns_second_chance = attempts == 2 && !second_chance_used;
+        let earns_escalation = attempts == 3 && second_chance_used && !escalation_used;
+        // Record/update this signature's streak, most recent last,
+        // bounded so a long run cannot grow it without limit.
+        let mut streak = match self
+            .failure_streaks
+            .iter()
+            .position(|streak| streak.signature == key)
+        {
+            Some(at) => self.failure_streaks.remove(at),
+            None => FailureStreak {
+                signature: key.clone(),
+                file: failure.file.clone(),
+                block_hash: failure.block_hash,
+                command: failure.command.clone(),
+                attempts: 0,
+                changed_since_failure: false,
+                second_chance_used: false,
+                escalation_used: false,
+            },
+        };
+        streak.attempts = shape_attempts;
+        streak.changed_since_failure = false;
+        streak.second_chance_used |= second_chance_used || earns_second_chance;
+        streak.escalation_used |= escalation_used || earns_escalation;
+        self.failure_streaks.push(streak);
+        if earns_second_chance || earns_escalation {
+            // The round is spent for the whole target, not only
+            // this shape: alternating shapes must not re-earn it.
+            for streak in &mut self.failure_streaks {
+                if same_target(streak) {
+                    streak.second_chance_used |= earns_second_chance;
+                    streak.escalation_used |= earns_escalation;
+                }
+            }
+        }
+        while self.failure_streaks.len() > 16 {
+            self.failure_streaks.remove(0);
+        }
 
         session.push(NodeKind::Observation {
             text: format!(
@@ -2166,7 +2244,12 @@ fn stagnation_diagnosis(
         tried.join(", ")
     );
     if !verification_failure {
-        diagnosis.push_str("; write failures earn no breaker rounds");
+        if let Some(shape) = &failure.write_shape {
+            diagnosis.push_str(&format!(
+                "; write stagnation on {} (repeated patch shape {shape})",
+                failure.file.as_deref().unwrap_or("-")
+            ));
+        }
     } else if !changed_since_failure && attempts >= 2 {
         diagnosis.push_str("; no code changed since the previous failure");
     }
@@ -2823,6 +2906,189 @@ mod tests {
                 );
             }
             other => panic!("expected third-failure stagnation, got {other:?}"),
+        }
+        assert_eq!(
+            planner.rounds,
+            vec!["debug", "strategy_change", "model_escalation"]
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// One unbalanced patch against `lib.rs`'s only block: the
+    /// wave-38 write-failure shape (rejected before disk, file
+    /// unchanged, so the same target hash stays valid).
+    fn unbalanced_patch(replacement: &str) -> Action {
+        let before = "fn a() {\n    let x = 1;\n    x\n}\n";
+        let block = segment_blocks(before).first().cloned().unwrap();
+        Action::Patch {
+            path: PathBuf::from("lib.rs"),
+            op: PatchOp::new(block.hash, replacement),
+        }
+    }
+
+    #[test]
+    fn write_stagnation_earns_strategy_then_escalation_then_stops() {
+        // ADR-125, the wave-38 fix-off-by-one shape: the same
+        // unbalanced patch shape resubmitted in different bytes
+        // (renamed variable, different literal) used to die at
+        // the second failure with no breaker round. Now: debug,
+        // strategy change, model escalation, structured abort
+        // naming the repeated shape.
+        let repo = temp_repo("write-stagnation");
+        let mut planner = BreakerPlanner {
+            script: vec![
+                unbalanced_patch("fn a() {\n    let x = 2;\n    x\n"),
+                unbalanced_patch("fn a() {\n    let z = 99;\n    z\n"),
+                unbalanced_patch("fn a() {\n    let q = 7;\n    q\n"),
+                unbalanced_patch("fn a() {\n    let w = 3;\n    w\n"),
+            ],
+            index: 0,
+            rounds: Vec::new(),
+            accept_escalation: true,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected {
+                attempts,
+                verification_failure,
+                diagnosis,
+                signature,
+                ..
+            }) => {
+                assert_eq!(attempts, 4, "the fourth write failure must stop");
+                assert!(!verification_failure, "a write failure, stated as one");
+                assert!(signature.contains("shape:"), "signature: {signature}");
+                assert!(
+                    diagnosis.contains("write stagnation on lib.rs"),
+                    "diagnosis: {diagnosis}"
+                );
+                assert!(
+                    diagnosis.contains("strategy-change round")
+                        && diagnosis.contains("model-escalation round"),
+                    "diagnosis: {diagnosis}"
+                );
+            }
+            other => panic!("expected fourth-failure write stagnation, got {other:?}"),
+        }
+        assert_eq!(
+            planner.rounds,
+            vec!["debug", "strategy_change", "model_escalation"]
+        );
+        assert_eq!(
+            engine.stats().patches_applied,
+            0,
+            "rejected writes never land"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("lib.rs")).unwrap(),
+            "fn a() {\n    let x = 1;\n    x\n}\n",
+            "file untouched by every rejected shape"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn alternating_write_shapes_accumulate_per_target() {
+        // ADR-125: A B A B against one block — each shape's
+        // streak survives the switch, and target pressure earns
+        // strategy at the second write failure, escalation at
+        // the third, abort at the fourth. The old single
+        // last-failure streak reset on every alternation.
+        let repo = temp_repo("write-alternating");
+        let shape_a = "fn a() {\n    let x = 2;\n    x\n";
+        let shape_b = "fn a() {\n    let x = 2;\n    let y = x + 1;\n    y\n";
+        let mut planner = BreakerPlanner {
+            script: vec![
+                unbalanced_patch(shape_a),
+                unbalanced_patch(shape_b),
+                unbalanced_patch(shape_a),
+                unbalanced_patch(shape_b),
+            ],
+            index: 0,
+            rounds: Vec::new(),
+            accept_escalation: true,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected { attempts, .. }) => {
+                assert_eq!(attempts, 4, "alternation must not reset the count");
+            }
+            other => panic!("expected write stagnation, got {other:?}"),
+        }
+        assert_eq!(
+            planner.rounds,
+            vec!["debug", "strategy_change", "model_escalation"]
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn write_failure_then_success_is_unaffected() {
+        // ADR-125 non-repeat: one rejected shape, then a valid
+        // patch to the same block lands and the run completes —
+        // no strategy round, no stagnation, and the successful
+        // write clears the target's streak.
+        let repo = temp_repo("write-recovers");
+        let before = "fn a() {\n    let x = 1;\n    x\n}\n";
+        let block = segment_blocks(before).first().cloned().unwrap();
+        let mut planner = BreakerPlanner {
+            script: vec![
+                unbalanced_patch("fn a() {\n    let x = 2;\n    x\n"),
+                Action::Patch {
+                    path: PathBuf::from("lib.rs"),
+                    op: PatchOp::new(block.hash, "fn a() {\n    let x = 2;\n    x\n}\n"),
+                },
+                Action::Done,
+            ],
+            index: 0,
+            rounds: Vec::new(),
+            accept_escalation: true,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        engine
+            .run(&mut session, &mut planner)
+            .expect("recovered write completes");
+        assert_eq!(planner.rounds, vec!["debug"], "no breaker round earned");
+        assert_eq!(engine.stats().patches_applied, 1);
+        assert_eq!(engine.stats().stagnation_events, 0);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn write_stagnation_declined_escalation_aborts_with_diagnosis() {
+        // ADR-125: no fallback candidate for a write streak
+        // aborts at the third failure with the shape diagnosis —
+        // never another identical round.
+        let repo = temp_repo("write-declines");
+        let mut planner = BreakerPlanner {
+            script: vec![
+                unbalanced_patch("fn a() {\n    let x = 2;\n    x\n"),
+                unbalanced_patch("fn a() {\n    let x = 2;\n    x\n"),
+                unbalanced_patch("fn a() {\n    let x = 2;\n    x\n"),
+            ],
+            index: 0,
+            rounds: Vec::new(),
+            accept_escalation: false,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected {
+                attempts,
+                diagnosis,
+                ..
+            }) => {
+                assert_eq!(attempts, 3);
+                assert!(
+                    diagnosis.contains("model escalation unavailable or declined")
+                        && diagnosis.contains("repeated patch shape shape:"),
+                    "diagnosis: {diagnosis}"
+                );
+            }
+            other => panic!("expected third-failure write stagnation, got {other:?}"),
         }
         assert_eq!(
             planner.rounds,
