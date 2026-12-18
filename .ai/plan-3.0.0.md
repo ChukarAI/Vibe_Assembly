@@ -14,15 +14,17 @@ PC Assembly, local-first (Grid/user server, no forced cloud account).
 
 ## Pillar status (honest, inspected 2026-12-17 at ef5b3a7)
 
-### 1. Desktop chat mode — PARTIAL
+### 1. Desktop chat mode — IMPLEMENTED (Wave 26, ADR-112; streaming Wave 30, ADR-116; beta, visual verdict pending)
 Exists: GPUI 0.2.2 desktop (Liquid Glass + Paper & Ink), assistant composer,
 command palette, graph view (ADR-093), Editor/Changes/History drawers, merged
-Router/Vibe Local/LAN model catalogue, **direct local chat when the router is
-offline**, telemetry. CLI has `chat` too.
-Missing: chat as a first-class observable *mode* next to agent runs (mode
-switch, conversation list, chat→agent-task handoff, run observation inside the
-chat surface). Today chat is a fallback path, not a mode. Desktop ships
-Windows-only; Linux is headless CLI/agent only, no macOS asset.
+Router/Vibe Local/LAN model catalogue, telemetry. CLI has `chat` too.
+Wave 26 landed chat as a first-class observable mode: Agent|Chat switch
+(persisted, chat read-only), conversation list persisted as JSONL next to
+runs, per-reply model/latency/prompt-bytes captions, bounded chat→task
+handoff prefilled for review; wave 30 added SSE streaming with stated
+synchronous fallback. Still missing: owner Windows visual verdict (visual
+language will come from Vibe Chat when complete — owner, 2026-12-17).
+Desktop ships Windows-only; Linux is headless CLI/agent only, no macOS asset.
 
 ### 2. Optional Vibe Local connection — IMPLEMENTED (Wave 27, ADR-113; desktop visual verdict pending)
 Exists: `va-core::local_node` — probe `GET /v1/models` on 127.0.0.1:20129,
@@ -48,21 +50,29 @@ sync stays labelled beta and the bundle moves as a file.
 
 ## Wave sequence to 1 Jan 2027 (14 days)
 
-- **Wave 25 (running):** observability / Router consumption / eval hardening.
-- **Wave 26 — Chat mode I:** desktop mode switch (Agent | Chat), conversation
-  list persisted as JSONL next to runs, chat uses same model pool/roles;
-  chat→task handoff (send conversation as Boss task context). Windows-first.
-- **Wave 27 — Local endpoint polish:** auto-detect Vibe Local, offer connect,
-  role-map local target + tier statement, desktop health badge. No install
-  bundling.
+- **Wave 25 — DONE (ADR-111):** observability / Router consumption / eval.
+- **Wave 26 — Chat mode I: DONE (ADR-112, beta).** Desktop Agent|Chat switch,
+  JSONL conversations, captions, chat→task handoff, CLI parity.
+- **Wave 27 — Local endpoint polish: DONE (ADR-113).** Offer flow, role-map
+  local target + stated tier, health badge. No install bundling.
 - **Wave 28 — Sync format + export/import: DONE (ADR-114, beta).** Versioned
   conversation/workspace bundle (JSONL + manifest, schema v1, per-entry +
   whole-bundle SHA-256), CLI `sync export|import|inspect`, conflict rule
   (append-only merge, conflicts stated, never silent overwrite, idempotent
   re-import). Transport deferred to Grid; bundle works over any file
   channel day one.
-- **Wave 29 — Launch hardening:** 3.0.0 bump, release notes, README/site
-  copy, eval baseline repeat 3, dogfood regression, CI green both jobs.
+- **Wave 29 — Launch hardening: DONE (ADR-115).** README, draft release
+  notes, doctor first-run, dogfood slice fix. Bump/tag deliberately NOT
+  done — owner tags near 1 Jan.
+- **Waves 30–40 — DONE (ADR-116…126):** chat streaming, stagnation
+  breakers, gate baseline, parallel steps, MCP chat/sync/graph-health,
+  rename/stale-reference recovery, Router assignment preview; eval
+  repeat-3 wave 37: 46/48 (95.8%), 30,831 B/pass.
+- **Wave 41 — Launch readiness audit:** eval repeat-3 confirm, checklist
+  vs this plan, release-notes draft brought current to ADR-126.
+- **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
+  workflow verify job requires tag == workspace version == notes file),
+  CI + release workflow green, 6 assets verified.
 
 ## Scope cuts / labels
 

@@ -63,10 +63,52 @@ and the MCP-first agent binary.
   calls, prompt bytes, and per-role average/max latency. Older runs read
   unknown, never a fabricated zero. Router `latency_p50_ms` is consumed
   to seed deadline-aware call sizing when advertised.
-- **Eval baseline** — repeat-3 live baseline on the current free-model
-  pair: 41/45 fixtures pass (91%) at 29,085 prompt bytes per pass. (The
-  v2.9.0-era baseline was 10/12 at 31,454 B/pass on the previous pair
-  with fewer fixtures — a new baseline, not a harness-only claim.)
+- **Chat streaming (ADR-116)** — desktop and CLI chat stream SSE deltas
+  where the provider supports them (hand-rolled decoders, zero new
+  dependencies; reduced-motion gets a static receiving note). Providers
+  that cannot stream are a stated synchronous fallback in the reply
+  caption — never drip-fed — and a stream dying after partial deltas is
+  never retried.
+- **Stagnation breakers (ADR-117, ADR-124, ADR-125, ADR-126)** — an
+  identical verification failure, an identical write/patch shape, or a
+  planning-scope abort no longer loops: bounded recovery rounds
+  (strategy change with the exact span and the previous shape forbidden,
+  one debug-model escalation, a bounded Boss replan), then a structured
+  abort with a diagnosis. Completion review also checks concrete task
+  literals deterministically — an accepting review cannot override a
+  demanded literal that is absent from the source.
+- **Gate baseline (ADR-118)** — a fresh run captures pre-existing
+  check/test failures once, states them with their capture cost, and
+  excludes exactly those from gate verdicts; any new failure still
+  fails. Declared `known_failing_tests` still wins;
+  `limits.baseline: "off"` opts out.
+- **Parallel independent steps (ADR-119)** — Boss-marked steps run
+  concurrently only when the graph verifies disjoint target files
+  (ambiguous edges stay serial, with the reason stated); patches are
+  conflict-checked and queued serially, the gate runs once after the
+  batch, and partial failure keeps the successful patches.
+- **MCP surface completed (ADR-120)** — 25 tools: chat list/show/ask,
+  sync export/inspect/import (import requires explicit `confirm: true`
+  before the bundle is read), and graph health (import cycles +
+  dead-code candidates, labelled candidates, never claimed dead) join
+  the agent run/plan/doctor tools, all under the same fail-closed and
+  secret-denylist rules.
+- **Rename and stale-reference recovery (ADR-122)** — a graph-justified
+  rename earns the pre-filled atomic suggestion even inside the tier
+  cap, and debug slices widen to files still carrying the old symbol or
+  named by the verification output, within atomic caps and stated.
+- **Router assignment preview (ADR-123)** — with no role map, dry-run
+  preview resolves unmapped roles from the live Router assignment
+  instead of reporting empty models; stated Router tier/quality/latency
+  fields are consumed when published.
+- **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
+  pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
+  re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
+  (243 calls; both failures the parallel fixture stagnating on an
+  identical assertion, stopped with a diagnosis). Earlier baselines
+  (41/45 at 29,085 B/pass, 15 fixtures; v2.9.0-era 10/12 at
+  31,454 B/pass) used different fixture sets/pairs — new baselines,
+  not harness-only claims.
 
 ## Known limits (honest labels)
 
@@ -82,9 +124,11 @@ and the MCP-first agent binary.
 - **Linux https fails closed by design** — direct https providers work
   on Windows through the OS WinHTTP TLS stack only; the Router path is
   plain http to a local endpoint.
-- **Router/Radar stated intelligence is consumed when present** — tier
-  derivation still falls back to heuristics where the sibling projects
-  publish no stated quality/coding-strength data.
+- **Router/Radar stated intelligence is consumed when present** — as of
+  the wave-37 probe the live Router publishes tier/quality on 19/45
+  models and latency on 15/45; tier derivation still falls back to
+  heuristics where no stated data exists, and free-upstream health
+  (not Assembly) is what currently blocks a task run through Router.
 - **Upstream latency is the remaining wall** — free-model calls can take
   60–180 s; the harness bounds, adapts, and resumes, but cannot make a
   slow provider fast. Cold gate compiles on large repos take minutes
