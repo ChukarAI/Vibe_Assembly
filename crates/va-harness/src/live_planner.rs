@@ -8461,6 +8461,54 @@ impl Planner for LiveRouterPlanner {
         // prompts (wave 35 refactor-rename-calc).
         if !atomic_handled {
             self.expand_debug_targets(failure);
+        } else if self.plan_atomic.is_some() && !atomic_expected_progress {
+            // ADR-124: an atomic declaration can be incomplete
+            // (Boss missed a match site); when the gate names a
+            // file outside the declared set, that file joins the
+            // set — targets, files and rollback snapshot alike —
+            // instead of the debug round being unable to patch
+            // the very file the compiler named. Bounded by the
+            // atomic file cap (6); overflow surfaces again on
+            // the next identical failure.
+            let root = self.config.repo_root.clone();
+            let mut named: Vec<PathBuf> = Vec::new();
+            for diag in &self.last_diagnostics {
+                let rel = diag.file_path.clone();
+                if inventory_path_allowed(&rel)
+                    && root.join(&rel).is_file()
+                    && !named.contains(&rel)
+                {
+                    named.push(rel);
+                }
+            }
+            for rel in error_named_files(&failure.detail, &root) {
+                if !named.contains(&rel) {
+                    named.push(rel);
+                }
+            }
+            for file in named {
+                let Some(atomic) = &mut self.plan_atomic else {
+                    break;
+                };
+                if atomic.files.contains(&file) || atomic.files.len() >= 6 {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(root.join(&file)) else {
+                    continue;
+                };
+                atomic.snapshot.push((file.clone(), content));
+                atomic.files.push(file.clone());
+                atomic.targets.push(Target {
+                    file: file.clone(),
+                    block_hash: None,
+                });
+                if !self.plan_targets.iter().any(|t| t.file == file) {
+                    self.plan_targets.push(Target {
+                        file,
+                        block_hash: None,
+                    });
+                }
+            }
         }
         if !atomic_expected_progress {
             let evidence = failure.detail.lines().take(5).collect::<Vec<_>>().join(" ");
@@ -9900,6 +9948,26 @@ fn stagnation_strategy_section(
                 crate::diagnostics::truncate_observation(&diagnostic.snippet, 1600)
             ));
         }
+    }
+    // ADR-124: per-file checklist from the diagnostics
+    // themselves. The wave-37 graph-variant failure named
+    // three match-site files (E0004 in area/describe/kind)
+    // and the model changed nothing across debug rounds;
+    // naming every file that must be patched, and that a
+    // no-patch reply repeats the failure verbatim, is the
+    // deterministic part of the strategy change.
+    let mut checklist: Vec<String> = Vec::new();
+    for diagnostic in diagnostics {
+        let file = display_rel_path(&diagnostic.file_path);
+        if !checklist.contains(&file) {
+            checklist.push(file);
+        }
+    }
+    if !checklist.is_empty() {
+        section.push_str(&format!(
+            "Patch checklist — every file the failure names must be addressed in this reply: {}. A reply with no patch, or a patch touching only one of them while the others still fail, repeats this exact failure.\n",
+            checklist.join(", ")
+        ));
     }
     if !previous_shape.is_empty() {
         section.push_str(&format!(
@@ -17727,6 +17795,9 @@ mod tests {
             "Forbidden: do not repeat the previous patch shape",
             "Command::factory",
             "copy an existing test's shape",
+            "Patch checklist",
+            "src/lib.rs",
+            "A reply with no patch",
         ] {
             assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
         }

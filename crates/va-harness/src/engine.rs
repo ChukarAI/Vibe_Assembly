@@ -2029,22 +2029,21 @@ impl Engine {
         // or not code changed — the wave-31 dogfood shape was a
         // planner re-running the gate sequence with no patch in
         // between, and aborting there never gave Debug the
-        // changed instruction. A third identical failure after
-        // that round changed code earns one model-escalation
-        // round if the planner can advance the debug role's
-        // fallback chain; a third with no code change since the
-        // strategy round stagnates (escalating a model to
-        // re-verify unchanged code is waste). A fourth identical
+        // changed instruction. A third identical failure earns
+        // one model-escalation round if the planner can advance
+        // the debug role's fallback chain — including when no
+        // code changed since the strategy round (ADR-124): the
+        // wave-37 eval failures were exactly that shape (the
+        // model emitted no patch across debug rounds), and a
+        // different model is itself the change being tested;
+        // stopping there never exercised escalation. A fourth identical
         // failure always stagnates. Write failures (`patch` /
         // `rewrite`) never earn either round: repeating the same
         // failed write is not evidence that a Debug change was
         // tested.
         let earns_second_chance = attempts == 2 && !second_chance_used && verification_failure;
-        let earns_escalation = attempts == 3
-            && changed_since_failure
-            && second_chance_used
-            && !escalation_used
-            && verification_failure;
+        let earns_escalation =
+            attempts == 3 && second_chance_used && !escalation_used && verification_failure;
         self.last_failure = Some(FailureStreak {
             signature: key.clone(),
             command: failure.command.clone(),
@@ -2761,6 +2760,38 @@ mod tests {
             vec!["debug", "strategy_change", "model_escalation"]
         );
         assert_eq!(engine.stats().stagnation_events, 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn stagnation_escalation_fires_even_when_no_code_changed() {
+        // ADR-124, the wave-37 eval shape: the model emitted no
+        // patch across debug rounds, so changed_since_failure
+        // stayed false and the streak stopped at the third
+        // failure without ever exercising model escalation.
+        // A different model is itself the change being tested.
+        let repo = temp_repo("breaker-no-change");
+        let verify = || Action::Verify {
+            command: "exit 1".to_string(),
+        };
+        let mut planner = BreakerPlanner {
+            script: vec![verify(), verify(), verify(), verify()],
+            index: 0,
+            rounds: Vec::new(),
+            accept_escalation: true,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected { attempts, .. }) => {
+                assert_eq!(attempts, 4, "the fourth identical failure must stop");
+            }
+            other => panic!("expected fourth-failure stagnation, got {other:?}"),
+        }
+        assert_eq!(
+            planner.rounds,
+            vec!["debug", "strategy_change", "model_escalation"]
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 
