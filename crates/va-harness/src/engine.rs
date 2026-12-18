@@ -99,6 +99,16 @@ pub trait Planner {
     /// not start a completion when less than one per-call timeout
     /// remains before the deadline.
     fn set_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
+
+    /// Whether the edit-time compile check (ADR-130) must defer
+    /// for a write to `path`: an intermediate state of a
+    /// multi-file change (atomic set, queued patches, sliced
+    /// remainder) legitimately does not compile until the rest
+    /// lands, and rejecting its first patch would roll back
+    /// correct work. Default: never defer (scripted planners).
+    fn defer_edit_check(&self, _path: &Path) -> bool {
+        false
+    }
 }
 
 /// First-touch snapshot sink (ADR-062): called with the
@@ -1699,6 +1709,27 @@ impl Engine {
                             return Err(EngineError::Patch(e));
                         }
                     };
+                    if let Some(detail) = self.edit_time_check(&path, &before, &after, planner)? {
+                        let failure = StepFailure {
+                            language: self.language.as_str().to_string(),
+                            domain: self.mode.as_str().to_string(),
+                            file: Some(display_rel_path(&path)),
+                            block_hash: Some(op.target_hash),
+                            command: "patch".to_string(),
+                            detail: detail.clone(),
+                            write_shape: Some(crate::experience::patch_shape_signature(
+                                &display_rel_path(&path),
+                                Some(op.target_hash),
+                                &op.replacement,
+                            )),
+                        };
+                        if self.note_write_failure(&label, &failure, planner, session)? {
+                            continue;
+                        }
+                        return Err(EngineError::Patch(
+                            crate::patcher::PatchError::EditRejected { detail },
+                        ));
+                    }
                     if self.finish_file_write(
                         &label,
                         &path,
@@ -1756,6 +1787,27 @@ impl Engine {
                             return Err(EngineError::Patch(e));
                         }
                     };
+                    if let Some(detail) = self.edit_time_check(&path, &before, &after, planner)? {
+                        let failure = StepFailure {
+                            language: self.language.as_str().to_string(),
+                            domain: self.mode.as_str().to_string(),
+                            file: Some(display_rel_path(&path)),
+                            block_hash: None,
+                            command: "rewrite".to_string(),
+                            detail: detail.clone(),
+                            write_shape: Some(crate::experience::patch_shape_signature(
+                                &display_rel_path(&path),
+                                None,
+                                &content,
+                            )),
+                        };
+                        if self.note_write_failure(&label, &failure, planner, session)? {
+                            continue;
+                        }
+                        return Err(EngineError::Patch(
+                            crate::patcher::PatchError::EditRejected { detail },
+                        ));
+                    }
                     if self.finish_file_write(
                         &label,
                         &path,
@@ -1983,6 +2035,98 @@ impl Engine {
             session,
         );
         self.note_failure(failure, planner, session)
+    }
+
+    /// Edit-time compile check with rejection (ADR-130,
+    /// SWE-agent/Crush shape): after a write computes its
+    /// after-image, run the canonical compile command before
+    /// the write is accepted; a failure rolls the file back
+    /// and the compiler output rides the write-failure path
+    /// to the coder in the same round, instead of surfacing
+    /// at the gate after later patches built on broken code.
+    /// Attribution is fail-closed: the check runs only when
+    /// the gate baseline's compile command passed before the
+    /// first patch (a pre-existing failure is never blamed on
+    /// this edit), only for Rust/Go compile commands (Python
+    /// compileall and `make` have side effects; `npx tsc`
+    /// costs a download), and never when the planner defers
+    /// for a multi-file intermediate state. Returns
+    /// `Ok(Some(detail))` when the edit was rejected and
+    /// rolled back, `Ok(None)` when accepted or skipped. On
+    /// acceptance the after-image stays on disk;
+    /// `finish_file_write` rewrites the same bytes through
+    /// the atomic path.
+    fn edit_time_check<P: Planner>(
+        &mut self,
+        path: &Path,
+        before: &str,
+        after: &str,
+        planner: &P,
+    ) -> Result<Option<String>, EngineError> {
+        if before == after || planner.defer_edit_check(path) {
+            return Ok(None);
+        }
+        let Some(baseline) = &self.baseline else {
+            return Ok(None);
+        };
+        if baseline.check_signature.is_some() || !self.gate_manifest_present() {
+            return Ok(None);
+        }
+        if !matches!(
+            self.language.resolve(&self.repo),
+            LanguageLens::Rust | LanguageLens::Go
+        ) {
+            return Ok(None);
+        }
+        // Bounded by the run deadline like baseline capture:
+        // a check that cannot finish inside the remaining
+        // budget is skipped, never a deadline death.
+        let timeout = match self.deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining < std::time::Duration::from_secs(10) {
+                    return Ok(None);
+                }
+                remaining.min(self.sandbox.config_timeout())
+            }
+            None => self.sandbox.config_timeout(),
+        };
+        let full = self.repo.join(path);
+        va_core::runtime::AtomicStateSync::write_atomic(full.as_path(), after.as_bytes())?;
+        let command = self.language.verification_command(&self.repo);
+        let res = self
+            .sandbox
+            .execute_with_timeout(&command, None, timeout)
+            .map_err(|e| EngineError::Io(std::io::Error::other(e.to_string())))?;
+        if res.success {
+            return Ok(None);
+        }
+        // Roll back: the edit is rejected, the workspace keeps
+        // the last compiling state, and the compiler's own
+        // words (pinned to spans when possible) are the
+        // feedback — no model tokens spent discovering it.
+        va_core::runtime::AtomicStateSync::write_atomic(full.as_path(), before.as_bytes())?;
+        let pinned = crate::diagnostics::DiagnosticPinpointer::pin_from_output(
+            &self.repo,
+            &format!("{}\n{}", res.stdout, res.stderr),
+        );
+        let evidence = if pinned.is_empty() {
+            let tail: String = res
+                .stderr
+                .chars()
+                .rev()
+                .take(2000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            tail
+        } else {
+            crate::diagnostics::PinnedDiagnostic::format_feedback(&pinned)
+        };
+        Ok(Some(format!(
+            "edit rejected: `{command}` failed after this patch and the file was rolled back to its previous compiling state. Fix the error below in a new patch; do not repeat this patch unchanged.\n{evidence}"
+        )))
     }
 
     /// Shared tail for file-writing actions (patch / rewrite):
@@ -3543,6 +3687,65 @@ mod tests {
             "skipped capture must not write a cache"
         );
         drop(kinds);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn edit_time_check_rejects_compile_breaking_patch_and_rolls_back() {
+        // ADR-130: baseline compile passed, so a patch that
+        // breaks compilation is rejected at edit time, the
+        // file rolls back, and the coder's next attempt
+        // addresses the compiler evidence — instead of the
+        // break surfacing at the gate after later patches.
+        struct RetryPlanner {
+            script: Vec<Action>,
+            index: usize,
+        }
+        impl Planner for RetryPlanner {
+            fn next_action(&mut self, _session: &Session) -> Result<Action, EngineError> {
+                let action = self.script.get(self.index).cloned().unwrap_or(Action::Done);
+                self.index += 1;
+                Ok(action)
+            }
+            fn on_failure(&mut self, failure: &StepFailure, _session: &Session) -> bool {
+                assert!(
+                    failure.detail.contains("edit rejected"),
+                    "compiler evidence rides the failure: {}",
+                    failure.detail
+                );
+                true
+            }
+        }
+        let lib = "pub fn ok() -> u32 {\n    1\n}\n";
+        let repo = temp_crate("edit-check", lib);
+        let block = segment_blocks(lib).first().cloned().unwrap();
+        let breaking = PatchOp::new(block.hash, "pub fn ok() -> u32 {\n    \"x\"\n}\n");
+        let fixing = PatchOp::new(block.hash, "pub fn ok() -> u32 {\n    2\n}\n");
+        let mut planner = RetryPlanner {
+            script: vec![
+                Action::Patch {
+                    path: PathBuf::from("src/lib.rs"),
+                    op: breaking,
+                },
+                Action::Patch {
+                    path: PathBuf::from("src/lib.rs"),
+                    op: fixing,
+                },
+                Action::Done,
+            ],
+            index: 0,
+        };
+        let mut engine = Engine::new(&repo)
+            .with_gate_baseline(GateBaselineSetting::Auto)
+            .with_run_id("run-edit-check");
+        let mut session = Session::new();
+        engine.run(&mut session, &mut planner).unwrap();
+        let final_lib = std::fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+        assert!(final_lib.contains('2'), "fix landed: {final_lib}");
+        assert!(
+            !final_lib.contains("\"x\""),
+            "break never landed: {final_lib}"
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 

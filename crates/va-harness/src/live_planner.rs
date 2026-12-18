@@ -8622,6 +8622,31 @@ impl Planner for LiveRouterPlanner {
         self.deadline = deadline;
     }
 
+    /// ADR-130: defer the edit-time compile check while this
+    /// write is an intermediate state — queued patches from
+    /// the same reply still to land, an atomic set with other
+    /// files pending, a sliced remainder, or other planned
+    /// target files. The terminal gate still judges the
+    /// completed state.
+    fn defer_edit_check(&self, path: &std::path::Path) -> bool {
+        if self
+            .pending_actions
+            .iter()
+            .any(|a| matches!(a, Action::Patch { .. } | Action::Rewrite { .. }))
+        {
+            return true;
+        }
+        if let Some(atomic) = &self.plan_atomic {
+            if atomic.remainder_files().iter().any(|f| f != path) {
+                return true;
+            }
+        }
+        if !self.plan_remainder_files.is_empty() {
+            return true;
+        }
+        self.plan_targets.iter().any(|t| t.file != path)
+    }
+
     fn next_action(&mut self, session: &Session) -> Result<Action, EngineError> {
         // Deterministic scripted actions (unit tests only).
         if let Some(actions) = &mut self.config.mock_actions {

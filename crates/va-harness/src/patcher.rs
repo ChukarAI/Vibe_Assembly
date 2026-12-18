@@ -266,6 +266,10 @@ pub enum PatchError {
     /// The patch would leave the file with unbalanced delimiters
     /// (ADR-109): the coder opened a block it never closed.
     UnbalancedDelimiters { detail: String },
+    /// The edit-time compile check rejected the patch and the
+    /// file was rolled back (ADR-130); detail carries the
+    /// compiler evidence.
+    EditRejected { detail: String },
 }
 
 impl std::fmt::Display for PatchError {
@@ -310,6 +314,7 @@ impl std::fmt::Display for PatchError {
                 f,
                 "edit anchor matches {count} times at the {tier} tier - refusing to guess; add context to disambiguate"
             ),
+            PatchError::EditRejected { detail } => write!(f, "{detail}"),
             PatchError::UnbalancedDelimiters { detail } => write!(
                 f,
                 "patch leaves the file with unbalanced delimiters ({detail}) - close every block you open; the patch was not applied"
