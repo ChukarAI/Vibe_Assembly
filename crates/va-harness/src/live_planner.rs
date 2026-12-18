@@ -5460,7 +5460,7 @@ impl LiveRouterPlanner {
             diagnostics.push('\n');
         }
         if let Some(detail) = &self.last_failure_detail {
-            diagnostics.push_str("\nRAW FAILURE OUTPUT (verification output, head+tail)\n");
+            diagnostics.push_str("\nRAW FAILURE OUTPUT (verification output, head+tail — fix: change the code so this exact output passes; do not weaken or delete the failing check unless it contradicts the task)\n");
             diagnostics.push_str(detail);
             if !detail.ends_with('\n') {
                 diagnostics.push('\n');

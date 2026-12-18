@@ -108,6 +108,12 @@ impl PinnedDiagnostic {
                 d.line_range.1,
             ));
 
+            // ADR-133: gate errors phrased as fixes (Codex
+            // pattern) — every diagnostic carries the
+            // deterministic remediation for its shape, so the
+            // coder's next patch is aimed, not guessed.
+            out.push_str(&format!("  fix: {}\n", Self::fix_hint(d)));
+
             if !d.snippet.is_empty() {
                 out.push_str("  Current Block Snippet:\n");
                 out.push_str("  ----------------------------------------\n");
@@ -119,6 +125,57 @@ impl PinnedDiagnostic {
         }
 
         truncate_observation(&out, OBSERVATION_MAX_BYTES)
+    }
+
+    /// The remediation sentence for one diagnostic, derived
+    /// deterministically from its error code / message shape
+    /// (ADR-133). Unknown shapes get the generic aimed-patch
+    /// instruction naming the exact block to change.
+    fn fix_hint(d: &PinnedDiagnostic) -> String {
+        let msg = d.message.to_lowercase();
+        let code = d.error_code.as_deref().unwrap_or("");
+        let hint = match code {
+            "E0425" | "E0433" => {
+                "the named item does not exist here — define it, import it, or correct the name; do not rename existing callers unless the task says so"
+            }
+            "E0432" => {
+                "the import path is wrong — fix the path to where the item actually lives, or add the item there"
+            }
+            "E0308" => {
+                "types disagree — change the expression to produce the expected type named in the message, not the signature, unless the task changes the signature"
+            }
+            "E0599" => {
+                "no such method on this receiver — check the receiver type and spelling, or add the method if the task requires it"
+            }
+            "E0061" => {
+                "argument count changed — update every call site to the new signature, not just this one"
+            }
+            "E0382" => {
+                "value moved earlier — borrow it, clone it, or reorder so the last use comes after this one"
+            }
+            "E0499" | "E0502" | "E0505" => {
+                "borrows overlap — end the first borrow (smaller scope or copied value) before the second begins"
+            }
+            "E0277" => {
+                "a trait bound is unmet — implement/derive the trait for the named type or change the value to a type that has it"
+            }
+            "E0609" => {
+                "no such field — check the struct definition for the real field name; add the field only if the task requires it"
+            }
+            _ if msg.contains("unused") => {
+                "remove the unused item, or prefix it with `_` only if it is intentionally kept"
+            }
+            _ if msg.contains("cannot find") || msg.contains("not found") => {
+                "the named item does not exist here — define it, import it, or correct the name"
+            }
+            _ if msg.contains("mismatched types") || msg.contains("expected") => {
+                "make the produced value match the expected type/shape named in the message"
+            }
+            _ => {
+                "patch the block named above with the smallest change that removes this error; do not edit unrelated blocks"
+            }
+        };
+        format!("{hint} (block {}).", d.block_short_hash)
     }
 }
 
@@ -417,6 +474,36 @@ fn extract_block_snippet(content: &str, block: &Block) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_phrases_gate_errors_as_fixes() {
+        // ADR-133: every diagnostic carries its remediation.
+        let diag = |code: Option<&str>, message: &str| PinnedDiagnostic {
+            file_path: PathBuf::from("src/lib.rs"),
+            block_hash: 7,
+            block_short_hash: "abc123".into(),
+            line_range: (1, 3),
+            span_lines: (2, 2),
+            error_code: code.map(str::to_string),
+            level: "error".into(),
+            message: message.into(),
+            snippet: String::new(),
+        };
+        let out = PinnedDiagnostic::format_feedback(&[
+            diag(Some("E0425"), "cannot find value `total` in this scope"),
+            diag(
+                Some("E0061"),
+                "this function takes 2 arguments but 1 supplied",
+            ),
+            diag(None, "unused variable: `x`"),
+            diag(None, "something else entirely"),
+        ]);
+        assert!(out.contains("fix: the named item does not exist"), "{out}");
+        assert!(out.contains("update every call site"), "{out}");
+        assert!(out.contains("remove the unused item"), "{out}");
+        assert!(out.contains("smallest change"), "{out}");
+        assert!(out.contains("(block abc123)"), "{out}");
+    }
 
     #[test]
     fn truncate_observation_keeps_first_failure_and_tail() {

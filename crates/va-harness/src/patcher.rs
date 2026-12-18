@@ -277,7 +277,7 @@ impl std::fmt::Display for PatchError {
         match self {
             PatchError::NotFound { hash } => write!(
                 f,
-                "no block with hash {} ({}) in the file - it may have been edited",
+                "no block with hash {} ({}) in the file - it may have been edited; fix: re-target a block hash from the current slice, the file was not changed",
                 short_hash(*hash),
                 hash
             ),
@@ -291,24 +291,24 @@ impl std::fmt::Display for PatchError {
                 actual_line,
             } => write!(
                 f,
-                "anchor drifted: expected line {expected_line}, found at {actual_line}"
+                "anchor drifted: expected line {expected_line}, found at {actual_line}; fix: use the block hash from the current slice"
             ),
-            PatchError::EmptyReplacement => write!(f, "replacement text is empty"),
+            PatchError::EmptyReplacement => write!(f, "replacement text is empty; fix: send the complete replacement block text"),
             PatchError::MalformedRange { start, end, lines } => write!(
                 f,
-                "block range {start}-{end} is outside the file ({lines} lines)"
+                "block range {start}-{end} is outside the file ({lines} lines); fix: target a block inside the shown slice"
             ),
             PatchError::ContextMismatch { expected, actual } => write!(
                 f,
-                "enclosing context changed: expected `{expected}`, found `{actual}` - refusing to rebase"
+                "enclosing context changed: expected `{expected}`, found `{actual}` - refusing to rebase; fix: re-read the shown block and patch its current text"
             ),
             PatchError::FileDrifted { expected, actual } => write!(
                 f,
-                "whole file drifted since discovery: expected hash {expected:#018x}, found {actual:#018x}"
+                "whole file drifted since discovery: expected hash {expected:#018x}, found {actual:#018x}; fix: patch against the current slice hashes, the file was not changed"
             ),
             PatchError::AmbiguousRepeatedAnchor { signature, count } => write!(
                 f,
-                "repeated anchor `{signature}` appears {count} times - structurally shifted anchor rejected"
+                "repeated anchor `{signature}` appears {count} times - structurally shifted anchor rejected; fix: include surrounding lines so the anchor is unique"
             ),
             PatchError::AmbiguousFallback { tier, count } => write!(
                 f,
