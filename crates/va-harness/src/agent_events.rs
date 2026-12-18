@@ -377,6 +377,18 @@ pub enum AgentEventKind {
         files: Vec<String>,
         detail: String,
     },
+    /// A parallel independent step moved (ADR-119): `phase` is
+    /// `declared` (graph verified disjoint targets), `serial`
+    /// (Boss marked parallel but the graph refused; ordinary
+    /// serial step), `completed` (batch drained into the gate),
+    /// or `partial_failure` (one group failed; other groups'
+    /// patches were kept and queued first). `groups` names the
+    /// per-file groups; `detail` states the evidence or failure.
+    ParallelStep {
+        phase: String,
+        groups: Vec<Vec<String>>,
+        detail: String,
+    },
     /// Dependency-edge source for Boss slicing (ADR-082): whether
     /// rust-analyzer resolved edges were used, served from the
     /// fingerprint cache, or text edges carried the plan because

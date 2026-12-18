@@ -76,3 +76,6 @@ without dropping pass rate.
 
 - 2026-12-17 (ADR-101): `graph-large-workspace` added (15 fixtures):
   53-file seed, hub behaviour change, repomap truncates.
+
+- 2026-12-18 (ADR-119): `parallel-independent-files` added (16 fixtures);
+  eval attempts now report `parallel_steps`.

@@ -779,6 +779,18 @@ pub struct LiveRouterPlanner {
     /// rolled back. Scoped to that step: a non-atomic plan
     /// clears it, and the raised caps die with it.
     plan_atomic: Option<AtomicStep>,
+    /// Graph-verified parallel groups for the current step
+    /// (ADR-119): one group per target file, coder calls run
+    /// concurrently, patches queue serially. Empty = serial.
+    plan_parallel_groups: Vec<Vec<Target>>,
+    /// Parallel steps declared this planner's lifetime (ADR-119).
+    parallel_step_count: u32,
+    /// This planner is one parallel group child: its Done is
+    /// slice-local and must not run the gate/review itself.
+    parallel_child: bool,
+    /// A parallel group failure waiting behind the successful
+    /// groups' queued patches, so their checkpoints land first.
+    pending_parallel_failure: Option<String>,
     /// Symbols whose atomic step already rolled back this
     /// task (ADR-098): at most one rollback per symbol, and a
     /// re-declaration is rejected with the sanctioned next
@@ -1161,6 +1173,10 @@ impl LiveRouterPlanner {
             transport_retry_step: 0,
             plan_recipe: None,
             plan_atomic: None,
+            plan_parallel_groups: Vec::new(),
+            parallel_step_count: 0,
+            parallel_child: false,
+            pending_parallel_failure: None,
             atomic_rollbacks: BTreeSet::new(),
             pending_atomic_failure: None,
             layers: HarnessLayers::base(),
@@ -1499,6 +1515,11 @@ impl LiveRouterPlanner {
         self.atomic_step_count
     }
 
+    /// Parallel steps declared so far (ADR-119).
+    pub fn parallel_step_count(&self) -> u32 {
+        self.parallel_step_count
+    }
+
     /// Last graph test-selection decision (ADR-099):
     /// (selected, total, reason).
     pub fn last_test_selection(&self) -> Option<&(usize, usize, String)> {
@@ -1610,6 +1631,8 @@ impl LiveRouterPlanner {
         self.layers.reset_to_base();
         self.step_index = 0;
         self.plan_targets.clear();
+        self.plan_parallel_groups.clear();
+        self.pending_parallel_failure = None;
         self.plan_remainder_files.clear();
         self.boss_done = false;
         self.verification_emitted = false;
@@ -3553,6 +3576,7 @@ impl LiveRouterPlanner {
              - When BLAST RADIUS is present, its must-consider files are the graph-decided scope: keep them in the same step when the cap allows, follow its ATOMIC SUGGESTION when present, and never guess an ambiguous target.\n\
              - Orient via graph first: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries); plan from the bounded answer. Ambiguous claims no target. For flow questions (how A reaches B) use {{\"kind\":\"path\",\"target\":\"A\",\"to\":\"B\",\"depth\":4}} (exact/resolved hops only).\n\
              - Atomic change: if the TASK changes a function signature or an enum variant (definition + sites must compile together), declare \"atomic\":{{\"symbol\":\"<defined function/type name>\",\"files\":[definition file + EVERY caller/match-site file]}} and target every atomic file in this one plan; caps raise for this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Every atomic file must be linked to the symbol (graph edge or reference); an unrelated or over-cap atomic declaration is rejected. Otherwise reply \"atomic\":null. Graph_query first only if you do not know the sites. A partial signature/variant change does not compile, so never plan only some of the sites.\n\
+             - Parallel independent step: when this step's targets sit in different files that do not depend on each other (no shared symbols, neither file uses the other), reply \"parallel\":true and the coder calls run concurrently, one per file; the graph verifies independence and an unproven mark simply stays serial. Otherwise reply \"parallel\":false. Never mark an atomic step parallel.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
@@ -3899,6 +3923,7 @@ impl LiveRouterPlanner {
         if value.get("done").and_then(Value::as_bool) == Some(true) {
             self.boss_done = true;
             self.plan_targets.clear();
+            self.plan_parallel_groups.clear();
             self.plan_remainder_files.clear();
             self.plan_atomic = None;
             self.emit_plan_checkpoint(session);
@@ -4027,6 +4052,61 @@ impl LiveRouterPlanner {
             }
             None => None,
         };
+        // ADR-119: Boss-marked parallel independence is a
+        // claim; the graph verifies it. Verified groups run
+        // coder calls concurrently (one group per file);
+        // an unproven mark stays an ordinary serial step and
+        // says so. Atomic steps are never parallel.
+        self.plan_parallel_groups = Vec::new();
+        if value.get("parallel").and_then(Value::as_bool) == Some(true) && atomic_decl.is_none() {
+            let mut groups: Vec<Vec<Target>> = Vec::new();
+            for target in &targets {
+                match groups.iter_mut().find(|g| g[0].file == target.file) {
+                    Some(group) => group.push(target.clone()),
+                    None => groups.push(vec![target.clone()]),
+                }
+            }
+            let files: Vec<PathBuf> = groups.iter().map(|g| g[0].file.clone()).collect();
+            let verdict = match &self.repomap_map {
+                Some(map) => map.verify_parallel_files(&files, &self.resolved_edges),
+                None => {
+                    Err("repository map unavailable; independence cannot be proven".to_string())
+                }
+            };
+            let group_names: Vec<Vec<String>> = groups
+                .iter()
+                .map(|g| vec![display_rel_path(&g[0].file)])
+                .collect();
+            match verdict {
+                Ok(()) => {
+                    self.parallel_step_count += 1;
+                    self.emit(
+                        AgentEventKind::ParallelStep {
+                            phase: "declared".to_string(),
+                            groups: group_names,
+                            detail: format!(
+                                "graph verified {} disjoint target file(s); coder calls run concurrently, patches apply serially, gate once after the batch",
+                                files.len()
+                            ),
+                        },
+                        session,
+                    );
+                    self.plan_parallel_groups = groups;
+                }
+                Err(reason) => {
+                    self.emit(
+                        AgentEventKind::ParallelStep {
+                            phase: "serial".to_string(),
+                            groups: group_names,
+                            detail: format!(
+                                "parallel mark refused by the graph: {reason}; step stays serial"
+                            ),
+                        },
+                        session,
+                    );
+                }
+            }
+        }
         self.plan_targets = targets;
         self.plan_remainder_files = remainder_files;
         // A sliced plan is not the whole step, so the run must re-plan
@@ -5038,7 +5118,296 @@ impl LiveRouterPlanner {
         ))
     }
 
+    /// Execute a graph-verified parallel step (ADR-119): one
+    /// coder call per target file, concurrently on scoped
+    /// threads, each child planner carrying the same config,
+    /// deadline, cancel file, and budget snapshot as the
+    /// parent. Concurrency is bounded by the tier file cap
+    /// that sized the plan (Weak 1 file never parallel,
+    /// Standard 2, Strong 4). Patches are conflict-checked
+    /// against their group file and queued serially in group
+    /// order; the ordinary gate then runs once after the
+    /// batch drains. Accounting merges back: cost, per-role
+    /// spend, prompt usage, orientation counts, fallbacks,
+    /// observed latency, and every child event (replayed in
+    /// group order). One group's failure never loses the
+    /// others: their patches queue first and the failure
+    /// surfaces after they drain, so checkpoints land.
+    /// Budget note: children share the parent's cap snapshot,
+    /// so a batch can overshoot a cost cap by at most one
+    /// call per group — the same per-call overshoot the
+    /// serial path already allows, bounded by group count.
+    fn parallel_code_action(&mut self, session: &Session) -> Result<Action, EngineError> {
+        let groups = std::mem::take(&mut self.plan_parallel_groups);
+        let started = std::time::Instant::now();
+        self.action_role = Some("code".to_string());
+        let parent_total = self.total_cost_micros;
+        let parent_role_spent = self.role_cost_spent.clone();
+        let parent_usage = self.prompt_usage.clone();
+        // Accounting extracted inside the thread: the child
+        // planner itself never crosses threads (its event sink
+        // is not Send).
+        struct ChildAccounting {
+            total_cost_micros: u64,
+            role_cost_spent: BTreeMap<String, u64>,
+            prompt_usage: BTreeMap<String, RolePromptUsage>,
+            graph_query_count: u32,
+            code_read_count: u32,
+            duplicate_orientation_count: u32,
+            fallback_models: BTreeMap<String, String>,
+            observed_latency_ms: BTreeMap<String, u64>,
+            last_model_call: Option<ChatCall>,
+            last_cost_micros: u64,
+            last_latency_ms: u64,
+        }
+        type ChildResult = (
+            PathBuf,
+            Result<Vec<Action>, String>,
+            ChildAccounting,
+            Vec<AgentEvent>,
+        );
+        let results: Vec<ChildResult> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for group in &groups {
+                let config = self.config.clone();
+                let models = self.models.clone();
+                let fallbacks = self.fallback_models.clone();
+                let role_spent = self.role_cost_spent.clone();
+                let usage = self.prompt_usage.clone();
+                let deadline = self.deadline;
+                let cancel_file = self.cancel_file.clone();
+                let run_id = self.run_id.clone();
+                let step_index = self.step_index;
+                let recipe = self.plan_recipe.clone();
+                let other_files: Vec<PathBuf> = groups
+                    .iter()
+                    .filter(|g| g[0].file != group[0].file)
+                    .map(|g| g[0].file.clone())
+                    .collect();
+                let group = group.clone();
+                let child_session = session.clone();
+                handles.push(scope.spawn(move || {
+                    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let capture = events.clone();
+                    let mut child = LiveRouterPlanner::with_config(config)
+                        .with_event_sink(Box::new(move |event, _session| {
+                            if let Ok(mut held) = capture.lock() {
+                                held.push(event.clone());
+                            }
+                        }))
+                        .with_run_id(run_id)
+                        .with_role_cost_spent(role_spent)
+                        .with_prompt_usage(usage);
+                    child.models = models;
+                    child.fallback_models = fallbacks;
+                    child.total_cost_micros = parent_total;
+                    child.deadline = deadline;
+                    child.cancel_file = cancel_file;
+                    child.step_index = step_index;
+                    child.plan_recipe = recipe;
+                    child.parallel_child = true;
+                    child.boss_done = true;
+                    child.plan_targets = group.clone();
+                    child.plan_remainder_files = other_files;
+                    let file = group[0].file.clone();
+                    let outcome = match child.code_action(&child_session) {
+                        Ok(Action::Done) => Ok(Vec::new()),
+                        Ok(Action::Abort { reason, .. }) => Err(reason),
+                        Ok(first) => {
+                            let mut actions = vec![first];
+                            actions.extend(child.pending_actions.drain(..));
+                            Ok(actions)
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let events = events.lock().map(|held| held.clone()).unwrap_or_default();
+                    let accounting = ChildAccounting {
+                        total_cost_micros: child.total_cost_micros,
+                        role_cost_spent: child.role_cost_spent.clone(),
+                        prompt_usage: child.prompt_usage.clone(),
+                        graph_query_count: child.graph_query_count,
+                        code_read_count: child.code_read_count,
+                        duplicate_orientation_count: child.duplicate_orientation_count,
+                        fallback_models: child.fallback_models.clone(),
+                        observed_latency_ms: child.observed_latency_ms.clone(),
+                        last_model_call: child.last_model_call.clone(),
+                        last_cost_micros: child.last_cost_micros,
+                        last_latency_ms: child.last_latency_ms,
+                    };
+                    (file, outcome, accounting, events)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("parallel coder thread"))
+                .collect()
+        });
+        let wall_ms = started.elapsed().as_millis() as u64;
+        let mut queued: Vec<Action> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        let mut summed_latency_ms = 0u64;
+        for (file, outcome, child, events) in results {
+            // Replay child events in group order; nothing a
+            // concurrent call did is silent.
+            if let Some(sink) = self.event_sink.as_mut() {
+                for event in &events {
+                    sink(event, session);
+                }
+            }
+            self.total_cost_micros = self
+                .total_cost_micros
+                .saturating_add(child.total_cost_micros.saturating_sub(parent_total));
+            for (role, spent) in &child.role_cost_spent {
+                let before = parent_role_spent.get(role).copied().unwrap_or(0);
+                *self.role_cost_spent.entry(role.clone()).or_default() +=
+                    spent.saturating_sub(before);
+            }
+            for (role, usage) in &child.prompt_usage {
+                let before = parent_usage.get(role).copied().unwrap_or_default();
+                let delta = RolePromptUsage {
+                    calls: usage.calls.saturating_sub(before.calls),
+                    system_bytes: usage.system_bytes.saturating_sub(before.system_bytes),
+                    user_bytes: usage.user_bytes.saturating_sub(before.user_bytes),
+                    completion_bytes: usage
+                        .completion_bytes
+                        .saturating_sub(before.completion_bytes),
+                    latency_ms_total: usage
+                        .latency_ms_total
+                        .saturating_sub(before.latency_ms_total),
+                    latency_ms_max: usage.latency_ms_max,
+                };
+                summed_latency_ms = summed_latency_ms.saturating_add(delta.latency_ms_total);
+                self.prompt_usage
+                    .entry(role.clone())
+                    .or_default()
+                    .add(&delta);
+            }
+            self.graph_query_count += child.graph_query_count;
+            self.code_read_count += child.code_read_count;
+            self.duplicate_orientation_count += child.duplicate_orientation_count;
+            for (role, model) in child.fallback_models {
+                self.fallback_models.entry(role).or_insert(model);
+            }
+            for (model, latency) in child.observed_latency_ms {
+                self.observed_latency_ms.insert(model, latency);
+            }
+            if child.last_model_call.is_some() {
+                self.last_model_call = child.last_model_call;
+                self.last_cost_micros = child.last_cost_micros;
+                self.last_latency_ms = child.last_latency_ms;
+            }
+            match outcome {
+                Ok(actions) => {
+                    // Conflict check: a group may only patch its
+                    // own file. Anything else drops the group.
+                    let conflict = actions.iter().find_map(|action| match action {
+                        Action::Patch { path, .. } | Action::Rewrite { path, .. }
+                            if *path != file =>
+                        {
+                            Some(path.clone())
+                        }
+                        _ => None,
+                    });
+                    match conflict {
+                        Some(path) => failures.push(format!(
+                            "{}: patch escaped its parallel group into {}",
+                            display_rel_path(&file),
+                            display_rel_path(&path)
+                        )),
+                        None => queued.extend(actions),
+                    }
+                }
+                Err(reason) => failures.push(format!(
+                    "{}: {}",
+                    display_rel_path(&file),
+                    truncate_chars(&reason, 300)
+                )),
+            }
+        }
+        self.plan_targets.clear();
+        self.plan_remainder_files.clear();
+        self.repomap_dirty = true;
+        let group_names: Vec<Vec<String>> = groups
+            .iter()
+            .map(|g| vec![display_rel_path(&g[0].file)])
+            .collect();
+        if queued.is_empty() && !failures.is_empty() {
+            self.emit(
+                AgentEventKind::ParallelStep {
+                    phase: "partial_failure".to_string(),
+                    groups: group_names,
+                    detail: format!(
+                        "every parallel group failed in {wall_ms} ms wall: {}",
+                        failures.join("; ")
+                    ),
+                },
+                session,
+            );
+            return Ok(Action::Abort {
+                reason: format!("parallel step failed: {}", failures.join("; ")),
+                stop_reason: None,
+            });
+        }
+        if !queued.is_empty() {
+            self.verification_emitted = false;
+            self.canonical_verification_emitted = false;
+            self.canonical_test_emitted = false;
+            self.selected_test_emitted = false;
+            for action in &queued {
+                if let Action::Patch { path, .. } | Action::Rewrite { path, .. } = action {
+                    self.changed_files.insert(path.clone());
+                }
+            }
+        }
+        if failures.is_empty() {
+            self.emit(
+                AgentEventKind::ParallelStep {
+                    phase: "completed".to_string(),
+                    groups: group_names,
+                    detail: format!(
+                        "{} group(s), {} patch(es) queued serially; wall {wall_ms} ms vs summed call latency {summed_latency_ms} ms; gate runs once after the batch",
+                        groups.len(),
+                        queued.len()
+                    ),
+                },
+                session,
+            );
+        } else {
+            self.pending_parallel_failure = Some(failures.join("; "));
+            self.emit(
+                AgentEventKind::ParallelStep {
+                    phase: "partial_failure".to_string(),
+                    groups: group_names,
+                    detail: format!(
+                        "{} patch(es) from successful groups queued first; failure surfaces after they drain: {}",
+                        queued.len(),
+                        failures.join("; ")
+                    ),
+                },
+                session,
+            );
+        }
+        self.pending_actions.extend(queued);
+        match self.pending_actions.pop_front() {
+            Some(action) => Ok(action),
+            None => self.next_terminal_action(session),
+        }
+    }
+
     fn code_action(&mut self, session: &Session) -> Result<Action, EngineError> {
+        // ADR-119: a graph-verified parallel step runs its
+        // groups concurrently. Debug rounds stay serial: a
+        // failure is one conversation, not independent work.
+        if !self.plan_parallel_groups.is_empty()
+            && !self.parallel_child
+            && self.plan_atomic.is_none()
+        {
+            if self.is_debug_round() {
+                self.plan_parallel_groups.clear();
+            } else {
+                return self.parallel_code_action(session);
+            }
+        }
         let prompt = self.code_prompt(session)?;
         let role = if self.is_debug_round() {
             "debug"
@@ -5445,6 +5814,13 @@ impl LiveRouterPlanner {
         }
         match outcome {
             CodeOutcome::Done => {
+                // ADR-119: a parallel child's done is slice-local;
+                // the parent gates once after the whole batch.
+                if self.parallel_child {
+                    self.plan_targets.clear();
+                    self.plan_remainder_files.clear();
+                    return Ok(Action::Done);
+                }
                 // ADR-098: done:true while an atomic remainder
                 // is pending is not completion — the partial
                 // state does not compile and is never reported
@@ -7631,6 +8007,16 @@ impl Planner for LiveRouterPlanner {
         if let Some(action) = self.pending_actions.pop_front() {
             return Ok(action);
         }
+        // ADR-119: successful parallel patches drained and
+        // checkpointed; now the failed group's turn to surface.
+        if let Some(failure) = self.pending_parallel_failure.take() {
+            return Ok(Action::Abort {
+                reason: format!(
+                    "parallel step partially failed (successful groups were applied): {failure}"
+                ),
+                stop_reason: None,
+            });
+        }
 
         // Every new task starts from pristine harness surfaces.
         if self.step_index == 0 && !self.boss_done {
@@ -7691,6 +8077,7 @@ impl Planner for LiveRouterPlanner {
         // previous streak left behind; the repeat/escalation
         // hooks set theirs after calling this (ADR-117).
         self.stagnation_strategy = None;
+        self.pending_parallel_failure = None;
         // ADR-099: a selected-test failure forces the full
         // suite on the next gate pass (after the fix), so the
         // full evidence lands before completion review.
@@ -8270,7 +8657,7 @@ const MAX_CONSECUTIVE_FORMAT_FAILURES: u32 = 3;
 /// repair asks for the same shape the first call asked for. The
 /// text is the schema the plan prompt always carried inline,
 /// extracted unchanged.
-const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\",\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"atomic\":{\"symbol\":\"defined-name\",\"files\":[\"relative/path\"]}}";
+const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\",\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"atomic\":{\"symbol\":\"defined-name\",\"files\":[\"relative/path\"]},\"parallel\":false}";
 
 /// The Boss completion-review reply schema (ADR-050), shared by the
 /// review prompt and its JSON-repair re-prompt like the patch schema.
@@ -18890,6 +19277,188 @@ mod tests {
             planner.plan_remainder_files.is_empty(),
             "a whole plan defers no files"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ADR-119 fixture server: answers by prompt content (the
+    /// alpha slice names `alpha_value`, beta names
+    /// `beta_value`), each after `delay_ms`, on its own thread
+    /// per connection — scripted order cannot model parallel
+    /// calls, whose accept order is nondeterministic.
+    fn run_parallel_router(
+        alpha_reply: String,
+        beta_reply: String,
+        delay_ms: u64,
+    ) -> (
+        u16,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_max = max_in_flight.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let alpha_reply = alpha_reply.clone();
+                let beta_reply = beta_reply.clone();
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                std::thread::spawn(move || {
+                    let now = in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while stream.read(&mut byte).unwrap_or(0) == 1 {
+                        head.push(byte[0]);
+                        if head.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head_text = String::from_utf8_lossy(&head).to_string();
+                    let content_len = head_text
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    let mut body_buf = vec![0u8; content_len];
+                    let _ = stream.read_exact(&mut body_buf);
+                    let body = String::from_utf8_lossy(&body_buf);
+                    let reply = if body.contains("alpha_value") {
+                        alpha_reply
+                    } else {
+                        beta_reply
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply.len(),
+                        reply
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                    in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+        });
+        (port, handle, server_max)
+    }
+
+    fn parallel_fixture(tag: &str) -> (PathBuf, String, String) {
+        let root = temp_root(tag);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let alpha = "pub fn alpha_value() -> i32 {\n    1\n}\n";
+        let beta = "pub fn beta_value() -> i32 {\n    2\n}\n";
+        std::fs::write(root.join("src/alpha.rs"), alpha).unwrap();
+        std::fs::write(root.join("src/beta.rs"), beta).unwrap();
+        let short =
+            |content: &str| format!("{:04X}", (segment_blocks(content)[0].hash >> 48) as u16);
+        (root, short(alpha), short(beta))
+    }
+
+    fn arm_parallel(planner: &mut LiveRouterPlanner) {
+        planner.plan_targets = vec![
+            Target {
+                file: PathBuf::from("src/alpha.rs"),
+                block_hash: None,
+            },
+            Target {
+                file: PathBuf::from("src/beta.rs"),
+                block_hash: None,
+            },
+        ];
+        planner.plan_parallel_groups = vec![
+            vec![planner.plan_targets[0].clone()],
+            vec![planner.plan_targets[1].clone()],
+        ];
+        planner.boss_done = true;
+    }
+
+    #[test]
+    fn parallel_groups_run_concurrently_and_queue_serially() {
+        let (root, alpha_hash, beta_hash) = parallel_fixture("parallel-ok");
+        let alpha_patch = format!(
+            r#"{{"patches":[{{"file":"src/alpha.rs","target_hash":"{alpha_hash}","replacement":"pub fn alpha_value() -> i32 {{\n    10\n}}\n"}}],"done":false}}"#
+        );
+        let beta_patch = format!(
+            r#"{{"patches":[{{"file":"src/beta.rs","target_hash":"{beta_hash}","replacement":"pub fn beta_value() -> i32 {{\n    20\n}}\n"}}],"done":false}}"#
+        );
+        let (port, server, max_in_flight) =
+            run_parallel_router(chat_body(&alpha_patch), chat_body(&beta_patch), 600);
+        let (mut planner, events) = repair_planner(&root, port);
+        arm_parallel(&mut planner);
+        let session = Session::new();
+        let started = std::time::Instant::now();
+        let first = planner.code_action(&session).expect("parallel batch");
+        let elapsed = started.elapsed();
+        server.join().expect("fake Router thread");
+        // Deterministic concurrency proof: both calls were in
+        // flight at the server at once (wall time alone flakes
+        // under full-suite CPU load).
+        assert_eq!(
+            max_in_flight.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "both coder calls must overlap; wall {elapsed:?}"
+        );
+        let mut paths = vec![match first {
+            Action::Patch { path, .. } => path,
+            other => panic!("expected patch, got {other:?}"),
+        }];
+        while let Some(action) = planner.pending_actions.pop_front() {
+            if let Action::Patch { path, .. } = action {
+                paths.push(path);
+            }
+        }
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("src/alpha.rs"), PathBuf::from("src/beta.rs")],
+            "patches queue serially in group order"
+        );
+        assert!(events.borrow().iter().any(|k| matches!(
+            k,
+            AgentEventKind::ParallelStep { phase, .. } if phase == "completed"
+        )));
+        // Both wire attempts accounted in prompt usage.
+        assert_eq!(planner.prompt_usage_total().calls, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parallel_partial_failure_keeps_successful_patches_first() {
+        let (root, alpha_hash, _beta_hash) = parallel_fixture("parallel-partial");
+        let alpha_patch = format!(
+            r#"{{"patches":[{{"file":"src/alpha.rs","target_hash":"{alpha_hash}","replacement":"pub fn alpha_value() -> i32 {{\n    10\n}}\n"}}],"done":false}}"#
+        );
+        let beta_abort = r#"{"patches":[],"done":false,"abort":"beta cannot be done"}"#;
+        let (port, server, _max_in_flight) =
+            run_parallel_router(chat_body(&alpha_patch), chat_body(beta_abort), 0);
+        let (mut planner, events) = repair_planner(&root, port);
+        arm_parallel(&mut planner);
+        let session = Session::new();
+        let first = planner.code_action(&session).expect("parallel batch");
+        server.join().expect("fake Router thread");
+        assert!(
+            matches!(&first, Action::Patch { path, .. } if path == &PathBuf::from("src/alpha.rs")),
+            "successful patch queues first: {first:?}"
+        );
+        // After the queue drains, the failure surfaces.
+        let next = planner.next_action(&session).expect("failure surfaces");
+        assert!(
+            matches!(&next, Action::Abort { reason, .. } if reason.contains("beta cannot be done")),
+            "{next:?}"
+        );
+        assert!(events.borrow().iter().any(|k| matches!(
+            k,
+            AgentEventKind::ParallelStep { phase, .. } if phase == "partial_failure"
+        )));
         let _ = std::fs::remove_dir_all(&root);
     }
 

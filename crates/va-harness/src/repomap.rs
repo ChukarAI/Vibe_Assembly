@@ -1757,6 +1757,89 @@ impl RepoMap {
         }
     }
 
+    /// Verify Boss-marked parallel independence (ADR-119).
+    /// The graph, not the model, decides: at least two distinct
+    /// target files, every file known to the map, no
+    /// exact/resolved edge between target files (a depth-2
+    /// blast-radius overlap through a non-target file does not
+    /// block: it cannot create a patch conflict, and the gate
+    /// judges the shared dependent on the final state — live
+    /// dogfood showed depth-2 disjointness refuses nearly
+    /// every real pair in a connected repo), and no
+    /// ambiguous edge from one target naming a symbol defined
+    /// in another (ambiguous between targets = serial, never
+    /// guessed; an ambiguous caller outside the target set
+    /// cannot create a patch conflict and the gate judges it).
+    /// A shared non-target dependent does not block: patches
+    /// stay in disjoint files and the gate runs once after the
+    /// batch, so the shared dependent is judged on the final
+    /// state. `Err` names why the step stays serial.
+    pub fn verify_parallel_files(
+        &self,
+        files: &[PathBuf],
+        resolved: &[RepoEdge],
+    ) -> Result<(), String> {
+        let mut targets: Vec<PathBuf> = Vec::new();
+        for file in files {
+            let file = normalize_rel_path(file);
+            if !targets.contains(&file) {
+                targets.push(file);
+            }
+        }
+        if targets.len() < 2 {
+            return Err("parallel needs at least two distinct target files".to_string());
+        }
+        for file in &targets {
+            if !self.files.contains_key(file) {
+                return Err(format!(
+                    "{} is not in the repository map; independence cannot be proven",
+                    crate::display_rel_path(file)
+                ));
+            }
+        }
+        let target_set: BTreeSet<&PathBuf> = targets.iter().collect();
+        let defined_in: BTreeMap<&PathBuf, BTreeSet<&str>> = targets
+            .iter()
+            .map(|f| {
+                (
+                    f,
+                    self.files
+                        .get(f)
+                        .map(|e| e.symbols.iter().map(|s| s.name.as_str()).collect())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        for edge in self.edges_with_resolved(resolved) {
+            let from_target = target_set.contains(&edge.from_file);
+            let to_target = edge
+                .to_file
+                .as_ref()
+                .is_some_and(|f| target_set.contains(f));
+            if edge.confidence == EdgeConfidence::Ambiguous {
+                let defined_in_other = defined_in.iter().any(|(file, names)| {
+                    *file != &edge.from_file && names.contains(edge.to_symbol.as_str())
+                });
+                if from_target && defined_in_other {
+                    return Err(format!(
+                        "ambiguous edge {} -> {} may link target files; ambiguous means serial",
+                        crate::display_rel_path(&edge.from_file),
+                        edge.to_symbol
+                    ));
+                }
+                continue;
+            }
+            if from_target && to_target && edge.to_file.as_ref() != Some(&edge.from_file) {
+                return Err(format!(
+                    "exact/resolved edge {} -> {} links target files",
+                    crate::display_rel_path(&edge.from_file),
+                    edge.to_symbol
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Boss-prompt blast-radius section (ADR-099), byte
     /// bounded. Empty when no unique seed is near the task.
     /// When the radius spans more files than the ordinary
@@ -4047,6 +4130,47 @@ mod edge_tests {
         assert!(map
             .render_blast_radius("write prose", &[], 1024, 2, 6)
             .is_empty());
+    }
+
+    #[test]
+    fn parallel_verification_requires_graph_proven_independence() {
+        let mut map = RepoMap::default();
+        map.add_file(Path::new("src/alpha.rs"), "pub fn alpha() -> i32 { 1 }\n");
+        map.add_file(Path::new("src/beta.rs"), "pub fn beta() -> i32 { 2 }\n");
+        map.add_file(
+            Path::new("src/lib.rs"),
+            "pub mod alpha;\npub mod beta;\npub fn both() -> i32 { alpha::alpha() + beta::beta() }\n",
+        );
+        // Shared non-target dependent (lib.rs) does not block.
+        assert!(map
+            .verify_parallel_files(
+                &[PathBuf::from("src/alpha.rs"), PathBuf::from("src/beta.rs")],
+                &[]
+            )
+            .is_ok());
+        // Direct edge between targets blocks.
+        let linked = radius_map();
+        let err = linked
+            .verify_parallel_files(
+                &[PathBuf::from("src/price.rs"), PathBuf::from("src/cart.rs")],
+                &[],
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("links target files") || err.contains("blast radius"),
+            "{err}"
+        );
+        // Unknown file cannot be proven independent.
+        assert!(map
+            .verify_parallel_files(
+                &[PathBuf::from("src/alpha.rs"), PathBuf::from("src/new.rs")],
+                &[]
+            )
+            .is_err());
+        // One file is not parallel.
+        assert!(map
+            .verify_parallel_files(&[PathBuf::from("src/alpha.rs")], &[])
+            .is_err());
     }
 
     #[test]

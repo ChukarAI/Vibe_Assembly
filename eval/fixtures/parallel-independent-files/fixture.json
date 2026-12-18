@@ -1,0 +1,10 @@
+{
+  "kind": "parallel",
+  "task": "Implement two independent helpers. In src/alpha.rs, `alpha_value() -> i32` returns 10. In src/beta.rs, `beta_value() -> i32` returns 20. The files do not depend on each other; mark the step parallel when planning both targets.",
+  "check": {
+    "command": "cargo test --quiet",
+    "stdout_contains": "test result: ok"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

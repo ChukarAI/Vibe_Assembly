@@ -205,6 +205,9 @@ const BOSS_PLAN_FIELDS: &[FieldSpec] = &[
     // Atomic multi-file step (ADR-098): null or absent means an
     // ordinary step under the tier caps.
     optional_nested("atomic", FieldKind::Object, ATOMIC_FIELDS),
+    // Parallel independent step (ADR-119): Boss marks targets
+    // independent; the graph verifies or the step stays serial.
+    optional_field("parallel", FieldKind::Bool),
 ];
 
 /// Code patch fields, including the legacy aliases (`path`,

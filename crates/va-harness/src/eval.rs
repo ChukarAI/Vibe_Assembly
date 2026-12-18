@@ -228,6 +228,10 @@ pub struct EvalRunReport {
     /// the definition+sites mechanism at all.
     #[serde(default)]
     pub atomic_steps: u32,
+    /// Parallel steps declared (ADR-119): graph-verified
+    /// concurrent coder batches, measured not assumed.
+    #[serde(default)]
+    pub parallel_steps: u32,
     /// Graph test selection (ADR-099): selected of total
     /// known tests on the last gate decision, with reason.
     #[serde(default)]
@@ -570,6 +574,7 @@ fn run_attempt_in(
         code_reads: planner.orientation_counts().1,
         duplicate_orientation: planner.duplicate_orientation_count(),
         atomic_steps: planner.atomic_step_count(),
+        parallel_steps: planner.parallel_step_count(),
         test_selected: planner.last_test_selection().map(|d| d.0).unwrap_or(0),
         test_total: planner.last_test_selection().map(|d| d.1).unwrap_or(0),
         test_selection_reason: planner
