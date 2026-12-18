@@ -1096,6 +1096,9 @@ mod tests {
         assert_eq!(check_programs("true"), vec!["true"]);
     }
 
+    // The preflight is Unix-only (Windows cmd resolution is not
+    // modelled), so its refusal is only asserted off Windows.
+    #[cfg(not(windows))]
     #[test]
     fn preflight_refuses_missing_check_toolchain_before_attempts() {
         // Wave 35: an eval launched without cargo on PATH burned
