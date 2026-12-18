@@ -3505,8 +3505,11 @@ mod tests {
     /// each repair round changes the failure, so no identical
     /// streak ever reaches attempt 2 (ADR-135's gap).
     fn distinct_failure(name: &str) -> Action {
+        // `&&` chains in both `sh -c` and `cmd /C`, so the
+        // distinct named failure is portable (the Windows CI
+        // job caught the `;`/`>&2` spelling).
         Action::Verify {
-            command: format!("echo 'error: {name} broke' >&2; exit 1"),
+            command: format!("echo error: {name} broke 1>&2 && exit 1"),
         }
     }
 
@@ -3626,22 +3629,30 @@ mod tests {
     fn terminal_gate_pass_resets_gate_pressure() {
         // ADR-135: a completed gate ends the window, so two
         // failures, a terminal pass, and two more failures is
-        // ordinary repair — no escalation, no cap. The C lens
-        // has no test command, so its check is the terminal
-        // gate; a selected-test variant counts for Rust.
+        // ordinary repair — no escalation, no cap. A
+        // selected-test variant of the terminal command
+        // counts; the check command does not. The reset pass
+        // itself is a real `cargo test` on a minimal crate,
+        // portable to the Windows CI job.
         let repo = temp_repo("gate-pressure-reset");
         let engine = Engine::new(&repo);
         assert!(engine.is_terminal_gate_command("cargo test"));
         assert!(engine.is_terminal_gate_command("cargo test -- some_test"));
         assert!(!engine.is_terminal_gate_command("cargo check --all-targets"));
         assert!(!engine.is_terminal_gate_command("cargo testx"));
-        std::fs::write(repo.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"gate-pressure-reset\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
         let mut planner = PressurePlanner {
             script: vec![
                 distinct_failure("alpha"),
                 distinct_failure("beta"),
                 Action::Verify {
-                    command: "cc -fsyntax-only *.c".to_string(),
+                    command: "cargo test".to_string(),
                 },
                 distinct_failure("gamma"),
                 distinct_failure("delta"),
@@ -3651,9 +3662,7 @@ mod tests {
             rounds: Vec::new(),
             accept_pressure_escalation: true,
         };
-        let mut engine = Engine::new(&repo)
-            .with_max_steps(20)
-            .with_profile(ExecutionMode::Code, LanguageLens::C);
+        let mut engine = Engine::new(&repo).with_max_steps(20);
         let mut session = Session::new();
         engine
             .run(&mut session, &mut planner)
@@ -3676,7 +3685,8 @@ mod tests {
                 distinct_failure("alpha"),
                 distinct_failure("beta"),
                 Action::Verify {
-                    command: "true".to_string(),
+                    // Portable pass (`true` is not a cmd builtin).
+                    command: "exit 0".to_string(),
                 },
                 distinct_failure("gamma"),
                 Action::Done,
