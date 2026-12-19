@@ -1500,6 +1500,16 @@ pub struct RunSummary {
     pub slice_specs_declared: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub slice_specs_nonstandard_retry: u32,
+    /// Run-meter lines shown (ADR-148), counted from the
+    /// event log per surface: Boss replans and escalation
+    /// rounds (full decision meter) and coder permission
+    /// lines (remaining budget only).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub meter_boss_lines: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub meter_escalation_lines: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub meter_coder_lines: u32,
     /// Stale-running recoveries (ADR-103), counted from the log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stale_recoveries: u32,
@@ -1631,6 +1641,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut finder_dropped = 0u32;
     let mut slice_specs_declared = 0u32;
     let mut slice_specs_nonstandard_retry = 0u32;
+    let mut meter_boss_lines = 0u32;
+    let mut meter_escalation_lines = 0u32;
+    let mut meter_coder_lines = 0u32;
     let mut stale_recoveries = 0u32;
     let mut test_selection = String::new();
     let mut gate_baseline = String::new();
@@ -1723,6 +1736,11 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                     }
                 }
             }
+            AgentEventKind::MeterShown { surface, .. } => match surface.as_str() {
+                "boss_replan" => meter_boss_lines += 1,
+                "escalation" => meter_escalation_lines += 1,
+                _ => meter_coder_lines += 1,
+            },
             AgentEventKind::StaleRunRecovered { .. } => stale_recoveries += 1,
             AgentEventKind::TestSelection {
                 selected,
@@ -1967,6 +1985,11 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     });
     lines.push(format!("next action: {next_action} — {next_action_detail}"));
     lines.push(format!("cost: {run_cost_label}"));
+    if meter_boss_lines + meter_escalation_lines + meter_coder_lines > 0 {
+        lines.push(format!(
+            "run meter shown: {meter_boss_lines} boss replan(s), {meter_escalation_lines} escalation(s), {meter_coder_lines} coder permission line(s)"
+        ));
+    }
     if !record.cost_by_role.is_empty() {
         let parts: Vec<String> = record
             .cost_by_role
@@ -2243,6 +2266,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         finder_dispatches,
         slice_specs_declared,
         slice_specs_nonstandard_retry,
+        meter_boss_lines,
+        meter_escalation_lines,
+        meter_coder_lines,
         finder_verified,
         finder_dropped,
         stale_recoveries,

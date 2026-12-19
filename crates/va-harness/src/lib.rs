@@ -38,6 +38,7 @@ pub mod experience;
 pub mod finder;
 pub mod judge;
 pub mod live_planner;
+pub mod meter;
 pub mod patcher;
 pub mod receipt;
 pub mod recipes;

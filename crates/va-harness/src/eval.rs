@@ -248,6 +248,15 @@ pub struct EvalRunReport {
     pub slice_specs_declared: u32,
     #[serde(default)]
     pub slice_specs_nonstandard_retry: u32,
+    /// Run-meter lines shown (ADR-148): Boss replans and
+    /// escalation rounds (full decision meter), coder
+    /// permission lines (remaining budget only).
+    #[serde(default)]
+    pub meter_boss_lines: u32,
+    #[serde(default)]
+    pub meter_escalation_lines: u32,
+    #[serde(default)]
+    pub meter_coder_lines: u32,
     /// Atomic steps declared (ADR-098): whether the Boss used
     /// the definition+sites mechanism at all.
     #[serde(default)]
@@ -692,6 +701,9 @@ fn run_attempt_in(
         finder_dropped: planner.finder_counts().2,
         slice_specs_declared: planner.slice_spec_counts().0,
         slice_specs_nonstandard_retry: planner.slice_spec_counts().1,
+        meter_boss_lines: planner.meter_counts().0,
+        meter_escalation_lines: planner.meter_counts().1,
+        meter_coder_lines: planner.meter_counts().2,
         atomic_steps: planner.atomic_step_count(),
         parallel_steps: planner.parallel_step_count(),
         test_selected: planner.last_test_selection().map(|d| d.0).unwrap_or(0),
@@ -1168,6 +1180,32 @@ pub fn render_human(report: &EvalReport) -> String {
             .sum();
         out.push_str(&format!(
             "  slice specs: {specs_declared} declared by the Boss, {specs_nonstandard} with a non-standard retry policy\n"
+        ));
+    }
+    // ADR-148: meter exposure beside the other mechanism
+    // counters, so a pass-rate move is never attributed to
+    // a meter that was not shown.
+    let meter_boss: u64 = report
+        .fixtures
+        .iter()
+        .flat_map(|f| &f.runs)
+        .map(|r| r.meter_boss_lines as u64)
+        .sum();
+    let meter_escalation: u64 = report
+        .fixtures
+        .iter()
+        .flat_map(|f| &f.runs)
+        .map(|r| r.meter_escalation_lines as u64)
+        .sum();
+    let meter_coder: u64 = report
+        .fixtures
+        .iter()
+        .flat_map(|f| &f.runs)
+        .map(|r| r.meter_coder_lines as u64)
+        .sum();
+    if meter_boss + meter_escalation + meter_coder > 0 {
+        out.push_str(&format!(
+            "  run meter: {meter_boss} boss replan(s), {meter_escalation} escalation(s), {meter_coder} coder permission line(s)\n"
         ));
     }
     out.push_str(&format!(

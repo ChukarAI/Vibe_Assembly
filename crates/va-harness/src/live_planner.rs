@@ -872,6 +872,18 @@ pub struct LiveRouterPlanner {
     /// use is measured, not assumed.
     spec_declared_count: u32,
     spec_nonstandard_retry_count: u32,
+    /// Segment start for the run meter's elapsed figure
+    /// (ADR-148): planner construction, reset by
+    /// `begin_task`. A resumed segment meters its own
+    /// elapsed, stated as such in the line.
+    meter_epoch: std::time::Instant,
+    /// Meter lines shown this planner's lifetime (ADR-148),
+    /// per surface: Boss replans, escalation rounds, coder
+    /// permission lines. Eval reports them so meter exposure
+    /// is measured, not assumed.
+    meter_boss_count: u32,
+    meter_escalation_count: u32,
+    meter_coder_count: u32,
     /// The atomic step in flight (ADR-098), if the Boss
     /// declared one and it has neither passed the gate nor
     /// rolled back. Scoped to that step: a non-atomic plan
@@ -1323,6 +1335,10 @@ impl LiveRouterPlanner {
             plan_spec: None,
             spec_declared_count: 0,
             spec_nonstandard_retry_count: 0,
+            meter_epoch: std::time::Instant::now(),
+            meter_boss_count: 0,
+            meter_escalation_count: 0,
+            meter_coder_count: 0,
             plan_atomic: None,
             plan_parallel_groups: Vec::new(),
             parallel_step_count: 0,
@@ -1684,6 +1700,91 @@ impl LiveRouterPlanner {
         (self.spec_declared_count, self.spec_nonstandard_retry_count)
     }
 
+    /// Meter lines shown so far (ADR-148): (Boss replans,
+    /// escalation rounds, coder permission lines).
+    pub fn meter_counts(&self) -> (u32, u32, u32) {
+        (
+            self.meter_boss_count,
+            self.meter_escalation_count,
+            self.meter_coder_count,
+        )
+    }
+
+    /// The measured run-meter snapshot (ADR-148) from the
+    /// accounting the planner already keeps: ADR-075 wire
+    /// usage, measured spend, the configured cap, the engine
+    /// deadline, and this segment's wall clock. Nothing is
+    /// estimated except tokens, and the rendered line states
+    /// that estimate.
+    fn meter_snapshot(&self) -> crate::meter::MeterSnapshot {
+        let total = self.prompt_usage_total();
+        crate::meter::MeterSnapshot {
+            calls: total.calls,
+            prompt_bytes: total.prompt_bytes(),
+            completion_bytes: total.completion_bytes,
+            elapsed_ms: self.meter_epoch.elapsed().as_millis() as u64,
+            spent_micros: self.total_cost_micros,
+            cost_cap_micros: self.config.max_cost_micros,
+            deadline_remaining_ms: self.deadline_remaining_ms(),
+        }
+    }
+
+    /// Record one shown meter line: the per-surface counter
+    /// plus the `MeterShown` event carrying the exact
+    /// snapshot rendered, so what the model was told is
+    /// auditable from the log alone.
+    fn note_meter_shown(
+        &mut self,
+        surface: &str,
+        snapshot: &crate::meter::MeterSnapshot,
+        session: &Session,
+    ) {
+        match surface {
+            "boss_replan" => self.meter_boss_count += 1,
+            "escalation" => self.meter_escalation_count += 1,
+            _ => self.meter_coder_count += 1,
+        }
+        self.emit(
+            AgentEventKind::MeterShown {
+                surface: surface.to_string(),
+                calls: snapshot.calls,
+                prompt_bytes: snapshot.prompt_bytes,
+                completion_bytes: snapshot.completion_bytes,
+                elapsed_ms: snapshot.elapsed_ms,
+                spent_micros: snapshot.spent_micros,
+                cost_cap_micros: snapshot.cost_cap_micros,
+                deadline_remaining_ms: snapshot.deadline_remaining_ms,
+            },
+            session,
+        );
+    }
+
+    /// The Boss-replan meter section (ADR-148): one decision
+    /// line, only once at least one wire call has happened —
+    /// the first plan has nothing to meter and stays
+    /// byte-identical. Every later planning round (the
+    /// replan after a slice, a review rejection, a scope
+    /// abort, a checkpoint restore) decides step size and
+    /// persistence with the spend in view.
+    fn boss_meter_section(&mut self, session: &Session) -> String {
+        let snapshot = self.meter_snapshot();
+        if snapshot.calls == 0 {
+            return String::new();
+        }
+        self.note_meter_shown("boss_replan", &snapshot, session);
+        format!("{}\n\n", snapshot.decision_line())
+    }
+
+    /// The escalation meter line (ADR-148) for an ADR-117 /
+    /// ADR-135 escalation round: the incoming model decides
+    /// how deep to re-read with the remaining budget in
+    /// view. Counted and evented like the Boss line.
+    fn escalation_meter_line(&mut self, session: &Session) -> String {
+        let snapshot = self.meter_snapshot();
+        self.note_meter_shown("escalation", &snapshot, session);
+        snapshot.decision_line()
+    }
+
     /// Parallel steps declared so far (ADR-119).
     pub fn parallel_step_count(&self) -> u32 {
         self.parallel_step_count
@@ -1830,6 +1931,7 @@ impl LiveRouterPlanner {
     /// Start a new task: strict reset-to-base for all harness surfaces.
     pub fn begin_task(&mut self) {
         self.layers.reset_to_base();
+        self.meter_epoch = std::time::Instant::now();
         self.step_index = 0;
         self.plan_targets.clear();
         self.plan_parallel_groups.clear();
@@ -4046,6 +4148,10 @@ impl LiveRouterPlanner {
         // repeating history there would spend tokens per step for
         // decisions the Boss already made.
         let experience_section = self.run_experience_section();
+        // ADR-148: on a replan the Boss decides with the run
+        // meter in view (tokens/calls/elapsed/remaining
+        // budget, one line); the first plan renders empty.
+        let meter_section = self.boss_meter_section(session);
         // ADR-081: step size follows the coder's strength tier.
         // The Boss is told the cap it plans inside (before this,
         // slicing surprised it); enforcement below uses the same
@@ -4087,7 +4193,7 @@ impl LiveRouterPlanner {
             .map_err(|e| EngineError::Aborted(format!("recipe catalog refused: {e}")))?;
         let catalog_section = render_catalog(&recipes);
         let prompt = format!(
-            "TASK\n{}\n\n{}{}{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
+            "TASK\n{}\n\n{}{}{}{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
              REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n{}\
              SESSION CONTEXT\n{}\n\n{}\n\
              Your job: identify the files and exact blocks needed for the next step of the task.\n\
@@ -4112,6 +4218,7 @@ impl LiveRouterPlanner {
             atomic_failure_section,
             checkpoint_restore_section,
             experience_section,
+            meter_section,
             // Lean inventory, no file heads (ADR-059).
             self.workspace_inventory(session, InventoryEvidence::Lean),
             self.repomap_rendered.as_deref().unwrap_or(""),
@@ -6289,6 +6396,21 @@ impl LiveRouterPlanner {
             .as_ref()
             .map(|spec| spec.coder_section())
             .unwrap_or_default();
+        // ADR-148: the coder's only meter is the remaining
+        // budget as permission (never spend/calls/elapsed —
+        // a pressure meter risks shrinking the persistence
+        // that correlates with success). No budget bound set
+        // renders empty and the prompt stays byte-identical.
+        let meter_section = {
+            let snapshot = self.meter_snapshot();
+            match snapshot.coder_permission_line() {
+                Some(line) => {
+                    self.note_meter_shown("coder_permission", &snapshot, session);
+                    format!("\n{line}\n")
+                }
+                None => String::new(),
+            }
+        };
         let recipe_section = match &self.plan_recipe {
             Some(recipe) => format!(
                 "\nRECIPE {} (guidance for this step only; follow it while editing the blocks below)\n{}\n",
@@ -6362,13 +6484,14 @@ impl LiveRouterPlanner {
              - A FULL FILE marked \"for reference\" is context to reuse (structs, methods, dispatch), not a rewrite offer — patch the EXACT BLOCKS.\n\
              - Orient via graph before reading: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2, path takes \"to\" + hop bound; ambiguous claims no target; half a read round).\n\
              - Need unseen content? {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches; it is inlined and you are asked again. Non-empty workspace path only, secret-looking files refused, at most {MAX_READ_ROUNDS} read rounds per step. Files ≤{REFERENCE_MAX_BYTES} bytes inline whole; reads stay inlined later this step, so never re-ask.\n\
-             - No change needed: {{\"done\":true}}.\n{}\n{}{}{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
+             - No change needed: {{\"done\":true}}.\n{}\n{}{}{}{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
             self.task_text(),
             self.patch_schema(),
             edit_rules,
             rewrite_rules,
             self.step_scope_line(),
             spec_section,
+            meter_section,
             recipe_section,
             rules_section,
             block_sections,
@@ -6419,6 +6542,7 @@ impl LiveRouterPlanner {
             code_read_count: u32,
             duplicate_orientation_count: u32,
             protocol_termination_count: u32,
+            meter_coder_count: u32,
             fallback_models: BTreeMap<String, String>,
             observed_latency_ms: BTreeMap<String, u64>,
             last_model_call: Option<ChatCall>,
@@ -6496,6 +6620,7 @@ impl LiveRouterPlanner {
                         code_read_count: child.code_read_count,
                         duplicate_orientation_count: child.duplicate_orientation_count,
                         protocol_termination_count: child.protocol_termination_count,
+                        meter_coder_count: child.meter_coder_count,
                         fallback_models: child.fallback_models.clone(),
                         observed_latency_ms: child.observed_latency_ms.clone(),
                         last_model_call: child.last_model_call.clone(),
@@ -6554,6 +6679,7 @@ impl LiveRouterPlanner {
             self.code_read_count += child.code_read_count;
             self.duplicate_orientation_count += child.duplicate_orientation_count;
             self.protocol_termination_count += child.protocol_termination_count;
+            self.meter_coder_count += child.meter_coder_count;
             for (role, model) in child.fallback_models {
                 self.fallback_models.entry(role).or_insert(model);
             }
@@ -10292,6 +10418,7 @@ impl Planner for LiveRouterPlanner {
             &self.last_diagnostics,
             &self.last_patch_shape,
             &context,
+            None,
         ));
         self.emit(
             AgentEventKind::StagnationBreak {
@@ -10336,6 +10463,7 @@ impl Planner for LiveRouterPlanner {
             return false;
         }
         let context = self.stagnation_context(failure);
+        let meter = self.escalation_meter_line(session);
         self.stagnation_strategy = Some(stagnation_strategy_section(
             attempts,
             Some(&next_model),
@@ -10343,6 +10471,7 @@ impl Planner for LiveRouterPlanner {
             &self.last_diagnostics,
             &self.last_patch_shape,
             &context,
+            Some(&meter),
         ));
         self.emit(
             AgentEventKind::StagnationBreak {
@@ -10386,12 +10515,14 @@ impl Planner for LiveRouterPlanner {
             return false;
         }
         let context = self.stagnation_context(failure);
+        let meter = self.escalation_meter_line(session);
         self.stagnation_strategy = Some(gate_pressure_section(
             consecutive,
             &next_model,
             failure,
             &self.last_diagnostics,
             &context,
+            Some(&meter),
         ));
         self.emit(
             AgentEventKind::StagnationBreak {
@@ -13021,6 +13152,7 @@ fn gate_pressure_section(
     failure: &StepFailure,
     diagnostics: &[PinnedDiagnostic],
     context: &StagnationContext,
+    meter: Option<&str>,
 ) -> String {
     let core = crate::experience::failure_core(&failure.detail);
     let mut section = format!(
@@ -13029,6 +13161,12 @@ fn gate_pressure_section(
          The previous model could not converge, so this round was escalated to a different model ({escalated_to}). Do not repeat its local-fix approach.\n",
         failure.command
     );
+    // ADR-148: the escalation decision carries the run meter
+    // (tokens/calls/elapsed/remaining budget, one line).
+    if let Some(meter) = meter {
+        section.push_str(meter);
+        section.push('\n');
+    }
     if !context.task.trim().is_empty() {
         section.push_str(&format!(
             "Exact expected behaviour (the task): {}\n",
@@ -13069,6 +13207,7 @@ fn stagnation_strategy_section(
     diagnostics: &[PinnedDiagnostic],
     previous_shape: &[String],
     context: &StagnationContext,
+    meter: Option<&str>,
 ) -> String {
     let core = crate::experience::failure_core(&failure.detail);
     let write_failure = matches!(failure.command.as_str(), "patch" | "rewrite");
@@ -13095,6 +13234,13 @@ fn stagnation_strategy_section(
         section.push_str(&format!(
             "The previous model could not break this loop, so this round was escalated to a different model ({model}). Do not repeat its approach.\n"
         ));
+        // ADR-148: only the escalation round carries the run
+        // meter; an ordinary strategy-change round (same
+        // model) stays byte-identical.
+        if let Some(meter) = meter {
+            section.push_str(meter);
+            section.push('\n');
+        }
     }
     if !context.task.trim().is_empty() {
         section.push_str(&format!(
@@ -17424,6 +17570,112 @@ mod tests {
         let code_prompt = user_prompt_of(&bodies[2]);
         assert!(!code_prompt.contains("SLICE SPEC"), "{code_prompt}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn meter_shown_on_boss_replan_and_coder_permission_only() {
+        // ADR-148: the first Boss plan carries no meter
+        // (nothing spent yet); the coder sees only the
+        // remaining budget as permission (a cap is set here);
+        // the Boss replan carries the full decision line.
+        // Counters and MeterShown events name each surface.
+        let (root, short, valid_patch) = patch_lib_root("run-meter");
+        let plan = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"done\":false,\"spec\":null}}"
+        );
+        let done = r#"{"done":true}"#;
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&plan)),
+            (200, chat_body(&valid_patch)),
+            (200, chat_body(done)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        planner.config.max_cost_micros = 10_000;
+        let session = Session::new();
+        planner.boss_plan(&session).expect("first plan");
+        planner.code_action(&session).expect("code patch parses");
+        planner.boss_plan(&session).expect("replan done");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3);
+        let first_boss = user_prompt_of(&bodies[0]);
+        assert!(!first_boss.contains("RUN METER"), "{first_boss}");
+        let code_prompt = user_prompt_of(&bodies[1]);
+        assert!(code_prompt.contains("BUDGET PERMISSION:"), "{code_prompt}");
+        assert!(
+            code_prompt.contains("10000 µ$ of cost budget"),
+            "{code_prompt}"
+        );
+        assert!(!code_prompt.contains("RUN METER"), "{code_prompt}");
+        assert!(!code_prompt.contains("elapsed"), "{code_prompt}");
+        let replan = user_prompt_of(&bodies[2]);
+        assert!(replan.contains("RUN METER"), "{replan}");
+        assert!(replan.contains("2 model call(s) so far"), "{replan}");
+        assert!(
+            replan.contains("tokens sent/received (estimated"),
+            "{replan}"
+        );
+        assert!(replan.contains("elapsed this segment"), "{replan}");
+        assert!(
+            replan.contains("10000 µ$ of 10000 µ$ remaining by measured spend"),
+            "{replan}"
+        );
+        assert_eq!(planner.meter_counts(), (1, 0, 1));
+        let borrowed = events.borrow();
+        let surfaces: Vec<&str> = borrowed
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::MeterShown { surface, calls, .. } => {
+                    assert!(*calls >= 1);
+                    Some(surface.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(surfaces, vec!["coder_permission", "boss_replan"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn escalation_sections_carry_meter_only_when_escalated() {
+        // ADR-148: gate-pressure and stagnation-escalation
+        // sections carry the decision meter; an ordinary
+        // strategy-change round (same model) does not.
+        let failure = StepFailure {
+            language: "rust".to_string(),
+            domain: "test".to_string(),
+            block_hash: None,
+            command: "cargo test".to_string(),
+            detail: "error[E0308]: mismatched types".to_string(),
+            file: None,
+            write_shape: None,
+        };
+        let context = StagnationContext {
+            task: "fix it".to_string(),
+            target: None,
+            tests_verbatim: None,
+            previous_replacement: None,
+        };
+        let meter = "RUN METER (decision context): 9 model call(s) so far.";
+        let gate = gate_pressure_section(3, "strong-model", &failure, &[], &context, Some(meter));
+        assert!(gate.contains(meter), "{gate}");
+        let escalated = stagnation_strategy_section(
+            3,
+            Some("strong-model"),
+            &failure,
+            &[],
+            &[],
+            &context,
+            Some(meter),
+        );
+        assert!(escalated.contains(meter), "{escalated}");
+        let ordinary =
+            stagnation_strategy_section(2, None, &failure, &[], &[], &context, Some(meter));
+        assert!(!ordinary.contains(meter), "{ordinary}");
     }
 
     #[test]

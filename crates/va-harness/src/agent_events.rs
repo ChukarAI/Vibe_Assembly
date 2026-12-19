@@ -466,6 +466,26 @@ pub enum AgentEventKind {
         wire_ref: String,
         termination_ref: String,
     },
+    /// A run-meter line was shown in a decision prompt
+    /// (ADR-148): `surface` is `boss_replan` (tokens/calls/
+    /// elapsed/remaining budget for the planning decision),
+    /// `escalation` (the same line in an ADR-117/135
+    /// escalation round), or `coder_permission` (remaining
+    /// budget only, phrased as permission — never spend or
+    /// elapsed). The snapshot fields are exactly what the
+    /// line rendered, so what the model was told is auditable
+    /// from the log alone. Old logs have no such events.
+    MeterShown {
+        surface: String,
+        calls: u64,
+        prompt_bytes: u64,
+        completion_bytes: u64,
+        elapsed_ms: u64,
+        spent_micros: u64,
+        cost_cap_micros: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_remaining_ms: Option<u64>,
+    },
     /// An atomic multi-file step moved (ADR-098): `phase` is
     /// `declared` (Boss declaration justified, caps raised for
     /// this step only), `remainder_pending` (a partial edit is
