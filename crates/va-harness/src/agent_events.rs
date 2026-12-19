@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{BudgetKind, NextAction, StopReason};
+use crate::failure::FailureCategory;
 use crate::session::Session;
 
 fn default_edit_tier() -> String {
@@ -699,6 +700,12 @@ pub enum AgentEventKind {
         /// absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         budget_kind: Option<BudgetKind>,
+        /// The deterministic failure category (ADR-157) for a
+        /// failed run; absent on completion and in logs written
+        /// before ADR-157. A consumer aggregating terminal
+        /// events groups on this, never on `error` text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_category: Option<FailureCategory>,
         /// What to do next with this run, structured (ADR-072):
         /// derived from the typed stop state and honest
         /// resumability, so a consumer of the terminal event alone
@@ -731,6 +738,11 @@ pub enum AgentEventKind {
         /// before ADR-061 — the event kind already said so.
         #[serde(default = "default_cancelled_stop_reason")]
         stop_reason: StopReason,
+        /// Always `cancelled` when present (ADR-157), carried
+        /// so a terminal-event aggregate sums to the failed
+        /// total. Absent in logs written before ADR-157.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_category: Option<FailureCategory>,
         /// What to do next (ADR-072), carried on both terminal
         /// shapes like `stop_reason`: a cancelled run reads
         /// `inspect` (a decision comes before any resume), with

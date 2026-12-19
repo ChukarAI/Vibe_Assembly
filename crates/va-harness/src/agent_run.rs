@@ -62,6 +62,7 @@ use crate::baseline::{BaselineSource, GateBaseline, GateBaselineSetting};
 use crate::engine::{
     BudgetKind, Engine, EngineError, NextAction, SnapshotSink, StagnationPolicy, StopReason,
 };
+use crate::failure::FailureCategory;
 use crate::live_planner::{LivePlannerConfig, LiveRouterPlanner, RolePromptUsage};
 use crate::receipt::{outcome_for_step, CostState, SliceAccumulator};
 use crate::session::{ContextWindowConfig, NodeKind, Session};
@@ -204,6 +205,13 @@ pub struct AgentRunResult {
     /// Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_kind: Option<BudgetKind>,
+    /// The deterministic failure category (ADR-157): the coarse
+    /// taxonomy label for a failed run (`transport`, `envelope`,
+    /// `stagnation_identical`, …), derived from the typed
+    /// terminal error, never the error text. Absent on
+    /// completion and in results serialized before ADR-157.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_category: Option<FailureCategory>,
     /// True only when this run can actually be resumed right now
     /// (resumable status AND a checkpoint session that loads,
     /// ADR-040). Stamped at finalization from the same shared
@@ -368,6 +376,7 @@ pub fn result_from_record(root: &Path, record: &RunRecord) -> AgentRunResult {
         error_kind: record.error_kind.clone(),
         stop_reason,
         budget_kind,
+        failure_category: record.terminal_failure_category(now),
         resumable,
         next_action,
         next_action_detail,
@@ -409,6 +418,7 @@ impl AgentRunResult {
             error_kind: None,
             stop_reason: StopReason::Other,
             budget_kind: None,
+            failure_category: None,
             resumable: false,
             next_action: NextAction::Inspect,
             next_action_detail: "inspect the error, fix the cause, then start a fresh run"
@@ -941,6 +951,7 @@ pub fn resume_agent_run(
     // stopped; the resumed segment has not stopped yet (ADR-061).
     record.stop_reason = None;
     record.budget_kind = None;
+    record.failure_category = None;
     if let Err(e) = save_record(root, &record) {
         let mut r = AgentRunResult::refused_err(
             mode.as_str(),
@@ -2346,6 +2357,7 @@ fn execute_run(
                     error_kind: Some(err.code.to_string()),
                     stop_reason: StopReason::Other,
                     budget_kind: None,
+                    failure_category: None,
                     resumable: false,
                     next_action: NextAction::Inspect,
                     next_action_detail: "inspect the error, fix the cause, then start a fresh run"
@@ -2391,6 +2403,7 @@ fn execute_run(
                     error_kind: Some(err.code.to_string()),
                     stop_reason: StopReason::Other,
                     budget_kind: None,
+                    failure_category: None,
                     resumable: false,
                     next_action: NextAction::Inspect,
                     next_action_detail: "inspect the error, fix the cause, then start a fresh run"
@@ -2469,6 +2482,7 @@ fn execute_run(
                         error_kind: Some("unknown_model".to_string()),
                         stop_reason: StopReason::Other,
                         budget_kind: None,
+                        failure_category: None,
                         resumable: false,
                         next_action: NextAction::Inspect,
                         next_action_detail:
@@ -2513,6 +2527,7 @@ fn execute_run(
                     error_kind: Some("router_unreachable".to_string()),
                     stop_reason: StopReason::UpstreamUnavailable,
                     budget_kind: None,
+                    failure_category: None,
                     resumable: false,
                     next_action: NextAction::Inspect,
                     next_action_detail: "inspect the error, fix the cause, then start a fresh run".to_string(),
@@ -2567,6 +2582,7 @@ fn execute_run(
             error_kind: Some("local_unavailable".to_string()),
             stop_reason: StopReason::UpstreamUnavailable,
             budget_kind: None,
+            failure_category: None,
             resumable: false,
             next_action: NextAction::Inspect,
             next_action_detail: "inspect the error, fix the cause, then start a fresh run"
@@ -2836,6 +2852,7 @@ fn execute_run(
                 let (stop_reason, budget_kind) = e.stop_reason();
                 r.stop_reason = stop_reason;
                 r.budget_kind = budget_kind;
+                r.failure_category = Some(e.failure_category());
                 r
             }
         };
@@ -2921,6 +2938,10 @@ fn apply_terminal_error(r: &mut AgentRunResult, e: &EngineError) {
     let (stop_reason, budget_kind) = e.stop_reason();
     r.stop_reason = stop_reason;
     r.budget_kind = budget_kind;
+    // ADR-157: the exact taxonomy label from the same typed
+    // variant — stagnation shape and judge-vs-review split
+    // included, never read off the message.
+    r.failure_category = Some(e.failure_category());
     match e {
         EngineError::StagnationDetected {
             signature,
@@ -3057,6 +3078,7 @@ fn empty_result(
         error_kind: None,
         stop_reason: StopReason::Other,
         budget_kind: None,
+        failure_category: None,
         resumable: false,
         next_action: NextAction::Inspect,
         next_action_detail: "inspect the error, fix the cause, then start a fresh run".to_string(),
@@ -3092,6 +3114,15 @@ fn finalize_run(
     started: Instant,
     mut result: AgentRunResult,
 ) -> AgentRunResult {
+    // ADR-157 invariant: every finalized non-ok run carries a
+    // category. Terminal engine/chat errors set the exact
+    // label; pre-flight refusals that finalize a record
+    // (router unreachable, unknown model, local unavailable)
+    // derive the coarse label their stop reason proves here,
+    // so no finalized failure is ever unlabelled.
+    if result.failure_category.is_none() && result.status != "ok" {
+        result.failure_category = FailureCategory::from_stop_reason(result.stop_reason);
+    }
     {
         let mut s = state.borrow_mut();
         // ADR-143: flush a slice the run died inside before
@@ -3136,6 +3167,7 @@ fn finalize_run(
         // terminal event already carries it.
         s.record.stop_reason = Some(result.stop_reason);
         s.record.budget_kind = result.budget_kind;
+        s.record.failure_category = result.failure_category;
         // ADR-111: recorded usage lands on the terminal record.
         // A result with unknown usage (pre-start refusal) keeps
         // whatever the sink accumulated / previous segments
@@ -3220,6 +3252,7 @@ fn finalize_run(
             cost_micros: result.cost_micros,
             duration_ms: result.duration_ms,
             stop_reason: result.stop_reason,
+            failure_category: result.failure_category,
             next_action,
             next_action_detail,
         }
@@ -3236,6 +3269,7 @@ fn finalize_run(
             error_kind: result.error_kind.clone(),
             stop_reason: result.stop_reason,
             budget_kind: result.budget_kind,
+            failure_category: result.failure_category,
             next_action,
             next_action_detail,
             summary,
@@ -4803,7 +4837,12 @@ mod tests {
                 }
                 Some(e) => apply_terminal_error(&mut result, e),
             }
+            // ADR-157: the exact label the typed variant proves
+            // (None only for the complete case) must land on
+            // result, record, summary, and terminal event.
+            let expected_category = error.as_ref().map(|e| e.failure_category());
             let result = finalize_run(&state, &session, Instant::now(), result);
+            assert_eq!(result.failure_category, expected_category, "{tag} category");
             assert_eq!(result.stop_reason, expected_reason, "{tag} result");
             assert_eq!(result.budget_kind, expected_budget, "{tag} result budget");
             // The JSON an outer agent parses carries the wire
@@ -4814,10 +4853,24 @@ mod tests {
                 Some(kind) => assert_eq!(json["budget_kind"], kind.as_str(), "{tag} json"),
                 None => assert!(json.get("budget_kind").is_none(), "{tag} json: {json}"),
             }
+            match expected_category {
+                Some(category) => {
+                    assert_eq!(json["failure_category"], category.as_str(), "{tag} json")
+                }
+                None => assert!(json.get("failure_category").is_none(), "{tag} json: {json}"),
+            }
             let record = load_record(&root, &run_id).unwrap();
+            assert_eq!(
+                record.failure_category, expected_category,
+                "{tag} record category"
+            );
             assert_eq!(record.stop_reason, Some(expected_reason), "{tag} record");
             assert_eq!(record.budget_kind, expected_budget, "{tag} record budget");
             let summary = summarize_run(&root, &run_id).unwrap();
+            assert_eq!(
+                summary.failure_category, expected_category,
+                "{tag} summary category"
+            );
             assert_eq!(summary.stop_reason, expected_reason, "{tag} summary");
             assert_eq!(summary.budget_kind, expected_budget, "{tag} summary budget");
             // ADR-072: these matrix runs save no checkpoint, so
@@ -4846,6 +4899,7 @@ mod tests {
                 AgentEventKind::RunFinished {
                     stop_reason,
                     budget_kind,
+                    failure_category,
                     next_action,
                     next_action_detail,
                     summary,
@@ -4853,6 +4907,7 @@ mod tests {
                 } => {
                     assert_eq!(*stop_reason, expected_reason, "{tag} event");
                     assert_eq!(*budget_kind, expected_budget, "{tag} event budget");
+                    assert_eq!(*failure_category, expected_category, "{tag} event category");
                     // ADR-072: the event, the embedded summary, and
                     // a fresh summary all carry the same action.
                     assert_eq!(*next_action, expected_action, "{tag} event action");
@@ -4869,9 +4924,11 @@ mod tests {
                 }
                 AgentEventKind::RunCancelled {
                     stop_reason,
+                    failure_category,
                     next_action,
                     ..
                 } => {
+                    assert_eq!(*failure_category, expected_category, "{tag} event category");
                     assert_eq!(expected_reason, StopReason::Cancelled, "{tag}");
                     assert_eq!(*stop_reason, StopReason::Cancelled, "{tag} event");
                     assert_eq!(*next_action, NextAction::Inspect, "{tag} event action");

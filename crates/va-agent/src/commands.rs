@@ -1320,6 +1320,13 @@ pub enum AgentCommand {
         /// Subcommand: `summary <run-id>` shows one run's compact digest
         #[command(subcommand)]
         action: Option<RunsCommand>,
+        /// Only list failed runs in this deterministic failure
+        /// category (ADR-157): transport | envelope | protocol |
+        /// stagnation_identical | gate_pressure | gate_failure |
+        /// scope | slice_coverage | budget | review_reject |
+        /// criterion_unmet | cancelled | unclassified
+        #[arg(long)]
+        failure_category: Option<String>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -2418,7 +2425,29 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             Ok(plan) => print_plan_record(&plan, *json),
             Err(e) => agent_error_structured(&e, *json),
         },
-        AgentCommand::Runs { action, json } => {
+        AgentCommand::Runs {
+            action,
+            failure_category,
+            json,
+        } => {
+            // ADR-157: a filter typo fails closed naming the
+            // vocabulary — an empty list would read as "no such
+            // failures", which is a different claim.
+            let category_filter = match failure_category {
+                Some(text) => match va_harness::failure::FailureCategory::parse(text) {
+                    Some(category) => Some(category),
+                    None => {
+                        return agent_error(
+                            &format!(
+                                "unknown failure category `{text}` (want one of: {})",
+                                va_harness::failure::FailureCategory::vocabulary()
+                            ),
+                            *json,
+                        )
+                    }
+                },
+                None => None,
+            };
             if let Some(RunsCommand::Show { run_id }) = action {
                 return match load_record(root, run_id) {
                     Ok(record) => match summarize_run(root, run_id) {
@@ -2491,12 +2520,19 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 // ADR-151: same structured next move as MCP list.
                 let (stop_reason, budget_kind, resumable, next_action, detail) =
                     derive_run_next_action(root, &record, now);
+                let failure_category = record.terminal_failure_category(now);
+                if let Some(wanted) = category_filter {
+                    if failure_category != Some(wanted) {
+                        continue;
+                    }
+                }
                 rows.push(serde_json::json!({
                     "run_id": record.run_id,
                     "mode": record.mode,
                     "status": record.effective_status(now).as_str(),
                     "stop_reason": stop_reason.as_str(),
                     "budget_kind": budget_kind.map(|k| k.as_str()),
+                    "failure_category": failure_category.map(|c| c.as_str()),
                     "resumable": resumable,
                     "next_action": next_action.as_str(),
                     "next_action_detail": detail,
@@ -2532,7 +2568,12 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     serde_json::json!({ "runs": rows, "locked_by": locked_by })
                 );
             } else if rows.is_empty() {
-                println!("○ No runs yet in this workspace.");
+                match category_filter {
+                    Some(category) => {
+                        println!("○ No runs with failure category {category} in this workspace.")
+                    }
+                    None => println!("○ No runs yet in this workspace."),
+                }
                 if let Some(holder) = &locked_by {
                     println!("  (workspace locked by run {holder})");
                 }
@@ -2570,6 +2611,8 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 doc["effective_status"] = serde_json::json!(record.effective_status(now).as_str());
                 doc["stop_reason"] = serde_json::json!(stop_reason.as_str());
                 doc["budget_kind"] = serde_json::json!(budget_kind.map(|k| k.as_str()));
+                doc["failure_category"] =
+                    serde_json::json!(record.terminal_failure_category(now).map(|c| c.as_str()));
                 doc["resumable"] = serde_json::json!(resumable);
                 doc["next_action"] = serde_json::json!(next_action.as_str());
                 doc["next_action_detail"] = serde_json::json!(next_action_detail);
@@ -3361,6 +3404,7 @@ mod tests {
             error_kind: error_kind.map(str::to_string),
             stop_reason: va_harness::engine::StopReason::Other,
             budget_kind: None,
+            failure_category: None,
             resumable: false,
             next_action: va_harness::engine::NextAction::Inspect,
             next_action_detail: "inspect the error, fix the cause, then start a fresh run"
@@ -3994,6 +4038,7 @@ mod tests {
                     run_id: "run-cli-diff".to_string(),
                     json: true,
                 }),
+                failure_category: None,
                 json: false,
             },
             &Style::plain(),
@@ -4006,6 +4051,7 @@ mod tests {
                     run_id: "run-nope".to_string(),
                     json: true,
                 }),
+                failure_category: None,
                 json: false,
             },
             &Style::plain(),

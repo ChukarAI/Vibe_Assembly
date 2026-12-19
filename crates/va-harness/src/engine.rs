@@ -837,6 +837,37 @@ impl EngineError {
         }
     }
 
+    /// The deterministic failure category for a run ending on
+    /// this error (ADR-157): the coarse taxonomy label beside
+    /// [`EngineError::stop_reason`]. A pure match on the typed
+    /// variant — the two refinements a bare stop reason cannot
+    /// prove live here: the stagnation shape (`identical` vs
+    /// the consecutive gate cap) and judge rejection vs the
+    /// Boss completion review's missing requirements. Every
+    /// variant labels; `unclassified` is the honest remainder,
+    /// never an absent label on a finished failure.
+    pub fn failure_category(&self) -> crate::failure::FailureCategory {
+        use crate::failure::FailureCategory as Category;
+        match self {
+            EngineError::StagnationDetected { identical, .. } => {
+                if *identical {
+                    Category::StagnationIdentical
+                } else {
+                    Category::GatePressure
+                }
+            }
+            EngineError::Rejected(_) => Category::ReviewReject,
+            EngineError::ReviewRejected(_) => Category::CriterionUnmet,
+            EngineError::Verify { .. } => Category::GateFailure,
+            // Everything else is exactly what its stop reason
+            // proves; the mapping is total over non-complete
+            // reasons, and no error variant stops `complete`.
+            other => {
+                Category::from_stop_reason(other.stop_reason().0).unwrap_or(Category::Unclassified)
+            }
+        }
+    }
+
     /// The terminal error for a planner abort that carried a
     /// structured classification (ADR-061). Reasons with a typed
     /// variant keep it; anything else stays a plain abort, so the
@@ -3491,6 +3522,57 @@ fn describe(action: &Action) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_category_refines_only_where_the_variant_proves_it() {
+        // ADR-157: the two refinements a bare stop reason
+        // cannot prove — stagnation shape and judge vs
+        // completion review — come from the typed variant.
+        use crate::failure::FailureCategory;
+        let stagnation = |identical: bool| EngineError::StagnationDetected {
+            signature: "sig".to_string(),
+            attempts: 4,
+            escalate_tournament: false,
+            verification_failure: true,
+            identical,
+            diagnosis: "d".to_string(),
+        };
+        assert_eq!(
+            stagnation(true).failure_category(),
+            FailureCategory::StagnationIdentical
+        );
+        assert_eq!(
+            stagnation(false).failure_category(),
+            FailureCategory::GatePressure
+        );
+        // Both fold to verification_failed as a stop reason —
+        // the category is where the shape survives.
+        assert_eq!(
+            stagnation(true).stop_reason().0,
+            StopReason::VerificationFailed
+        );
+        assert_eq!(
+            EngineError::Rejected("judge".to_string()).failure_category(),
+            FailureCategory::ReviewReject
+        );
+        assert_eq!(
+            EngineError::ReviewRejected("missing".to_string()).failure_category(),
+            FailureCategory::CriterionUnmet
+        );
+        assert_eq!(
+            EngineError::Verify {
+                command: "cargo test".to_string(),
+                code: 101,
+                stderr: String::new(),
+            }
+            .failure_category(),
+            FailureCategory::GateFailure
+        );
+        assert_eq!(
+            EngineError::Aborted("plain".to_string()).failure_category(),
+            FailureCategory::Unclassified
+        );
+    }
 
     #[test]
     fn every_stop_reason_maps_to_its_next_action() {

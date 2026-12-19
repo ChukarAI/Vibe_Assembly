@@ -32,6 +32,7 @@ use va_core::agent_roles::AgentLimits;
 use crate::agent_events::{AgentEvent, AgentEventKind};
 use crate::baseline::GateBaseline;
 use crate::engine::{BudgetKind, NextAction, StopReason};
+use crate::failure::FailureCategory;
 use crate::live_planner::RolePromptUsage;
 use crate::receipt::{CostState, QuotaSignal, ReceiptAggregate, SliceAccumulator, SliceReceipt};
 use crate::session::Session;
@@ -158,6 +159,15 @@ pub struct RunRecord {
     /// `budget_exhausted`; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_kind: Option<BudgetKind>,
+    /// The deterministic failure category (ADR-157), written at
+    /// the terminal record write from the typed terminal error
+    /// — the exact label, stagnation shape and judge-vs-review
+    /// split included. `None` while running, on a completed
+    /// run, and in records written before ADR-157 (readers fall
+    /// back to the coarse stop-reason mapping; see
+    /// [`RunRecord::terminal_failure_category`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_category: Option<FailureCategory>,
     pub estimated_cost_micros: Option<u64>,
     pub cost_estimate_basis: Option<String>,
     pub checkpoints: Vec<RunCheckpoint>,
@@ -240,6 +250,7 @@ impl RunRecord {
             error_kind: None,
             stop_reason: None,
             budget_kind: None,
+            failure_category: None,
             estimated_cost_micros: None,
             cost_estimate_basis: None,
             checkpoints: Vec::new(),
@@ -327,6 +338,24 @@ impl RunRecord {
                     _ => (StopReason::Other, None),
                 }
             }
+        }
+    }
+}
+
+impl RunRecord {
+    /// The failure category a reader should report (ADR-157):
+    /// the exact label the terminal write persisted; otherwise
+    /// — a record from before ADR-157 — the coarse category
+    /// its terminal stop reason proves. A running or
+    /// interrupted run has not failed yet and reads `None`,
+    /// even when a previous segment's label is still on the
+    /// record; a completed run reads `None` by construction.
+    pub fn terminal_failure_category(&self, now: u64) -> Option<FailureCategory> {
+        match self.effective_status(now) {
+            RunStatus::Running | RunStatus::Interrupted | RunStatus::Ok => None,
+            _ => self
+                .failure_category
+                .or_else(|| FailureCategory::from_stop_reason(self.terminal_stop_reason(now).0)),
         }
     }
 }
@@ -1483,6 +1512,13 @@ pub struct RunSummary {
     /// absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_kind: Option<BudgetKind>,
+    /// The deterministic failure category (ADR-157): the exact
+    /// persisted label, else the coarse stop-reason mapping for
+    /// a pre-ADR-157 record. Absent on a completed or
+    /// still-running run — a failure aggregate filters on this
+    /// field, never on error text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_category: Option<FailureCategory>,
     /// What is left open, as actionable items (empty means finished).
     pub open_items: Vec<String>,
     /// True only when the run can actually be resumed: a resumable
@@ -2031,6 +2067,12 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         Some(kind) => format!("stop reason: {stop_reason} ({kind})"),
         None => format!("stop reason: {stop_reason}"),
     });
+    // ADR-157: the taxonomy label beside the stop reason, so
+    // the digest alone says which failure class ate the run.
+    let failure_category = record.terminal_failure_category(now);
+    if let Some(category) = failure_category {
+        lines.push(format!("failure category: {category}"));
+    }
     lines.push(format!("next action: {next_action} — {next_action_detail}"));
     lines.push(format!("cost: {run_cost_label}"));
     if meter_boss_lines + meter_escalation_lines + meter_coder_lines > 0 {
@@ -2294,6 +2336,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         error_kind: record.error_kind.clone(),
         stop_reason,
         budget_kind,
+        failure_category,
         open_items,
         resumable,
         next_action,
@@ -2349,6 +2392,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ai")).unwrap();
         dir
+    }
+
+    #[test]
+    fn terminal_failure_category_exact_coarse_and_never_on_success() {
+        // ADR-157: the persisted exact label wins; a
+        // pre-ADR-157 record falls back to the coarse
+        // stop-reason mapping (no invented refinement);
+        // running/completed runs carry no label.
+        let now = now_ms();
+        let mut record = RunRecord::new("run-cat", "task", "code");
+        record.status = RunStatus::Stagnation;
+        record.stop_reason = Some(StopReason::VerificationFailed);
+        record.failure_category = Some(FailureCategory::StagnationIdentical);
+        assert_eq!(
+            record.terminal_failure_category(now),
+            Some(FailureCategory::StagnationIdentical)
+        );
+        record.failure_category = None;
+        assert_eq!(
+            record.terminal_failure_category(now),
+            Some(FailureCategory::GateFailure),
+            "old record: coarse label, refinement not guessed"
+        );
+        record.status = RunStatus::Ok;
+        record.stop_reason = Some(StopReason::Complete);
+        record.failure_category = Some(FailureCategory::Transport);
+        assert_eq!(record.terminal_failure_category(now), None);
+        record.status = RunStatus::Running;
+        record.last_heartbeat_ms = now;
+        record.owner_pid = Some(std::process::id());
+        record.owner_started_at_ms = va_core::lock::process_start_ms(std::process::id());
+        assert_eq!(record.terminal_failure_category(now), None);
+        // The summary carries the label as a field and a line.
+        let root = temp_root("failure-category");
+        let mut failed = RunRecord::new("run-cat-failed", "task", "code");
+        failed.status = RunStatus::Error;
+        failed.stop_reason = Some(StopReason::UpstreamUnavailable);
+        failed.failure_category = Some(FailureCategory::Transport);
+        failed.error = Some("upstream down".to_string());
+        save_record(&root, &failed).unwrap();
+        let summary = summarize_run(&root, "run-cat-failed").unwrap();
+        assert_eq!(summary.failure_category, Some(FailureCategory::Transport));
+        assert!(
+            summary
+                .lines
+                .iter()
+                .any(|line| line == "failure category: transport"),
+            "lines: {:?}",
+            summary.lines
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

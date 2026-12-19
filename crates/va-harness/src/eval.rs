@@ -36,6 +36,7 @@ use va_core::agent_roles::AgentRoles;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 
 use crate::engine::{Engine, StagnationPolicy, StopReason};
+use crate::failure::FailureCategory;
 use crate::live_planner::{LivePlannerConfig, LiveRouterPlanner, RolePromptUsage};
 use crate::session::{ContextWindowConfig, Session};
 
@@ -217,6 +218,15 @@ pub struct EvalRunReport {
     /// The engine itself finished `ok` (Done + every gate).
     pub engine_ok: bool,
     pub stop_reason: StopReason,
+    /// Deterministic failure category (ADR-157): `None` on a
+    /// passing attempt (the check is ground truth, even when
+    /// the engine errored); on a failing attempt the exact
+    /// typed label — including `slice_coverage` /
+    /// `criterion_unmet` for Done-but-check-failed, which the
+    /// stop-reason histogram hides inside `complete`. Absent
+    /// in reports written before ADR-157.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_category: Option<FailureCategory>,
     pub steps: u32,
     pub patches: u32,
     pub verifications: u32,
@@ -376,6 +386,12 @@ pub struct EvalReport {
     pub prompt_bytes_per_pass: Option<f64>,
     /// Stop-reason histogram over all attempts (`complete` included).
     pub stop_reasons: BTreeMap<String, usize>,
+    /// Failure-category histogram over FAILED attempts only
+    /// (ADR-157): sums to `run_count - passes`, so the class
+    /// eating the pass rate reads directly. Empty in reports
+    /// written before ADR-157.
+    #[serde(default)]
+    pub failure_categories: BTreeMap<String, usize>,
     /// Early-exit attempts (ADR-140): failed with
     /// <[`EARLY_EXIT_MAX_CALLS`] model calls.
     #[serde(default)]
@@ -440,12 +456,18 @@ pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalRepor
     let run_count: usize = fixture_reports.iter().map(|f| f.runs.len()).sum();
     let passes: usize = fixture_reports.iter().map(|f| f.passes as usize).sum();
     let mut stop_reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut failure_categories: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_prompt_bytes = 0u64;
     for fixture in &fixture_reports {
         for run in &fixture.runs {
             *stop_reasons
                 .entry(run.stop_reason.as_str().to_string())
                 .or_insert(0) += 1;
+            if let Some(category) = run.failure_category {
+                *failure_categories
+                    .entry(category.as_str().to_string())
+                    .or_insert(0) += 1;
+            }
             total_prompt_bytes = total_prompt_bytes.saturating_add(run.prompt_bytes);
         }
     }
@@ -488,6 +510,7 @@ pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalRepor
         total_wall_ms: sum(|r| r.wall_ms),
         prompt_bytes_per_pass: (passes > 0).then(|| total_prompt_bytes as f64 / passes as f64),
         stop_reasons,
+        failure_categories,
         early_exit_attempts,
         early_exit_rate: if run_count == 0 {
             0.0
@@ -679,9 +702,14 @@ fn run_attempt_in(
     let stats = engine.stats().clone();
     let usage = planner.prompt_usage().clone();
     let total = planner.prompt_usage_total();
-    let (engine_ok, stop_reason, error) = match &outcome {
-        Ok(_) => (true, StopReason::Complete, None),
-        Err(e) => (false, e.stop_reason().0, Some(e.to_string())),
+    let (engine_ok, stop_reason, engine_category, error) = match &outcome {
+        Ok(_) => (true, StopReason::Complete, None, None),
+        Err(e) => (
+            false,
+            e.stop_reason().0,
+            Some(e.failure_category()),
+            Some(e.to_string()),
+        ),
     };
 
     let check = run_check(fixture, workspace);
@@ -691,6 +719,12 @@ fn run_attempt_in(
         passed: check.passed,
         engine_ok,
         stop_reason,
+        failure_category: FailureCategory::for_eval_attempt(
+            check.passed,
+            engine_ok,
+            stats.patches_applied,
+            engine_category,
+        ),
         steps: stats.steps,
         patches: stats.patches_applied,
         verifications: stats.verifications_run,
@@ -1061,8 +1095,11 @@ pub fn render_human(report: &EvalReport) -> String {
         for run in &fixture.runs {
             if !run.passed {
                 out.push_str(&format!(
-                    "    attempt {} FAILED stop={} engine_ok={} check_exit={:?}{}\n",
+                    "    attempt {} FAILED category={} stop={} engine_ok={} check_exit={:?}{}\n",
                     run.attempt,
+                    run.failure_category
+                        .map(|c| c.as_str())
+                        .unwrap_or("unclassified"),
                     run.stop_reason.as_str(),
                     run.engine_ok,
                     run.check_exit,
@@ -1225,6 +1262,20 @@ pub fn render_human(report: &EvalReport) -> String {
         .map(|(reason, count)| format!("{reason}={count}"))
         .collect();
     out.push_str(&format!("  stop reasons: {}\n", reasons.join(", ")));
+    // ADR-157: the failure-class histogram over failed
+    // attempts — which class is eating the pass rate, in one
+    // line. Omitted when nothing failed (or an old report).
+    if !report.failure_categories.is_empty() {
+        let categories: Vec<String> = report
+            .failure_categories
+            .iter()
+            .map(|(category, count)| format!("{category}={count}"))
+            .collect();
+        out.push_str(&format!(
+            "  failure categories (failed attempts): {}\n",
+            categories.join(", ")
+        ));
+    }
     out
 }
 
@@ -1315,6 +1366,10 @@ mod tests {
         assert!(run.usage_by_role.contains_key("code"));
         assert_eq!(report.prompt_bytes_per_pass, Some(run.prompt_bytes as f64));
         assert_eq!(report.stop_reasons.get("complete"), Some(&1));
+        // ADR-157: a passing attempt carries no failure label
+        // and the failed-only histogram stays empty.
+        assert_eq!(run.failure_category, None);
+        assert!(report.failure_categories.is_empty());
         // The attempt workspace was cleaned up.
         assert!(!Path::new(&run.workspace).exists());
         let _ = std::fs::remove_dir_all(&root);
@@ -1367,6 +1422,21 @@ mod tests {
         assert_eq!(report.early_exit_rate, 1.0);
         assert_eq!(report.protocol_terminated_attempts, 1);
         assert_eq!(report.total_protocol_terminations, 3);
+        // ADR-157: the failed attempt is labelled and the
+        // aggregate sums to the failed total (1).
+        assert_eq!(run.failure_category, Some(FailureCategory::Protocol));
+        assert_eq!(report.failure_categories.get("protocol"), Some(&1));
+        assert_eq!(report.failure_categories.values().sum::<usize>(), 1);
+        assert!(
+            render_human(&report).contains("failure categories (failed attempts): protocol=1"),
+            "human: {}",
+            render_human(&report)
+        );
+        assert!(
+            render_human(&report).contains("FAILED category=protocol"),
+            "human: {}",
+            render_human(&report)
+        );
         assert!(
             render_human(&report).contains("early exit: 1/1 attempts failed in <20 calls"),
             "human: {}",

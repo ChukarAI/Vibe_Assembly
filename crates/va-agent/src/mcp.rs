@@ -331,12 +331,13 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_runs",
-                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any); each row carries stop_reason, resumable, next_action and next_action_detail. status: state, current step, cost so far, elapsed, models used, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume.",
+                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "action": { "type": "string", "enum": ["list", "status", "logs", "summary", "diff", "cancel", "resume"], "description": "What to do with the run" },
                             "run_id": { "type": "string", "description": "Run id (run-...) — not needed for list" },
+                            "failure_category": { "type": "string", "enum": ["transport", "envelope", "protocol", "stagnation_identical", "gate_pressure", "gate_failure", "scope", "slice_coverage", "budget", "review_reject", "criterion_unmet", "cancelled", "unclassified"], "description": "For list: only failed runs in this deterministic failure category (ADR-157)" },
                             "tail": { "type": "integer", "description": "For logs: only the last N events" },
                             "max_steps": { "type": "integer", "description": "For resume: step cap for the resumed segment" },
                             "run_timeout_ms": { "type": "integer", "description": "For resume: wall-clock deadline in milliseconds" },
@@ -347,7 +348,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                             "router_api_key": { "type": "string", "description": "For resume: Router API key for THIS resume only (same handling as run_task router_api_key)" },
                             "wait_ms": { "type": "integer", "description": "For resume: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" }
                         },
-                        "required": ["action", "run_id"]
+                        "required": ["action"]
                     }
                 },
                 {
@@ -1678,6 +1679,28 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             })?;
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
             if action == "list" {
+                // ADR-157: a filter typo fails closed naming the
+                // vocabulary, never an empty list that reads as
+                // "no such failures".
+                let category_filter = match args.get("failure_category") {
+                    Some(value) => match value
+                        .as_str()
+                        .and_then(va_harness::failure::FailureCategory::parse)
+                    {
+                        Some(category) => Some(category),
+                        None => {
+                            return Err(json!({
+                                "code": -32602,
+                                "message": format!(
+                                    "unknown failure_category `{}` (want one of: {})",
+                                    value,
+                                    va_harness::failure::FailureCategory::vocabulary()
+                                )
+                            }))
+                        }
+                    },
+                    None => None,
+                };
                 let now = now_ms();
                 let mut rows: Vec<Value> = Vec::new();
                 for id in va_harness::agent_runs::list_run_ids(r) {
@@ -1689,12 +1712,19 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     // never guesses which runs need a resume.
                     let (stop_reason, budget_kind, resumable, next_action, detail) =
                         derive_run_next_action(r, &record, now);
+                    let failure_category = record.terminal_failure_category(now);
+                    if let Some(wanted) = category_filter {
+                        if failure_category != Some(wanted) {
+                            continue;
+                        }
+                    }
                     rows.push(json!({
                         "run_id": record.run_id,
                         "mode": record.mode,
                         "status": record.effective_status(now).as_str(),
                         "stop_reason": stop_reason.as_str(),
                         "budget_kind": budget_kind.map(|k| k.as_str()),
+                        "failure_category": failure_category.map(|c| c.as_str()),
                         "resumable": resumable,
                         "next_action": next_action.as_str(),
                         "next_action_detail": detail,
@@ -1733,6 +1763,8 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                         derive_run_next_action(r, &record, now);
                     doc["stop_reason"] = json!(stop_reason.as_str());
                     doc["budget_kind"] = json!(budget_kind.map(|k| k.as_str()));
+                    doc["failure_category"] =
+                        json!(record.terminal_failure_category(now).map(|c| c.as_str()));
                     doc["resumable"] = json!(resumable);
                     doc["next_action"] = json!(next_action.as_str());
                     doc["next_action_detail"] = json!(detail);
@@ -3500,6 +3532,29 @@ mod tests {
         assert_eq!(doc["runs"][0]["stop_reason"], "complete");
         assert_eq!(doc["runs"][0]["next_action"], "none_complete");
         assert_eq!(doc["runs"][0]["resumable"], false);
+        // ADR-157: a completed run's row carries a null label;
+        // filtering by a category excludes it, and a typo
+        // fails closed naming the vocabulary.
+        assert_eq!(doc["runs"][0]["failure_category"], Value::Null);
+        let filtered = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "list", "failure_category": "transport"}),
+        );
+        assert_eq!(tool_doc(&filtered)["runs"].as_array().unwrap().len(), 0);
+        let typo = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "list", "failure_category": "transprot"}),
+        );
+        assert_eq!(typo["error"]["code"], -32602, "typo: {typo}");
+        assert!(
+            typo["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("stagnation_identical"),
+            "typo: {typo}"
+        );
         let status = call_tool(
             &root,
             "vibe_assembly_agent_runs",

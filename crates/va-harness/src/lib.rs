@@ -10,6 +10,8 @@
 //! * [`review`] - git checkpointing and per-step delta isolation.
 //! * [`judge`] - deterministic anti-slop and minimalism gatekeeper.
 //! * [`engine`] - the Observe → Think → Patch → Verify → Judge loop.
+//! * [`failure`] - deterministic failure taxonomy (ADR-157): one
+//!   coarse category per failed run/attempt, from typed state only.
 //! * [`eval`] - harness eval: fixed fixtures, deterministic checks,
 //!   prompt-byte accounting (ADR-075).
 //! * [`computer_use`] - cross-platform Computer Use action protocol and
@@ -36,6 +38,7 @@ pub mod engine;
 pub mod envelope;
 pub mod eval;
 pub mod experience;
+pub mod failure;
 pub mod finder;
 pub mod judge;
 pub mod live_planner;

@@ -184,6 +184,14 @@ and the MCP-first agent binary.
   bounded, secret-redacted prior-fix hint (files patched before
   verification passed, run/date/source provenance); exact lexical
   match only, no embeddings, empty when nothing matches.
+- **Deterministic failure taxonomy (ADR-157)** — every failed run and
+  eval attempt carries one coarse category (`transport`, `envelope`,
+  `protocol`, `stagnation_identical`, `gate_pressure`, `gate_failure`,
+  `scope`, `slice_coverage`, `budget`, `review_reject`,
+  `criterion_unmet`, `cancelled`, `unclassified`) derived from typed
+  state only, never error text or a model guess; eval reports a
+  failed-only category histogram and `agent runs --failure-category`
+  (CLI and MCP) filters past runs by class.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
