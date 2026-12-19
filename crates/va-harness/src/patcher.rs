@@ -270,6 +270,15 @@ pub enum PatchError {
     /// file was rolled back (ADR-130); detail carries the
     /// compiler evidence.
     EditRejected { detail: String },
+    /// A hashline anchor (ADR-145) does not match the live
+    /// file: the claimed `line#HASH` is stale, drifted, or
+    /// invented. `nearest` carries the remediation — the
+    /// current anchored lines around the claimed line (and
+    /// where the claimed hash actually lives now, when it
+    /// lives anywhere) — so the coder can re-anchor from
+    /// evidence instead of guessing again. The file was not
+    /// changed.
+    AnchorMismatch { anchor: String, nearest: String },
 }
 
 impl std::fmt::Display for PatchError {
@@ -315,6 +324,10 @@ impl std::fmt::Display for PatchError {
                 "edit anchor matches {count} times at the {tier} tier - refusing to guess; add context to disambiguate"
             ),
             PatchError::EditRejected { detail } => write!(f, "{detail}"),
+            PatchError::AnchorMismatch { anchor, nearest } => write!(
+                f,
+                "hashline anchor {anchor} does not match the current file - it is stale, drifted, or invented; the file was not changed. Nearest current anchored lines:\n{nearest}\nfix: re-send the edit using the exact line#HASH anchors shown above"
+            ),
             PatchError::UnbalancedDelimiters { detail } => write!(
                 f,
                 "patch leaves the file with unbalanced delimiters ({detail}) - close every block you open; the patch was not applied"
@@ -920,6 +933,192 @@ pub fn probe_hash(source: &str, start_line: usize, end_line: usize) -> Result<u6
     Ok(hash_block(&lines[start_line - 1..end_line]))
 }
 
+/// One hashline anchor (ADR-145): a 1-based line number plus
+/// the 4-hex content hash of that line as shown to the
+/// coder (`12#AB34`). The line number says where, the hash
+/// proves the line is still what the coder saw — drift in
+/// either is a refusal, never a silent shift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineAnchor {
+    pub line: usize,
+    pub hash: u16,
+}
+
+impl LineAnchor {
+    pub fn render(self) -> String {
+        format!("{}#{:04X}", self.line, self.hash)
+    }
+}
+
+/// Content hash of one line for hashline anchors: FNV-1a
+/// over the trailing-whitespace-normalized line, top 16
+/// bits — the same rendering as block short hashes, so one
+/// hash vocabulary covers both formats.
+pub fn line_hash(line: &str) -> u16 {
+    (fnv1a64(normalize_line(line).as_bytes()) >> 48) as u16
+}
+
+/// The anchor for `line` (1-based) in `source`, when it
+/// exists.
+pub fn line_anchor(source: &str, line: usize) -> Option<LineAnchor> {
+    if line == 0 {
+        return None;
+    }
+    source.lines().nth(line - 1).map(|text| LineAnchor {
+        line,
+        hash: line_hash(text),
+    })
+}
+
+/// Parse a coder-supplied anchor (`12#AB34`). Strict:
+/// digits, `#`, exactly 4 hex digits, line >= 1. Anything
+/// else is `None` — the caller refuses, never guesses.
+pub fn parse_line_anchor(text: &str) -> Option<LineAnchor> {
+    let (line, hash) = text.trim().split_once('#')?;
+    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if hash.len() != 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let line: usize = line.parse().ok()?;
+    if line == 0 {
+        return None;
+    }
+    Some(LineAnchor {
+        line,
+        hash: u16::from_str_radix(hash, 16).ok()?,
+    })
+}
+
+/// Render lines `start..=end` (1-based, clamped to the
+/// file) in hashline form: `12#AB34:content`, one per line.
+/// This is the exact text the coder copies anchors from.
+pub fn render_hashline_lines(source: &str, start: usize, end: usize) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() || start == 0 || start > lines.len() {
+        return String::new();
+    }
+    let end = end.min(lines.len());
+    let mut out = String::new();
+    for n in start..=end {
+        let text = lines[n - 1];
+        out.push_str(&format!("{}#{:04X}:{}\n", n, line_hash(text), text));
+    }
+    out
+}
+
+/// A hashline edit (ADR-145): replace lines
+/// `start.line..=end.line` with `replacement` (empty
+/// deletes the range). Both anchors must verify against
+/// the live file before anything changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HashlineOp {
+    pub start: LineAnchor,
+    pub end: LineAnchor,
+    pub replacement: String,
+}
+
+/// The remediation text for a failed anchor: the current
+/// anchored lines around the claimed line, plus where the
+/// claimed hash actually lives now when it lives anywhere
+/// (drifted) or how many lines carry it (repeated content
+/// — re-anchoring must pick by line, the hash alone cannot
+/// disambiguate). Bounded: at most 5 context lines and 3
+/// hash locations.
+fn anchor_remediation(source: &str, anchor: LineAnchor) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = String::new();
+    if lines.is_empty() {
+        out.push_str("(the file is empty)\n");
+        return out;
+    }
+    let claimed = anchor.line.min(lines.len());
+    let from = claimed.saturating_sub(2).max(1);
+    let to = (claimed + 2).min(lines.len());
+    out.push_str(&render_hashline_lines(source, from, to));
+    let locations: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, text)| line_hash(text) == anchor.hash)
+        .map(|(i, _)| i + 1)
+        .collect();
+    match locations.len() {
+        0 => out.push_str(&format!(
+            "(no current line carries hash {:04X})\n",
+            anchor.hash
+        )),
+        1 if locations[0] != anchor.line => out.push_str(&format!(
+            "(hash {:04X} now lives at {})\n",
+            anchor.hash,
+            render_hashline_lines(source, locations[0], locations[0]).trim_end()
+        )),
+        1 => {}
+        count => {
+            let shown: Vec<String> = locations
+                .iter()
+                .take(3)
+                .map(|n| format!("{n}#{:04X}", anchor.hash))
+                .collect();
+            out.push_str(&format!(
+                "(hash {:04X} appears on {count} lines: {}{} - anchor by the exact line you mean)\n",
+                anchor.hash,
+                shown.join(", "),
+                if count > 3 { ", ..." } else { "" }
+            ));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Apply a hashline edit. Fail-closed at every step: the
+/// range must be ordered and inside the file, and both
+/// anchor hashes must match the live lines they name. A
+/// mismatch refuses with [`PatchError::AnchorMismatch`]
+/// carrying the nearest current anchors (the Oppi lesson:
+/// an anchor error that does not show the current anchors
+/// just buys another guess). The delimiter-balance guard
+/// (ADR-109) applies exactly as for block patches.
+pub fn apply_hashline(source: &str, op: &HashlineOp) -> Result<String, PatchError> {
+    let lines: Vec<&str> = source.lines().collect();
+    if op.start.line > op.end.line || op.end.line > lines.len() {
+        // Out-of-range still earns remediation: show the
+        // nearest lines that do exist.
+        let anchor = if op.end.line > lines.len() {
+            op.end
+        } else {
+            op.start
+        };
+        return Err(PatchError::AnchorMismatch {
+            anchor: anchor.render(),
+            nearest: anchor_remediation(source, anchor),
+        });
+    }
+    for anchor in [op.start, op.end] {
+        if line_hash(lines[anchor.line - 1]) != anchor.hash {
+            return Err(PatchError::AnchorMismatch {
+                anchor: anchor.render(),
+                nearest: anchor_remediation(source, anchor),
+            });
+        }
+    }
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 4);
+    out.extend(lines[..op.start.line - 1].iter().map(|s| s.to_string()));
+    out.extend(op.replacement.lines().map(|s| s.to_string()));
+    out.extend(lines[op.end.line..].iter().map(|s| s.to_string()));
+    let mut updated = out.join("\n");
+    if source.ends_with('\n') && !updated.is_empty() {
+        updated.push('\n');
+    }
+    let target = Block {
+        start_line: op.start.line,
+        end_line: op.end.line,
+        hash: 0,
+        signature: lines[op.start.line - 1].trim().to_string(),
+    };
+    check_delimiter_balance(source, updated, Some(&target))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1180,5 +1379,134 @@ mod tests {
             1,
             "raw string literal must not split the function into orphaned blocks"
         );
+    }
+
+    #[test]
+    fn hashline_round_trip_replace_and_delete() {
+        // ADR-145: anchors rendered from the file apply
+        // against the same file; empty replacement deletes.
+        let rendered = render_hashline_lines(SAMPLE, 2, 3);
+        let mut anchors = rendered.lines().map(|l| {
+            let (anchor, _content) = l.split_once(':').unwrap();
+            parse_line_anchor(anchor).unwrap()
+        });
+        let start = anchors.next().unwrap();
+        let end = anchors.next().unwrap();
+        assert_eq!(start.line, 2);
+        assert_eq!(end.line, 3);
+        let out = apply_hashline(
+            SAMPLE,
+            &HashlineOp {
+                start,
+                end,
+                replacement: "    let x = 2;\n    x + 1".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(out.contains("let x = 2;"), "out: {out}");
+        assert!(out.contains("x + 1"), "out: {out}");
+        assert!(out.ends_with("}\n"), "trailing newline kept: {out:?}");
+        let deleted = apply_hashline(
+            SAMPLE,
+            &HashlineOp {
+                start: line_anchor(SAMPLE, 5).unwrap(),
+                end: line_anchor(SAMPLE, 5).unwrap(),
+                replacement: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(
+            !deleted.contains("\n\nfn beta"),
+            "blank line deleted: {deleted:?}"
+        );
+    }
+
+    #[test]
+    fn hashline_anchor_mismatch_shows_nearest_current_anchors() {
+        // ADR-145 remediation: a stale/invented hash refuses
+        // and shows the current anchored lines around the
+        // claimed line, so the coder re-anchors from
+        // evidence. The file is untouched (Err, no output).
+        let real = line_anchor(SAMPLE, 2).unwrap();
+        let stale = LineAnchor {
+            line: 2,
+            hash: real.hash ^ 0xFFFF,
+        };
+        let err = apply_hashline(
+            SAMPLE,
+            &HashlineOp {
+                start: stale,
+                end: stale,
+                replacement: "    let x = 9;".to_string(),
+            },
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains(&stale.render()), "names anchor: {text}");
+        assert!(
+            text.contains(&format!("2#{:04X}:    let x = 1;", real.hash)),
+            "shows nearest current anchor: {text}"
+        );
+        assert!(text.contains("re-send the edit"), "fix named: {text}");
+    }
+
+    #[test]
+    fn hashline_drifted_anchor_names_where_the_hash_lives_now() {
+        // The line moved (a line was inserted above): the
+        // claimed line now holds different content, and the
+        // remediation names the hash's current home instead
+        // of silently shifting the edit.
+        let anchor = line_anchor(SAMPLE, 2).unwrap();
+        let drifted = format!("// header\n{SAMPLE}");
+        let err = apply_hashline(
+            &drifted,
+            &HashlineOp {
+                start: anchor,
+                end: anchor,
+                replacement: "    let x = 9;".to_string(),
+            },
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("now lives at 3#{:04X}", anchor.hash)),
+            "drift home named: {text}"
+        );
+    }
+
+    #[test]
+    fn hashline_rejects_malformed_anchors_and_ranges() {
+        for bad in [
+            "", "2", "2#", "2#XYZ", "2#12345", "0#AB34", "x#AB34", "-1#AB34",
+        ] {
+            assert_eq!(parse_line_anchor(bad), None, "bad anchor {bad:?}");
+        }
+        assert!(parse_line_anchor("12#ab34").is_some(), "lowercase hex ok");
+        // Reversed and out-of-range ranges refuse with
+        // remediation, never a panic or a guess.
+        let a2 = line_anchor(SAMPLE, 2).unwrap();
+        let a3 = line_anchor(SAMPLE, 3).unwrap();
+        assert!(matches!(
+            apply_hashline(
+                SAMPLE,
+                &HashlineOp {
+                    start: a3,
+                    end: a2,
+                    replacement: "x".into()
+                }
+            ),
+            Err(PatchError::AnchorMismatch { .. })
+        ));
+        let far = LineAnchor { line: 999, hash: 0 };
+        let err = apply_hashline(
+            SAMPLE,
+            &HashlineOp {
+                start: far,
+                end: far,
+                replacement: "x".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("999#0000"), "err: {err}");
     }
 }

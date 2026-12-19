@@ -262,7 +262,9 @@ pub struct EvalRunReport {
     #[serde(default)]
     pub code_tier: va_core::model_profile::StrengthTier,
     /// Edit format dispatched for the code role (ADR-131
-    /// registry): `block` or `whole_file`.
+    /// registry, ADR-145 opt-in): `block`, `whole_file`, or
+    /// `hashline`. Always the resolved format, so an A/B
+    /// measurement run can never be mislabelled.
     #[serde(default)]
     pub edit_format: String,
     /// Well-formedness (ADR-131): patch attempts emitted,
@@ -276,6 +278,11 @@ pub struct EvalRunReport {
     pub patch_apply_failures: u32,
     #[serde(default)]
     pub rewrites_applied: u32,
+    /// Hashline edits applied (ADR-145 format mix): the
+    /// landed-rate comparison reads attempts/failures for
+    /// the dispatched format plus this mix count.
+    #[serde(default)]
+    pub hashline_applied: u32,
     #[serde(default)]
     pub envelope_repairs: u32,
     #[serde(default)]
@@ -683,6 +690,7 @@ fn run_attempt_in(
         patch_attempts: stats.patch_attempts,
         patch_apply_failures: stats.patch_apply_failures,
         rewrites_applied: stats.rewrites_applied,
+        hashline_applied: stats.hashline_applied,
         envelope_repairs: planner.well_formedness_counts().0,
         json_extractions: planner.well_formedness_counts().1,
         protocol_terminations: planner.protocol_termination_count(),
@@ -1063,12 +1071,36 @@ pub fn render_human(report: &EvalReport) -> String {
         .map(|r| (r.envelope_repairs + r.json_extractions) as u64)
         .sum();
     if attempts > 0 {
+        // ADR-145: name the dispatched format(s) and the
+        // landed mix beside the rate, so a hashline A/B run
+        // reads as one line against the block/whole-file run.
+        let mut formats: Vec<String> = Vec::new();
+        for run in report.fixtures.iter().flat_map(|f| &f.runs) {
+            if !run.edit_format.is_empty() && !formats.contains(&run.edit_format) {
+                formats.push(run.edit_format.clone());
+            }
+        }
+        let rewrites: u64 = report
+            .fixtures
+            .iter()
+            .flat_map(|f| &f.runs)
+            .map(|r| r.rewrites_applied as u64)
+            .sum();
+        let hashline: u64 = report
+            .fixtures
+            .iter()
+            .flat_map(|f| &f.runs)
+            .map(|r| r.hashline_applied as u64)
+            .sum();
         out.push_str(&format!(
-            "  edit well-formedness: {}/{} patch attempts landed ({:.1}%), {} envelope repairs/extractions\n",
+            "  edit well-formedness: {}/{} patch attempts landed ({:.1}%), {} envelope repairs/extractions, format {}, landed mix {} rewrites / {} hashline\n",
             attempts - apply_failures,
             attempts,
             100.0 * (attempts - apply_failures) as f64 / attempts as f64,
-            repairs
+            repairs,
+            if formats.is_empty() { "unknown".to_string() } else { formats.join("+") },
+            rewrites,
+            hashline
         ));
     }
     out.push_str(&format!(

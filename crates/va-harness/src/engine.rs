@@ -26,7 +26,7 @@ use crate::baseline::{
 use crate::display_rel_path;
 use crate::experience::StepFailure;
 use crate::judge::{FindingKind, Judge, JudgeConfig, Verdict};
-use crate::patcher::{apply_patch_with_tier, segment_blocks, PatchOp};
+use crate::patcher::{apply_hashline, apply_patch_with_tier, segment_blocks, HashlineOp, PatchOp};
 use crate::review::{ReviewError, Reviewer};
 use crate::sandbox::{SandboxConfig, SandboxExecutor};
 use crate::session::{ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
@@ -514,6 +514,12 @@ pub enum Action {
         content: String,
         expected_file_hash: u64,
     },
+    /// Apply a hashline edit (ADR-145, opt-in format):
+    /// replace the anchored line range, both anchor hashes
+    /// verified against the live file first. Validated
+    /// exactly like a patch afterwards — edit-time compile
+    /// check, judge, and the verification gate all apply.
+    Hashline { path: PathBuf, op: HashlineOp },
     /// Run a verification command.
     Verify { command: String },
     /// Finish successfully.
@@ -879,6 +885,10 @@ pub struct EngineStats {
     pub patch_apply_failures: u32,
     /// Whole-file rewrites applied (ADR-131 format mix).
     pub rewrites_applied: u32,
+    /// Hashline edits applied (ADR-145 format mix): with
+    /// `patch_attempts`/`patch_apply_failures` this is the
+    /// per-format landed-rate evidence.
+    pub hashline_applied: u32,
     pub verifications_run: u32,
     pub judge_rejections: u32,
     pub retries_used: u32,
@@ -2183,6 +2193,71 @@ impl Engine {
                         continue;
                     }
                 }
+                Action::Hashline { path, op } => {
+                    // ADR-145: same accounting and gates as a
+                    // block patch — attempts denominator,
+                    // anchor failure as a write failure with
+                    // remediation detail, edit-time compile
+                    // check, then the shared finish path.
+                    self.stats.patch_attempts += 1;
+                    self.check_write(&path, session)?;
+                    let full = self.repo.join(&path);
+                    let before = std::fs::read_to_string(&full)?;
+                    let after = match apply_hashline(&before, &op) {
+                        Ok(updated) => updated,
+                        Err(e) => {
+                            let failure = StepFailure {
+                                language: self.language.as_str().to_string(),
+                                domain: self.mode.as_str().to_string(),
+                                file: Some(display_rel_path(&path)),
+                                block_hash: None,
+                                command: "hashline".to_string(),
+                                detail: e.to_string(),
+                                write_shape: Some(crate::experience::patch_shape_signature(
+                                    &display_rel_path(&path),
+                                    None,
+                                    &op.replacement,
+                                )),
+                            };
+                            if self.note_write_failure(&label, &failure, planner, session)? {
+                                continue;
+                            }
+                            return Err(EngineError::Patch(e));
+                        }
+                    };
+                    if let Some(detail) = self.edit_time_check(&path, &before, &after, planner)? {
+                        let failure = StepFailure {
+                            language: self.language.as_str().to_string(),
+                            domain: self.mode.as_str().to_string(),
+                            file: Some(display_rel_path(&path)),
+                            block_hash: None,
+                            command: "hashline".to_string(),
+                            detail: detail.clone(),
+                            write_shape: Some(crate::experience::patch_shape_signature(
+                                &display_rel_path(&path),
+                                None,
+                                &op.replacement,
+                            )),
+                        };
+                        if self.note_write_failure(&label, &failure, planner, session)? {
+                            continue;
+                        }
+                        return Err(EngineError::Patch(
+                            crate::patcher::PatchError::EditRejected { detail },
+                        ));
+                    }
+                    if self.finish_file_write(
+                        &label,
+                        &path,
+                        &before,
+                        &after,
+                        "hashline",
+                        &mut records,
+                        session,
+                    )? {
+                        continue;
+                    }
+                }
                 Action::Verify { command } => {
                     // Per-role tool scope (ADR-024): a role without shell
                     // access may not run verification commands.
@@ -2682,6 +2757,9 @@ impl Engine {
         if edit_tier == "rewrite" {
             self.stats.rewrites_applied += 1;
         }
+        if edit_tier == "hashline" {
+            self.stats.hashline_applied += 1;
+        }
         self.refresh_working_set(path);
         // ADR-125: a successful write to a file ends that file's
         // write-stagnation streaks — the shape landed. Remaining
@@ -2689,7 +2767,7 @@ impl Engine {
         // that code changed since they opened.
         let written = display_rel_path(path);
         self.failure_streaks.retain(|streak| {
-            !(matches!(streak.command.as_str(), "patch" | "rewrite")
+            !(matches!(streak.command.as_str(), "patch" | "rewrite" | "hashline")
                 && streak.file.as_deref() == Some(written.as_str()))
         });
         if before != after {
@@ -3273,6 +3351,12 @@ fn describe(action: &Action) -> String {
     match action {
         Action::Patch { path, .. } => format!("patch {}", display_rel_path(path)),
         Action::Rewrite { path, .. } => format!("rewrite {}", display_rel_path(path)),
+        Action::Hashline { path, op } => format!(
+            "hashline {} {}-{}",
+            display_rel_path(path),
+            op.start.render(),
+            op.end.render()
+        ),
         Action::Verify { command } => format!("verify `{command}`"),
         Action::Done => "done".to_string(),
         Action::Abort { reason, .. } => format!("abort: {reason}"),

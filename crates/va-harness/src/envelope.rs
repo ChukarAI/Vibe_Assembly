@@ -228,6 +228,18 @@ const PATCH_FIELDS: &[FieldSpec] = &[
     field("text", FieldKind::Text),
 ];
 
+/// Hashline edit fields (ADR-145): anchored line range.
+const HASHLINE_FIELDS: &[FieldSpec] = &[
+    field("file", FieldKind::Text),
+    field("path", FieldKind::Text),
+    field("filename", FieldKind::Text),
+    field("start", FieldKind::Text),
+    optional_field("end", FieldKind::Text),
+    field("replacement", FieldKind::Text),
+    field("content", FieldKind::Text),
+    field("text", FieldKind::Text),
+];
+
 const REWRITE_FIELDS: &[FieldSpec] = &[
     field("file", FieldKind::Text),
     field("path", FieldKind::Text),
@@ -251,6 +263,7 @@ const READ_FIELDS: &[FieldSpec] = &[
 /// fields are sanctioned at the top level too.
 const CODE_PATCH_FIELDS: &[FieldSpec] = &[
     nested("patches", FieldKind::Array, PATCH_FIELDS),
+    optional_nested("hashline", FieldKind::Array, HASHLINE_FIELDS),
     optional_nested("rewrite", FieldKind::Object, REWRITE_FIELDS),
     optional_nested("read", FieldKind::Object, READ_FIELDS),
     optional_nested("graph_query", FieldKind::Object, GRAPH_QUERY_FIELDS),
@@ -813,6 +826,23 @@ mod tests {
         assert!(repairs
             .iter()
             .any(|r| r.field == "atomic" && r.coercion == "empty_object_omitted"));
+    }
+
+    #[test]
+    fn hashline_envelope_strict() {
+        // ADR-145: hashline is a known nested array on the
+        // code envelope; unknown nested keys reject by name.
+        let value: Value = serde_json::from_str(
+            r#"{"hashline":[{"file":"src/lib.rs","start":"2#AB34","end":"3#CD56","replacement":"    2"}],"done":false}"#,
+        )
+        .unwrap();
+        assert!(check_envelope(EnvelopeKind::CodePatch, &value).is_ok());
+        let bad: Value = serde_json::from_str(
+            r#"{"hashline":[{"file":"src/lib.rs","start":"2#AB34","radius":3,"replacement":"x"}],"done":false}"#,
+        )
+        .unwrap();
+        let rejection = check_envelope(EnvelopeKind::CodePatch, &bad).unwrap_err();
+        assert_eq!(rejection.field, "hashline[0].radius");
     }
 
     #[test]

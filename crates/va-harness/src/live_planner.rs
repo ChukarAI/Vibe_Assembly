@@ -45,7 +45,9 @@ use crate::envelope::{
 };
 use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate, StepFailure};
 use crate::is_secret_path as is_secret_read_path;
-use crate::patcher::{hash_file, segment_blocks, Block, PatchOp};
+use crate::patcher::{
+    hash_file, parse_line_anchor, render_hashline_lines, segment_blocks, Block, HashlineOp, PatchOp,
+};
 use crate::recipes::{discover_recipes, recipe_names, render_catalog, Recipe};
 use crate::repomap::{
     command_type_stem, contains_word, extract_symbols, load_graph_cache, parse_rename_task,
@@ -1647,7 +1649,13 @@ impl LiveRouterPlanner {
 
     /// The edit format dispatched for the code role
     /// (ADR-131 registry): Weak coders are offered whole-file
-    /// rewrites first-pass for in-cap target files.
+    /// rewrites first-pass for in-cap target files. An
+    /// explicit operator opt-in (`VIBE_ASSEMBLY_EDIT_FORMAT`,
+    /// ADR-145) wins over the registry — that is the only
+    /// way Hashline is ever dispatched, and what makes
+    /// per-model A/B measurement possible. The eval report
+    /// names this resolved format, so a typo'd opt-in (which
+    /// falls back to the registry) cannot mislabel a run.
     pub fn code_edit_format(&self) -> crate::edit_format::EditFormat {
         let model = self
             .models
@@ -1655,7 +1663,8 @@ impl LiveRouterPlanner {
             .map(String::as_str)
             .or_else(|| self.config.role_models.get("code").map(String::as_str))
             .unwrap_or("");
-        crate::edit_format::edit_format_for(model, self.role_tier("code"))
+        let opt_in = std::env::var(crate::edit_format::EDIT_FORMAT_ENV).ok();
+        crate::edit_format::resolve_edit_format(model, self.role_tier("code"), opt_in.as_deref())
     }
 
     /// Last graph test-selection decision (ADR-099):
@@ -5162,11 +5171,16 @@ impl LiveRouterPlanner {
 
     /// The patch schema for the next call: v2 (with the optional
     /// `rewrite` object) when a rewrite is offered, v1 otherwise.
+    /// Hashline dispatch (ADR-145, opt-in only) swaps the
+    /// `patches` array for anchored line edits; a debug
+    /// rewrite offer still rides alongside it.
     fn patch_schema(&self) -> &'static str {
-        if self.rewrite_candidates().is_empty() {
-            CODE_PATCH_SCHEMA
-        } else {
-            CODE_PATCH_SCHEMA_WITH_REWRITE
+        let hashline = self.code_edit_format() == crate::edit_format::EditFormat::Hashline;
+        match (hashline, self.rewrite_candidates().is_empty()) {
+            (true, true) => CODE_HASHLINE_SCHEMA,
+            (true, false) => CODE_HASHLINE_SCHEMA_WITH_REWRITE,
+            (false, true) => CODE_PATCH_SCHEMA,
+            (false, false) => CODE_PATCH_SCHEMA_WITH_REWRITE,
         }
     }
 
@@ -5379,6 +5393,10 @@ impl LiveRouterPlanner {
         }
         let mut block_sections = String::new();
         let mut full_sections = String::new();
+        // ADR-145: anchored lines for hashline dispatch;
+        // empty (byte-identical prompt) for every other format.
+        let hashline_dispatch = self.code_edit_format() == crate::edit_format::EditFormat::Hashline;
+        let mut hashline_sections = String::new();
         let mut content_bytes = 0usize;
         // ADR-117: when the task adds tests — or the failing
         // block Debug is fixing is itself a test — the coder
@@ -5827,6 +5845,39 @@ impl LiveRouterPlanner {
                 content_bytes += emitted.len();
                 block_sections.push_str(&emitted);
             }
+            if hashline_dispatch {
+                // Anchored form of exactly the wanted blocks
+                // (or the whole file when no block was targeted
+                // and it is small enough to show whole): the
+                // coder copies start/end anchors from here and
+                // from nowhere else. Bounded per file; elision
+                // is stated, never silent.
+                const HASHLINE_MAX_LINES: usize = 300;
+                let mut ranges: Vec<(usize, usize)> =
+                    wanted.iter().map(|b| (b.start_line, b.end_line)).collect();
+                if ranges.is_empty() && content.len() <= REFERENCE_MAX_BYTES {
+                    ranges.push((1, lines.len()));
+                }
+                ranges.sort();
+                ranges.dedup();
+                let mut shown = 0usize;
+                let mut section = format!(
+                    "\nHASHLINE {} (edit by line#HASH anchors copied exactly from below)\n",
+                    display_rel_path(file)
+                );
+                for (start, end) in ranges {
+                    if shown >= HASHLINE_MAX_LINES {
+                        section.push_str(
+                            "[further anchored lines elided by the hashline cap; read the block you need]\n",
+                        );
+                        break;
+                    }
+                    let end = end.min(start + (HASHLINE_MAX_LINES - shown) - 1);
+                    section.push_str(&render_hashline_lines(&content, start, end));
+                    shown += end + 1 - start;
+                }
+                hashline_sections.push_str(&section);
+            }
             // ADR-117: capture the nearest existing test block as
             // the template, unless the whole file is already
             // inlined (then its tests are already in the prompt
@@ -5936,6 +5987,14 @@ impl LiveRouterPlanner {
             String::new()
         };
 
+        // ADR-145: the two addressing bullets swap under
+        // hashline dispatch; the default text is byte-identical
+        // to the pre-hashline prompt.
+        let edit_rules = if hashline_dispatch {
+            "- Edit by hashline anchors: copy `start`/`end` anchors (line#HASH) exactly from the HASHLINE section below, never invent or adjust a hash. Both anchors are verified against the current file; a stale anchor is refused with the nearest current anchors shown.\n- `replacement` is the complete new text for lines start..=end, indentation preserved (empty replacement deletes those lines). Real code only, never placeholders such as `todo!()`. To append after a line, anchor start=end=that line and begin the replacement with its exact current text. Use \"hashline\", not \"patches\", in this reply.\n".to_string()
+        } else {
+            "- Address blocks by the short hash shown in this prompt, never by line number; never invent a hash (a large file's BLOCK INDEX lists the valid set). \"(text in FULL FILE below)\" blocks patch by hash like verbatim ones; their text is the named line range of the FULL FILE section.\n- `replacement` is the complete new block text, indentation preserved. Real code only, never placeholders such as `todo!()`. Blocks are often part of a function: replacement replaces exactly its lines= range, rest remains. To append items, target the last block, starting with its exact text.\n".to_string()
+        };
         let rewrite_rules = if rewrite_files.is_empty() {
             String::new()
         } else {
@@ -6015,21 +6074,21 @@ impl LiveRouterPlanner {
             "TASK\n{}\n\n\
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
-             Rules:\n\
-             - Address blocks by the short hash shown in this prompt, never by line number; never invent a hash (a large file's BLOCK INDEX lists the valid set). \"(text in FULL FILE below)\" blocks patch by hash like verbatim ones; their text is the named line range of the FULL FILE section.\n\
-             - `replacement` is the complete new block text, indentation preserved. Real code only, never placeholders such as `todo!()`. Blocks are often part of a function: replacement replaces exactly its lines= range, rest remains. To append items, target the last block, starting with its exact text.\n\
+             Rules:\n{}\
              - A FULL FILE marked \"for reference\" is context to reuse (structs, methods, dispatch), not a rewrite offer — patch the EXACT BLOCKS.\n\
              - Orient via graph before reading: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2, path takes \"to\" + hop bound; ambiguous claims no target; half a read round).\n\
              - Need unseen content? {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches; it is inlined and you are asked again. Non-empty workspace path only, secret-looking files refused, at most {MAX_READ_ROUNDS} read rounds per step. Files ≤{REFERENCE_MAX_BYTES} bytes inline whole; reads stay inlined later this step, so never re-ask.\n\
-             - No change needed: {{\"done\":true}}.\n{}\n{}{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
+             - No change needed: {{\"done\":true}}.\n{}\n{}{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
             self.task_text(),
             self.patch_schema(),
+            edit_rules,
             rewrite_rules,
             self.step_scope_line(),
             recipe_section,
             rules_section,
             block_sections,
             full_sections,
+            hashline_sections,
             neighbor_section,
             test_section,
             // ADR-053: write prompts omit recorded abort thoughts.
@@ -6224,7 +6283,9 @@ impl LiveRouterPlanner {
                     // Conflict check: a group may only patch its
                     // own file. Anything else drops the group.
                     let conflict = actions.iter().find_map(|action| match action {
-                        Action::Patch { path, .. } | Action::Rewrite { path, .. }
+                        Action::Patch { path, .. }
+                        | Action::Rewrite { path, .. }
+                        | Action::Hashline { path, .. }
                             if *path != file =>
                         {
                             Some(path.clone())
@@ -6253,7 +6314,9 @@ impl LiveRouterPlanner {
         let queued_files: BTreeSet<PathBuf> = queued
             .iter()
             .filter_map(|action| match action {
-                Action::Patch { path, .. } | Action::Rewrite { path, .. } => Some(path.clone()),
+                Action::Patch { path, .. }
+                | Action::Rewrite { path, .. }
+                | Action::Hashline { path, .. } => Some(path.clone()),
                 _ => None,
             })
             .collect();
@@ -6290,7 +6353,10 @@ impl LiveRouterPlanner {
             self.canonical_test_emitted = false;
             self.selected_test_emitted = false;
             for action in &queued {
-                if let Action::Patch { path, .. } | Action::Rewrite { path, .. } = action {
+                if let Action::Patch { path, .. }
+                | Action::Rewrite { path, .. }
+                | Action::Hashline { path, .. } = action
+                {
                     self.changed_files.insert(path.clone());
                 }
             }
@@ -7044,7 +7110,7 @@ impl LiveRouterPlanner {
                 self.selected_test_emitted = false;
                 self.selected_test_emitted = false;
                 for action in &patches {
-                    if let Action::Patch { path, .. } | Action::Rewrite { path, .. } = action {
+                    if let Action::Patch { path, .. } | Action::Rewrite { path, .. } | Action::Hashline { path, .. } = action {
                         self.changed_files.insert(path.clone());
                     }
                 }
@@ -7062,7 +7128,7 @@ impl LiveRouterPlanner {
                     let before = atomic.patched_files.len();
                     for action in &patches {
                         let path = match action {
-                            Action::Patch { path, .. } | Action::Rewrite { path, .. } => {
+                            Action::Patch { path, .. } | Action::Rewrite { path, .. } | Action::Hashline { path, .. } => {
                                 Some(path)
                             }
                             _ => None,
@@ -7093,7 +7159,7 @@ impl LiveRouterPlanner {
                     let patched: BTreeSet<PathBuf> = patches
                         .iter()
                         .filter_map(|action| match action {
-                            Action::Patch { path, .. } | Action::Rewrite { path, .. } => {
+                            Action::Patch { path, .. } | Action::Rewrite { path, .. } | Action::Hashline { path, .. } => {
                                 Some(path.clone())
                             }
                             _ => None,
@@ -7245,7 +7311,9 @@ impl LiveRouterPlanner {
         let mut escaping: Vec<String> = Vec::new();
         for action in patches {
             let path = match action {
-                Action::Patch { path, .. } | Action::Rewrite { path, .. } => path,
+                Action::Patch { path, .. }
+                | Action::Rewrite { path, .. }
+                | Action::Hashline { path, .. } => path,
                 _ => continue,
             };
             let canonical = canonical_slice_path(&self.config.repo_root, path);
@@ -7321,13 +7389,28 @@ impl LiveRouterPlanner {
 
         let mut patches = Vec::new();
         self.response_files.clear();
+        let had_patches_array = value.get("patches").and_then(Value::as_array).is_some();
         if let Some(list) = value.get("patches").and_then(Value::as_array) {
             for item in list {
                 if let Some(action) = self.parse_patch(item)? {
                     patches.push(action);
                 }
             }
-        } else if value.get("target_hash").is_some() {
+        }
+        // ADR-145 hashline edits ride the same action list
+        // (scope cap, atomic tracking, rewrite-drop all
+        // apply). Parsed regardless of dispatched format: a
+        // coder that emits anchored edits unprompted still
+        // gets them verified anchor-by-anchor, and the
+        // format mix counter records what actually landed.
+        if let Some(list) = value.get("hashline").and_then(Value::as_array) {
+            for item in list {
+                if let Some(action) = self.parse_hashline(item)? {
+                    patches.push(action);
+                }
+            }
+        }
+        if !had_patches_array && patches.is_empty() && value.get("target_hash").is_some() {
             if let Some(action) = self.parse_patch(value)? {
                 patches.push(action);
             }
@@ -7346,7 +7429,9 @@ impl LiveRouterPlanner {
             if let Action::Rewrite { path, .. } = rewrite {
                 let rewrite_path = path.clone();
                 patches.retain(|a| match a {
-                    Action::Patch { path, .. } => path != &rewrite_path,
+                    Action::Patch { path, .. } | Action::Hashline { path, .. } => {
+                        path != &rewrite_path
+                    }
                     _ => true,
                 });
                 patches.insert(0, rewrite.clone());
@@ -8228,6 +8313,66 @@ impl LiveRouterPlanner {
         self.last_patch = Some((file.clone(), signature));
         self.repomap_dirty = true;
         Ok(Some(Action::Patch { path: file, op }))
+    }
+
+    /// Parse one hashline edit (`{"file": ..., "start":
+    /// "12#AB34", "end": "15#CD56", "replacement": ...}`,
+    /// ADR-145) into an `Action::Hashline`. Fail-closed: a
+    /// malformed anchor aborts naming the exact anchor text
+    /// (never a guessed line), while a missing field simply
+    /// means "no edit", like `parse_patch`. Anchor-vs-file
+    /// verification happens in the engine at apply time, so
+    /// the remediation error carries the live file's nearest
+    /// anchors, not this parse-time snapshot.
+    fn parse_hashline(&mut self, item: &Value) -> Result<Option<Action>, EngineError> {
+        let file = item
+            .get("file")
+            .or_else(|| item.get("path"))
+            .or_else(|| item.get("filename"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .or_else(|| self.plan_targets.first().map(|t| t.file.clone()));
+        let Some(file) = file else {
+            return Ok(None);
+        };
+        let start_text = item.get("start").and_then(Value::as_str);
+        let end_text = item.get("end").and_then(Value::as_str);
+        let replacement = item
+            .get("replacement")
+            .or_else(|| item.get("content"))
+            .or_else(|| item.get("text"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let (Some(start_text), Some(replacement)) = (start_text, replacement) else {
+            return Ok(None);
+        };
+        // A single-line edit may omit `end` (start == end).
+        let end_text = end_text.unwrap_or(start_text);
+        let start = parse_line_anchor(start_text).ok_or_else(|| {
+            EngineError::Aborted(format!(
+                "hashline start anchor `{start_text}` in {} is malformed - anchors look like 12#AB34 (line#4-hex-hash) copied exactly from the HASHLINE section",
+                display_rel_path(&file)
+            ))
+        })?;
+        let end = parse_line_anchor(end_text).ok_or_else(|| {
+            EngineError::Aborted(format!(
+                "hashline end anchor `{end_text}` in {} is malformed - anchors look like 12#AB34 (line#4-hex-hash) copied exactly from the HASHLINE section",
+                display_rel_path(&file)
+            ))
+        })?;
+        self.last_patch_shape = patch_shape_tokens(&replacement);
+        self.last_patch_replacement =
+            Some(crate::diagnostics::truncate_observation(&replacement, 2400));
+        self.last_patch = Some((file.clone(), None));
+        self.repomap_dirty = true;
+        Ok(Some(Action::Hashline {
+            path: file,
+            op: HashlineOp {
+                start,
+                end,
+                replacement,
+            },
+        }))
     }
 
     /// Parse a top-level `rewrite` object (`{"file": ..., "content": ...}`)
@@ -9410,11 +9555,12 @@ impl Planner for LiveRouterPlanner {
     /// target files. The terminal gate still judges the
     /// completed state.
     fn defer_edit_check(&self, path: &std::path::Path) -> bool {
-        if self
-            .pending_actions
-            .iter()
-            .any(|a| matches!(a, Action::Patch { .. } | Action::Rewrite { .. }))
-        {
+        if self.pending_actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::Patch { .. } | Action::Rewrite { .. } | Action::Hashline { .. }
+            )
+        }) {
             return true;
         }
         if let Some(atomic) = &self.plan_atomic {
@@ -10107,6 +10253,8 @@ pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
 /// ignore it, old replies without it still parse — so neither variant
 /// needs a version bump; the schema text is the version.
 const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"exact current text of the block (optional)\",\"replacement\":\"complete replacement text for the block\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
+const CODE_HASHLINE_SCHEMA: &str = "{\"hashline\":[{\"file\":\"relative/path\",\"start\":\"12#AB34\",\"end\":\"15#CD56\",\"replacement\":\"complete replacement text for lines 12-15 (empty deletes them)\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
+const CODE_HASHLINE_SCHEMA_WITH_REWRITE: &str = "{\"hashline\":[{\"file\":\"relative/path\",\"start\":\"12#AB34\",\"end\":\"15#CD56\",\"replacement\":\"complete replacement text for lines 12-15 (empty deletes them)\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
 const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"exact current text of the block (optional)\",\"replacement\":\"complete replacement text for the block\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
 
 /// Maximum model-driven read rounds per model per `code_action`
@@ -22513,6 +22661,65 @@ mod tests {
         assert!(
             matches!(outcome, CodeOutcome::ReturnViolation { .. }),
             "parallel child escape must violate"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hashline_edits_parse_scope_check_and_refuse_malformed_anchors() {
+        // ADR-145: hashline replies ride the same action list
+        // and slice allowlist as block patches; a malformed
+        // anchor aborts naming it, never a guessed line.
+        let root = temp_root("hashline-parse");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let source = "pub fn alpha() -> u64 {\n    1\n}\n";
+        std::fs::write(root.join("src/lib.rs"), source).unwrap();
+        std::fs::write(root.join("src/other.rs"), source).unwrap();
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        let session = Session::new();
+        let anchor = crate::patcher::line_anchor(source, 2).unwrap().render();
+        let edit = |file: &str, start: &str| {
+            serde_json::json!({"hashline": [{
+                "file": file,
+                "start": start,
+                "replacement": "    2",
+            }]})
+        };
+        let outcome = planner
+            .interpret_code_value(&edit("src/lib.rs", &anchor), &session)
+            .expect("interpret");
+        match outcome {
+            CodeOutcome::Actions(actions) => {
+                assert_eq!(actions.len(), 1);
+                match &actions[0] {
+                    Action::Hashline { path, op } => {
+                        assert_eq!(path, &PathBuf::from("src/lib.rs"));
+                        assert_eq!(op.start, op.end, "omitted end = single line");
+                        assert_eq!(op.replacement, "    2");
+                    }
+                    other => panic!("hashline action expected, got {other:?}"),
+                }
+            }
+            _ => panic!("in-scope hashline edit must be an action"),
+        }
+        let outcome = planner
+            .interpret_code_value(&edit("src/other.rs", &anchor), &session)
+            .expect("interpret");
+        assert!(
+            matches!(outcome, CodeOutcome::ReturnViolation { .. }),
+            "out-of-scope hashline edit must violate like a patch"
+        );
+        let err = match planner.interpret_code_value(&edit("src/lib.rs", "line-two"), &session) {
+            Ok(_) => panic!("malformed anchor refuses"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("line-two"),
+            "refusal names the anchor: {err}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
