@@ -90,7 +90,16 @@ impl PinnedDiagnostic {
         let mut out = String::new();
         out.push_str("Compiler Diagnostics (Pinpointed to Target Blocks):\n");
 
+        // ADR-150: duplicate diagnostics (same file/span/message
+        // from check + test gates) render once, counted.
+        let mut seen: std::collections::HashSet<(PathBuf, (usize, usize), String)> =
+            std::collections::HashSet::new();
+        let mut duplicates = 0usize;
         for d in diagnostics {
+            if !seen.insert((d.file_path.clone(), d.span_lines, d.message.clone())) {
+                duplicates += 1;
+                continue;
+            }
             let code_str = match &d.error_code {
                 Some(c) => format!("[{c}] "),
                 None => String::new(),
@@ -124,6 +133,11 @@ impl PinnedDiagnostic {
             }
         }
 
+        if duplicates > 0 {
+            out.push_str(&format!(
+                "[... {duplicates} duplicate diagnostic(s) collapsed ...]\n"
+            ));
+        }
         truncate_observation(&out, OBSERVATION_MAX_BYTES)
     }
 

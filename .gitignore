@@ -33,3 +33,6 @@ Thumbs.db
 /captures-audit/
 *.tmp
 *.bak
+
+# Spilled full gate output (ADR-150 runtime state)
+.ai/gate_output/

@@ -28,6 +28,7 @@ pub mod agent_runs;
 pub mod baseline;
 pub mod chat_store;
 pub mod components;
+pub mod compress;
 pub mod computer_use;
 pub mod diagnostics;
 pub mod edit_format;

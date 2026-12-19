@@ -10110,10 +10110,18 @@ impl Planner for LiveRouterPlanner {
         // ADR-080: head+tail observation shape — the first failure
         // and the summary tail both survive; the middle elides
         // with its exact byte count.
-        self.last_failure_detail = Some(crate::diagnostics::truncate_observation(
-            raw,
-            VERIFY_STDERR_BYTES,
-        ));
+        // ADR-150: deterministic compression first (progress /
+        // passing-test / repeat / duplicate-diagnostic collapse),
+        // full original spilled under .ai/gate_output with a
+        // re-fetch pointer; spill failure falls back to ADR-080.
+        self.last_failure_detail = Some(
+            crate::compress::render_gate_output(
+                raw,
+                VERIFY_STDERR_BYTES,
+                &self.config.repo_root.join(".ai").join("gate_output"),
+            )
+            .text,
+        );
         // ADR-098 atomic routing. Three shapes:
         // - a write failure inside the set: the failed file is
         //   un-marked and the remainder (it included) is
@@ -22791,15 +22799,16 @@ mod tests {
             prompt.contains("src/lib.rs:21:5"),
             "prompt must carry the error location: {prompt}"
         );
-        // ADR-080: the tail survives (summary lines live there);
-        // the filler middle elides with its byte count.
+        // ADR-080/150: the tail survives (summary lines live
+        // there); the repeated filler collapses deterministically
+        // and the full original spills with a re-fetch pointer.
         assert!(
             prompt.contains("TAIL_MARKER_MUST_BE_CUT"),
             "observation tail must reach the model: {prompt}"
         );
         assert!(
-            prompt.contains("bytes elided"),
-            "elision must be stated: {prompt}"
+            prompt.contains("previous line repeated") && prompt.contains("re-fetch"),
+            "collapse + spill pointer must be stated: {prompt}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
