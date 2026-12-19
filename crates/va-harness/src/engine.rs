@@ -230,6 +230,15 @@ pub enum StopReason {
     /// completion was sent rather than letting the provider
     /// silently truncate the prompt (the Aider lesson).
     ContextBudgetExceeded,
+    /// A reply carried no usable action/envelope at all — empty
+    /// content, reasoning only, prose with no envelope, an empty
+    /// Boss plan, or a repeated empty code action — and stayed
+    /// that way through the bounded protocol re-prompts on every
+    /// candidate model (ADR-140). Distinct from
+    /// `UnparseableOutput` (malformed JSON) and from a slice
+    /// result: the model never entered the protocol, so the run
+    /// did not fail the task, it never got an answer to judge.
+    ProtocolTermination,
     /// Anything else, and the default for records/summaries/events
     /// written before ADR-061.
     #[default]
@@ -253,6 +262,7 @@ impl StopReason {
             StopReason::EnvelopeRejected => "envelope_rejected",
             StopReason::TransportRetryBudgetExhausted => "transport_retry_budget_exhausted",
             StopReason::ContextBudgetExceeded => "context_budget_exceeded",
+            StopReason::ProtocolTermination => "protocol_termination",
             StopReason::Other => "other",
         }
     }
@@ -390,7 +400,8 @@ impl NextAction {
             | StopReason::FormatBudgetExhausted
             | StopReason::EnvelopeRejected
             | StopReason::TransportRetryBudgetExhausted
-            | StopReason::ContextBudgetExceeded => NextAction::ResumeWithDifferentModel,
+            | StopReason::ContextBudgetExceeded
+            | StopReason::ProtocolTermination => NextAction::ResumeWithDifferentModel,
             StopReason::ReviewRejected | StopReason::VerificationFailed => {
                 NextAction::FixTaskThenResume
             }
@@ -583,6 +594,14 @@ pub enum EngineError {
     /// output cap); the variant lets the run layer report
     /// `context_budget_exceeded` without reading it.
     ContextBudgetExceeded(String),
+    /// The termination contract fired (ADR-140): a reply with no
+    /// valid action/envelope (empty content, reasoning only, no
+    /// envelope, empty plan, repeated empty action) survived the
+    /// bounded deterministic re-prompts and model escalation on
+    /// every candidate. The message names the shape, the models
+    /// tried, and the sanctioned next move; the variant lets the
+    /// run layer report `protocol_termination` without reading it.
+    ProtocolTermination(String),
     /// The step cap was reached before the planner reported Done
     /// (ADR-061). Distinct from the deadline errors, which name the
     /// wall clock; this one names the step budget.
@@ -683,6 +702,7 @@ impl std::fmt::Display for EngineError {
             EngineError::EnvelopeRejected(r) => write!(f, "aborted: {r}"),
             EngineError::TransportRetryBudgetExhausted(r) => write!(f, "aborted: {r}"),
             EngineError::ContextBudgetExceeded(r) => write!(f, "aborted: {r}"),
+            EngineError::ProtocolTermination(r) => write!(f, "aborted: {r}"),
             EngineError::StepCapExceeded { max_steps } => write!(
                 f,
                 "aborted: step cap ({max_steps}) reached before the planner reported Done"
@@ -758,6 +778,7 @@ impl EngineError {
                 (StopReason::TransportRetryBudgetExhausted, None)
             }
             EngineError::ContextBudgetExceeded(_) => (StopReason::ContextBudgetExceeded, None),
+            EngineError::ProtocolTermination(_) => (StopReason::ProtocolTermination, None),
             EngineError::StepCapExceeded { .. } => {
                 (StopReason::BudgetExhausted, Some(BudgetKind::Steps))
             }
@@ -804,6 +825,7 @@ impl EngineError {
                 EngineError::TransportRetryBudgetExhausted(reason)
             }
             Some(StopReason::ContextBudgetExceeded) => EngineError::ContextBudgetExceeded(reason),
+            Some(StopReason::ProtocolTermination) => EngineError::ProtocolTermination(reason),
             _ => EngineError::Aborted(reason),
         }
     }

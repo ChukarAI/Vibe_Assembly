@@ -574,6 +574,15 @@ pub struct ChatCompletion {
     pub telemetry: RouterTelemetry,
     /// Raw decoded JSON body, kept for diagnostics and tolerant re-parsing.
     pub raw: serde_json::Value,
+    /// The provider returned reasoning but no final content
+    /// (ADR-140): a wire `reasoning_content`/`reasoning` field or
+    /// an Anthropic `thinking` block with empty/absent text.
+    /// `content` is empty in that case; the flag lets the planner
+    /// name the shape (reasoning-only protocol termination)
+    /// instead of mistaking it for a plain empty reply. The
+    /// reasoning text itself is never carried into a prompt.
+    #[serde(default)]
+    pub reasoning_only: bool,
 }
 
 impl ChatCompletion {
@@ -1025,15 +1034,21 @@ pub fn parse_anthropic_completion(
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("parse response: {e}"))?;
     let mut content = String::new();
+    let mut saw_thinking = false;
     if let Some(blocks) = value.get("content").and_then(|c| c.as_array()) {
         for block in blocks {
-            if block.get("type").and_then(|t| t.as_str()) == Some("text") {
-                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                    content.push_str(text);
+            match block.get("type").and_then(|t| t.as_str()) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                        content.push_str(text);
+                    }
                 }
+                Some("thinking") => saw_thinking = true,
+                _ => {}
             }
         }
     }
+    let reasoning_only = saw_thinking && content.trim().is_empty();
     Ok(ChatCompletion {
         content,
         model: value
@@ -1046,6 +1061,7 @@ pub fn parse_anthropic_completion(
             .map(str::to_string),
         telemetry: extract_telemetry(headers),
         raw: value,
+        reasoning_only,
     })
 }
 
@@ -1122,8 +1138,33 @@ pub fn parse_chat_completion(
         })
         .or_else(|| json.get("content"))
         .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| "chat completion contained no assistant content".to_string())?;
+        .map(str::to_string);
+    // ADR-140: reasoning on the wire with no final content is a
+    // reasoning-only reply, not a transport failure. Providers
+    // split it into `reasoning_content` (DeepSeek/Qwen shape) or
+    // `reasoning` beside a null/empty `content`; returning the
+    // empty content with the flag lets the planner re-prompt for
+    // the envelope and escalate, instead of the run ending on a
+    // parse error the way reasoning-only replies end runs on
+    // harnesses that treat them as final. Null content with NO
+    // reasoning anywhere keeps the hard error (ADR-032): nothing
+    // was emitted at all, which the fallback chain already owns.
+    let reasoning_present = choice.and_then(|c| c.get("message")).is_some_and(|m| {
+        ["reasoning_content", "reasoning"].iter().any(|key| {
+            m.get(key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|text| !text.trim().is_empty())
+        })
+    });
+    let reasoning_only =
+        reasoning_present && content.as_deref().is_none_or(|text| text.trim().is_empty());
+    let content = match content {
+        Some(text) => text,
+        None if reasoning_only => String::new(),
+        None => {
+            return Err("chat completion contained no assistant content".to_string());
+        }
+    };
 
     let finish_reason = choice
         .and_then(|c| c.get("finish_reason"))
@@ -1140,6 +1181,7 @@ pub fn parse_chat_completion(
         finish_reason,
         telemetry: extract_telemetry(headers),
         raw: json,
+        reasoning_only,
     })
 }
 
@@ -1696,6 +1738,7 @@ pub fn chat_completion_streaming(
             finish_reason: decoder.finish_reason.clone(),
             telemetry: extract_telemetry(&resp_headers),
             raw: serde_json::Value::Null,
+            reasoning_only: false,
         },
         streamed: true,
         chunks,
@@ -3903,6 +3946,31 @@ mod tests {
             "denied",
         ));
         assert_eq!(err, "read: denied");
+    }
+
+    #[test]
+    fn reasoning_only_wire_reply_parses_as_flagged_empty_content() {
+        // ADR-140: reasoning beside null/empty content is a
+        // reasoning-only reply the planner re-prompts/escalates,
+        // not a transport parse error that ends the run.
+        for body in [
+            r#"{"choices":[{"message":{"content":null,"reasoning_content":"thinking","role":"assistant"},"finish_reason":"stop"}],"model":"m"}"#,
+            r#"{"choices":[{"message":{"content":"","reasoning":"thinking","role":"assistant"}}],"model":"m"}"#,
+        ] {
+            let completion =
+                parse_chat_completion(body, &BTreeMap::new()).expect("reasoning-only parses");
+            assert_eq!(completion.content, "");
+            assert!(completion.reasoning_only, "body: {body}");
+        }
+        // Reasoning beside a real answer is not reasoning-only.
+        let body = r#"{"choices":[{"message":{"content":"{\"done\":true}","reasoning_content":"thinking"}}],"model":"m"}"#;
+        let completion = parse_chat_completion(body, &BTreeMap::new()).unwrap();
+        assert!(!completion.reasoning_only);
+        // Anthropic thinking block with no text block: same flag.
+        let body = r#"{"content":[{"type":"thinking","thinking":"hmm"}],"model":"m","stop_reason":"end_turn"}"#;
+        let completion = parse_anthropic_completion(body, &BTreeMap::new()).unwrap();
+        assert_eq!(completion.content, "");
+        assert!(completion.reasoning_only);
     }
 
     #[test]

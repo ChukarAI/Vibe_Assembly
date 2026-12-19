@@ -787,6 +787,18 @@ pub struct LiveRouterPlanner {
     /// compliance is measured per model, not assumed.
     envelope_repair_count: u32,
     json_extraction_count: u32,
+    /// Protocol-termination replies this planner's lifetime
+    /// (ADR-140): empty content, reasoning only, no envelope,
+    /// empty Boss plan, repeated empty code action. Eval reports
+    /// it per attempt so early surrender is measured, not
+    /// inferred from the stop reason alone.
+    protocol_termination_count: u32,
+    /// Whether the most recent completion was reasoning-only on
+    /// the wire (ADR-140, `ChatCompletion::reasoning_only`).
+    /// `complete` returns text only, so the flag rides here for
+    /// `complete_json` to classify the reply it just received;
+    /// read immediately after each `complete` call.
+    last_reasoning_only: bool,
     /// Consecutive format failures in the current step (ADR-083):
     /// unparseable/truncated replies counted in `complete_json`,
     /// empty actions and malformed reads counted in
@@ -1252,6 +1264,8 @@ impl LiveRouterPlanner {
             atomic_step_count: 0,
             envelope_repair_count: 0,
             json_extraction_count: 0,
+            protocol_termination_count: 0,
+            last_reasoning_only: false,
             format_failure_streak: 0,
             format_failure_step: 0,
             transport_retry_spent_ms: 0,
@@ -1610,6 +1624,11 @@ impl LiveRouterPlanner {
     /// JSON extractions) across every role.
     pub fn well_formedness_counts(&self) -> (u32, u32) {
         (self.envelope_repair_count, self.json_extraction_count)
+    }
+
+    /// Protocol-termination replies so far (ADR-140).
+    pub fn protocol_termination_count(&self) -> u32 {
+        self.protocol_termination_count
     }
 
     /// The edit format dispatched for the code role
@@ -3175,6 +3194,7 @@ impl LiveRouterPlanner {
                             if let Some(backend) = &result.telemetry.backend {
                                 self.last_backend = Some(backend.clone());
                             }
+                            self.last_reasoning_only = result.reasoning_only;
                             break Ok((result.content, delivery));
                         }
                         Err(e) => {
@@ -3466,38 +3486,103 @@ impl LiveRouterPlanner {
         }
     }
 
-    /// Complete once for `role`, parse the reply as JSON (strict,
-    /// then tolerant extraction of one action-bearing envelope
-    /// under ADR-092, logged with bytes discarded), and — when
-    /// the reply still does not parse — re-prompt the same role
-    /// once with the raw
-    /// output (capped to the first 4000 characters) and the parse
-    /// failure, asking for the corrected JSON only. Exactly one repair
-    /// attempt per call; a second parse failure aborts with the same
-    /// error shape as an unrepaired one. The repair runs inside the
-    /// current step: it consumes no step from `max_steps`. It goes
-    /// through `complete`, so the cost caps, the cancel marker and the
-    /// fallback chain all still apply to it. One `JsonRepair` event is
-    /// emitted for the attempt, recording whether it succeeded.
+    /// Record one protocol-termination reply (ADR-140): count it
+    /// for eval and emit the event. `attempt` is the protocol
+    /// reply count for the answering model in this call.
+    fn note_protocol_termination(
+        &mut self,
+        role: &str,
+        shape: TerminationShape,
+        attempt: u32,
+        session: &Session,
+    ) {
+        self.protocol_termination_count = self.protocol_termination_count.saturating_add(1);
+        self.emit(
+            AgentEventKind::ProtocolTermination {
+                role: role.to_string(),
+                shape: shape.as_str().to_string(),
+                attempt,
+                detail: shape.detail().to_string(),
+            },
+            session,
+        );
+    }
+
+    /// The typed ADR-140 stop: every candidate answered with no
+    /// valid action/envelope through its bounded re-prompts.
+    /// Next action is resume-with-different-model (engine
+    /// mapping): the same chain would surrender the same way.
+    fn protocol_termination_error(
+        &self,
+        role: &str,
+        shape: TerminationShape,
+        tried: &[String],
+    ) -> EngineError {
+        EngineError::ProtocolTermination(format!(
+            "protocol termination for role `{role}`: every candidate ({}) \
+             replied with no valid action/envelope ({}) through the bounded \
+             protocol re-prompts — this is a protocol error, not a slice \
+             result; resume with a different model for `{role}`",
+            tried.join(", "),
+            shape.detail()
+        ))
+    }
+
+    /// Complete for `role` and parse the reply into its envelope,
+    /// under three bounded recovery contracts that compose in one
+    /// loop, each reply classified exactly once:
     ///
-    /// Truncation recovery (ADR-069): a code/debug reply that looks
-    /// cut off — over [`TRUNCATION_MIN_CHARS`] characters with
-    /// braces/brackets (or a string) never closed — skips repair
-    /// entirely and goes straight to
-    /// [`Self::truncation_recovery`]: the repair prompt would cap
-    /// the raw reply at 4000 characters and ask for the same giant
-    /// output corrected, which truncates again (live: two wordfreq
-    /// runs died at step 1 exactly this way). A smaller unparseable
-    /// reply keeps the repair path unchanged — a missing bracket on
-    /// a small reply is malformed, not truncated — and only if the
-    /// repair reply itself comes back giant and cut off does the
-    /// one recovery follow it. So per call the extra completions
-    /// are bounded: at most one repair plus at most one recovery,
-    /// and the giant-first-reply case spends only the recovery.
-    /// Boss plan / completion-review replies never take the
-    /// recovery: their schemas carry no patch replacement to
-    /// shrink, so "one file, ~120 lines" would be meaningless
-    /// there; their repair path is unchanged.
+    /// * **Termination contract (ADR-140):** a reply with no valid
+    ///   action/envelope at all — empty content, reasoning only
+    ///   (think block, or wire reasoning with no final content),
+    ///   or prose/a bare literal with no envelope object — is a
+    ///   protocol error, never a slice result. It earns up to
+    ///   [`MAX_PROTOCOL_REPROMPTS_PER_MODEL`] deterministic
+    ///   re-prompts stating the exact required shape (ADR-133
+    ///   `fix:` style, original prompt repeated per ADR-054),
+    ///   then escalation: the role advances along its fallback
+    ///   chain (sticky, `FallbackUsed` announced, format streak
+    ///   reset for the fresh model) and the original prompt is
+    ///   re-issued. Only a chain-wide repeat stops the run, as
+    ///   typed `protocol_termination`. Before this, empty content
+    ///   fell into the generic JSON-repair wording and a second
+    ///   empty reply ended the step as `unparseable_output` with
+    ///   the fallback chain untried — the early-surrender shape
+    ///   the harness leaderboard measures (reasoning-only replies
+    ///   ending runs; early-failure share r=-0.74 vs score).
+    /// * **JSON repair (ADR-058):** a malformed-JSON reply (an
+    ///   envelope object was attempted) gets exactly one repair
+    ///   re-prompt carrying the raw output (capped to the first
+    ///   4000 characters) and the parse failure. A second parse
+    ///   failure aborts with the same error shape as an
+    ///   unrepaired one. One `JsonRepair` event records whether
+    ///   the repair reply parsed — including when that reply is
+    ///   itself a protocol termination, which then continues
+    ///   under the contract above instead of dying here.
+    /// * **Truncation recovery (ADR-069):** a code/debug reply
+    ///   that looks cut off — over [`TRUNCATION_MIN_CHARS`]
+    ///   characters with braces/brackets (or a string) never
+    ///   closed — skips repair entirely and goes straight to one
+    ///   smaller-patch recovery re-prompt; only if the repair
+    ///   reply itself comes back giant and cut off does the one
+    ///   recovery follow it. Boss/review replies never take the
+    ///   recovery: their schemas carry no patch replacement to
+    ///   shrink.
+    ///
+    /// Every unusable reply counts toward the ADR-083 format
+    /// budget before any recovery call is placed. On the
+    /// malformed/truncation paths the budget stop is unchanged;
+    /// on the protocol path the budget firing accelerates
+    /// escalation (the fresh model starts a fresh streak)
+    /// instead of ending the step, and with no candidate left
+    /// the stop is `protocol_termination`, naming the shape.
+    /// All re-prompts go through `complete`, so cost caps, the
+    /// cancel marker, the deadline reserve and the transport
+    /// fallback chain apply to every call. The loop is bounded:
+    /// per model at most the initial reply + 2 protocol
+    /// re-prompts + 1 repair + 1 recovery, times the candidate
+    /// chain (≤6), and the format budget cuts most compositions
+    /// well before that.
     fn complete_json(
         &mut self,
         role: &str,
@@ -3507,189 +3592,213 @@ impl LiveRouterPlanner {
         kind: EnvelopeKind,
     ) -> Result<Value, EngineError> {
         let label = kind.label();
-        let response = self.complete(role, prompt, session)?;
-        if let Some(value) = self.parse_reply(role, kind, &response, session) {
-            return self.accept_or_reprompt(role, kind, prompt, schema, session, value);
-        }
-        // ADR-083: an unparseable reply is a format failure,
-        // counted before any recovery call is placed — at the cap
-        // no repair/recovery completion is spent on this step.
-        // Truncation-shaped failures count too; they keep their
-        // distinct recovery branch below (ADR-069).
-        let truncation = if is_patch_role(role) {
-            truncation_detail(&response)
-        } else {
-            None
-        };
-        let failure_detail = truncation
-            .clone()
-            .unwrap_or_else(|| parse_failure_kind(&response));
-        self.note_format_failure(
-            role,
-            &format!("{label} reply was not usable JSON ({failure_detail})"),
-            session,
-        )?;
-        // ADR-069: a giant cut-off patch reply goes straight to
-        // truncation recovery — repair would re-ask for the same
-        // oversized output and truncate again. Patch roles only;
-        // boss/review replies keep the repair path below.
-        if let Some(detail) = truncation {
-            return self.truncation_recovery(role, prompt, schema, session, kind, detail);
-        }
-        let detail = parse_failure_kind(&response);
-        let (capped, cut) = if response.chars().count() > 4000 {
-            (response.chars().take(4000).collect::<String>(), true)
-        } else {
-            (response.clone(), false)
-        };
-        let cut_note = if cut {
-            " (first 4000 characters; the rest was cut off)"
-        } else {
-            ""
-        };
-        // The repair prompt carries the original prompt (ADR-054):
-        // completions are stateless, so a repair that sent only
-        // the raw reply would ask the model to fix JSON for a task
-        // it can no longer see. The original is already in hand
-        // here, so including it costs no plumbing.
-        let repair_prompt = follow_up_prompt(
-            prompt,
-            &format!(
-                "Your previous reply was not valid JSON ({detail}). Here is the raw reply{cut_note}:\n\
-                 ---\n{capped}\n---\n\
-                 Reply with ONLY the corrected JSON, using exactly this schema:\n\
-                 {schema}\n\
-                 No prose, no markdown fences, no commentary."
-            ),
-        );
-        let repaired = self.complete(role, &repair_prompt, session)?;
-        match self.parse_reply(role, kind, &repaired, session) {
-            Some(value) => {
-                self.emit(
-                    AgentEventKind::JsonRepair {
-                        role: role.to_string(),
-                        attempt: 1,
-                        succeeded: true,
-                        detail,
-                    },
-                    session,
-                );
-                self.accept_or_reprompt(role, kind, prompt, schema, session, value)
+        let mut response = self.complete(role, prompt, session)?;
+        let mut reasoning_only = self.last_reasoning_only;
+        // Models that already surrendered in this call, in order;
+        // escalation never revisits one.
+        let mut refused: Vec<String> = Vec::new();
+        // Protocol replies from the answering model in this call.
+        let mut protocol_replies = 0u32;
+        let mut repair_used = false;
+        let mut recovery_used = false;
+        // A repair/recovery re-prompt whose reply is being judged:
+        // its event fires when that reply's parse outcome is
+        // known, exactly as the one-shot paths recorded it.
+        let mut pending_repair: Option<String> = None;
+        let mut pending_recovery: Option<String> = None;
+        loop {
+            if let Some(value) = self.parse_reply(role, kind, &response, session) {
+                if let Some(detail) = pending_repair.take() {
+                    self.emit(
+                        AgentEventKind::JsonRepair {
+                            role: role.to_string(),
+                            attempt: 1,
+                            succeeded: true,
+                            detail,
+                        },
+                        session,
+                    );
+                }
+                if let Some(detail) = pending_recovery.take() {
+                    self.emit(
+                        AgentEventKind::TruncationRecovery {
+                            role: role.to_string(),
+                            attempt: 1,
+                            succeeded: true,
+                            detail,
+                        },
+                        session,
+                    );
+                }
+                return self.accept_or_reprompt(role, kind, prompt, schema, session, value);
             }
-            None => {
+            // The reply did not parse: any pending repair/recovery
+            // failed, whatever shape this reply turns out to be.
+            let was_repair_reply = pending_repair.is_some();
+            let was_recovery_reply = pending_recovery.is_some();
+            if let Some(detail) = pending_repair.take() {
                 self.emit(
                     AgentEventKind::JsonRepair {
                         role: role.to_string(),
                         attempt: 1,
                         succeeded: false,
-                        detail: detail.clone(),
+                        detail,
                     },
                     session,
                 );
-                // ADR-083: the repair reply is the next consecutive
-                // format failure; at the cap the truncation
-                // recovery below is not spent either.
-                self.note_format_failure(
-                    role,
-                    &format!("{label} repair reply was not usable JSON ({detail})"),
+            }
+            if let Some(detail) = pending_recovery.take() {
+                self.emit(
+                    AgentEventKind::TruncationRecovery {
+                        role: role.to_string(),
+                        attempt: 1,
+                        succeeded: false,
+                        detail,
+                    },
                     session,
-                )?;
-                // ADR-069: the first reply was small enough to
-                // repair, but the repair reply itself came back
-                // giant and cut off — the one recovery follows.
-                // Any other second failure aborts exactly as
-                // before, with no third call.
-                if is_patch_role(role) {
-                    if let Some(detail) = truncation_detail(&repaired) {
-                        return self
-                            .truncation_recovery(role, prompt, schema, session, kind, detail);
+                );
+            }
+            // ADR-140 first: no envelope was even attempted.
+            if let Some(shape) = termination_shape(&response, reasoning_only) {
+                protocol_replies += 1;
+                self.note_protocol_termination(role, shape, protocol_replies, session);
+                // Counted toward ADR-083 like every format
+                // failure; the budget firing here does not end
+                // the step — it skips straight to escalation.
+                let budget_fired = self
+                    .note_format_failure(
+                        role,
+                        &format!("protocol termination ({})", shape.detail()),
+                        session,
+                    )
+                    .is_err();
+                if !budget_fired && protocol_replies <= MAX_PROTOCOL_REPROMPTS_PER_MODEL {
+                    let reprompt = follow_up_prompt(
+                        prompt,
+                        &format!(
+                            "PROTOCOL ERROR: your previous reply {} — it carried no \
+                             valid action/envelope, so it is not a result and does \
+                             not end this step. fix: reply with ONLY JSON using \
+                             exactly this schema:\n{schema}\nNo prose, no markdown \
+                             fences, no commentary, no reasoning-only reply: the \
+                             JSON envelope itself is the whole reply.",
+                            shape.detail()
+                        ),
+                    );
+                    response = self.complete(role, &reprompt, session)?;
+                    reasoning_only = self.last_reasoning_only;
+                    continue;
+                }
+                // Bounded re-prompts spent (or the format budget
+                // fired): escalate to the next candidate and
+                // re-issue the original prompt, or stop typed.
+                let current = self.resolve_model(role);
+                if !refused.contains(&current) {
+                    refused.push(current);
+                }
+                let reason = format!(
+                    "protocol termination after bounded re-prompts: {}",
+                    shape.detail()
+                );
+                match self.advance_role_fallback(role, session, &reason, &refused) {
+                    Some(_next) => {
+                        self.note_format_success();
+                        protocol_replies = 0;
+                        repair_used = false;
+                        recovery_used = false;
+                        response = self.complete(role, prompt, session)?;
+                        reasoning_only = self.last_reasoning_only;
+                        continue;
+                    }
+                    None => {
+                        return Err(self.protocol_termination_error(role, shape, &refused));
                     }
                 }
-                Err(EngineError::UnparseableOutput(format!(
+            }
+            // Malformed JSON: an envelope was attempted. Truncation
+            // keeps its distinct branch (ADR-069).
+            let truncation = if is_patch_role(role) {
+                truncation_detail(&response)
+            } else {
+                None
+            };
+            let failure_detail = truncation
+                .clone()
+                .unwrap_or_else(|| parse_failure_kind(&response));
+            let branch = if was_recovery_reply {
+                "truncation-recovery"
+            } else if was_repair_reply {
+                "repair"
+            } else {
+                label
+            };
+            self.note_format_failure(
+                role,
+                &format!("{branch} reply was not usable JSON ({failure_detail})"),
+                session,
+            )?;
+            if let Some(detail) = truncation {
+                if !recovery_used {
+                    recovery_used = true;
+                    pending_recovery = Some(detail.clone());
+                    let recovery_prompt = follow_up_prompt(
+                        prompt,
+                        &format!(
+                            "Your previous reply was cut off before the JSON finished ({detail}) — \
+                             the patch was too large to complete. Reply again with a SMALLER patch:\n\
+                             - Patch ONE file only, with at most one patch.\n\
+                             - Keep the `replacement` to at most about 120 lines; if the step needs \
+                             more than that, do the first part only and leave the rest for a later step.\n\
+                             - Do not use a whole-file `rewrite` in this reply.\n\
+                             Reply with ONLY the JSON, using exactly this schema:\n\
+                             {schema}\n\
+                             No prose, no markdown fences, no commentary."
+                        ),
+                    );
+                    response = self.complete(role, &recovery_prompt, session)?;
+                    reasoning_only = self.last_reasoning_only;
+                    continue;
+                }
+                return Err(EngineError::UnparseableOutput(format!(
                     "{label} returned no parseable JSON: {}",
-                    first_line(&repaired)
-                )))
+                    first_line(&response)
+                )));
             }
-        }
-    }
-
-    /// The one truncation-recovery re-prompt (ADR-069): the
-    /// code/debug reply was cut off mid-JSON because the patch was
-    /// too large to finish, so ask the same role once for a
-    /// smaller reply — one file, at most one patch, a replacement
-    /// of at most ~120 lines, no whole-file rewrite — under the
-    /// same schema, with the full original prompt repeated above
-    /// the follow-up (ADR-054: completions are stateless, and the
-    /// smaller patch still needs the TASK, the step scope and the
-    /// blocks). The cut-off reply itself is not echoed back: it is
-    /// giant, incomplete, and re-sending it would spend the budget
-    /// the recovery is trying to save. Goes through `complete`,
-    /// so caps, cancel, the deadline reserve and the fallback
-    /// chain all apply. Exactly one attempt; a recovery reply
-    /// that still does not parse aborts with the same error shape
-    /// as a failed repair. One `TruncationRecovery` event records
-    /// the attempt and whether it succeeded.
-    fn truncation_recovery(
-        &mut self,
-        role: &str,
-        prompt: &str,
-        schema: &str,
-        session: &Session,
-        kind: EnvelopeKind,
-        detail: String,
-    ) -> Result<Value, EngineError> {
-        let label = kind.label();
-        let recovery_prompt = follow_up_prompt(
-            prompt,
-            &format!(
-                "Your previous reply was cut off before the JSON finished ({detail}) — \
-                 the patch was too large to complete. Reply again with a SMALLER patch:\n\
-                 - Patch ONE file only, with at most one patch.\n\
-                 - Keep the `replacement` to at most about 120 lines; if the step needs \
-                 more than that, do the first part only and leave the rest for a later step.\n\
-                 - Do not use a whole-file `rewrite` in this reply.\n\
-                 Reply with ONLY the JSON, using exactly this schema:\n\
-                 {schema}\n\
-                 No prose, no markdown fences, no commentary."
-            ),
-        );
-        let recovered = self.complete(role, &recovery_prompt, session)?;
-        match self.parse_reply(role, kind, &recovered, session) {
-            Some(value) => {
-                self.emit(
-                    AgentEventKind::TruncationRecovery {
-                        role: role.to_string(),
-                        attempt: 1,
-                        succeeded: true,
-                        detail,
-                    },
-                    session,
-                );
-                self.accept_or_reprompt(role, kind, prompt, schema, session, value)
-            }
-            None => {
-                self.emit(
-                    AgentEventKind::TruncationRecovery {
-                        role: role.to_string(),
-                        attempt: 1,
-                        succeeded: false,
-                        detail: detail.clone(),
-                    },
-                    session,
-                );
-                // ADR-083: the recovery reply counts like any
-                // other format failure; below the cap the abort
-                // shape is exactly the pre-budget one.
-                self.note_format_failure(
-                    role,
-                    &format!("{label} truncation-recovery reply was not usable JSON ({detail})"),
-                    session,
-                )?;
-                Err(EngineError::UnparseableOutput(format!(
+            if repair_used {
+                return Err(EngineError::UnparseableOutput(format!(
                     "{label} returned no parseable JSON: {}",
-                    first_line(&recovered)
-                )))
+                    first_line(&response)
+                )));
             }
+            repair_used = true;
+            let detail = parse_failure_kind(&response);
+            let (capped, cut) = if response.chars().count() > 4000 {
+                (response.chars().take(4000).collect::<String>(), true)
+            } else {
+                (response.clone(), false)
+            };
+            let cut_note = if cut {
+                " (first 4000 characters; the rest was cut off)"
+            } else {
+                ""
+            };
+            // The repair prompt carries the original prompt
+            // (ADR-054): completions are stateless, so a repair
+            // that sent only the raw reply would ask the model to
+            // fix JSON for a task it can no longer see.
+            let repair_prompt = follow_up_prompt(
+                prompt,
+                &format!(
+                    "Your previous reply was not valid JSON ({detail}). Here is the raw reply{cut_note}:\n\
+                     ---\n{capped}\n---\n\
+                     Reply with ONLY the corrected JSON, using exactly this schema:\n\
+                     {schema}\n\
+                     No prose, no markdown fences, no commentary."
+                ),
+            );
+            pending_repair = Some(detail);
+            response = self.complete(role, &repair_prompt, session)?;
+            reasoning_only = self.last_reasoning_only;
         }
     }
 
@@ -3847,6 +3956,11 @@ impl LiveRouterPlanner {
         // plan, if any; caps and snapshot below key off it.
         let mut atomic_decl: Option<(String, Vec<PathBuf>)> = None;
         let mut denial_used = false;
+        // ADR-140: empty-plan protocol replies from the answering
+        // Boss model in this planning round, and the models that
+        // already surrendered here (escalation never revisits).
+        let mut empty_plan_replies = 0u32;
+        let mut empty_plan_refused: Vec<String> = Vec::new();
         let mut graph_rounds = 0u32;
         let mut graph_answers: Vec<String> = Vec::new();
         // ADR-102: repeats inside this planning round are
@@ -4065,6 +4179,81 @@ impl LiveRouterPlanner {
                             "Your previous reply was rejected: {detail}. Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary."
                         ));
                         continue;
+                    }
+                }
+            }
+            // ADR-140 termination contract, Boss shape: a plan
+            // with no usable target entry, no legacy files, no
+            // graph query (handled above), and done not true is
+            // not a plan and not completion — before this it was
+            // accepted, reset the format streak, and fell into
+            // the terminal action as if the Boss had judged the
+            // task done. It earns the same bounded deterministic
+            // re-prompts as every protocol shape, then Boss-model
+            // escalation; only a chain-wide repeat stops typed.
+            let has_usable_target =
+                value
+                    .get("targets")
+                    .and_then(Value::as_array)
+                    .is_some_and(|list| {
+                        list.iter().any(|item| {
+                            item.get("file")
+                                .or_else(|| item.get("path"))
+                                .and_then(Value::as_str)
+                                .is_some_and(|file| !file.trim().is_empty())
+                        })
+                    })
+                    || value
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .is_some_and(|list| {
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .any(|file| !file.trim().is_empty())
+                        });
+            if !has_usable_target {
+                empty_plan_replies += 1;
+                self.note_protocol_termination(
+                    "boss",
+                    TerminationShape::EmptyPlan,
+                    empty_plan_replies,
+                    session,
+                );
+                let budget_fired = self
+                    .note_format_failure(
+                        "boss",
+                        "protocol termination (empty plan: no targets, done not true)",
+                        session,
+                    )
+                    .is_err();
+                if !budget_fired && empty_plan_replies <= MAX_PROTOCOL_REPROMPTS_PER_MODEL {
+                    denial_hint = Some(format!(
+                        "PROTOCOL ERROR: your previous reply was an empty plan                          (no targets and done was not true) — it carried no valid                          action/envelope, so it is not a result and does not end                          this step. fix: reply with ONLY JSON using exactly this                          schema:\n{BOSS_PLAN_SCHEMA}\nCarry non-empty targets for                          the next step, a graph_query to orient, or                          {{\"done\":true}} if the task is already complete. No                          prose, no markdown fences, no commentary."
+                    ));
+                    continue;
+                }
+                let current = self.resolve_model("boss");
+                if !empty_plan_refused.contains(&current) {
+                    empty_plan_refused.push(current);
+                }
+                match self.advance_role_fallback(
+                    "boss",
+                    session,
+                    "protocol termination after bounded re-prompts: empty plan",
+                    &empty_plan_refused,
+                ) {
+                    Some(_next) => {
+                        self.note_format_success();
+                        empty_plan_replies = 0;
+                        denial_hint = None;
+                        continue;
+                    }
+                    None => {
+                        return Err(self.protocol_termination_error(
+                            "boss",
+                            TerminationShape::EmptyPlan,
+                            &empty_plan_refused,
+                        ));
                     }
                 }
             }
@@ -5869,6 +6058,7 @@ impl LiveRouterPlanner {
             graph_query_count: u32,
             code_read_count: u32,
             duplicate_orientation_count: u32,
+            protocol_termination_count: u32,
             fallback_models: BTreeMap<String, String>,
             observed_latency_ms: BTreeMap<String, u64>,
             last_model_call: Option<ChatCall>,
@@ -5943,6 +6133,7 @@ impl LiveRouterPlanner {
                         graph_query_count: child.graph_query_count,
                         code_read_count: child.code_read_count,
                         duplicate_orientation_count: child.duplicate_orientation_count,
+                        protocol_termination_count: child.protocol_termination_count,
                         fallback_models: child.fallback_models.clone(),
                         observed_latency_ms: child.observed_latency_ms.clone(),
                         last_model_call: child.last_model_call.clone(),
@@ -6000,6 +6191,7 @@ impl LiveRouterPlanner {
             self.graph_query_count += child.graph_query_count;
             self.code_read_count += child.code_read_count;
             self.duplicate_orientation_count += child.duplicate_orientation_count;
+            self.protocol_termination_count += child.protocol_termination_count;
             for (role, model) in child.fallback_models {
                 self.fallback_models.entry(role).or_insert(model);
             }
@@ -6218,6 +6410,9 @@ impl LiveRouterPlanner {
         let mut return_violation_reprompt_used = false;
         let mut abort_reprompt_spent_for: Vec<String> = Vec::new();
         let mut refused_models: Vec<String> = Vec::new();
+        // ADR-140: models that answered this call with a repeated
+        // empty action (escalation never revisits one).
+        let mut empty_refused_models: Vec<String> = Vec::new();
         // ADR-061: set when the terminal abort is the last
         // candidate repeating its missing-context refusal, so the
         // engine surfaces `refusal_exhausted` while the abort text
@@ -6433,6 +6628,59 @@ impl LiveRouterPlanner {
                     session,
                 );
                 continue;
+            }
+            if matches!(outcome, CodeOutcome::Empty) && empty_reprompt_used {
+                // ADR-140 termination contract, code shape: the
+                // empty-action re-prompt (ADR-030) was spent and
+                // the reply still carries no action. Before this
+                // the run ended here on an Abort action — a
+                // protocol surrender recorded as a slice result,
+                // with the fallback chain untried. Now the role
+                // escalates (sticky, announced) and the original
+                // code call is re-issued on the fresh model,
+                // which earns its own empty-action re-prompt;
+                // only a chain-wide repeat stops, typed
+                // `protocol_termination`. An explicit abort is
+                // untouched: that is a decision, respected above.
+                self.note_protocol_termination(role, TerminationShape::EmptyAction, 1, session);
+                let current_model = self.resolve_model(role);
+                if !empty_refused_models.contains(&current_model) {
+                    empty_refused_models.push(current_model);
+                }
+                match self.advance_role_fallback(
+                    role,
+                    session,
+                    "protocol termination after empty-action re-prompt: no patches,                      no rewrite, done not true",
+                    &empty_refused_models,
+                ) {
+                    Some(_next) => {
+                        self.note_format_success();
+                        empty_reprompt_used = false;
+                        value = self.complete_json(
+                            role,
+                            &prompt,
+                            self.patch_schema(),
+                            session,
+                            EnvelopeKind::CodePatch,
+                        )?;
+                        outcome = self.interpret_code_value(&value, session)?;
+                        outcome = self.handle_read_rounds(
+                            role,
+                            session,
+                            &prompt,
+                            outcome,
+                            &mut orientation,
+                        )?;
+                        continue;
+                    }
+                    None => {
+                        return Err(self.protocol_termination_error(
+                            role,
+                            TerminationShape::EmptyAction,
+                            &empty_refused_models,
+                        ));
+                    }
+                }
             }
             // A missing-context abort whose claim is provably false —
             // the TASK section carried a real task text — gets exactly
@@ -8367,6 +8615,20 @@ impl LiveRouterPlanner {
                 Err(EngineError::UnparseableOutput(_)) => (
                     false,
                     vec!["completion review reply was not parseable".to_string()],
+                    false,
+                ),
+                // ADR-140: a review reply with no valid envelope
+                // through its protocol re-prompts and escalation
+                // is the same shape — a rejecting review that
+                // replans (bounded by the rejection cap), never a
+                // silent accept and never a run death the work
+                // did not earn.
+                Err(EngineError::ProtocolTermination(_)) => (
+                    false,
+                    vec![
+                        "completion review reply carried no valid envelope                          (protocol termination)"
+                            .to_string(),
+                    ],
                     false,
                 ),
                 Err(e) => {
@@ -11922,6 +12184,101 @@ fn json_balance(text: &str) -> (i32, i32, bool) {
     (curly, square, in_string)
 }
 
+/// Protocol re-prompts one model earns for termination-shaped
+/// replies in one `complete_json` call (ADR-140) before the role
+/// escalates to its next candidate. Two, aligned with the
+/// ADR-083 format budget (the third consecutive failure fires
+/// it, and on this path firing means escalate): a transient
+/// empty/reasoning-only sample gets two deterministic chances
+/// to enter the protocol, a model that cannot is replaced
+/// instead of re-asked forever.
+const MAX_PROTOCOL_REPROMPTS_PER_MODEL: u32 = 2;
+
+/// The termination shapes (ADR-140): replies carrying no valid
+/// action/envelope at all. A protocol error, not a slice result
+/// — the model never answered in the contract, so there is
+/// nothing to judge as work. Malformed JSON (an envelope object
+/// was attempted and broke) is deliberately NOT a shape here:
+/// that is ADR-058 repair's territory, and conflating the two
+/// would spend protocol re-prompts on replies that need JSON
+/// correction, not a shape statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminationShape {
+    /// Content empty or whitespace only, nothing else emitted.
+    EmptyContent,
+    /// Reasoning emitted, no final content: a `<think>` block
+    /// with nothing after it, or wire reasoning
+    /// (`reasoning_content`/`reasoning`/Anthropic `thinking`)
+    /// beside null/empty content.
+    ReasoningOnly,
+    /// Text (or a bare JSON literal) with no envelope object:
+    /// prose, a refusal paragraph, `null`, an array — an answer
+    /// that never entered the protocol. Also the parsed shapes:
+    /// an empty Boss plan and a repeated empty code action are
+    /// recorded under their own names at their call sites.
+    NoEnvelope,
+    /// A Boss plan with no targets, no files, no graph query,
+    /// and done not true.
+    EmptyPlan,
+    /// A code/debug reply with no patches, no rewrite, no read,
+    /// no graph query, done not true, no abort — after its
+    /// empty-action re-prompt was already spent.
+    EmptyAction,
+}
+
+impl TerminationShape {
+    fn as_str(&self) -> &'static str {
+        match self {
+            TerminationShape::EmptyContent => "empty_content",
+            TerminationShape::ReasoningOnly => "reasoning_only",
+            TerminationShape::NoEnvelope => "no_envelope",
+            TerminationShape::EmptyPlan => "empty_plan",
+            TerminationShape::EmptyAction => "empty_action",
+        }
+    }
+
+    /// What the reply did, phrased to complete "your previous
+    /// reply …" in the re-prompt and to stand alone in events
+    /// and errors. Names only what the reply shows.
+    fn detail(&self) -> &'static str {
+        match self {
+            TerminationShape::EmptyContent => "was empty (no content at all)",
+            TerminationShape::ReasoningOnly => {
+                "contained reasoning only and no final answer"
+            }
+            TerminationShape::NoEnvelope => {
+                "contained no JSON envelope object (prose or a bare literal)"
+            }
+            TerminationShape::EmptyPlan => {
+                "was an empty plan (no targets and done was not true)"
+            }
+            TerminationShape::EmptyAction => {
+                "contained no patches, no rewrite, and done was not true after the empty-action re-prompt"
+            }
+        }
+    }
+}
+
+/// Classify a raw reply that did not parse as a termination
+/// shape (ADR-140), or `None` when an envelope object was
+/// attempted and the reply is malformed JSON for ADR-058
+/// repair / ADR-069 truncation recovery. `reasoning_only` is
+/// the wire flag from the completion that produced `text`.
+fn termination_shape(text: &str, reasoning_only: bool) -> Option<TerminationShape> {
+    let cleaned = va_core::router_client::strip_think_blocks(text);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        if reasoning_only || !text.trim().is_empty() {
+            return Some(TerminationShape::ReasoningOnly);
+        }
+        return Some(TerminationShape::EmptyContent);
+    }
+    if !trimmed.contains('{') {
+        return Some(TerminationShape::NoEnvelope);
+    }
+    None
+}
+
 /// A short, honest classification of why reply parsing failed, for the
 /// repair prompt and the `JsonRepair` event. It counts brace/bracket
 /// balance outside strings and never claims more than the text shows.
@@ -14963,7 +15320,7 @@ mod tests {
                 &session,
                 EnvelopeKind::CodePatch,
             )
-            .expect("the repair output parses");
+            .expect("the protocol re-prompt output parses");
         assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
         server.join().expect("fake Router thread");
         // Exactly two completions: the first call and the one repair.
@@ -16127,7 +16484,8 @@ mod tests {
         // (usable: streak resets) → empty (1 again). Without the
         // reset the last empty would be the third consecutive
         // failure and fire the budget; with it the step ends on
-        // the ordinary empty-action abort (its one-shot was spent).
+        // the ADR-140 protocol stop (its one-shot was spent and
+        // no fallback candidate remains).
         let (root, _short, _valid) = patch_lib_root("format-budget-reset");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(EMPTY_ACTION)),
@@ -16137,9 +16495,7 @@ mod tests {
         ]);
         let (mut planner, events) = patch_lib_planner(&root, port);
         let session = Session::new();
-        let action = planner
-            .code_action(&session)
-            .expect("the reset keeps the budget from firing");
+        let result = planner.code_action(&session);
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
@@ -16148,11 +16504,9 @@ mod tests {
             "no budget event after a usable envelope: {:?}",
             events.borrow()
         );
-        match action {
-            Action::Abort { reason, .. } => {
-                assert_eq!(reason, "code returned neither patches nor done:true")
-            }
-            other => panic!("expected the empty-action Abort, got {other:?}"),
+        match result {
+            Err(EngineError::ProtocolTermination(_)) => {}
+            other => panic!("expected ProtocolTermination, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -16169,7 +16523,7 @@ mod tests {
         let (port, server, bodies) = run_fake_router_costly(vec![
             (200, chat_body(MALFORMED_MISSING_BRACKET), Some(10)),
             (200, chat_body(&giant), Some(10)),
-            (200, chat_body("still not json"), Some(10)),
+            (200, chat_body("{\"patches\": [}"), Some(10)),
         ]);
         let (mut planner, events) = repair_planner(&root, port);
         let session = Session::new();
@@ -16981,6 +17335,24 @@ mod tests {
             .collect()
     }
 
+    fn protocol_termination_events(
+        events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
+    ) -> Vec<(String, String, u32)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::ProtocolTermination {
+                    role,
+                    shape,
+                    attempt,
+                    ..
+                } => Some((role.clone(), shape.clone(), *attempt)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn malformed_read_events(
         events: &std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>>,
     ) -> Vec<(String, u32, bool, String)> {
@@ -17067,7 +17439,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_patches_twice_aborts_with_the_same_error() {
+    fn empty_patches_twice_stops_as_protocol_termination() {
         let (root, _short, _valid) = patch_lib_root("empty-twice");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(EMPTY_ACTION)),
@@ -17075,22 +17447,33 @@ mod tests {
         ]);
         let (mut planner, events) = patch_lib_planner(&root, port);
         let session = Session::new();
-        let action = planner
-            .code_action(&session)
-            .expect("empty twice still returns an action");
+        // ADR-140: a repeated empty action is a protocol error,
+        // not a slice result — with no fallback candidate the run
+        // stops typed `protocol_termination`, not on an Abort
+        // action that reads like the coder decided something.
+        match planner.code_action(&session) {
+            Err(e @ EngineError::ProtocolTermination(_)) => {
+                assert_eq!(
+                    e.stop_reason(),
+                    (StopReason::ProtocolTermination, None),
+                    "stop reason: {e}"
+                );
+                assert!(e.to_string().contains("code-model"), "error: {e}");
+            }
+            other => panic!("expected ProtocolTermination, got {other:?}"),
+        }
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
         let empties = empty_action_events(&events);
         assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
         assert!(!empties[0].2, "the second empty reply must not succeed");
-        match action {
-            Action::Abort { reason, .. } => assert_eq!(
-                reason, "code returned neither patches nor done:true",
-                "the abort error is unchanged"
-            ),
-            other => panic!("expected the same Abort, got {other:?}"),
-        }
+        assert_eq!(
+            protocol_termination_events(&events),
+            vec![("code".to_string(), "empty_action".to_string(), 1)],
+            "events: {:?}",
+            events.borrow()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -17191,7 +17574,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_string_content_is_repaired_by_the_parse_failure_path() {
+    fn empty_string_content_gets_the_protocol_reprompt() {
         let root = temp_root("empty-string-content");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body("")),
@@ -17210,16 +17593,24 @@ mod tests {
             .expect("the repair output parses");
         assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
         server.join().expect("fake Router thread");
-        // Exactly two completions: the empty reply went down the
-        // parse-failure path and got its one JSON repair — no second
-        // mechanism is needed for empty content (ADR-030).
+        // Exactly two completions (ADR-140): empty content is a
+        // protocol termination, not malformed JSON — it earns the
+        // deterministic shape re-prompt, not a JSON repair.
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(prompt.contains("PROTOCOL ERROR"), "re-prompt: {prompt}");
+        assert!(prompt.contains("fix:"), "re-prompt: {prompt}");
+        assert!(prompt.contains(CODE_PATCH_SCHEMA), "re-prompt: {prompt}");
         assert!(
-            json_repair_events(&events)
-                .iter()
-                .any(|(_, _, succeeded, _)| *succeeded),
-            "a successful repair event is expected: {:?}",
+            json_repair_events(&events).is_empty(),
+            "no JSON repair for a protocol shape: {:?}",
+            events.borrow()
+        );
+        assert_eq!(
+            protocol_termination_events(&events),
+            vec![("code".to_string(), "empty_content".to_string(), 1)],
+            "events: {:?}",
             events.borrow()
         );
         assert!(
@@ -17227,6 +17618,267 @@ mod tests {
             "empty content is not an empty action: {:?}",
             events.borrow()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn termination_shape_classifies_each_surrender_form() {
+        // ADR-140: empty, reasoning-only (think block or wire
+        // flag), and no-envelope prose/literals are protocol
+        // shapes; malformed JSON with an attempted envelope is
+        // not — that stays ADR-058 repair territory.
+        assert_eq!(
+            termination_shape("", false),
+            Some(TerminationShape::EmptyContent)
+        );
+        assert_eq!(
+            termination_shape("  \n ", false),
+            Some(TerminationShape::EmptyContent)
+        );
+        assert_eq!(
+            termination_shape("<think>planning…</think>", false),
+            Some(TerminationShape::ReasoningOnly)
+        );
+        assert_eq!(
+            termination_shape("", true),
+            Some(TerminationShape::ReasoningOnly)
+        );
+        assert_eq!(
+            termination_shape("I cannot do this task.", false),
+            Some(TerminationShape::NoEnvelope)
+        );
+        assert_eq!(
+            termination_shape("null", false),
+            Some(TerminationShape::NoEnvelope)
+        );
+        assert_eq!(termination_shape("{\"patches\": [}", false), None);
+        assert_eq!(termination_shape("{\"done\":true}", false), None);
+    }
+
+    #[test]
+    fn reasoning_only_think_reply_gets_protocol_reprompt_then_answers() {
+        // The MiniMax shape from the leaderboard: reasoning with
+        // no final answer must bounce back, not end the run.
+        let root = temp_root("reasoning-only-think");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body("<think>I should patch greet…</think>")),
+            (200, chat_body(r#"{"done":true}"#)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        let session = Session::new();
+        let value = planner
+            .complete_json(
+                "code",
+                "do the thing",
+                CODE_PATCH_SCHEMA,
+                &session,
+                EnvelopeKind::CodePatch,
+            )
+            .expect("the re-prompt answer parses");
+        assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(prompt.contains("PROTOCOL ERROR"), "re-prompt: {prompt}");
+        assert!(
+            prompt.contains("reasoning only"),
+            "re-prompt names the shape: {prompt}"
+        );
+        assert_eq!(
+            protocol_termination_events(&events),
+            vec![("code".to_string(), "reasoning_only".to_string(), 1)],
+            "events: {:?}",
+            events.borrow()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wire_reasoning_only_escalates_to_fallback_after_bounded_reprompts() {
+        // Wire shape: `reasoning_content` beside null content.
+        // Two deterministic re-prompts on the primary, then the
+        // role escalates and the fallback answers — the run does
+        // not die on the surrendering model.
+        let root = temp_root("reasoning-only-wire");
+        let reasoning_body = r#"{"choices":[{"message":{"content":null,"reasoning_content":"thinking hard","role":"assistant"},"finish_reason":"stop"}],"model":"code-model"}"#
+            .to_string();
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, reasoning_body.clone()),
+            (200, reasoning_body.clone()),
+            (200, reasoning_body),
+            (200, chat_body(r#"{"done":true}"#)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let session = Session::new();
+        let value = planner
+            .complete_json(
+                "code",
+                "do the thing",
+                CODE_PATCH_SCHEMA,
+                &session,
+                EnvelopeKind::CodePatch,
+            )
+            .expect("the fallback answers");
+        assert_eq!(value.get("done").and_then(Value::as_bool), Some(true));
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec!["code-model", "code-model", "code-model", "fallback-model"],
+            "initial + 2 re-prompts, then escalation"
+        );
+        assert_eq!(
+            protocol_termination_events(&events).len(),
+            3,
+            "events: {:?}",
+            events.borrow()
+        );
+        assert_eq!(planner.protocol_termination_count(), 3);
+        assert_eq!(fallback_events(&events).len(), 1);
+        assert_eq!(planner.active_model("code"), "fallback-model");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prose_without_envelope_stops_typed_when_chain_exhausted() {
+        // No fallback configured: bounded re-prompts, then the
+        // typed protocol stop naming the model — never an
+        // unparseable-output death that hides the surrender.
+        let root = temp_root("prose-no-envelope");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body("Sure, I will look into it.")),
+            (200, chat_body("Working on it now.")),
+            (200, chat_body("Almost there.")),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        let session = Session::new();
+        match planner.complete_json(
+            "code",
+            "do the thing",
+            CODE_PATCH_SCHEMA,
+            &session,
+            EnvelopeKind::CodePatch,
+        ) {
+            Err(e @ EngineError::ProtocolTermination(_)) => {
+                assert_eq!(e.stop_reason(), (StopReason::ProtocolTermination, None));
+                assert!(e.to_string().contains("code-model"), "error: {e}");
+                assert!(e.to_string().contains("not a slice result"), "error: {e}");
+            }
+            other => panic!("expected ProtocolTermination, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "initial + 2 re-prompts: {bodies:?}");
+        assert_eq!(
+            protocol_termination_events(&events)
+                .iter()
+                .map(|(_, shape, _)| shape.as_str())
+                .collect::<Vec<_>>(),
+            vec!["no_envelope", "no_envelope", "no_envelope"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_action_twice_escalates_and_fallback_earns_its_own_reprompt() {
+        // Code shape: empty, empty (re-prompt spent) escalates;
+        // the fallback's own empty earns its re-prompt and the
+        // patch lands. Surrender is per-model, not per-slice.
+        let (root, _short, valid) = patch_lib_root("empty-escalate");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(EMPTY_ACTION)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the fallback patch yields a patch");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec![
+                "code-model",
+                "code-model",
+                "fallback-model",
+                "fallback-model"
+            ]
+        );
+        assert_eq!(
+            protocol_termination_events(&events),
+            vec![("code".to_string(), "empty_action".to_string(), 1)],
+            "events: {:?}",
+            events.borrow()
+        );
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_boss_plan_gets_protocol_reprompt_then_plans() {
+        // Boss shape: `{}` is not completion. One deterministic
+        // re-prompt stating the plan shape, then a real plan.
+        let (root, hashes) = slice_fixture("boss-empty-plan");
+        let valid = boss_plan_json(&[("src/a.rs", hashes[0][0].as_str())]);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(r#"{"targets":[],"done":false}"#)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = review_planner(&root, port);
+        let session = Session::new();
+        planner
+            .boss_plan(&session)
+            .expect("the re-prompt plan is accepted");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let prompt = user_prompt_of(&bodies[1]);
+        assert!(prompt.contains("PROTOCOL ERROR"), "re-prompt: {prompt}");
+        assert!(prompt.contains("empty plan"), "re-prompt: {prompt}");
+        assert_eq!(planner.plan_targets.len(), 1);
+        assert_eq!(
+            protocol_termination_events(&events),
+            vec![("boss".to_string(), "empty_plan".to_string(), 1)],
+            "events: {:?}",
+            events.borrow()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_boss_plan_chain_wide_stops_as_protocol_termination() {
+        let (root, _hashes) = slice_fixture("boss-empty-plan-exhausted");
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(r#"{"targets":[],"done":false}"#)),
+            (200, chat_body(r#"{}"#)),
+            (200, chat_body(r#"{"done":false}"#)),
+        ]);
+        let (mut planner, events) = review_planner(&root, port);
+        let session = Session::new();
+        match planner.boss_plan(&session) {
+            Err(e @ EngineError::ProtocolTermination(_)) => {
+                assert_eq!(e.stop_reason(), (StopReason::ProtocolTermination, None));
+                assert!(e.to_string().contains("boss-model"), "error: {e}");
+            }
+            other => panic!("expected ProtocolTermination, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "initial + 2 re-prompts: {bodies:?}");
+        assert_eq!(protocol_termination_events(&events).len(), 3);
+        assert!(planner.plan_targets.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -17583,7 +18235,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_context_abort_then_empty_twice_dies_with_the_same_error() {
+    fn missing_context_abort_then_empty_twice_stops_as_protocol_termination() {
         // Deliberately updated for ADR-043 (was
         // `abort_reprompt_empty_reply_aborts_with_the_same_error`):
         // an empty reply to the abort re-prompt now spends the
@@ -17591,7 +18243,8 @@ mod tests {
         // once. Empty twice still dies with the unchanged Empty-arm
         // error, after exactly the bounded completions, and both
         // events record their own re-prompt as not having let the
-        // run proceed.
+        // run proceed. ADR-140: the terminal shape is the typed
+        // protocol stop, not an Abort action.
         let (root, _short, _valid) = patch_lib_root("abort-empty-empty");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(MISSING_CONTEXT_ABORT_4B)),
@@ -17600,9 +18253,7 @@ mod tests {
         ]);
         let (mut planner, events) = patch_lib_planner(&root, port);
         let session = Session::new();
-        let action = planner
-            .code_action(&session)
-            .expect("the empty replies still return an action");
+        let result = planner.code_action(&session);
         server.join().expect("fake Router thread");
         // Abort, abort re-prompt (empty), empty-action re-prompt
         // (empty again): three completions, no more.
@@ -17614,12 +18265,9 @@ mod tests {
         let empties = empty_action_events(&events);
         assert_eq!(empties.len(), 1, "events: {:?}", events.borrow());
         assert!(!empties[0].2, "the second empty is not a success");
-        match action {
-            Action::Abort { reason, .. } => assert_eq!(
-                reason, "code returned neither patches nor done:true",
-                "the empty error is unchanged"
-            ),
-            other => panic!("expected the same Abort, got {other:?}"),
+        match result {
+            Err(EngineError::ProtocolTermination(_)) => {}
+            other => panic!("expected ProtocolTermination, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -17691,11 +18339,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_then_missing_context_abort_then_empty_dies_with_the_same_error() {
+    fn empty_then_missing_context_abort_then_empty_stops_as_protocol_termination() {
         // The symmetric bound (ADR-043): the empty budget is spent
         // first, the abort re-prompt's reply is empty, and there is
-        // no second empty-action re-prompt — the run dies with the
-        // unchanged Empty-arm error after exactly three completions.
+        // no second empty-action re-prompt — the run stops with
+        // the ADR-140 typed protocol error after exactly three
+        // completions.
         let (root, _short, _valid) = patch_lib_root("empty-abort-empty");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(EMPTY_ACTION)),
@@ -17704,9 +18353,7 @@ mod tests {
         ]);
         let (mut planner, events) = patch_lib_planner(&root, port);
         let session = Session::new();
-        let action = planner
-            .code_action(&session)
-            .expect("the empty reply still returns an action");
+        let result = planner.code_action(&session);
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 3, "bodies: {bodies:?}");
@@ -17719,12 +18366,9 @@ mod tests {
         let reprompts = abort_reprompt_events(&events);
         assert_eq!(reprompts.len(), 1, "events: {:?}", events.borrow());
         assert!(!reprompts[0].2, "an empty reply is not a success");
-        match action {
-            Action::Abort { reason, .. } => assert_eq!(
-                reason, "code returned neither patches nor done:true",
-                "the empty error is unchanged"
-            ),
-            other => panic!("expected the same Abort, got {other:?}"),
+        match result {
+            Err(EngineError::ProtocolTermination(_)) => {}
+            other => panic!("expected ProtocolTermination, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -18647,9 +19291,10 @@ mod tests {
     fn refusal_fallback_shares_the_empty_action_budget() {
         // Shared empty-action budget (ADR-044): the primary spends
         // it (empty, then the refusal loop), so the fallback's
-        // empty reply dies with the unchanged Empty-arm error —
-        // ADR-030's one-shot is per step, not per candidate. Only
-        // the abort re-prompt resets per candidate.
+        // empty reply stops typed `protocol_termination`
+        // (ADR-140) — ADR-030's one-shot is per step, not per
+        // candidate. Only the abort re-prompt resets per
+        // candidate.
         let (root, _short, _valid) = patch_lib_root("refusal-shared-empty");
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(EMPTY_ACTION)),
@@ -18663,9 +19308,7 @@ mod tests {
             .role_fallbacks
             .insert("code".to_string(), vec!["fallback-model".to_string()]);
         let session = Session::new();
-        let action = planner
-            .code_action(&session)
-            .expect("the empty reply returns an action");
+        let result = planner.code_action(&session);
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
         assert_eq!(bodies.len(), 4, "bodies: {bodies:?}");
@@ -18685,12 +19328,11 @@ mod tests {
             "events: {:?}",
             events.borrow()
         );
-        match action {
-            Action::Abort { reason, .. } => assert_eq!(
-                reason, "code returned neither patches nor done:true",
-                "the empty error is unchanged"
-            ),
-            other => panic!("expected the same Abort, got {other:?}"),
+        match result {
+            Err(EngineError::ProtocolTermination(msg)) => {
+                assert!(msg.contains("fallback-model"), "message: {msg}");
+            }
+            other => panic!("expected ProtocolTermination, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -24144,7 +24786,9 @@ mod tests {
         assert!(parse_envelope_reply(EnvelopeKind::CodePatch, &malformed)
             .into_value()
             .is_none());
-        let still_malformed = "still not json";
+        // A brace was attempted: malformed JSON (ADR-058), not
+        // a protocol termination (ADR-140 prose shape).
+        let still_malformed = "{\"targets\": [}";
         let (port, server, bodies) = run_fake_router_capturing(vec![
             (200, chat_body(&malformed)),
             (200, chat_body(still_malformed)),
@@ -24786,10 +25430,11 @@ mod tests {
 
     #[test]
     fn completion_review_unparseable_reply_counts_as_rejection() {
-        // A review reply that stays unparseable after JSON repair
-        // is a rejecting review, never a silent accept: the run
-        // goes back to planning with the unparseable item, and a
-        // later accepting review finishes it.
+        // A review reply that stays without a valid envelope
+        // after the ADR-140 protocol re-prompts is a rejecting
+        // review, never a silent accept: the run goes back to
+        // planning with the protocol item, and a later accepting
+        // review finishes it.
         let root = cargo_project_root("review-unparseable", ADD_ONLY_LIB);
         let boss = r#"{"files":["src/lib.rs"],"verify":"cargo check --all-targets","done":false}"#;
         let code_done = r#"{"done":true}"#;
@@ -24798,6 +25443,7 @@ mod tests {
             (200, chat_body(code_done)),
             (200, chat_body("I think it looks done")),
             (200, chat_body("still not json")),
+            (200, chat_body("no envelope here either")),
             (200, chat_body(boss)),
             (200, chat_body(code_done)),
             (200, chat_body(REVIEW_ACCEPT)),
@@ -24810,24 +25456,25 @@ mod tests {
             .expect("the later accepting review finishes ok");
         server.join().expect("fake Router thread");
         let bodies = bodies.lock().expect("request recorder");
-        assert_eq!(bodies.len(), 7, "bodies: {bodies:?}");
-        // The repair re-prompt is the fourth call; the replan after
-        // the rejecting review carries the unparseable item.
+        assert_eq!(bodies.len(), 8, "bodies: {bodies:?}");
+        // The protocol re-prompt is the fourth call; the replan
+        // after the rejecting review carries the protocol item.
         assert!(
-            user_prompt_of(&bodies[3]).contains("corrected"),
-            "fourth call is the JSON repair: {}",
+            user_prompt_of(&bodies[3]).contains("PROTOCOL ERROR"),
+            "fourth call is the protocol re-prompt: {}",
             bodies[3]
         );
         assert!(
-            user_prompt_of(&bodies[4]).contains("completion review reply was not parseable"),
-            "replan must carry the unparseable item: {}",
-            bodies[4]
+            user_prompt_of(&bodies[5])
+                .contains("completion review reply carried no valid envelope"),
+            "replan must carry the protocol item: {}",
+            bodies[5]
         );
         let reviews = completion_review_events(&events);
         assert_eq!(reviews.len(), 2, "events: {:?}", events.borrow());
         assert_eq!((reviews[0].0, reviews[0].1, reviews[0].2), (1, false, 1));
         assert!(
-            reviews[0].3.contains("not parseable"),
+            reviews[0].3.contains("no valid envelope"),
             "detail: {}",
             reviews[0].3
         );

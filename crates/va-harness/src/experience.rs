@@ -962,6 +962,12 @@ fn run_experience_lesson(stop_reason: StopReason, budget_kind: Option<BudgetKind
              served window; plan smaller slices for small-window \
              models, or route the role to a larger-window model."
         }
+        StopReason::ProtocolTermination => {
+            "a model reply carried no action/envelope at all (empty, \
+             reasoning-only, or no plan/action) through re-prompts and \
+             escalation; prefer a model that answers in the envelope, \
+             and keep slices small enough that one reply can act."
+        }
         StopReason::Other => {
             "stopped for an unclassified reason; keep the plan small and \
              verifiable."

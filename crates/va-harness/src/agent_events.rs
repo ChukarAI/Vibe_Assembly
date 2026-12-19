@@ -404,6 +404,25 @@ pub enum AgentEventKind {
         model: String,
         detail: String,
     },
+    /// A reply carried no valid action/envelope at all (ADR-140):
+    /// empty content, reasoning only (think block or a wire
+    /// reasoning field with no final content), prose with no
+    /// envelope object, an empty Boss plan, or a repeated empty
+    /// code action. This is a protocol error, not a slice result:
+    /// the harness re-prompts deterministically with the exact
+    /// required shape (bounded per model), then escalates to the
+    /// next candidate; only a chain-wide repeat stops the run as
+    /// `protocol_termination`. `shape` names which form arrived;
+    /// `attempt` is the protocol reply count for the answering
+    /// model in this call (1 = first); `detail` states the fix
+    /// the re-prompt demanded. One event per protocol reply, so
+    /// early surrender is countable from the log alone.
+    ProtocolTermination {
+        role: String,
+        shape: String,
+        attempt: u32,
+        detail: String,
+    },
     RecipeAttached {
         name: String,
         source: String,

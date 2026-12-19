@@ -2697,6 +2697,7 @@ fn apply_terminal_error(r: &mut AgentRunResult, e: &EngineError) {
         | EngineError::EnvelopeRejected(_)
         | EngineError::TransportRetryBudgetExhausted(_)
         | EngineError::ContextBudgetExceeded(_)
+        | EngineError::ProtocolTermination(_)
         | EngineError::ReviewRejected(_)
         | EngineError::StepCapExceeded { .. }
         | EngineError::Verify { .. }

@@ -90,6 +90,14 @@ struct CheckFile {
     stdout_exact: Option<String>,
 }
 
+/// Early-exit threshold (ADR-140): a failed attempt ending in
+/// fewer than this many model calls. 20 is the harness
+/// leaderboard's early-failure cut (share of failures ending
+/// <20 calls correlates r=-0.74 with score across 25 harnesses);
+/// kept identical so local numbers stay comparable to that
+/// evidence instead of inventing a local cut.
+pub const EARLY_EXIT_MAX_CALLS: u64 = 20;
+
 /// Default check-command timeout: a fixture's `cargo test` on a cold
 /// temp workspace compiles from scratch.
 const DEFAULT_CHECK_TIMEOUT_MS: u64 = 300_000;
@@ -272,6 +280,20 @@ pub struct EvalRunReport {
     pub envelope_repairs: u32,
     #[serde(default)]
     pub json_extractions: u32,
+    /// Protocol-termination replies (ADR-140): empty content,
+    /// reasoning only, no envelope, empty plan, repeated empty
+    /// action — counted whether or not the run recovered.
+    #[serde(default)]
+    pub protocol_terminations: u32,
+    /// Early exit (ADR-140): the attempt failed and ended in
+    /// fewer than [`EARLY_EXIT_MAX_CALLS`] model calls — the
+    /// harness-leaderboard early-surrender shape (failures ending
+    /// <20 calls), measured beside the landed rate so a harness
+    /// change that trades persistence for pass rate is visible.
+    /// Eval attempts are short, so most failures qualify; the
+    /// protocol-terminated subset is the actionable part.
+    #[serde(default)]
+    pub early_exit: bool,
     pub cost_micros: u64,
     /// Engine wall time (check command excluded).
     pub wall_ms: u64,
@@ -322,6 +344,22 @@ pub struct EvalReport {
     pub prompt_bytes_per_pass: Option<f64>,
     /// Stop-reason histogram over all attempts (`complete` included).
     pub stop_reasons: BTreeMap<String, usize>,
+    /// Early-exit attempts (ADR-140): failed with
+    /// <[`EARLY_EXIT_MAX_CALLS`] model calls.
+    #[serde(default)]
+    pub early_exit_attempts: usize,
+    /// Early-exit attempts over all attempts (0.0 when none ran).
+    #[serde(default)]
+    pub early_exit_rate: f64,
+    /// Attempts whose stop reason is `protocol_terminated`
+    /// (ADR-140): surrender survived re-prompts + escalation on
+    /// every candidate.
+    #[serde(default)]
+    pub protocol_terminated_attempts: usize,
+    /// Protocol-termination replies across all attempts,
+    /// recovered or not.
+    #[serde(default)]
+    pub total_protocol_terminations: u64,
 }
 
 fn mean(values: impl Iterator<Item = f64>, count: usize) -> f64 {
@@ -379,6 +417,21 @@ pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalRepor
             total_prompt_bytes = total_prompt_bytes.saturating_add(run.prompt_bytes);
         }
     }
+    let early_exit_attempts = fixture_reports
+        .iter()
+        .flat_map(|f| f.runs.iter())
+        .filter(|r| r.early_exit)
+        .count();
+    let protocol_terminated_attempts = fixture_reports
+        .iter()
+        .flat_map(|f| f.runs.iter())
+        .filter(|r| r.stop_reason == StopReason::ProtocolTermination)
+        .count();
+    let total_protocol_terminations: u64 = fixture_reports
+        .iter()
+        .flat_map(|f| f.runs.iter())
+        .map(|r| r.protocol_terminations as u64)
+        .sum();
     let sum = |pick: fn(&EvalRunReport) -> u64| -> u64 {
         fixture_reports
             .iter()
@@ -403,6 +456,14 @@ pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalRepor
         total_wall_ms: sum(|r| r.wall_ms),
         prompt_bytes_per_pass: (passes > 0).then(|| total_prompt_bytes as f64 / passes as f64),
         stop_reasons,
+        early_exit_attempts,
+        early_exit_rate: if run_count == 0 {
+            0.0
+        } else {
+            early_exit_attempts as f64 / run_count as f64
+        },
+        protocol_terminated_attempts,
+        total_protocol_terminations,
         fixtures: fixture_reports,
     })
 }
@@ -624,6 +685,8 @@ fn run_attempt_in(
         rewrites_applied: stats.rewrites_applied,
         envelope_repairs: planner.well_formedness_counts().0,
         json_extractions: planner.well_formedness_counts().1,
+        protocol_terminations: planner.protocol_termination_count(),
+        early_exit: !check.passed && total.calls < EARLY_EXIT_MAX_CALLS,
         cost_micros: planner.total_cost_micros(),
         wall_ms,
         check_exit: check.exit,
@@ -956,6 +1019,15 @@ pub fn render_human(report: &EvalReport) -> String {
             repairs
         ));
     }
+    out.push_str(&format!(
+        "  early exit: {}/{} attempts failed in <{} calls ({:.1}%), {} protocol-terminated, {} protocol-termination replies\n",
+        report.early_exit_attempts,
+        report.run_count,
+        EARLY_EXIT_MAX_CALLS,
+        report.early_exit_rate * 100.0,
+        report.protocol_terminated_attempts,
+        report.total_protocol_terminations
+    ));
     let reasons: Vec<String> = report
         .stop_reasons
         .iter()
@@ -1074,6 +1146,41 @@ mod tests {
         assert!(!run.passed, "run: {run:?}");
         assert!(!run.engine_ok);
         assert_eq!(report.prompt_bytes_per_pass, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn early_exit_and_protocol_termination_are_reported() {
+        // ADR-140: a Boss that answers empty plans through its
+        // bounded re-prompts ends protocol-terminated in 3 calls
+        // — an early exit (<20 calls, failed), reported beside
+        // the landed rate with the protocol counts.
+        let root = temp_dir("early-exit");
+        write_greet_fixture(&root);
+        let fixtures = load_fixtures(&root).unwrap();
+        let mut options = EvalOptions::new(AgentRoles::default());
+        options.offline_script = Some(vec![
+            "{\"targets\":[],\"done\":false}".to_string(),
+            "{}".to_string(),
+            "{\"done\":false}".to_string(),
+        ]);
+        options.work_root = Some(root.clone());
+        let report = run_eval(&fixtures, &options).expect("eval runs");
+        let run = &report.fixtures[0].runs[0];
+        assert!(!run.passed, "run: {run:?}");
+        assert_eq!(run.stop_reason, StopReason::ProtocolTermination);
+        assert_eq!(run.model_calls, 3, "run: {run:?}");
+        assert!(run.early_exit, "run: {run:?}");
+        assert_eq!(run.protocol_terminations, 3);
+        assert_eq!(report.early_exit_attempts, 1);
+        assert_eq!(report.early_exit_rate, 1.0);
+        assert_eq!(report.protocol_terminated_attempts, 1);
+        assert_eq!(report.total_protocol_terminations, 3);
+        assert!(
+            render_human(&report).contains("early exit: 1/1 attempts failed in <20 calls"),
+            "human: {}",
+            render_human(&report)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

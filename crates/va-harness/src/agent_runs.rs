@@ -1443,6 +1443,11 @@ pub struct RunSummary {
     /// Empty-action re-prompts, counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub empty_actions: u32,
+    /// Protocol-termination replies (ADR-140: empty content,
+    /// reasoning only, no envelope, empty plan, repeated empty
+    /// action), counted from the event log.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub protocol_terminations: u32,
     /// Malformed-read re-prompts (ADR-051), counted from the event
     /// log.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1550,6 +1555,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut json_extractions = 0u32;
     let mut truncation_recoveries = 0u32;
     let mut empty_actions = 0u32;
+    let mut protocol_terminations = 0u32;
     let mut malformed_reads = 0u32;
     let mut code_reads = 0u32;
     let mut graph_queries = 0u32;
@@ -1603,6 +1609,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             AgentEventKind::JsonExtraction { .. } => json_extractions += 1,
             AgentEventKind::TruncationRecovery { .. } => truncation_recoveries += 1,
             AgentEventKind::EmptyAction { .. } => empty_actions += 1,
+            AgentEventKind::ProtocolTermination { .. } => protocol_terminations += 1,
             AgentEventKind::MalformedRead { .. } => malformed_reads += 1,
             AgentEventKind::CodeRead { duplicate, .. } => {
                 if *duplicate {
@@ -1869,6 +1876,11 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if empty_actions > 0 {
         lines.push(format!("empty-action re-prompts: {empty_actions}"));
     }
+    if protocol_terminations > 0 {
+        lines.push(format!(
+            "protocol-termination replies: {protocol_terminations}"
+        ));
+    }
     if malformed_reads > 0 {
         lines.push(format!("malformed-read re-prompts: {malformed_reads}"));
     }
@@ -1983,6 +1995,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         json_extractions,
         truncation_recoveries,
         empty_actions,
+        protocol_terminations,
         malformed_reads,
         code_reads,
         graph_queries,
