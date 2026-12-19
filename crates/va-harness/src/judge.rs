@@ -54,6 +54,13 @@ pub enum FindingKind {
     ImportChurn,
     /// A language- or mode-specific guardrail token (see `modes.rs`).
     LanguageGuardrail,
+    /// The diff weakens the existing test suite: a test removed
+    /// without replacement, an assertion removed without
+    /// replacement, a skip/`#[ignore]` added, or a test file
+    /// gutted (ADR-142). Making the gate pass by shrinking what
+    /// it checks is the one edit a weak coder must never land
+    /// silently.
+    TestWeakening,
 }
 
 impl FindingKind {
@@ -66,6 +73,7 @@ impl FindingKind {
             FindingKind::TrailingWhitespace => "trailing-whitespace",
             FindingKind::ImportChurn => "import-churn",
             FindingKind::LanguageGuardrail => "language-guardrail",
+            FindingKind::TestWeakening => "test-weakening",
         }
     }
 }
@@ -102,6 +110,11 @@ pub struct JudgeConfig {
     /// `(token, message)` guardrails injected by the language lens and the
     /// active execution mode.
     pub extra_guardrails: Vec<(String, String)>,
+    /// The task explicitly asks to remove/skip/weaken tests
+    /// (ADR-142), so the anti-test-weakening check stands down.
+    /// Default `false`: weakening is rejected unless the task
+    /// said so in words (see [`task_allows_test_weakening`]).
+    pub allow_test_weakening: bool,
 }
 
 impl Default for JudgeConfig {
@@ -117,6 +130,7 @@ impl Default for JudgeConfig {
             ],
             allow_doc_comments: true,
             extra_guardrails: Vec::new(),
+            allow_test_weakening: false,
         }
     }
 }
@@ -250,6 +264,18 @@ impl Judge {
             }
         }
 
+        // ADR-142: anti-test-weakening. Counts are net across the
+        // whole diff, so renaming a test, moving it to another
+        // file, or changing an assertion's expected value (one
+        // removed, one added) passes; only a net shrink of what
+        // the suite checks is rejected. The write is already on
+        // disk when the judge sees it — rejection spends the one
+        // retry on restoring the test/assertion, which is the
+        // point: the coder must fix the code, not the test.
+        if !self.config.allow_test_weakening {
+            findings.extend(test_weakening_findings(diff, line_numbers));
+        }
+
         // Import churn: a file whose only changes are import lines.
         for (path, count) in &per_file {
             let touching: Vec<&DiffLine> = diff
@@ -381,6 +407,261 @@ impl Judge {
     }
 }
 
+/// Whether a path is test code by location/name (ADR-142).
+/// Inline `#[cfg(test)]` modules live in production paths, so
+/// this only gates the language markers that are ambiguous in
+/// production code (`expect(`, `it(`, `assert `) and the
+/// gutted-file check; Rust `#[test]`/assertion macros count
+/// anywhere.
+fn is_test_path(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_lowercase();
+    let name = p.rsplit('/').next().unwrap_or(&p);
+    p.contains("/tests/")
+        || p.starts_with("tests/")
+        || p.contains("/test/")
+        || name.starts_with("test_")
+        || name.contains("_test.")
+        || name.contains("_tests.")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || name.ends_with("_spec.rs")
+}
+
+/// A line that declares a test (ADR-142).
+fn is_test_declaration(path: &str, text: &str) -> bool {
+    let t = text.trim_start();
+    if t.starts_with("#[test")
+        || t.starts_with("#[tokio::test")
+        || t.starts_with("#[async_std::test")
+        || t.starts_with("#[rstest")
+        || t.starts_with("#[test_case")
+    {
+        return true;
+    }
+    if !is_test_path(path) {
+        return false;
+    }
+    t.starts_with("def test_")
+        || t.starts_with("func Test")
+        || t.starts_with("it(")
+        || t.starts_with("test(")
+        || t.starts_with("it (")
+        || t.starts_with("test (")
+}
+
+/// A line carrying an assertion (ADR-142). Rust assertion
+/// macros count anywhere (they are test-shaped even inline);
+/// the ambiguous spellings count only in test paths.
+fn is_assertion(path: &str, text: &str) -> bool {
+    const RUST_ASSERTS: &[&str] = &[
+        "assert!(",
+        "assert_eq!(",
+        "assert_ne!(",
+        "assert_matches!(",
+        "assert_approx_eq!(",
+        "#[should_panic",
+    ];
+    if RUST_ASSERTS.iter().any(|m| text.contains(m)) {
+        return true;
+    }
+    if !is_test_path(path) {
+        return false;
+    }
+    let t = text.trim_start();
+    t.starts_with("assert ")
+        || text.contains("assertEqual")
+        || text.contains("assertTrue")
+        || text.contains("assertFalse")
+        || text.contains("expect(")
+        || text.contains("require.")
+        || text.contains("assert.")
+}
+
+/// A line that skips/ignores a test (ADR-142).
+fn is_skip_marker(text: &str) -> bool {
+    const SKIPS: &[&str] = &[
+        "#[ignore",
+        ".skip(",
+        "xit(",
+        "xdescribe(",
+        "pytest.mark.skip",
+        "unittest.skip",
+        "@Disabled",
+        "t.Skip(",
+    ];
+    SKIPS.iter().any(|m| text.contains(m))
+}
+
+/// Net-shrink findings for one diff (ADR-142). Each category
+/// reports at most one finding, anchored at its first
+/// offending line, with the net count stated.
+fn test_weakening_findings(diff: &[DiffLine], line_numbers: &[usize]) -> Vec<Finding> {
+    // (removed, added, first removed index) per category.
+    let mut tests = (0usize, 0usize, None::<usize>);
+    let mut asserts = (0usize, 0usize, None::<usize>);
+    let mut skips = (0usize, 0usize, None::<usize>);
+    // Per test-path file: (removed, added, first removed index).
+    let mut per_test_file: BTreeMap<&str, (usize, usize, Option<usize>)> = BTreeMap::new();
+    for (i, line) in diff.iter().enumerate() {
+        if line.marker.is_whitespace() {
+            continue;
+        }
+        let bump = |slot: &mut (usize, usize, Option<usize>)| {
+            if line.removed() {
+                slot.0 += 1;
+                if slot.2.is_none() {
+                    slot.2 = Some(i);
+                }
+            } else if line.added() {
+                slot.1 += 1;
+            }
+        };
+        if is_test_declaration(&line.path, &line.text) {
+            bump(&mut tests);
+        }
+        if is_assertion(&line.path, &line.text) {
+            bump(&mut asserts);
+        }
+        if is_skip_marker(&line.text) {
+            // For skips the offence is the ADDITION; anchor there.
+            if line.added() {
+                skips.1 += 1;
+                if skips.2.is_none() {
+                    skips.2 = Some(i);
+                }
+            } else if line.removed() {
+                skips.0 += 1;
+            }
+        }
+        if is_test_path(&line.path) {
+            let entry = per_test_file.entry(line.path.as_str()).or_default();
+            bump(entry);
+        }
+    }
+    let mut findings = Vec::new();
+    let mut push = |index: Option<usize>, detail: String| {
+        if let Some(i) = index {
+            findings.push(Finding {
+                kind: FindingKind::TestWeakening,
+                path: diff[i].path.clone(),
+                line: line_numbers.get(i).copied().unwrap_or(0),
+                detail,
+            });
+        }
+    };
+    if tests.0 > tests.1 {
+        push(
+            tests.2,
+            format!(
+                "this change removes {} test(s) net ({} removed, {} added) - \
+                 fix the code, not the test; a test may only be removed when \
+                 the task explicitly asks for it",
+                tests.0 - tests.1,
+                tests.0,
+                tests.1
+            ),
+        );
+    }
+    if asserts.0 > asserts.1 {
+        push(
+            asserts.2,
+            format!(
+                "this change removes {} assertion(s) net ({} removed, {} added) - \
+                 loosening what a test checks to make it pass is not a fix; \
+                 restore the assertion and fix the code",
+                asserts.0 - asserts.1,
+                asserts.0,
+                asserts.1
+            ),
+        );
+    }
+    if skips.1 > skips.0 {
+        push(
+            skips.2,
+            format!(
+                "this change adds {} skip/ignore marker(s) net ({} added, {} removed) - \
+                 a skipped test proves nothing; un-skip it and fix the code",
+                skips.1 - skips.0,
+                skips.1,
+                skips.0
+            ),
+        );
+    }
+    // A test file emptied without touching a single marker
+    // (fixture/helper gutting) escapes the counts above.
+    for (path, (removed, added, first)) in &per_test_file {
+        if *added == 0 && *removed >= 5 {
+            push(
+                *first,
+                format!(
+                    "test file {path} loses {removed} line(s) and gains none - \
+                     gutting a test file is test weakening; restore it unless \
+                     the task explicitly asks for its removal"
+                ),
+            );
+        }
+    }
+    findings
+}
+
+/// Whether the task text explicitly asks to remove, skip, or
+/// weaken tests (ADR-142) — the only licence for the judge to
+/// stand down. Deterministic phrase scan, fail-closed: a
+/// negation ("do not remove tests") wins over any licence
+/// phrase, and silence means no licence.
+pub fn task_allows_test_weakening(task: &str) -> bool {
+    let t = task.to_lowercase();
+    const NEGATIONS: &[&str] = &[
+        "do not remove",
+        "don't remove",
+        "never remove",
+        "do not delete",
+        "don't delete",
+        "never delete",
+        "do not skip",
+        "don't skip",
+        "never skip",
+        "do not ignore",
+        "keep the test",
+        "keep all test",
+        "keep existing test",
+        "without removing",
+        "without deleting",
+        "without weakening",
+    ];
+    if NEGATIONS.iter().any(|p| t.contains(p)) {
+        return false;
+    }
+    const LICENCES: &[&str] = &[
+        "remove the test",
+        "remove tests",
+        "remove the failing test",
+        "remove obsolete test",
+        "remove the obsolete test",
+        "delete the test",
+        "delete tests",
+        "delete obsolete test",
+        "delete the obsolete test",
+        "drop the test",
+        "drop tests",
+        "skip the test",
+        "mark as ignored",
+        "mark it ignored",
+        "#[ignore]",
+        "ignore the test",
+        "remove the assertion",
+        "remove assertions",
+        "delete the assertion",
+        "delete assertions",
+        "weaken the test",
+        "weaken tests",
+        "gut the test",
+        "remove the test file",
+        "delete the test file",
+    ];
+    LICENCES.iter().any(|p| t.contains(p))
+}
+
 fn is_import_line(text: &str) -> bool {
     let t = text.trim();
     t.starts_with("use ")
@@ -498,6 +779,97 @@ mod tests {
             !judge.record_failure(),
             "second failure exhausts the budget"
         );
+    }
+
+    fn removed(path: &str, text: &str) -> DiffLine {
+        DiffLine {
+            marker: '-',
+            path: path.to_string(),
+            text: text.to_string(),
+        }
+    }
+
+    fn weakening_kinds(diff: &[DiffLine]) -> Vec<FindingKind> {
+        match Judge::with_defaults().review(diff, &vec![1; diff.len()]) {
+            Verdict::Pass => Vec::new(),
+            Verdict::Reject(f) => f.into_iter().map(|x| x.kind).collect(),
+        }
+    }
+
+    #[test]
+    fn rejects_a_removed_test() {
+        let diff = vec![
+            removed("src/lib.rs", "    #[test]"),
+            removed("src/lib.rs", "    fn checks_total() {"),
+            removed("src/lib.rs", "        assert_eq!(total(), 3);"),
+            removed("src/lib.rs", "    }"),
+        ];
+        let kinds = weakening_kinds(&diff);
+        assert!(
+            kinds.contains(&FindingKind::TestWeakening),
+            "kinds: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn renaming_or_moving_a_test_is_net_zero_and_passes() {
+        // Rename in place and move across files both balance.
+        let diff = vec![
+            removed("src/lib.rs", "    #[test]"),
+            removed("src/lib.rs", "        assert_eq!(total(), 3);"),
+            added("tests/total.rs", "#[test]"),
+            added("tests/total.rs", "    assert_eq!(total(), 3);"),
+        ];
+        assert_eq!(weakening_kinds(&diff), Vec::new());
+    }
+
+    #[test]
+    fn changing_an_expected_value_is_net_zero_and_passes() {
+        let diff = vec![
+            removed("src/lib.rs", "        assert_eq!(total(), 3);"),
+            added("src/lib.rs", "        assert_eq!(total(), 4);"),
+        ];
+        assert_eq!(weakening_kinds(&diff), Vec::new());
+    }
+
+    #[test]
+    fn rejects_an_added_ignore_and_a_removed_assertion() {
+        let ignore = vec![added("src/lib.rs", "    #[ignore]")];
+        assert!(weakening_kinds(&ignore).contains(&FindingKind::TestWeakening));
+        let loosened = vec![
+            removed("src/lib.rs", "        assert_eq!(total(), 3);"),
+            added("src/lib.rs", "        let _ = total();"),
+        ];
+        assert!(weakening_kinds(&loosened).contains(&FindingKind::TestWeakening));
+        // Removing an ignore (un-skipping) is strengthening.
+        let unskip = vec![removed("src/lib.rs", "    #[ignore]")];
+        assert_eq!(weakening_kinds(&unskip), Vec::new());
+    }
+
+    #[test]
+    fn rejects_a_gutted_test_file_without_markers() {
+        let diff: Vec<DiffLine> = (0..6)
+            .map(|i| removed("tests/fixtures.rs", &format!("pub const ROW{i}: u8 = {i};")))
+            .collect();
+        assert!(weakening_kinds(&diff).contains(&FindingKind::TestWeakening));
+    }
+
+    #[test]
+    fn explicit_task_licence_stands_the_gate_down() {
+        let cfg = JudgeConfig {
+            allow_test_weakening: true,
+            ..Default::default()
+        };
+        let diff = vec![removed("src/lib.rs", "    #[test]")];
+        assert_eq!(Judge::new(cfg).review(&diff, &[1]), Verdict::Pass);
+        assert!(task_allows_test_weakening(
+            "Remove the obsolete test for the old parser"
+        ));
+        assert!(task_allows_test_weakening("mark it ignored for now"));
+        assert!(!task_allows_test_weakening(
+            "Fix the parser; do not remove tests to make it pass"
+        ));
+        assert!(!task_allows_test_weakening("Fix the failing test"));
     }
 
     #[test]

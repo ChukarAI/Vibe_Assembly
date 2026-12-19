@@ -25,7 +25,7 @@ use crate::baseline::{
 };
 use crate::display_rel_path;
 use crate::experience::StepFailure;
-use crate::judge::{Judge, JudgeConfig, Verdict};
+use crate::judge::{FindingKind, Judge, JudgeConfig, Verdict};
 use crate::patcher::{apply_patch_with_tier, segment_blocks, PatchOp};
 use crate::review::{ReviewError, Reviewer};
 use crate::sandbox::{SandboxConfig, SandboxExecutor};
@@ -904,6 +904,23 @@ pub struct EngineStats {
     /// was reused, declared, off, or skipped — the stated
     /// cost of auto-detection, never hidden in step time.
     pub baseline_duration_ms: u64,
+    /// Times `Done` arrived with missing/stale tree-bound gate
+    /// evidence and the engine re-ran the canonical gate itself
+    /// before accepting it (ADR-142). Zero on the healthy path
+    /// where the planner's terminal gate passed on the final
+    /// tree.
+    pub stale_gate_reruns: u32,
+}
+
+/// Tree-bound gate evidence (ADR-142): the terminal gate
+/// command that passed and the git tree hash of the working
+/// tree as it stood when the pass completed. A later write
+/// changes the tree, so the evidence goes stale by
+/// construction — a stale pass cannot certify a changed tree
+/// at `Done`.
+struct GateEvidence {
+    tree: String,
+    command: String,
 }
 
 /// One run of identical failures. A successful file write does not
@@ -1118,6 +1135,13 @@ pub struct Engine {
     /// (ADR-139); `None` until its first write, dropped on
     /// a terminal gate pass or after a restore.
     slice_checkpoint: Option<SliceCheckpoint>,
+    /// The latest terminal gate pass, bound to the tree it
+    /// passed on (ADR-142). `None` until a terminal command
+    /// passes in a git workspace.
+    gate_evidence: Option<GateEvidence>,
+    /// Tree hash at segment start (ADR-142): `Done` re-judges
+    /// test weakening over the whole segment against it.
+    segment_base_tree: Option<String>,
 }
 
 impl Engine {
@@ -1156,7 +1180,19 @@ impl Engine {
             baseline: None,
             baseline_fixed_noted: Vec::new(),
             slice_checkpoint: None,
+            gate_evidence: None,
+            segment_base_tree: None,
         }
+    }
+
+    /// Licence the judge's anti-test-weakening check to stand
+    /// down (ADR-142) — set only when the task explicitly asks
+    /// to remove/skip/weaken tests
+    /// (`judge::task_allows_test_weakening`).
+    pub fn with_allow_test_weakening(mut self, allow: bool) -> Self {
+        self.judge_config.allow_test_weakening = allow;
+        self.judge = Judge::new(self.judge_config.clone());
+        self
     }
 
     pub fn with_judge_config(mut self, config: JudgeConfig) -> Self {
@@ -1699,6 +1735,10 @@ impl Engine {
         // failures are never blamed on the change.
         self.resolve_gate_baseline(session);
 
+        // ADR-142: the segment-start tree. `Done` re-judges
+        // test weakening over the whole segment against it.
+        self.segment_base_tree = self.reviewer.worktree_tree_hash();
+
         while self.stats.steps < self.max_steps {
             if let Some(deadline) = self.deadline {
                 if std::time::Instant::now() >= deadline {
@@ -1803,6 +1843,65 @@ impl Engine {
                         }
                     }
 
+                    // ADR-142: test weakening is re-judged over
+                    // the WHOLE segment at Done. The per-write
+                    // judge already rejected it once; a planner
+                    // that ignores that feedback and says Done
+                    // anyway must not land the weakening. Only
+                    // TestWeakening findings count here — the
+                    // rest were judged per step. Restoring the
+                    // test in the retry makes the segment net
+                    // zero and Done proceeds.
+                    if self.stats.patches_applied > 0 {
+                        if let Some(base) = self.segment_base_tree.clone() {
+                            if let Verdict::Reject(findings) =
+                                self.reviewer.review_since_id(&base, &self.judge)?
+                            {
+                                let weakening: Vec<_> = findings
+                                    .into_iter()
+                                    .filter(|f| f.kind == FindingKind::TestWeakening)
+                                    .collect();
+                                if !weakening.is_empty() {
+                                    let feedback = Judge::feedback(&weakening);
+                                    self.stats.judge_rejections += 1;
+                                    records.push(StepRecord {
+                                        action: label.clone(),
+                                        verified: false,
+                                        judge: Some(feedback.clone()),
+                                    });
+                                    self.emit(
+                                        AgentEventKind::StepFinished {
+                                            action: label.clone(),
+                                            verified: false,
+                                            judge: Some(feedback.clone()),
+                                        },
+                                        self.stats.steps,
+                                        session,
+                                    );
+                                    if self.judge.record_failure() {
+                                        self.stats.retries_used += 1;
+                                        session.push(NodeKind::Thought {
+                                            text: format!(
+                                                "onYield test-weakening feedback: {feedback}"
+                                            ),
+                                        });
+                                        session.commit()?;
+                                        continue;
+                                    } else {
+                                        session.push(NodeKind::Verification {
+                                            passed: false,
+                                            detail: "onYield test-weakening gate rejected the segment diff"
+                                                .to_string(),
+                                        });
+                                        session.commit()?;
+                                        session.rollback_to_last_verified()?;
+                                        return Err(EngineError::Rejected(feedback));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Run configured verification commands through sandboxed executor
                     for cmd in &self.verification_commands.clone() {
                         self.stats.verifications_run += 1;
@@ -1847,19 +1946,55 @@ impl Engine {
                         }
                     }
 
-                    // All gates passed: record deterministic judge_verified_hash
+                    // ADR-142: a configured verification that
+                    // just passed certifies the current tree.
+                    if let Some(last) = self.verification_commands.last().cloned() {
+                        if let Some(tree) = self.reviewer.worktree_tree_hash() {
+                            self.gate_evidence = Some(GateEvidence {
+                                tree,
+                                command: last,
+                            });
+                        }
+                    }
+
+                    // ADR-142: tree-bound evidence. When no
+                    // configured verification just ran, `Done`
+                    // is accepted only on a terminal gate pass
+                    // recorded against the CURRENT tree; a
+                    // missing/stale pass makes the engine re-run
+                    // the canonical gate itself, deterministically,
+                    // before `Done` can certify anything.
+                    self.ensure_fresh_gate_evidence(session)?;
+
+                    // All gates passed: the verified hash binds
+                    // the tree that was certified (ADR-142), not
+                    // merely the transcript head — two different
+                    // trees can no longer share one evidence hash.
+                    let certified_tree = self
+                        .gate_evidence
+                        .as_ref()
+                        .map(|e| e.tree.clone())
+                        .or_else(|| self.reviewer.worktree_tree_hash());
                     let verified_hash = crate::session::fnv1a64(
                         format!(
                             "verified:{}:{}",
-                            session.head().unwrap_or(0),
+                            certified_tree
+                                .clone()
+                                .unwrap_or_else(|| session.head().unwrap_or(0).to_string()),
                             self.stats.steps
                         )
                         .as_bytes(),
                     );
+                    let detail = match &certified_tree {
+                        Some(tree) => format!(
+                            "planner reported Done; all verification gates passed; tree {tree}"
+                        ),
+                        None => "planner reported Done; all verification gates passed".to_string(),
+                    };
 
                     let v_id = session.push(NodeKind::Verification {
                         passed: true,
-                        detail: "planner reported Done; all verification gates passed".to_string(),
+                        detail,
                     });
                     session.commit()?;
                     let _ = session.record_judge_verified(v_id, verified_hash);
@@ -2188,6 +2323,18 @@ impl Engine {
                     // before a failing test is the same gate
                     // round failing, so it must not reset.
                     if self.is_terminal_gate_command(&command) {
+                        // ADR-142: bind this pass to the tree it
+                        // passed on. Snapshotted after the gate
+                        // ran, so files the gate itself rewrote
+                        // (a refreshed lockfile) are part of the
+                        // certified tree; any later coder write
+                        // rehashes and stales the evidence.
+                        if let Some(tree) = self.reviewer.worktree_tree_hash() {
+                            self.gate_evidence = Some(GateEvidence {
+                                tree,
+                                command: command.clone(),
+                            });
+                        }
                         // ADR-139: verified work closes the
                         // checkpoint window; it is never
                         // restored away by a later escalation.
@@ -2206,6 +2353,105 @@ impl Engine {
         Err(EngineError::StepCapExceeded {
             max_steps: self.max_steps,
         })
+    }
+
+    /// ADR-142: refuse to let `Done` certify a tree no terminal
+    /// gate pass covers. The planner's own flags already re-run
+    /// the gate after post-review patches, but they are planner
+    /// state — a planner bug, a resume seam, or a write path
+    /// that forgot to reset them would let a stale pass certify
+    /// a changed tree. This is the deterministic backstop: when
+    /// the recorded evidence is missing or its tree differs
+    /// from the current tree, the engine re-runs the canonical
+    /// gate itself (baseline exclusions judged exactly as a
+    /// Verify step) and only a fresh pass lets `Done` proceed.
+    /// Scoped like ADR-118: agent runs only (`baseline_setting`
+    /// enabled), only when this segment actually wrote files,
+    /// only in a git workspace (outside one there is no tree
+    /// identity to bind — the same boundary the judge has), and
+    /// never when configured verification commands just ran at
+    /// `Done` on the current tree.
+    fn ensure_fresh_gate_evidence(&mut self, session: &mut Session) -> Result<(), EngineError> {
+        if self.baseline_setting == GateBaselineSetting::Disabled
+            || self.stats.patches_applied == 0
+            || !self.verification_commands.is_empty()
+            || !self.reviewer.is_repository()
+        {
+            return Ok(());
+        }
+        let current = self.reviewer.worktree_tree_hash();
+        let fresh = match (&self.gate_evidence, &current) {
+            (Some(evidence), Some(tree)) => &evidence.tree == tree,
+            _ => false,
+        };
+        if fresh {
+            return Ok(());
+        }
+        let reason = match (&self.gate_evidence, &current) {
+            (Some(evidence), Some(tree)) => format!(
+                "gate evidence stale: `{}` passed on tree {} but the tree is now {}",
+                evidence.command, evidence.tree, tree
+            ),
+            _ => "no tree-bound gate evidence for this segment's writes".to_string(),
+        };
+        self.stats.stale_gate_reruns += 1;
+        let commands = self.canonical_gate_commands();
+        for cmd in &commands {
+            self.stats.verifications_run += 1;
+            let res = self
+                .sandbox
+                .execute(cmd, None)
+                .map_err(|e| EngineError::Io(std::io::Error::other(e.to_string())))?;
+            let judgement = judge_gate(
+                cmd,
+                res.success,
+                &res.stdout,
+                &res.stderr,
+                &self.known_failing_tests,
+                self.baseline.as_ref(),
+            );
+            self.emit(
+                AgentEventKind::Verification {
+                    command: cmd.clone(),
+                    passed: judgement.passed,
+                    excluded_baseline_failures: judgement.excluded.clone(),
+                },
+                self.stats.steps,
+                session,
+            );
+            if !judgement.passed {
+                let detail = format!(
+                    "{reason}; engine re-ran the canonical gate before Done and `{cmd}` failed: {}",
+                    res.stderr
+                );
+                session.push(NodeKind::Verification {
+                    passed: false,
+                    detail: detail.clone(),
+                });
+                session.commit()?;
+                session.rollback_to_last_verified()?;
+                return Err(EngineError::Verify {
+                    command: cmd.clone(),
+                    code: res.exit_code.unwrap_or(-1),
+                    stderr: detail,
+                });
+            }
+        }
+        if let (Some(tree), Some(last)) = (self.reviewer.worktree_tree_hash(), commands.last()) {
+            self.gate_evidence = Some(GateEvidence {
+                tree: tree.clone(),
+                command: last.clone(),
+            });
+            session.push(NodeKind::Verification {
+                passed: true,
+                detail: format!(
+                    "{reason}; engine re-ran the canonical gate before Done; \
+                     fresh evidence bound to tree {tree}"
+                ),
+            });
+            session.commit()?;
+        }
+        Ok(())
     }
 
     /// Guards shared by every file-writing action (patch / rewrite):
@@ -3433,6 +3679,137 @@ mod tests {
             std::fs::read_to_string(repo.join("lib.rs")).unwrap(),
             before
         );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A git-initialised tiny Rust crate for ADR-142 tests:
+    /// tree hashing and the canonical gate need a real repo.
+    fn git_crate(tag: &str, lib: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("va-engine-git-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), lib).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "-A"],
+            vec!["commit", "-qm", "base"],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&dir)
+                .output()
+                .expect("git must be available for these tests");
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        dir
+    }
+
+    const LIB_WITH_TEST: &str = "pub fn total() -> u32 {\n    3\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_total() {\n        assert_eq!(super::total(), 3);\n    }\n}\n";
+
+    fn rewrite_lib(before: &str, after: &str) -> Action {
+        Action::Rewrite {
+            path: PathBuf::from("src/lib.rs"),
+            content: after.to_string(),
+            expected_file_hash: crate::patcher::hash_file(before),
+        }
+    }
+
+    #[test]
+    fn done_without_gate_evidence_reruns_the_canonical_gate() {
+        // ADR-142: a write followed straight by Done carries no
+        // tree-bound pass, so the engine runs check+test itself
+        // before accepting.
+        let repo = git_crate("no-evidence", LIB_WITH_TEST);
+        let after = LIB_WITH_TEST.replace("    3\n", "    1 + 2\n");
+        let mut engine = Engine::new(&repo).with_gate_baseline(GateBaselineSetting::Off);
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![rewrite_lib(LIB_WITH_TEST, &after), Action::Done],
+            index: 0,
+        };
+        engine.run(&mut session, &mut planner).unwrap();
+        assert_eq!(engine.stats().stale_gate_reruns, 1);
+        assert_eq!(
+            engine.stats().verifications_run,
+            2,
+            "canonical check + test both ran at Done"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn fresh_tree_bound_evidence_lets_done_pass_without_rerun() {
+        let repo = git_crate("fresh-evidence", LIB_WITH_TEST);
+        let after = LIB_WITH_TEST.replace("    3\n", "    1 + 2\n");
+        let mut engine = Engine::new(&repo).with_gate_baseline(GateBaselineSetting::Off);
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![
+                rewrite_lib(LIB_WITH_TEST, &after),
+                Action::Verify {
+                    command: "cargo test".to_string(),
+                },
+                Action::Done,
+            ],
+            index: 0,
+        };
+        engine.run(&mut session, &mut planner).unwrap();
+        assert_eq!(engine.stats().stale_gate_reruns, 0);
+        assert_eq!(engine.stats().verifications_run, 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_write_after_the_gate_pass_stales_the_evidence() {
+        // The claim-check shape: gate passes, tree changes,
+        // Done must not certify the new tree on the old pass.
+        let repo = git_crate("stale-evidence", LIB_WITH_TEST);
+        let mid = LIB_WITH_TEST.replace("    3\n", "    1 + 2\n");
+        let after = mid.replace("    1 + 2\n", "    6 / 2\n");
+        let mut engine = Engine::new(&repo).with_gate_baseline(GateBaselineSetting::Off);
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![
+                rewrite_lib(LIB_WITH_TEST, &mid),
+                Action::Verify {
+                    command: "cargo test".to_string(),
+                },
+                rewrite_lib(&mid, &after),
+                Action::Done,
+            ],
+            index: 0,
+        };
+        engine.run(&mut session, &mut planner).unwrap();
+        assert_eq!(engine.stats().stale_gate_reruns, 1);
+        assert_eq!(engine.stats().verifications_run, 3);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn ignoring_the_weakening_rejection_still_fails_at_done() {
+        // Remove the test, ignore the per-write rejection, say
+        // Done: the segment-wide re-judge refuses.
+        let repo = git_crate("weakening-done", LIB_WITH_TEST);
+        let gutted = "pub fn total() -> u32 {\n    3\n}\n";
+        let mut engine = Engine::new(&repo).with_gate_baseline(GateBaselineSetting::Off);
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![rewrite_lib(LIB_WITH_TEST, gutted), Action::Done],
+            index: 0,
+        };
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::Rejected(feedback)) => {
+                assert!(feedback.contains("test-weakening"), "feedback: {feedback}");
+            }
+            other => panic!("expected weakening rejection, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&repo);
     }
 

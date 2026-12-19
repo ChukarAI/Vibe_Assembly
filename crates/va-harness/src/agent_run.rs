@@ -2580,6 +2580,9 @@ fn execute_run(
             base.patches == 0 && base.files_touched.is_empty(),
         ))
         .with_profile(mode, LanguageLens::Auto)
+        // ADR-142: test weakening is rejected unless the task
+        // itself explicitly asks for it.
+        .with_allow_test_weakening(crate::judge::task_allows_test_weakening(&req.task))
         .with_context_window(context)
         .with_stagnation_policy(StagnationPolicy::EscalateTournament)
         .with_deadline(Duration::from_millis(roles.limits.run_timeout_ms))

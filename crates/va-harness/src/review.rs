@@ -213,6 +213,21 @@ impl Reviewer {
         self.checkpoint.as_ref()
     }
 
+    /// The git tree hash of the current working tree (ADR-142):
+    /// the identity gate evidence binds to, so a pass recorded
+    /// against one tree can never certify a changed one. Same
+    /// throwaway-index plumbing as checkpoints (run artifacts
+    /// excluded, real index untouched). `None` outside a
+    /// repository or when git fails — callers fail closed on
+    /// `None` wherever evidence is required.
+    pub fn worktree_tree_hash(&self) -> Option<String> {
+        if !self.is_repository() {
+            return None;
+        }
+        let index = TempIndex::new(&self.repo);
+        index.worktree_tree().ok().filter(|t| !t.is_empty())
+    }
+
     /// Parse a unified diff into structured lines with line numbers.
     ///
     /// Added lines are numbered in the new file; removed lines in the old.
@@ -361,6 +376,20 @@ impl Reviewer {
     /// Judge the delta since the checkpoint.
     pub fn review_since_checkpoint(&self, judge: &Judge) -> Result<Verdict, ReviewError> {
         let raw = self.diff_since(self.checkpoint.as_ref())?;
+        let (lines, numbers) = self.parse_diff(&raw);
+        Ok(judge.review(&lines, &numbers))
+    }
+
+    /// Judge the delta since an arbitrary tree/commit id
+    /// (ADR-142: the segment-start tree, so test weakening is
+    /// judged over the whole segment at `Done`, not only the
+    /// last step — ignoring the per-step rejection and saying
+    /// Done must not land the weakening).
+    pub fn review_since_id(&self, base: &str, judge: &Judge) -> Result<Verdict, ReviewError> {
+        let cp = Checkpoint {
+            id: base.to_string(),
+        };
+        let raw = self.diff_since(Some(&cp))?;
         let (lines, numbers) = self.parse_diff(&raw);
         Ok(judge.review(&lines, &numbers))
     }
@@ -575,6 +604,28 @@ mod tests {
             removed: 1,
         };
         assert_eq!(event.to_string(), "1 file(s), +3 −1");
+    }
+
+    #[test]
+    fn worktree_tree_hash_tracks_content_exactly() {
+        let dir = init_repo("treehash", true);
+        let reviewer = Reviewer::new(&dir);
+        let base = reviewer.worktree_tree_hash().expect("hash in a repo");
+        assert_eq!(
+            reviewer.worktree_tree_hash().as_deref(),
+            Some(base.as_str()),
+            "unchanged tree, unchanged hash"
+        );
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        let changed = reviewer.worktree_tree_hash().expect("hash after edit");
+        assert_ne!(changed, base, "any content change rehashes the tree");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        assert_eq!(
+            reviewer.worktree_tree_hash().as_deref(),
+            Some(base.as_str()),
+            "restoring the content restores the hash"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
