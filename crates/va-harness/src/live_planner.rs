@@ -842,6 +842,13 @@ pub struct LiveRouterPlanner {
     /// section (like completion-review missing items) and
     /// consumed there.
     pending_atomic_failure: Option<String>,
+    /// Failure evidence from a restored per-slice checkpoint
+    /// (ADR-139), handed to the next Boss planning round
+    /// like `pending_atomic_failure` and consumed there:
+    /// the files are back at slice-start, so the Boss
+    /// re-plans the slice fresh instead of Debug repairing
+    /// the poisoned attempt.
+    pending_checkpoint_restore: Option<String>,
     /// Eight harness surfaces, strictly reset to base at every task start.
     layers: HarnessLayers,
     /// Offline-mock: the no-op patch has been produced.
@@ -1257,6 +1264,7 @@ impl LiveRouterPlanner {
             pending_parallel_failure: None,
             atomic_rollbacks: BTreeSet::new(),
             pending_atomic_failure: None,
+            pending_checkpoint_restore: None,
             layers: HarnessLayers::base(),
             offline_patched: false,
         }
@@ -1764,6 +1772,7 @@ impl LiveRouterPlanner {
         self.plan_atomic = None;
         self.atomic_rollbacks.clear();
         self.pending_atomic_failure = None;
+        self.pending_checkpoint_restore = None;
         // A new task re-reads the run records (ADR-067): runs that
         // finished since the last task are history for this one.
         self.run_experience = None;
@@ -3751,6 +3760,15 @@ impl LiveRouterPlanner {
         // A rolled-back atomic step hands its gate failure to
         // this planning round (ADR-098), consumed once the
         // reply parses, like completion-review missing items.
+        // ADR-139: a restored slice checkpoint hands its
+        // failure evidence to this planning round, consumed
+        // once the reply parses, like the atomic section.
+        let checkpoint_restore_section = match &self.pending_checkpoint_restore {
+            Some(detail) => format!(
+                "SLICE CHECKPOINT RESTORED — the previous attempt at this slice stagnated, so every file it touched was restored to its slice-start state and its transcript truncated; the escalated model re-dispatches from clean state. Plan the smallest ordinary step toward the TASK with a different approach than the failed attempt, or reply done:true if the TASK is already complete.\n{detail}\n\n"
+            ),
+            None => String::new(),
+        };
         let atomic_failure_section = match &self.pending_atomic_failure {
             Some(detail) => format!(
                 "ATOMIC STEP ROLLED BACK — the previous atomic change failed verification after its debug round and every file was restored to its pre-step state. Do not re-declare it atomic; plan the smallest ordinary step that moves toward the TASK, or reply done:true if the TASK is already complete.\n{detail}\n\n"
@@ -3770,7 +3788,7 @@ impl LiveRouterPlanner {
             .map_err(|e| EngineError::Aborted(format!("recipe catalog refused: {e}")))?;
         let catalog_section = render_catalog(&recipes);
         let prompt = format!(
-            "TASK\n{}\n\n{}{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
+            "TASK\n{}\n\n{}{}{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
              REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n{}\
              SESSION CONTEXT\n{}\n\n{}\n\
              Your job: identify the files and exact blocks needed for the next step of the task.\n\
@@ -3791,6 +3809,7 @@ impl LiveRouterPlanner {
             self.task_text(),
             completion_missing_section,
             atomic_failure_section,
+            checkpoint_restore_section,
             experience_section,
             // Lean inventory, no file heads (ADR-059).
             self.workspace_inventory(session, InventoryEvidence::Lean),
@@ -4128,6 +4147,7 @@ impl LiveRouterPlanner {
         // parsed: consume it (see the section's construction above).
         self.pending_completion_missing.clear();
         self.pending_atomic_failure = None;
+        self.pending_checkpoint_restore = None;
 
         if value.get("done").and_then(Value::as_bool) == Some(true) {
             self.boss_done = true;
@@ -9662,6 +9682,79 @@ impl Planner for LiveRouterPlanner {
             session,
         );
         true
+    }
+
+    /// ADR-139: an atomic set carries its own pre-step
+    /// snapshot and rollback+replan contract (ADR-098), and
+    /// a parallel child is slice-local — the engine
+    /// checkpoint must not restore under either.
+    fn slice_checkpoint_restore_allowed(&self) -> bool {
+        self.plan_atomic.is_none() && !self.parallel_child
+    }
+
+    /// ADR-139: the engine restored the slice-start files
+    /// and truncated the transcript; drop every piece of
+    /// planner state that described the poisoned attempt
+    /// (diagnostics pinned to restored-away code, stale
+    /// targets and block hashes, the stagnation section
+    /// naming its exact span) and re-dispatch through a
+    /// fresh Boss plan carrying only the failure core.
+    /// The re-dispatch goes to a different coder model:
+    /// the code role advances along its fallback chain
+    /// (sticky, `FallbackUsed` announced; an exhausted
+    /// chain keeps the current model, stated by the
+    /// absence), so the fresh slice is not coded by the
+    /// model that poisoned it, and its tier picks the
+    /// edit format (ADR-131).
+    fn on_slice_checkpoint_restored(
+        &mut self,
+        failure: &StepFailure,
+        restored: &[PathBuf],
+        session: &Session,
+    ) {
+        self.advance_role_fallback(
+            "code",
+            session,
+            "slice checkpoint restored after stagnation; re-dispatch with a different coder model",
+            &[],
+        );
+        self.boss_done = false;
+        self.plan_targets.clear();
+        self.plan_remainder_files.clear();
+        self.plan_parallel_groups.clear();
+        self.pending_parallel_failure = None;
+        self.plan_recipe = None;
+        self.last_patch = None;
+        self.last_diagnostics.clear();
+        self.last_failure_detail = None;
+        self.stagnation_strategy = None;
+        self.stale_reference_section = None;
+        for file in restored {
+            self.changed_files.remove(file);
+        }
+        self.verification_emitted = false;
+        self.canonical_verification_emitted = false;
+        self.canonical_test_emitted = false;
+        self.selected_test_emitted = false;
+        self.repomap_dirty = true;
+        let core = crate::experience::failure_core(&failure.detail);
+        self.pending_checkpoint_restore = Some(crate::diagnostics::truncate_observation(
+            &format!(
+                "Restored file(s): {}. The failed attempt's gate failure (`{}`): {}",
+                restored
+                    .iter()
+                    .map(|f| display_rel_path(f))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                failure.command,
+                if core.is_empty() {
+                    "(no error output)".to_string()
+                } else {
+                    core
+                },
+            ),
+            2048,
+        ));
     }
 }
 
@@ -20591,6 +20684,62 @@ mod tests {
         );
         // Chain exhausted: a further escalation declines.
         assert!(!planner.on_gate_pressure_escalation(&invented_api_failure(), 3, &session));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkpoint_restore_resets_planner_for_fresh_redispatch() {
+        // ADR-139: after the engine restores slice-start
+        // files + transcript, planner state describing the
+        // poisoned attempt is gone and the next Boss round
+        // carries only the failure core; atomic/parallel
+        // steps decline the restore (own rollback contract).
+        let (root, _short, _valid) = patch_lib_root("checkpoint-restore-planner");
+        let (port, server, _bodies) = run_fake_router_capturing(vec![]);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        planner.boss_done = true;
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        planner.changed_files.insert(PathBuf::from("src/lib.rs"));
+        planner.last_failure_detail = Some("poisoned detail".to_string());
+        planner.stagnation_strategy = Some("stale span section".to_string());
+        assert!(planner.slice_checkpoint_restore_allowed());
+        planner.parallel_child = true;
+        assert!(!planner.slice_checkpoint_restore_allowed());
+        planner.parallel_child = false;
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["other-coder".to_string()]);
+        let code_before = planner.active_model("code");
+        planner.on_slice_checkpoint_restored(
+            &invented_api_failure(),
+            &[PathBuf::from("src/lib.rs")],
+            &Session::new(),
+        );
+        assert_ne!(
+            planner.active_model("code"),
+            code_before,
+            "the re-dispatch uses a different coder model"
+        );
+        assert_eq!(planner.active_model("code"), "other-coder");
+        assert!(!planner.boss_done, "re-dispatch replans from the Boss");
+        assert!(planner.plan_targets.is_empty());
+        assert!(planner.changed_files.is_empty());
+        assert!(planner.last_failure_detail.is_none());
+        assert!(planner.stagnation_strategy.is_none());
+        let pending = planner
+            .pending_checkpoint_restore
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            pending.contains("src/lib.rs") && pending.contains("E0599"),
+            "pending: {pending}"
+        );
+        drop(planner);
+        let _ = server.join();
         let _ = std::fs::remove_dir_all(&root);
     }
 

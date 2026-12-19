@@ -130,6 +130,36 @@ pub trait Planner {
     fn defer_edit_check(&self, _path: &Path) -> bool {
         false
     }
+
+    /// Whether the engine may restore the per-slice checkpoint
+    /// (ADR-139) when an escalation round is accepted: files
+    /// written since the last terminal gate pass return to
+    /// their slice-start content and the session transcript
+    /// truncates to the checkpoint head, so the escalated
+    /// model re-dispatches from clean state instead of
+    /// repairing a poisoned one. A planner with its own
+    /// rollback contract for the in-flight step (an atomic
+    /// set, ADR-098) declines; the escalation then proceeds
+    /// exactly as before. Default: allowed.
+    fn slice_checkpoint_restore_allowed(&self) -> bool {
+        true
+    }
+
+    /// Called after the engine restored the per-slice
+    /// checkpoint (ADR-139) for an accepted escalation:
+    /// `restored` names the files put back. The planner must
+    /// drop state that described the poisoned attempt
+    /// (diagnostics pinned to restored-away code, stale
+    /// targets/hashes) and re-dispatch the slice fresh; the
+    /// failure core is the only evidence that carries over.
+    /// Default: no planner state to fix.
+    fn on_slice_checkpoint_restored(
+        &mut self,
+        _failure: &StepFailure,
+        _restored: &[PathBuf],
+        _session: &Session,
+    ) {
+    }
 }
 
 /// First-touch snapshot sink (ADR-062): called with the
@@ -842,6 +872,11 @@ pub struct EngineStats {
     /// debug model. Declines are not counted here; the cap
     /// stop they lead to is a stagnation event.
     pub gate_pressure_escalations: u32,
+    /// Per-slice checkpoint restores (ADR-139): an accepted
+    /// escalation put the unverified window's files back to
+    /// slice-start and truncated the transcript, instead of
+    /// handing the escalated model the poisoned state.
+    pub checkpoint_restores: u32,
     /// Wall-clock milliseconds this segment spent capturing
     /// the gate baseline (ADR-118). Zero when the baseline
     /// was reused, declared, off, or skipped — the stated
@@ -946,6 +981,31 @@ const GATE_PRESSURE_ESCALATION_AT: u32 = 3;
 /// past the cap that earns no identical round.
 const GATE_PRESSURE_CAP: u32 = 5;
 
+/// Per-slice checkpoint caps (ADR-139): bounded storage is
+/// the price of keeping before-images in memory. A window
+/// that exceeds any cap is marked incomplete and its
+/// restore is refused whole — never a partial restore that
+/// leaves half the poison in place.
+const CHECKPOINT_MAX_FILES: usize = 16;
+const CHECKPOINT_MAX_FILE_BYTES: usize = 256 * 1024;
+const CHECKPOINT_MAX_TOTAL_BYTES: usize = 1024 * 1024;
+
+/// The unverified window's checkpoint (ADR-139): opened at
+/// the first write after the last terminal gate pass (or
+/// run start), it holds each touched file's slice-start
+/// content (first touch in the window wins) and the session
+/// head at that moment. Restoring puts files and transcript
+/// back together; a terminal gate pass closes the window
+/// and drops it — verified work is never restored away.
+struct SliceCheckpoint {
+    head: Option<crate::session::NodeId>,
+    files: Vec<(PathBuf, String)>,
+    bytes: usize,
+    /// Why this checkpoint can never restore (cap exceeded,
+    /// secret-looking path withheld). Stated at refusal.
+    incomplete: Option<String>,
+}
+
 pub struct Engine {
     repo: PathBuf,
     reviewer: Reviewer,
@@ -1032,6 +1092,10 @@ pub struct Engine {
     /// Baseline tests already noted as fixed this segment, so
     /// the note fires once per newly-fixed set.
     baseline_fixed_noted: Vec<String>,
+    /// The open unverified window's per-slice checkpoint
+    /// (ADR-139); `None` until its first write, dropped on
+    /// a terminal gate pass or after a restore.
+    slice_checkpoint: Option<SliceCheckpoint>,
 }
 
 impl Engine {
@@ -1069,6 +1133,7 @@ impl Engine {
             baseline_setting: GateBaselineSetting::Disabled,
             baseline: None,
             baseline_fixed_noted: Vec::new(),
+            slice_checkpoint: None,
         }
     }
 
@@ -2101,6 +2166,10 @@ impl Engine {
                     // before a failing test is the same gate
                     // round failing, so it must not reset.
                     if self.is_terminal_gate_command(&command) {
+                        // ADR-139: verified work closes the
+                        // checkpoint window; it is never
+                        // restored away by a later escalation.
+                        self.slice_checkpoint = None;
                         self.gate_failure_pressure = 0;
                         self.gate_pressure_escalation_offered = false;
                         self.gate_pressure_escalation_accepted = false;
@@ -2299,6 +2368,12 @@ impl Engine {
         records: &mut Vec<StepRecord>,
         session: &mut Session,
     ) -> Result<bool, EngineError> {
+        // ADR-139: capture the slice-start before-image
+        // before touching disk, so an accepted escalation
+        // can restore this window whole.
+        if before != after {
+            self.capture_slice_checkpoint(path, before, session);
+        }
         // ADR-062: hand the before-image to the snapshot sink
         // before touching disk. A snapshot is observability, not
         // a safety gate: the sink is best-effort and a failure to
@@ -2578,6 +2653,10 @@ impl Engine {
             self.gate_pressure_escalation_offered = true;
             if planner.on_stagnation_escalation(failure, attempts, session) {
                 self.gate_pressure_escalation_accepted = true;
+                // ADR-139: the escalated model re-dispatches
+                // from slice-start state, not the poisoned
+                // files+transcript that stagnated.
+                self.restore_slice_checkpoint(failure, planner, session)?;
                 return Ok(true);
             }
             // No candidate to escalate to (or the planner
@@ -2645,10 +2724,161 @@ impl Engine {
             if planner.on_gate_pressure_escalation(failure, gate_pressure, session) {
                 self.gate_pressure_escalation_accepted = true;
                 self.stats.gate_pressure_escalations += 1;
+                self.restore_slice_checkpoint(failure, planner, session)?;
                 return Ok(true);
             }
         }
         Ok(planner.on_failure(failure, session))
+    }
+
+    /// Record `before` as `path`'s slice-start content in
+    /// the open checkpoint window (ADR-139), opening the
+    /// window (and pinning the session head) at its first
+    /// write. First touch in the window wins; exceeding a
+    /// cap or touching a secret-looking path marks the
+    /// checkpoint incomplete and frees its contents — the
+    /// restore is then refused whole, stated, never partial.
+    fn capture_slice_checkpoint(&mut self, path: &Path, before: &str, session: &Session) {
+        let checkpoint = self
+            .slice_checkpoint
+            .get_or_insert_with(|| SliceCheckpoint {
+                head: session.head(),
+                files: Vec::new(),
+                bytes: 0,
+                incomplete: None,
+            });
+        if checkpoint.incomplete.is_some() || checkpoint.files.iter().any(|(p, _)| p == path) {
+            return;
+        }
+        let refuse = if crate::is_secret_path(path) {
+            Some(format!(
+                "{} is secret-looking; its before-image is withheld (ADR-042 denylist)",
+                display_rel_path(path)
+            ))
+        } else if before.len() > CHECKPOINT_MAX_FILE_BYTES {
+            Some(format!(
+                "{} is {} bytes, over the {CHECKPOINT_MAX_FILE_BYTES}-byte checkpoint file cap",
+                display_rel_path(path),
+                before.len()
+            ))
+        } else if checkpoint.files.len() >= CHECKPOINT_MAX_FILES {
+            Some(format!(
+                "the unverified window touched more than {CHECKPOINT_MAX_FILES} files"
+            ))
+        } else if checkpoint.bytes + before.len() > CHECKPOINT_MAX_TOTAL_BYTES {
+            Some(format!(
+                "the unverified window's before-images exceed the {CHECKPOINT_MAX_TOTAL_BYTES}-byte checkpoint cap"
+            ))
+        } else {
+            None
+        };
+        match refuse {
+            Some(reason) => {
+                checkpoint.incomplete = Some(reason);
+                checkpoint.files.clear();
+                checkpoint.bytes = 0;
+            }
+            None => {
+                checkpoint.bytes += before.len();
+                checkpoint
+                    .files
+                    .push((path.to_path_buf(), before.to_string()));
+            }
+        }
+    }
+
+    /// Restore the per-slice checkpoint for an accepted
+    /// escalation (ADR-139): every file written in the
+    /// unverified window returns to its slice-start content
+    /// and the session head truncates to the checkpoint
+    /// head, together — the escalated model (and, via its
+    /// tier, possibly a different edit format, ADR-131)
+    /// re-dispatches the slice instead of repairing the
+    /// poisoned attempt. Refused whole, with the reason
+    /// emitted, when the checkpoint is incomplete or the
+    /// planner holds its own rollback contract for the
+    /// in-flight step; the escalation then proceeds on the
+    /// current state exactly as before ADR-139. A restore
+    /// write failure stops the run: continuing on a
+    /// half-restored workspace is the one outcome worse
+    /// than stopping.
+    fn restore_slice_checkpoint<P: Planner>(
+        &mut self,
+        failure: &StepFailure,
+        planner: &mut P,
+        session: &mut Session,
+    ) -> Result<(), EngineError> {
+        let Some(checkpoint) = &self.slice_checkpoint else {
+            return Ok(());
+        };
+        if checkpoint.files.is_empty() && checkpoint.incomplete.is_none() {
+            return Ok(());
+        }
+        let refusal = match &checkpoint.incomplete {
+            Some(reason) => Some(format!("checkpoint incomplete: {reason}")),
+            None if !planner.slice_checkpoint_restore_allowed() => Some(
+                "the planner holds its own rollback contract for the in-flight step".to_string(),
+            ),
+            None => None,
+        };
+        if let Some(detail) = refusal {
+            let step = self.stats.steps;
+            self.emit(
+                AgentEventKind::SliceCheckpointRestored {
+                    files: Vec::new(),
+                    restored: false,
+                    detail,
+                },
+                step,
+                session,
+            );
+            return Ok(());
+        }
+        let checkpoint = self.slice_checkpoint.take().expect("checked above");
+        let mut restored: Vec<PathBuf> = Vec::new();
+        for (path, content) in &checkpoint.files {
+            let full = self.repo.join(path);
+            va_core::runtime::AtomicStateSync::write_atomic(full.as_path(), content.as_bytes())?;
+            restored.push(path.clone());
+        }
+        for path in &restored {
+            self.refresh_working_set(path);
+        }
+        // Transcript truncation together with the files: the
+        // poisoned patch/verify/failure nodes leave the
+        // current path (the DAG keeps them for audit), and
+        // one observation carries the failure core forward
+        // so the re-dispatch knows what not to repeat.
+        if let Some(head) = checkpoint.head {
+            session.rollback(head)?;
+        }
+        let names: Vec<String> = restored.iter().map(|p| display_rel_path(p)).collect();
+        let core = crate::experience::failure_core(&failure.detail);
+        session.push(NodeKind::Observation {
+            text: format!(
+                "[slice checkpoint restored] {} file(s) restored to slice-start state ({}) and the transcript truncated to the checkpoint after the previous attempt stagnated on `{}`: {}. The restored files do NOT contain that attempt; re-dispatch the slice with a different approach, do not repeat it.",
+                restored.len(),
+                names.join(", "),
+                failure.command,
+                if core.is_empty() { "(no error output)" } else { &core },
+            ),
+        });
+        session.commit()?;
+        self.stats.checkpoint_restores += 1;
+        let step = self.stats.steps;
+        self.emit(
+            AgentEventKind::SliceCheckpointRestored {
+                files: names,
+                restored: true,
+                detail:
+                    "files and transcript restored to slice-start for the escalated re-dispatch"
+                        .to_string(),
+            },
+            step,
+            session,
+        );
+        planner.on_slice_checkpoint_restored(failure, &restored, session);
+        Ok(())
     }
 
     /// Re-hash every block of a just-modified file so the pinned working-set
@@ -3324,9 +3554,20 @@ mod tests {
             }
             other => panic!("expected fourth-failure stagnation, got {other:?}"),
         }
+        // ADR-139: the accepted escalation restored the
+        // slice checkpoint (lib.rs back to value 1), so the
+        // script's next patch — written against the poisoned
+        // value-3 state — fails to land and earns one
+        // ordinary debug round before the fourth identical
+        // verification failure stops the run.
         assert_eq!(
             planner.rounds,
-            vec!["debug", "strategy_change", "model_escalation"]
+            vec!["debug", "strategy_change", "model_escalation", "debug"]
+        );
+        assert_eq!(engine.stats().checkpoint_restores, 1);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("lib.rs")).unwrap(),
+            "fn value() -> u32 {\n    1\n}\n"
         );
         assert_eq!(engine.stats().stagnation_events, 1);
         let _ = std::fs::remove_dir_all(&repo);
@@ -4801,6 +5042,207 @@ mod tests {
                 "{evil} must be rejected, got {result:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A scripted planner accepting every breaker round and
+    /// recording checkpoint restores (ADR-139).
+    struct CheckpointPlanner {
+        script: Vec<Action>,
+        index: usize,
+        restored: Vec<PathBuf>,
+    }
+
+    impl Planner for CheckpointPlanner {
+        fn next_action(&mut self, _session: &Session) -> Result<Action, EngineError> {
+            let action = self.script.get(self.index).cloned().unwrap_or(Action::Done);
+            self.index += 1;
+            Ok(action)
+        }
+
+        fn on_failure(&mut self, _failure: &StepFailure, _session: &Session) -> bool {
+            true
+        }
+
+        fn on_stagnation_escalation(
+            &mut self,
+            _failure: &StepFailure,
+            _attempts: u32,
+            _session: &Session,
+        ) -> bool {
+            true
+        }
+
+        fn on_gate_pressure_escalation(
+            &mut self,
+            _failure: &StepFailure,
+            _consecutive: u32,
+            _session: &Session,
+        ) -> bool {
+            true
+        }
+
+        fn on_slice_checkpoint_restored(
+            &mut self,
+            _failure: &StepFailure,
+            restored: &[PathBuf],
+            _session: &Session,
+        ) {
+            self.restored = restored.to_vec();
+        }
+    }
+
+    #[test]
+    fn escalation_restores_slice_checkpoint_files_and_transcript() {
+        // ADR-139: three identical gate failures after a
+        // poisoned rewrite — the accepted escalation restores
+        // the file to slice-start and truncates the
+        // transcript to the checkpoint head, together, so
+        // the escalated model re-dispatches clean.
+        let repo = temp_repo("checkpoint-restore");
+        let before = "fn a() {\n    let x = 1;\n    x\n}\n";
+        let poisoned = "fn a() {\n    let x = 999;\n    x\n}\n";
+        std::fs::write(repo.join("lib.rs"), before).unwrap();
+        let mut engine = Engine::new(&repo).with_max_steps(10);
+        let mut session = Session::new();
+        session.push(NodeKind::Thought {
+            text: "task".to_string(),
+        });
+        session.commit().unwrap();
+        let checkpoint_head = session.head().unwrap();
+        let verify = || Action::Verify {
+            command: "exit 1".to_string(),
+        };
+        let mut planner = CheckpointPlanner {
+            script: vec![
+                Action::Rewrite {
+                    path: PathBuf::from("lib.rs"),
+                    content: poisoned.to_string(),
+                    expected_file_hash: crate::patcher::hash_file(before),
+                },
+                verify(),
+                verify(),
+                verify(),
+                Action::Done,
+            ],
+            index: 0,
+            restored: Vec::new(),
+        };
+        engine.run(&mut session, &mut planner).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("lib.rs")).unwrap(),
+            before,
+            "the poisoned rewrite is restored away"
+        );
+        assert_eq!(planner.restored, vec![PathBuf::from("lib.rs")]);
+        assert_eq!(engine.stats().checkpoint_restores, 1);
+        let path = session.current_path().unwrap();
+        assert_eq!(path.first(), Some(&checkpoint_head));
+        assert!(
+            !path.iter().any(|id| matches!(
+                session.get(*id).map(|n| &n.kind),
+                Some(NodeKind::Patch { .. })
+            )),
+            "the poisoned patch node left the current transcript: {path:?}"
+        );
+        assert!(
+            path.iter().any(|id| matches!(
+                session.get(*id).map(|n| &n.kind),
+                Some(NodeKind::Observation { text }) if text.contains("slice checkpoint restored")
+            )),
+            "the restore observation carries the failure forward"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn incomplete_checkpoint_restore_is_refused_whole() {
+        // ADR-139 fail-closed: a secret-looking file in the
+        // window withholds its before-image, so the restore
+        // is refused whole — the escalation proceeds on the
+        // current state, never a partial restore.
+        let repo = temp_repo("checkpoint-incomplete");
+        let before = "TOKEN=old\n";
+        let after = "TOKEN=new\n";
+        std::fs::write(repo.join(".env"), before).unwrap();
+        let mut engine = Engine::new(&repo).with_max_steps(10);
+        let mut session = Session::new();
+        session.push(NodeKind::Thought {
+            text: "task".to_string(),
+        });
+        session.commit().unwrap();
+        let verify = || Action::Verify {
+            command: "exit 1".to_string(),
+        };
+        let mut planner = CheckpointPlanner {
+            script: vec![
+                Action::Rewrite {
+                    path: PathBuf::from(".env"),
+                    content: after.to_string(),
+                    expected_file_hash: crate::patcher::hash_file(before),
+                },
+                verify(),
+                verify(),
+                verify(),
+                Action::Done,
+            ],
+            index: 0,
+            restored: Vec::new(),
+        };
+        engine.run(&mut session, &mut planner).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".env")).unwrap(),
+            after,
+            "a refused restore touches nothing"
+        );
+        assert!(planner.restored.is_empty());
+        assert_eq!(engine.stats().checkpoint_restores, 0);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn gate_pressure_escalation_also_restores_checkpoint() {
+        // ADR-139 + ADR-135: distinct failures cycling to
+        // the gate-pressure escalation restore the same way
+        // — whack-a-mole repairs are poison too.
+        let repo = temp_repo("checkpoint-gate-pressure");
+        let before = "fn a() {\n    let x = 1;\n    x\n}\n";
+        let poisoned = "fn a() {\n    let x = 999;\n    x\n}\n";
+        std::fs::write(repo.join("lib.rs"), before).unwrap();
+        let mut engine = Engine::new(&repo).with_max_steps(10);
+        let mut session = Session::new();
+        session.push(NodeKind::Thought {
+            text: "task".to_string(),
+        });
+        session.commit().unwrap();
+        let mut planner = CheckpointPlanner {
+            script: vec![
+                Action::Rewrite {
+                    path: PathBuf::from("lib.rs"),
+                    content: poisoned.to_string(),
+                    expected_file_hash: crate::patcher::hash_file(before),
+                },
+                Action::Verify {
+                    command: "exit 1".to_string(),
+                },
+                Action::Verify {
+                    command: "exit 2".to_string(),
+                },
+                Action::Verify {
+                    command: "exit 3".to_string(),
+                },
+                Action::Done,
+            ],
+            index: 0,
+            restored: Vec::new(),
+        };
+        engine.run(&mut session, &mut planner).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("lib.rs")).unwrap(),
+            before
+        );
+        assert_eq!(engine.stats().checkpoint_restores, 1);
+        assert_eq!(engine.stats().gate_pressure_escalations, 1);
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

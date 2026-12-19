@@ -216,6 +216,20 @@ pub enum AgentEventKind {
         action: String,
         signature: String,
     },
+    /// The per-slice checkpoint restore (ADR-139) at an
+    /// accepted escalation: `restored` true means every file
+    /// written in the unverified window returned to its
+    /// slice-start content and the transcript truncated to
+    /// the checkpoint head before the escalated model
+    /// re-dispatched; false means the restore was refused
+    /// whole (incomplete checkpoint, or the planner's own
+    /// rollback contract) and `detail` says why — the
+    /// escalation proceeded on the current state.
+    SliceCheckpointRestored {
+        files: Vec<String>,
+        restored: bool,
+        detail: String,
+    },
     /// A role's JSON reply failed to parse, so the run re-prompted the
     /// same role once with the raw output and asked for the corrected
     /// JSON only. `attempt` is always 1 today: exactly one repair per
