@@ -35,6 +35,7 @@ use va_core::router_client::{
 use va_core::wire_contract::wire_contract_for;
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
+use crate::baseline::resolve_gate_scope;
 use crate::chat_store::ChatCall;
 use crate::components::HarnessLayers;
 use crate::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
@@ -234,6 +235,13 @@ pub struct LivePlannerConfig {
     /// run the full suite alone, never a selected-first pass.
     /// Filled from `limits.test_selection` by run/eval layers.
     pub test_selection_always_full: bool,
+    /// Cargo packages the canonical gate may skip while
+    /// untouched (ADR-154). Filled from
+    /// `limits.gate_exclude_packages` by run/eval layers; the
+    /// workspace's own `default-members` narrows the same way
+    /// with no config. Touching an excluded package expands
+    /// the terminal gate to the full workspace.
+    pub gate_exclude_packages: Vec<String>,
     /// Operator-pinned strength tiers from `.ai/agent_roles.json`
     /// (role slug -> tier, ADR-081). A pin beats derivation for
     /// that role entirely: step sizing and harness weight follow
@@ -316,6 +324,7 @@ impl LivePlannerConfig {
             role_call_timeout_ms: BTreeMap::new(),
             transport_retry_budget_ms: va_core::agent_roles::DEFAULT_TRANSPORT_RETRY_BUDGET_MS,
             test_selection_always_full: false,
+            gate_exclude_packages: Vec::new(),
             role_tier_overrides: BTreeMap::new(),
             model_signals: BTreeMap::new(),
             role_model_hints: BTreeMap::new(),
@@ -2445,7 +2454,7 @@ impl LiveRouterPlanner {
         out.push_str(&format!(
             "Language: {}. Verification: {}\n",
             language.label(),
-            language.verification_command(&self.config.repo_root)
+            self.canonical_verification_command()
         ));
         // Patch guardrails and the judge note are writer/reviewer
         // apparatus; Boss, Chat, and Agent do not receive them.
@@ -4713,6 +4722,30 @@ impl LiveRouterPlanner {
                 })
                 .and_then(|(recipe, atomic)| {
                     resolve_slice_spec(&value, &inherited_success, &code_model)
+                        .and_then(|spec| {
+                            // ADR-154: a declared success check
+                            // must not re-expand the scoped gate
+                            // to the full workspace; the denial
+                            // names the exact scoped command.
+                            if spec.success_declared {
+                                let scope = resolve_gate_scope(
+                                    &self.config.repo_root,
+                                    &self.config.gate_exclude_packages,
+                                );
+                                let check =
+                                    self.language().verification_command(&self.config.repo_root);
+                                let test = self.language().test_command(&self.config.repo_root);
+                                if let Some(detail) = scope.declared_success_denial(
+                                    &spec.success_check,
+                                    &check,
+                                    test.as_deref(),
+                                    &self.gate_touched_paths(&scope),
+                                ) {
+                                    return Err(detail);
+                                }
+                            }
+                            Ok(spec)
+                        })
                         .map(|spec| (recipe, atomic, spec))
                         .map_err(|detail| ("spec", detail))
                 });
@@ -8934,8 +8967,38 @@ impl LiveRouterPlanner {
     /// language resolves to Rust and falls back to `cargo check
     /// --all-targets`, which fails on a non-Rust workspace — fail-closed
     /// by a failing command, not by silence (ADR-028).
+    /// Touched paths for the ADR-154 gate-scope expansion:
+    /// this segment's writes union the git-visible dirty set
+    /// (earlier segments and outside edits), so the planner
+    /// gate expands the first time instead of the engine
+    /// backstop re-running the full workspace after a scoped
+    /// pass. Outside a repository the segment-local set is
+    /// the only truth available — the same boundary ADR-142
+    /// binds evidence by.
+    fn gate_touched_paths(&self, scope: &crate::baseline::GateScope) -> Vec<PathBuf> {
+        let mut touched: Vec<PathBuf> = self.changed_files.iter().cloned().collect();
+        if !scope.excludes_anything() {
+            return touched;
+        }
+        if let Some(dirty) = crate::review::Reviewer::new(&self.config.repo_root).changed_paths() {
+            for path in dirty {
+                if !touched.contains(&path) {
+                    touched.push(path);
+                }
+            }
+        }
+        touched
+    }
+
     fn canonical_verification_command(&self) -> String {
-        self.language().verification_command(&self.config.repo_root)
+        let check = self.language().verification_command(&self.config.repo_root);
+        let test = self.language().test_command(&self.config.repo_root);
+        let scope = resolve_gate_scope(&self.config.repo_root, &self.config.gate_exclude_packages);
+        scope
+            .commands_for_touched(&check, test.as_deref(), &self.gate_touched_paths(&scope))
+            .into_iter()
+            .next()
+            .unwrap_or(check)
     }
 
     /// The workspace language's canonical test command, if it has
@@ -8944,7 +9007,13 @@ impl LiveRouterPlanner {
     /// (C, or TypeScript with no test script) and the check alone
     /// stands — the gate degrades to ADR-028, never to no gate.
     fn canonical_test_command(&self) -> Option<String> {
-        self.language().test_command(&self.config.repo_root)
+        let check = self.language().verification_command(&self.config.repo_root);
+        let test = self.language().test_command(&self.config.repo_root)?;
+        let scope = resolve_gate_scope(&self.config.repo_root, &self.config.gate_exclude_packages);
+        scope
+            .commands_for_touched(&check, Some(&test), &self.gate_touched_paths(&scope))
+            .into_iter()
+            .nth(1)
     }
 
     /// ADR-099 selection decision: (selected, total, reason,

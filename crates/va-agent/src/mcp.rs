@@ -250,13 +250,13 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_roles",
-                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat, finder) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth, transport_retry_budget_ms: per-step wall-clock budget for transport retries/fallbacks, 10000..=600000, default 180000; absent from get output means the default). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error, a role may declare an optional \"max_tokens\" output cap (1..=131072) that wins over the 16384 default for that role, and a role may declare an optional \"call_timeout_ms\" per-call completion timeout (10000..=600000) that wins over the 180000 default for that role. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
+                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat, finder) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth, transport_retry_budget_ms: per-step wall-clock budget for transport retries/fallbacks, 10000..=600000, default 180000; gate_exclude_packages: array of cargo workspace package names the canonical gate may skip while untouched, e.g. a heavy GUI crate — touching an excluded package or any Cargo manifest expands the terminal gate to the full workspace; absent from get output means the default). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error, a role may declare an optional \"max_tokens\" output cap (1..=131072) that wins over the 16384 default for that role, and a role may declare an optional \"call_timeout_ms\" per-call completion timeout (10000..=600000) that wins over the 180000 default for that role. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "action": { "type": "string", "enum": ["get", "validate", "set"], "description": "get: show the effective map; validate: check it against the live Router list; set: persist roles/limits" },
                             "roles": { "type": "object", "description": "For set: {role: {model, effort?}} — only the given roles change" },
-                            "limits": { "type": "object", "description": "For set: {max_steps?, max_cost_micros?, run_timeout_ms?, max_depth?, transport_retry_budget_ms? (10000..=600000)}" }
+                            "limits": { "type": "object", "description": "For set: {max_steps?, max_cost_micros?, run_timeout_ms?, max_depth?, transport_retry_budget_ms? (10000..=600000), gate_exclude_packages? (array of cargo package names)}" }
                         },
                         "required": ["action"]
                     }
@@ -1476,6 +1476,23 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     }
                     if let Some(obj) = args.get("limits").and_then(|v| v.as_object()) {
                         for (key, v) in obj {
+                            // ADR-154: the one array-shaped limit;
+                            // names are validated fail-closed by
+                            // the strict round-trip parse below.
+                            if key == "gate_exclude_packages" {
+                                let arr = v.as_array().ok_or_else(|| {
+                                    json!({"code": -32602, "message": "Limit `gate_exclude_packages` must be an array of package names"})
+                                })?;
+                                let mut names = Vec::new();
+                                for item in arr {
+                                    let name = item.as_str().ok_or_else(|| {
+                                        json!({"code": -32602, "message": "Limit `gate_exclude_packages` entries must be package-name strings"})
+                                    })?;
+                                    names.push(name.to_string());
+                                }
+                                roles.limits.gate_exclude_packages = names;
+                                continue;
+                            }
                             let n = v.as_u64().ok_or_else(|| {
                                 json!({"code": -32602, "message": format!("Limit `{key}` must be a non-negative integer")})
                             })?;
@@ -1496,7 +1513,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                 }
                                 other => {
                                     return Err(
-                                        json!({"code": -32602, "message": format!("Unknown limit `{other}` (expected max_steps|max_cost_micros|run_timeout_ms|max_depth|transport_retry_budget_ms)")}),
+                                        json!({"code": -32602, "message": format!("Unknown limit `{other}` (expected max_steps|max_cost_micros|run_timeout_ms|max_depth|transport_retry_budget_ms|gate_exclude_packages)")}),
                                     );
                                 }
                             }
@@ -3682,6 +3699,7 @@ mod tests {
             "role_map_valid",
             "caps_set",
             "depth_sane",
+            "gate_scope",
             "router_reachable",
             "models_resolvable",
             "vibe_local_reachable",

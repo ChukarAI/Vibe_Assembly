@@ -586,6 +586,529 @@ pub fn store_baseline_cache(root: &Path, baseline: &GateBaseline) {
     }
 }
 
+/// Gate package scope (ADR-154): which cargo workspace
+/// members the canonical gate may skip while untouched, and
+/// when it must expand back to the whole workspace.
+///
+/// The measured loss: on a fresh workspace the cold baseline
+/// and gate compile every member, including a GUI member and
+/// its whole dependency graph, before any patch exists — the
+/// segment deadline dies on compilation unrelated to the task.
+/// Two stated sources may narrow the scope, never a heuristic:
+/// the workspace's own `default-members` (cargo already
+/// applies it to the bare canonical commands) and the
+/// operator's `limits.gate_exclude_packages`. Exclusion is
+/// scope, not silence: a touched file inside an excluded
+/// member, any Cargo manifest, or an unmappable `.rs` file
+/// expands the gate to `--workspace` (every member), and the
+/// baseline — captured scoped — then carries no signature
+/// exclusion to the expanded commands (exact-command matching;
+/// named tests proven failing pre-patch stay excluded), so
+/// evidence stays fail-closed. Anything unparseable or
+/// inconsistent drops the narrowing and, when cargo would
+/// otherwise apply `default-members` the harness cannot map,
+/// forces the explicit full-workspace commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateScope {
+    /// Excluded member package names, sorted.
+    excluded: Vec<String>,
+    /// Every member as (package name, workspace-relative dir
+    /// with forward slashes; `"."` for a root package).
+    members: Vec<(String, String)>,
+    /// The operator config contributed an exclusion, so the
+    /// base commands must spell `--workspace --exclude ...`
+    /// (bare commands would not apply the config, and plain
+    /// `--workspace` would re-include default-excluded
+    /// members).
+    config_applied: bool,
+    /// Parse uncertainty while cargo might narrow on its own:
+    /// base commands are the explicit full workspace.
+    force_full: bool,
+    /// One stated sentence for the baseline detail; empty when
+    /// the gate is the plain full workspace and nothing was
+    /// configured.
+    pub note: String,
+}
+
+impl GateScope {
+    fn plain(note: String, force_full: bool) -> Self {
+        Self {
+            excluded: Vec::new(),
+            members: Vec::new(),
+            config_applied: false,
+            force_full,
+            note,
+        }
+    }
+
+    /// Whether any member is excluded from the base gate.
+    pub fn excludes_anything(&self) -> bool {
+        !self.excluded.is_empty()
+    }
+
+    fn scoped_command(&self, command: &str, full: bool) -> String {
+        let is_check = command == "cargo check --all-targets";
+        let is_test = command == "cargo test";
+        if !is_check && !is_test {
+            return command.to_string();
+        }
+        if full || self.force_full {
+            return format!("{command} --workspace");
+        }
+        if self.config_applied {
+            let excludes = self
+                .excluded
+                .iter()
+                .map(|name| format!(" --exclude {name}"))
+                .collect::<String>();
+            return format!("{command} --workspace{excludes}");
+        }
+        // Default-members narrowing only: cargo applies it to
+        // the bare command itself.
+        command.to_string()
+    }
+
+    /// The base canonical gate commands: scoped to the
+    /// non-excluded members. Baseline capture and the
+    /// pre-patch prompt use these.
+    pub fn base_commands(&self, check: &str, test: Option<&str>) -> Vec<String> {
+        let mut commands = vec![self.scoped_command(check, false)];
+        if let Some(test) = test {
+            commands.push(self.scoped_command(test, false));
+        }
+        commands
+    }
+
+    /// Whether the touched paths force the whole workspace
+    /// back into the gate (ADR-154 expansion rule).
+    pub fn expanded_for_touched(&self, touched: &[PathBuf]) -> bool {
+        if self.excluded.is_empty() {
+            return false;
+        }
+        touched.iter().any(|path| {
+            let rel = path.to_string_lossy().replace('\\', "/");
+            let rel = rel.strip_prefix("./").unwrap_or(&rel);
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            // Manifests and build config shape every member's
+            // compilation, excluded ones included.
+            if name == "Cargo.toml"
+                || name == "Cargo.lock"
+                || name == "rust-toolchain.toml"
+                || name == "rust-toolchain"
+                || (rel.contains(".cargo/") && (name == "config.toml" || name == "config"))
+            {
+                return true;
+            }
+            // Owning member = longest matching dir prefix; a
+            // root package (".") owns everything not claimed
+            // by a nested member.
+            let owner = self
+                .members
+                .iter()
+                .filter(|(_, dir)| dir == "." || rel == dir || rel.starts_with(&format!("{dir}/")))
+                .max_by_key(|(_, dir)| dir.len());
+            match owner {
+                Some((member, _)) => self.excluded.iter().any(|e| e == member),
+                // Unmappable source could belong to an excluded
+                // member the parse missed; docs and data files
+                // cannot break its compilation.
+                None => name.ends_with(".rs"),
+            }
+        })
+    }
+
+    /// The gate commands for a tree whose touched paths are
+    /// known: base scope, or the full workspace when the
+    /// expansion rule fires.
+    pub fn commands_for_touched(
+        &self,
+        check: &str,
+        test: Option<&str>,
+        touched: &[PathBuf],
+    ) -> Vec<String> {
+        let full = self.expanded_for_touched(touched);
+        let mut commands = vec![self.scoped_command(check, full)];
+        if let Some(test) = test {
+            commands.push(self.scoped_command(test, full));
+        }
+        commands
+    }
+
+    /// Every command string that counts as the terminal gate
+    /// (base scope and expanded full workspace), so evidence
+    /// recorded under either shape is recognised; the Done
+    /// backstop separately refuses scoped evidence when the
+    /// touched tree required the full workspace.
+    pub fn terminal_variants(&self, check: &str, test: Option<&str>) -> Vec<String> {
+        let terminal = test.unwrap_or(check);
+        let mut variants = vec![
+            self.scoped_command(terminal, false),
+            self.scoped_command(terminal, true),
+        ];
+        variants.sort();
+        variants.dedup();
+        variants
+    }
+
+    /// Denial for a Boss-declared success check that re-expands
+    /// the gate to the full workspace while the touched tree
+    /// does not require it (ADR-154, dogfood-measured: the
+    /// Boss declared `cargo check --all-targets --workspace`
+    /// for a va-core patch and the cold desktop compile ate
+    /// the deadline the scope had just saved). The terminal
+    /// gate expands on its own when an excluded package is
+    /// touched, so the declared check never needs the wider
+    /// shape; the denial names the exact scoped command.
+    pub fn declared_success_denial(
+        &self,
+        success: &str,
+        check: &str,
+        test: Option<&str>,
+        touched: &[PathBuf],
+    ) -> Option<String> {
+        if !self.excludes_anything() {
+            return None;
+        }
+        let required = self.commands_for_touched(check, test, touched);
+        if required.iter().any(|cmd| cmd == success) {
+            return None;
+        }
+        let full = [
+            Some(self.scoped_command(check, true)),
+            test.map(|t| self.scoped_command(t, true)),
+        ];
+        if !full.iter().flatten().any(|cmd| cmd == success) {
+            return None;
+        }
+        Some(format!(
+            "spec.success `{success}` expands the gate to the full workspace, but the gate scope excludes {} while untouched (ADR-154); declare the canonical scoped check `{}` or null — touching an excluded package expands the terminal gate automatically",
+            self.excluded
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            required.first().map(String::as_str).unwrap_or(check)
+        ))
+    }
+}
+
+/// Quoted strings inside a TOML value fragment (basic and
+/// literal strings; escapes only need to not end the string
+/// early for the manifest shapes read here).
+fn toml_quoted_strings(fragment: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = fragment.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '\'' {
+            let mut value = String::new();
+            let mut escaped = false;
+            for inner in chars.by_ref() {
+                if escaped {
+                    value.push(inner);
+                    escaped = false;
+                } else if inner == '\\' && c == '"' {
+                    escaped = true;
+                } else if inner == c {
+                    break;
+                } else {
+                    value.push(inner);
+                }
+            }
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// The raw value text of `key` inside `[section]`, joining
+/// continuation lines until brackets balance. `None` when the
+/// section or key is absent. Deliberately a manifest-shape
+/// reader, not a TOML parser: anything it cannot read makes
+/// the caller fail closed to the full gate.
+/// The section name of a TOML header line, tolerating inner
+/// whitespace and a trailing comment (`[ workspace ] # x`).
+/// Array-of-tables headers (`[[bin]]`) return their name too;
+/// they simply never match the sections read here.
+fn toml_section_header(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('[')?;
+    let end = inner.find(']')?;
+    let name = inner[..end].trim().trim_start_matches('[').trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn toml_section_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut in_section = false;
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_section = toml_section_header(trimmed).as_deref() == Some(section);
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix(key) else {
+            continue;
+        };
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let mut value = value.trim().to_string();
+        while value.matches('[').count() > value.matches(']').count() {
+            match lines.next() {
+                Some(next) => {
+                    value.push('\n');
+                    value.push_str(next.trim());
+                }
+                None => break,
+            }
+        }
+        return Some(value);
+    }
+    None
+}
+
+fn toml_section_array(text: &str, section: &str, key: &str) -> Option<Vec<String>> {
+    let value = toml_section_value(text, section, key)?;
+    let value = value.trim();
+    if !value.starts_with('[') {
+        return None;
+    }
+    Some(toml_quoted_strings(value))
+}
+
+fn normalize_member_dir(dir: &str) -> String {
+    let dir = dir.trim().trim_end_matches('/');
+    let dir = dir.strip_prefix("./").unwrap_or(dir);
+    if dir.is_empty() {
+        ".".to_string()
+    } else {
+        dir.replace('\\', "/")
+    }
+}
+
+/// Resolve the gate scope for one workspace root from its
+/// manifest and the operator's configured exclusions.
+/// Fail-closed throughout: uncertainty means the full gate,
+/// stated in `note` whenever anything was configured or
+/// cargo might narrow on its own.
+pub fn resolve_gate_scope(root: &Path, config_excludes: &[String]) -> GateScope {
+    let configured = !config_excludes.is_empty();
+    let Ok(manifest) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+        let note = if configured {
+            "gate_exclude_packages ignored: no readable Cargo.toml at the workspace root, so the gate runs unscoped".to_string()
+        } else {
+            String::new()
+        };
+        return GateScope::plain(note, false);
+    };
+    let mentions_default_members = manifest.contains("default-members");
+    let uncertain = |why: &str| {
+        GateScope::plain(
+            format!(
+                "gate scope unresolved ({why}); the gate runs on the full workspace{}",
+                if configured {
+                    " and gate_exclude_packages is ignored"
+                } else {
+                    ""
+                }
+            ),
+            // Bare commands would let cargo apply a
+            // default-members narrowing the harness cannot
+            // map to touched files; spell the full workspace.
+            mentions_default_members || configured,
+        )
+    };
+    let has_workspace = manifest
+        .lines()
+        .any(|line| toml_section_header(line).as_deref() == Some("workspace"));
+    let root_package = toml_section_value(&manifest, "package", "name")
+        .and_then(|value| toml_quoted_strings(&value).into_iter().next());
+    if !has_workspace && mentions_default_members {
+        // Cargo would apply a narrowing (dotted key, inline
+        // table, shape this reader cannot map) that the gate
+        // could not expand on touch: spell the full workspace.
+        return uncertain("default-members is present without a readable [workspace] section");
+    }
+    if !has_workspace {
+        // Single package: nothing to scope. Excluding the only
+        // package would leave no gate at all.
+        let note = if configured {
+            "gate_exclude_packages ignored: this is a single-package workspace, so the gate runs unscoped".to_string()
+        } else {
+            String::new()
+        };
+        return GateScope::plain(note, false);
+    }
+    let Some(member_entries) = toml_section_array(&manifest, "workspace", "members") else {
+        return uncertain("workspace members are not a readable array");
+    };
+    let workspace_exclude =
+        toml_section_array(&manifest, "workspace", "exclude").unwrap_or_default();
+    let mut member_dirs: Vec<String> = Vec::new();
+    for entry in &member_entries {
+        if let Some(prefix) = entry.strip_suffix("/*") {
+            if prefix.contains('*') {
+                return uncertain("unsupported workspace member glob");
+            }
+            let prefix = normalize_member_dir(prefix);
+            let base = if prefix == "." {
+                root.to_path_buf()
+            } else {
+                root.join(&prefix)
+            };
+            let Ok(entries) = std::fs::read_dir(&base) else {
+                return uncertain("workspace member glob directory is unreadable");
+            };
+            let mut expanded: Vec<String> = entries
+                .flatten()
+                .filter(|e| e.path().join("Cargo.toml").is_file())
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let dir = if prefix == "." {
+                        name
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    let excluded = workspace_exclude.iter().any(|x| {
+                        let x = normalize_member_dir(x);
+                        dir == x || dir.starts_with(&format!("{x}/"))
+                    });
+                    (!excluded).then_some(dir)
+                })
+                .collect();
+            expanded.sort();
+            member_dirs.extend(expanded);
+        } else if entry.contains('*') {
+            return uncertain("unsupported workspace member glob");
+        } else {
+            member_dirs.push(normalize_member_dir(entry));
+        }
+    }
+    if root_package.is_some() && !member_dirs.iter().any(|d| d == ".") {
+        member_dirs.push(".".to_string());
+    }
+    member_dirs.sort();
+    member_dirs.dedup();
+    if member_dirs.is_empty() {
+        return uncertain("workspace has no readable members");
+    }
+    let mut members: Vec<(String, String)> = Vec::new();
+    for dir in &member_dirs {
+        let name = if dir == "." {
+            root_package.clone()
+        } else {
+            std::fs::read_to_string(root.join(dir).join("Cargo.toml"))
+                .ok()
+                .and_then(|text| toml_section_value(&text, "package", "name"))
+                .and_then(|value| toml_quoted_strings(&value).into_iter().next())
+        };
+        let Some(name) = name.filter(|n| !n.is_empty()) else {
+            return uncertain("a workspace member manifest has no readable package name");
+        };
+        if members.iter().any(|(existing, _)| existing == &name) {
+            return uncertain("duplicate workspace member package name");
+        }
+        members.push((name, dir.clone()));
+    }
+    // Default-members narrowing: members cargo itself would
+    // skip for the bare canonical commands.
+    let mut excluded: Vec<String> = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
+    if let Some(defaults) = toml_section_array(&manifest, "workspace", "default-members") {
+        let default_dirs: Vec<String> = defaults.iter().map(|d| normalize_member_dir(d)).collect();
+        if default_dirs.is_empty()
+            || default_dirs
+                .iter()
+                .any(|d| !member_dirs.iter().any(|m| m == d))
+        {
+            return uncertain("default-members does not name workspace members");
+        }
+        for (name, dir) in &members {
+            if !default_dirs.iter().any(|d| d == dir) {
+                excluded.push(name.clone());
+            }
+        }
+        if !excluded.is_empty() {
+            sources.push("workspace default-members".to_string());
+        }
+    } else if mentions_default_members {
+        return uncertain("default-members is not a readable array");
+    }
+    // Operator-configured narrowing, validated against the
+    // actual members: a typo drops the config exclusion
+    // entirely (fuller gate), never a silent partial scope.
+    let mut config_applied = false;
+    let mut config_note = String::new();
+    if configured {
+        let unknown: Vec<&String> = config_excludes
+            .iter()
+            .filter(|name| !members.iter().any(|(member, _)| member == *name))
+            .collect();
+        if !unknown.is_empty() {
+            config_note = format!(
+                "gate_exclude_packages ignored: {} is not a workspace member",
+                unknown
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        } else {
+            let mut union = excluded.clone();
+            for name in config_excludes {
+                if !union.iter().any(|e| e == name) {
+                    union.push(name.clone());
+                }
+            }
+            if union.len() >= members.len() {
+                config_note =
+                    "gate_exclude_packages ignored: it would exclude every workspace member and leave no gate"
+                        .to_string();
+            } else {
+                excluded = union;
+                config_applied = true;
+                sources.push("limits.gate_exclude_packages".to_string());
+            }
+        }
+    }
+    excluded.sort();
+    excluded.dedup();
+    if excluded.len() >= members.len() {
+        return uncertain("the gate scope would exclude every workspace member");
+    }
+    let mut note = String::new();
+    if !excluded.is_empty() {
+        note = format!(
+            "gate scope excludes {} ({}); a patch touching an excluded package or any Cargo manifest expands the terminal gate to the full workspace, and baseline signature exclusions do not carry to the expanded commands",
+            excluded
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            sources.join(" + ")
+        );
+    }
+    if !config_note.is_empty() {
+        if !note.is_empty() {
+            note.push_str("; ");
+        }
+        note.push_str(&config_note);
+    }
+    GateScope {
+        excluded,
+        members,
+        config_applied,
+        force_full: false,
+        note,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,6 +1379,190 @@ mod tests {
 
         let stale = load_baseline_cache(&root, "other-fp", &commands).unwrap_err();
         assert!(stale.contains("fingerprint changed"), "{stale}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn scope_workspace(tag: &str, root_manifest: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("va-gate-scope-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, name) in [("crates/core", "core"), ("crates/gui", "gui")] {
+            std::fs::create_dir_all(root.join(dir).join("src")).unwrap();
+            std::fs::write(
+                root.join(dir).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("Cargo.toml"), root_manifest).unwrap();
+        root
+    }
+
+    #[test]
+    fn gate_scope_default_members_scopes_base_and_expands_on_touch() {
+        let root = scope_workspace(
+            "default",
+            "[workspace]\nmembers = [\"crates/core\", \"crates/gui\"]\ndefault-members = [\"crates/core\"]\n",
+        );
+        let scope = resolve_gate_scope(&root, &[]);
+        assert!(scope.excludes_anything());
+        assert!(scope.note.contains("`gui`"), "{}", scope.note);
+        // Bare commands: cargo applies default-members itself.
+        assert_eq!(
+            scope.base_commands("cargo check --all-targets", Some("cargo test")),
+            vec!["cargo check --all-targets", "cargo test"]
+        );
+        let untouched = vec![PathBuf::from("crates/core/src/lib.rs")];
+        assert!(!scope.expanded_for_touched(&untouched));
+        for touched in [
+            vec![PathBuf::from("crates/gui/src/main.rs")],
+            vec![PathBuf::from("crates/core/Cargo.toml")],
+            vec![PathBuf::from("Cargo.lock")],
+            vec![PathBuf::from("stray.rs")],
+        ] {
+            assert!(scope.expanded_for_touched(&touched), "{touched:?}");
+            assert_eq!(
+                scope.commands_for_touched(
+                    "cargo check --all-targets",
+                    Some("cargo test"),
+                    &touched
+                ),
+                vec![
+                    "cargo check --all-targets --workspace",
+                    "cargo test --workspace"
+                ]
+            );
+        }
+        // A doc outside every member does not expand the gate.
+        assert!(!scope.expanded_for_touched(&[PathBuf::from("README.md")]));
+        assert_eq!(
+            scope.terminal_variants("cargo check --all-targets", Some("cargo test")),
+            vec!["cargo test", "cargo test --workspace"]
+        );
+        // A Boss-declared full-workspace success check is
+        // denied while untouched, naming the scoped command;
+        // once the excluded member is touched it is required.
+        let denial = scope
+            .declared_success_denial(
+                "cargo check --all-targets --workspace",
+                "cargo check --all-targets",
+                Some("cargo test"),
+                &untouched,
+            )
+            .expect("full-workspace declared check must be denied");
+        assert!(denial.contains("`gui`"), "{denial}");
+        assert!(denial.contains("`cargo check --all-targets`"), "{denial}");
+        assert!(scope
+            .declared_success_denial(
+                "cargo check --all-targets --workspace",
+                "cargo check --all-targets",
+                Some("cargo test"),
+                &[PathBuf::from("crates/gui/src/lib.rs")],
+            )
+            .is_none());
+        assert!(scope
+            .declared_success_denial(
+                "cargo test -p core",
+                "cargo check --all-targets",
+                Some("cargo test"),
+                &untouched,
+            )
+            .is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gate_scope_config_exclude_spells_workspace_exclude_and_validates() {
+        let root = scope_workspace("config", "[workspace]\nmembers = [\"crates/*\"]\n");
+        let scope = resolve_gate_scope(&root, &["gui".to_string()]);
+        assert_eq!(
+            scope.base_commands("cargo check --all-targets", Some("cargo test")),
+            vec![
+                "cargo check --all-targets --workspace --exclude gui",
+                "cargo test --workspace --exclude gui"
+            ]
+        );
+        assert!(
+            scope.note.contains("gate_exclude_packages"),
+            "{}",
+            scope.note
+        );
+        // A typo drops the exclusion entirely, stated.
+        let typo = resolve_gate_scope(&root, &["guj".to_string()]);
+        assert!(!typo.excludes_anything());
+        assert!(
+            typo.note.contains("not a workspace member"),
+            "{}",
+            typo.note
+        );
+        assert_eq!(
+            typo.base_commands("cargo check --all-targets", Some("cargo test")),
+            vec!["cargo check --all-targets", "cargo test"]
+        );
+        // Excluding everything leaves no gate: refused.
+        let all = resolve_gate_scope(&root, &["core".to_string(), "gui".to_string()]);
+        assert!(!all.excludes_anything());
+        assert!(all.note.contains("every workspace member"), "{}", all.note);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gate_scope_unparseable_default_members_forces_full_workspace() {
+        let root = scope_workspace(
+            "uncertain",
+            "[workspace]\nmembers = [\"crates/core\", \"crates/gui\"]\ndefault-members = [\"crates/nope\"]\n",
+        );
+        let scope = resolve_gate_scope(&root, &[]);
+        assert!(!scope.excludes_anything());
+        assert!(scope.note.contains("full workspace"), "{}", scope.note);
+        assert_eq!(
+            scope.base_commands("cargo check --all-targets", Some("cargo test")),
+            vec![
+                "cargo check --all-targets --workspace",
+                "cargo test --workspace"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gate_scope_spaced_headers_parse_and_unmappable_narrowing_forces_full() {
+        // `[ workspace ]` is valid TOML cargo honours; the
+        // reader must map it, not silently inherit cargo's
+        // narrowing with no touch expansion.
+        let root = scope_workspace(
+            "spaced",
+            "[ workspace ] # ws\nmembers = [\"crates/core\", \"crates/gui\"]\ndefault-members = [\"crates/core\"]\n",
+        );
+        let scope = resolve_gate_scope(&root, &[]);
+        assert!(scope.excludes_anything(), "{}", scope.note);
+        assert!(scope.expanded_for_touched(&[PathBuf::from("crates/gui/src/lib.rs")]));
+        // Build config shapes every member's compilation.
+        for touched in [
+            ".cargo/config.toml",
+            "rust-toolchain.toml",
+            "crates/core/rust-toolchain",
+        ] {
+            assert!(
+                scope.expanded_for_touched(&[PathBuf::from(touched)]),
+                "{touched}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        // A dotted-key narrowing cargo applies but this reader
+        // cannot map forces the explicit full workspace.
+        let root = scope_workspace(
+            "dotted",
+            "workspace.members = [\"crates/core\", \"crates/gui\"]\nworkspace.default-members = [\"crates/core\"]\n",
+        );
+        let scope = resolve_gate_scope(&root, &[]);
+        assert!(!scope.excludes_anything());
+        assert_eq!(
+            scope.base_commands("cargo check --all-targets", Some("cargo test")),
+            vec![
+                "cargo check --all-targets --workspace",
+                "cargo test --workspace"
+            ]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

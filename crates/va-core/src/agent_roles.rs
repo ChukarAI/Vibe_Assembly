@@ -327,6 +327,17 @@ pub struct AgentLimits {
     /// optional, written only when `off`, fail-closed on an
     /// unknown slug.
     pub baseline_off: bool,
+    /// Cargo workspace packages the canonical gate may skip
+    /// while they are untouched (ADR-154):
+    /// `limits.gate_exclude_packages` (array of package names).
+    /// A heavy member (a GUI crate and its dependency graph)
+    /// otherwise makes every cold baseline/gate compile it.
+    /// Exclusion is scope, not silence: a patch touching an
+    /// excluded package (or any Cargo manifest) expands the
+    /// terminal gate back to the whole workspace, and an
+    /// unknown package name drops the exclusion entirely.
+    /// Additive optional, written only when non-empty.
+    pub gate_exclude_packages: Vec<String>,
 }
 
 impl Default for AgentLimits {
@@ -341,6 +352,7 @@ impl Default for AgentLimits {
             test_selection_always_full: false,
             known_failing_tests: Vec::new(),
             baseline_off: false,
+            gate_exclude_packages: Vec::new(),
         }
     }
 }
@@ -831,6 +843,48 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                 out.limits.known_failing_tests = names;
                 continue;
             }
+            if key == "gate_exclude_packages" {
+                if version != u64::from(AGENT_ROLES_VERSION) {
+                    return Err(format!(
+                        "invalid {AGENT_ROLES_FILE}: `gate_exclude_packages` needs schema version {AGENT_ROLES_VERSION}"
+                    ));
+                }
+                let arr = v.as_array().ok_or_else(|| {
+                    format!(
+                        "invalid {AGENT_ROLES_FILE}: `gate_exclude_packages` must be an array of package names"
+                    )
+                })?;
+                if arr.len() > 64 {
+                    return Err(format!(
+                        "invalid {AGENT_ROLES_FILE}: `gate_exclude_packages` names more than 64 packages"
+                    ));
+                }
+                let mut names: Vec<String> = Vec::new();
+                for item in arr {
+                    // Package names only, never shell text: the
+                    // names ride into the canonical gate command
+                    // verbatim, so anything outside cargo's own
+                    // name charset fails closed here.
+                    let name = item
+                        .as_str()
+                        .filter(|n| {
+                            !n.is_empty()
+                                && n.len() <= 64
+                                && n.chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "invalid {AGENT_ROLES_FILE}: `gate_exclude_packages` entries must be cargo package names (letters, digits, `-`, `_`)"
+                            )
+                        })?;
+                    if !names.iter().any(|n| n == name) {
+                        names.push(name.to_string());
+                    }
+                }
+                out.limits.gate_exclude_packages = names;
+                continue;
+            }
             if key == "sandbox_mode" {
                 if version != u64::from(AGENT_ROLES_VERSION) {
                     return Err(format!(
@@ -1003,6 +1057,19 @@ pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
             ),
         );
     }
+    if !roles.limits.gate_exclude_packages.is_empty() {
+        limits.insert(
+            "gate_exclude_packages".to_string(),
+            Value::Array(
+                roles
+                    .limits
+                    .gate_exclude_packages
+                    .iter()
+                    .map(|n| Value::String(n.clone()))
+                    .collect(),
+            ),
+        );
+    }
     if roles.limits.transport_retry_budget_ms != DEFAULT_TRANSPORT_RETRY_BUDGET_MS {
         limits.insert(
             "transport_retry_budget_ms".to_string(),
@@ -1034,6 +1101,15 @@ pub fn load_agent_roles(root: &Path) -> Result<Option<AgentRoles>, String> {
 /// Persist the role map atomically.
 pub fn save_agent_roles(root: &Path, roles: &AgentRoles) -> Result<(), String> {
     let path = roles_path(root);
+    if !root.join(".ai").is_dir() {
+        // Cold-drive (ADR-154): a bare "No such file or
+        // directory" left the caller guessing; name the fix.
+        return Err(format!(
+            "cannot write {}: workspace is not initialised (no .ai/ directory under {}); run `vibe-assembly-agent init <name>` in the parent directory first, or start inside a Vibe Assembly workspace",
+            path.display(),
+            root.display()
+        ));
+    }
     AtomicStateSync::write_atomic(&path, serialize_agent_roles(roles).as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
@@ -1714,6 +1790,32 @@ mod tests {
     }
 
     #[test]
+    fn limits_gate_exclude_packages_parses_round_trips_and_fails_closed() {
+        let doc = r#"{"version": 3, "roles": {},
+            "limits": {"gate_exclude_packages": ["va-desktop", "va-desktop"]}}"#;
+        let roles = parse_agent_roles(doc).unwrap();
+        assert_eq!(roles.limits.gate_exclude_packages, vec!["va-desktop"]);
+        let serialized = serialize_agent_roles(&roles);
+        assert!(
+            serialized.contains("\"gate_exclude_packages\""),
+            "{serialized}"
+        );
+        assert_eq!(parse_agent_roles(&serialized).unwrap(), roles);
+        let plain = parse_agent_roles(r#"{"version": 3, "roles": {}}"#).unwrap();
+        assert!(plain.limits.gate_exclude_packages.is_empty());
+        assert!(!serialize_agent_roles(&plain).contains("gate_exclude_packages"));
+        for bad in [
+            r#"{"version": 3, "roles": {}, "limits": {"gate_exclude_packages": "va-desktop"}}"#,
+            r#"{"version": 3, "roles": {}, "limits": {"gate_exclude_packages": [""]}}"#,
+            r#"{"version": 3, "roles": {}, "limits": {"gate_exclude_packages": ["a; rm -rf ."]}}"#,
+            r#"{"version": 3, "roles": {}, "limits": {"gate_exclude_packages": ["a b"]}}"#,
+            r#"{"version": 2, "roles": {}, "limits": {"gate_exclude_packages": ["va-desktop"]}}"#,
+        ] {
+            assert!(parse_agent_roles(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn version_three_rejects_bad_tier() {
         for (doc, needle) in [
             (
@@ -1988,6 +2090,13 @@ mod tests {
         let parsed = parse_agent_roles(valid_doc()).unwrap();
         save_agent_roles(&dir, &parsed).unwrap();
         assert_eq!(load_agent_roles(&dir).unwrap().unwrap(), parsed);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Uninitialised workspace: the error names the fix,
+        // never a bare OS error (ADR-154 cold-drive).
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = save_agent_roles(&dir, &parsed).unwrap_err();
+        assert!(err.contains("not initialised"), "{err}");
+        assert!(err.contains("init"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

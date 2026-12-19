@@ -7,6 +7,18 @@ members = [
     "crates/va-desktop",
     "crates/va-harness",
 ]
+# Bare cargo commands (and the harness canonical gate, ADR-154)
+# skip the GPUI desktop crate and its dependency graph; build it
+# explicitly with `-p va-desktop`. CI names every package it
+# checks, so desktop evidence there is unchanged, and a harness
+# patch touching crates/va-desktop expands its gate back to
+# `--workspace`.
+default-members = [
+    "crates/va-core",
+    "crates/va-cli",
+    "crates/va-agent",
+    "crates/va-harness",
+]
 
 [workspace.package]
 version = "2.9.0"

@@ -1027,6 +1027,15 @@ pub enum AgentCommand {
         /// resume (ADR-151)
         #[arg(long)]
         transport_retry_budget_ms: Option<u64>,
+        /// Cargo workspace packages the canonical gate may skip
+        /// while untouched (ADR-154): comma list of package
+        /// names, e.g. a heavy GUI crate whose cold compile
+        /// eats the run deadline. A patch touching an excluded
+        /// package (or any Cargo manifest) expands the terminal
+        /// gate back to the full workspace. An empty value
+        /// clears the list
+        #[arg(long)]
+        gate_exclude_packages: Option<String>,
         /// Per-role spend cap in micro-dollars for the --role being set
         /// (0 = no per-role cap; the run-wide cap still applies)
         #[arg(long)]
@@ -1669,6 +1678,14 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 roles.limits.max_depth,
                 roles.limits.transport_retry_budget_ms
             );
+            if !roles.limits.gate_exclude_packages.is_empty() {
+                println!(
+                    " {}gate excludes:{} {} (untouched only; touching one expands the gate to the full workspace)",
+                    style.dim,
+                    style.reset,
+                    roles.limits.gate_exclude_packages.join(", ")
+                );
+            }
             println!();
             ExitCode::SUCCESS
         }
@@ -1683,6 +1700,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             run_timeout_ms,
             max_depth,
             transport_retry_budget_ms,
+            gate_exclude_packages,
             role_cap_micros,
             max_tokens,
             call_timeout_ms,
@@ -1779,6 +1797,16 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 // Range enforced fail-closed by the strict
                 // round-trip parse below (ADR-091/151).
                 roles.limits.transport_retry_budget_ms = *n;
+                changed = true;
+            }
+            if let Some(list) = gate_exclude_packages {
+                // Names validated fail-closed by the strict
+                // round-trip parse below (ADR-154).
+                roles.limits.gate_exclude_packages = list
+                    .split(',')
+                    .map(|name| name.trim().to_string())
+                    .filter(|name| !name.is_empty())
+                    .collect();
                 changed = true;
             }
             if let Some(cap) = role_cap_micros {

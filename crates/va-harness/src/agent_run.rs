@@ -2636,6 +2636,7 @@ fn execute_run(
     config.max_cost_micros = roles.limits.max_cost_micros;
     config.transport_retry_budget_ms = roles.limits.transport_retry_budget_ms;
     config.test_selection_always_full = roles.limits.test_selection_always_full;
+    config.gate_exclude_packages = roles.limits.gate_exclude_packages.clone();
     config.initial_cost_micros = base.cost_micros;
     // Sticky fallbacks from the previous segment (ADR-049): the
     // record carries each role's current model; the planner seeds
@@ -2859,6 +2860,7 @@ fn execute_run(
         .with_sandbox_mode(roles.limits.sandbox_mode)
         .with_max_steps(remaining_steps)
         .with_known_failing_tests(roles.limits.known_failing_tests.clone())
+        .with_gate_exclude_packages(roles.limits.gate_exclude_packages.clone())
         .with_gate_baseline(gate_baseline_setting(
             &roles,
             resumed,

@@ -228,6 +228,52 @@ impl Reviewer {
         index.worktree_tree().ok().filter(|t| !t.is_empty())
     }
 
+    /// Workspace-relative paths differing from HEAD (staged,
+    /// unstaged, and untracked), for gate-scope expansion
+    /// (ADR-154): the touched set must cover earlier segments
+    /// and outside edits, not only this segment's patches.
+    /// `None` outside a repository or when git fails — callers
+    /// fail closed (full gate) on `None`. Run artifacts under
+    /// `.ai/agent_runs` are excluded, matching the tree hash.
+    pub fn changed_paths(&self) -> Option<Vec<PathBuf>> {
+        if !self.is_repository() {
+            return None;
+        }
+        let out = git(
+            &self.repo,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--",
+                ":(exclude).ai/agent_runs",
+            ],
+        )
+        .ok()?;
+        let mut paths = Vec::new();
+        let mut entries = out.split('\0');
+        while let Some(entry) = entries.next() {
+            if entry.len() < 4 {
+                continue;
+            }
+            let (status, path) = entry.split_at(3);
+            if !path.is_empty() {
+                paths.push(PathBuf::from(path));
+            }
+            // Rename/copy entries carry the source path as the
+            // next NUL-separated field; it is touched too.
+            if status.contains('R') || status.contains('C') {
+                if let Some(source) = entries.next() {
+                    if !source.is_empty() {
+                        paths.push(PathBuf::from(source));
+                    }
+                }
+            }
+        }
+        Some(paths)
+    }
+
     /// Parse a unified diff into structured lines with line numbers.
     ///
     /// Added lines are numbered in the new file; removed lines in the old.

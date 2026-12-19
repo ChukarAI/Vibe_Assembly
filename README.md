@@ -94,9 +94,11 @@ cargo install --path crates/va-cli
 cargo install --path crates/va-agent
 ```
 
-A bare `cargo build --release` builds the whole workspace including
-the Windows desktop crate — on Linux use the `-p va-cli -p va-agent`
-form above (that is what CI builds headlessly).
+Bare cargo commands follow the workspace `default-members`
+(`va-core`, `va-cli`, `va-agent`, `va-harness`) and skip the GPUI
+desktop crate and its dependency graph — name it explicitly with
+`-p va-desktop` when you want it (ADR-154). CI still checks, tests,
+and builds every package by name.
 
 Release assets per platform (one shared version; download from the
 [releases page](https://github.com/ChukarAI/Vibe_Assembly/releases) or
@@ -425,11 +427,19 @@ verification command and judge guardrails:
 
 | Lens | Verification example |
 |---|---|
-| Rust | `cargo check --all-targets` |
+| Rust | `cargo check --all-targets` + `cargo test` |
 | C / C++ | `cmake --build build`, `make`, or `cc -fsyntax-only *.c` |
 | Python | `python -m compileall -q .` |
 | TS / JS | `npx tsc --noEmit` or `node --check .` |
 | Go | `go build ./...` |
+
+For a cargo workspace, the gate is scoped to the members the
+workspace itself selects (`default-members`) plus any
+`limits.gate_exclude_packages` in `.ai/agent_roles.json` — a heavy
+GUI member need not cold-compile for an unrelated patch. Touching
+an excluded package (or any Cargo manifest) expands the terminal
+gate back to `--workspace`, and baseline signature exclusions do
+not carry to the expanded commands (ADR-154).
 
 ## The `.ai/` contract
 
@@ -925,7 +935,7 @@ with did-you-mean suggestions for close model/role/run names.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release
+cargo build --release -p va-desktop -p va-cli -p va-agent
 ```
 
 GitHub Actions runs the full workspace on Windows (with unlimited Bash stack)

@@ -38,6 +38,7 @@ use va_core::router_client::{
 use va_core::wire_contract::{
     classify_probe_reply, probe_prompt, resolve_temperature, wire_contract_for, ProbeShape,
 };
+use va_harness::baseline::resolve_gate_scope;
 use va_harness::live_planner::completion_failure_is_fallback_eligible;
 
 /// One pre-flight check.
@@ -315,6 +316,22 @@ fn run_doctor_checks_with(
                 roles.limits.max_depth
             ),
         ));
+    }
+
+    // 4b. Gate scope (ADR-154): which cargo members the
+    // canonical gate skips while untouched, stated before a
+    // run spends its deadline discovering it. The full
+    // workspace is the default; narrowing comes only from the
+    // workspace's default-members or the operator's
+    // limits.gate_exclude_packages.
+    let scope = resolve_gate_scope(root, &roles.limits.gate_exclude_packages);
+    if scope.note.is_empty() {
+        checks.push(DoctorCheck::pass(
+            "gate_scope",
+            "canonical gate covers the full workspace (no excluded packages; workspace default-members or limits.gate_exclude_packages can skip a heavy member while untouched)",
+        ));
+    } else {
+        checks.push(DoctorCheck::pass("gate_scope", scope.note.clone()));
     }
 
     // 5 + 6. Router reachable, and every mapped model resolvable

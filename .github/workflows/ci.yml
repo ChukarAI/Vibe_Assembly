@@ -28,7 +28,9 @@ jobs:
       - name: Run workspace tests
         run: ulimit -s unlimited && cargo test --workspace -j 2
       - name: Build release binaries
-        run: ulimit -s unlimited && cargo build --release -j 2
+        # Explicit packages: default-members excludes va-desktop
+        # from bare cargo commands (ADR-154); CI still builds it.
+        run: ulimit -s unlimited && cargo build --release -p va-desktop -p va-cli -p va-agent -j 2
       - name: Smoke-test release binaries
         run: |
           ./target/release/vibe-assembly.exe --version

@@ -20,8 +20,8 @@ use va_core::modes::{ExecutionMode, LanguageLens};
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::baseline::{
     capture_baseline, failing_test_names, fixed_baseline_tests, judge_gate, load_baseline_cache,
-    store_baseline_cache, workspace_fingerprint, BaselineCommandOutcome, BaselineSource,
-    GateBaseline, GateBaselineSetting,
+    resolve_gate_scope, store_baseline_cache, workspace_fingerprint, BaselineCommandOutcome,
+    BaselineSource, GateBaseline, GateBaselineSetting, GateScope,
 };
 use crate::display_rel_path;
 use crate::experience::StepFailure;
@@ -1164,6 +1164,12 @@ pub struct Engine {
     /// Pre-existing failing test names the gate must not blame
     /// on the change (ADR-109, `limits.known_failing_tests`).
     known_failing_tests: Vec<String>,
+    /// Cargo packages the canonical gate may skip while
+    /// untouched (ADR-154, `limits.gate_exclude_packages`);
+    /// the workspace's own `default-members` narrows the same
+    /// way. Touching an excluded package expands the gate
+    /// back to the full workspace.
+    gate_exclude_packages: Vec<String>,
     /// How this segment obtains its gate baseline (ADR-118).
     /// `Disabled` (the default) keeps eval/desktop/human gate
     /// behaviour byte-identical and emits no baseline event;
@@ -1220,6 +1226,7 @@ impl Engine {
             cancel_file: None,
             current_role: None,
             known_failing_tests: Vec::new(),
+            gate_exclude_packages: Vec::new(),
             baseline_setting: GateBaselineSetting::Disabled,
             baseline: None,
             baseline_fixed_noted: Vec::new(),
@@ -1314,6 +1321,16 @@ impl Engine {
         self
     }
 
+    /// Set the cargo packages the canonical gate may skip
+    /// while untouched (ADR-154). Agent runs fill this from
+    /// `limits.gate_exclude_packages`; empty keeps the plain
+    /// gate (a workspace `default-members` still applies via
+    /// cargo itself, with the same touch expansion).
+    pub fn with_gate_exclude_packages(mut self, names: Vec<String>) -> Self {
+        self.gate_exclude_packages = names;
+        self
+    }
+
     /// Set how this segment obtains its gate baseline
     /// (ADR-118). Agent runs resolve the setting from the
     /// role-map limits and the run record; every other caller
@@ -1330,15 +1347,43 @@ impl Engine {
         self.baseline.as_ref()
     }
 
+    /// The resolved gate package scope for this workspace
+    /// (ADR-154). Resolved fresh from the manifests so a
+    /// manifest patch is never judged under a stale scope;
+    /// the reads are a handful of small files.
+    fn gate_scope(&self) -> GateScope {
+        resolve_gate_scope(&self.repo, &self.gate_exclude_packages)
+    }
+
     /// The canonical gate commands for this workspace, check
     /// first and test second when the language has one — the
-    /// same pair the planner's terminal gate runs.
+    /// same pair the planner's terminal gate runs, scoped to
+    /// the non-excluded workspace members (ADR-154).
     fn canonical_gate_commands(&self) -> Vec<String> {
-        let mut commands = vec![self.language.verification_command(&self.repo)];
-        if let Some(test) = self.language.test_command(&self.repo) {
-            commands.push(test);
+        let check = self.language.verification_command(&self.repo);
+        let test = self.language.test_command(&self.repo);
+        self.gate_scope().base_commands(&check, test.as_deref())
+    }
+
+    /// The gate commands the current tree requires: the base
+    /// scope, expanded to the full workspace when the
+    /// git-visible touched set (earlier segments and outside
+    /// edits included) falls in an excluded package or a
+    /// Cargo manifest (ADR-154). An unreadable touched set
+    /// fails closed to the full workspace.
+    fn required_gate_commands(&self) -> Vec<String> {
+        let check = self.language.verification_command(&self.repo);
+        let test = self.language.test_command(&self.repo);
+        let scope = self.gate_scope();
+        if !scope.excludes_anything() {
+            return scope.base_commands(&check, test.as_deref());
         }
-        commands
+        match self.reviewer.changed_paths() {
+            Some(touched) => scope.commands_for_touched(&check, test.as_deref(), &touched),
+            None => {
+                scope.commands_for_touched(&check, test.as_deref(), &[PathBuf::from("Cargo.toml")])
+            }
+        }
     }
 
     /// Whether a passing `command` completes the canonical
@@ -1346,14 +1391,17 @@ impl Engine {
     /// the language has one, else check), or a selected-test
     /// variant of it (`cargo test -- <names>`).
     fn is_terminal_gate_command(&self, command: &str) -> bool {
-        let commands = self.canonical_gate_commands();
-        let Some(terminal) = commands.last() else {
-            return false;
-        };
-        command == terminal
-            || command
-                .strip_prefix(terminal.as_str())
-                .is_some_and(|rest| rest.starts_with(" --"))
+        let check = self.language.verification_command(&self.repo);
+        let test = self.language.test_command(&self.repo);
+        self.gate_scope()
+            .terminal_variants(&check, test.as_deref())
+            .iter()
+            .any(|terminal| {
+                command == terminal
+                    || command
+                        .strip_prefix(terminal.as_str())
+                        .is_some_and(|rest| rest.starts_with(" --"))
+            })
     }
 
     /// Whether the workspace carries the manifest the
@@ -1556,6 +1604,11 @@ impl Engine {
                 }
             }
         };
+        let mut baseline = baseline;
+        let scope_note = self.gate_scope().note;
+        if !scope_note.is_empty() && !baseline.detail.contains(&scope_note) {
+            baseline.detail = format!("{}; {scope_note}", baseline.detail);
+        }
         self.stats.baseline_duration_ms = baseline.duration_ms;
         self.emit(
             AgentEventKind::GateBaseline {
@@ -2512,22 +2565,35 @@ impl Engine {
             return Ok(());
         }
         let current = self.reviewer.worktree_tree_hash();
-        let fresh = match (&self.gate_evidence, &current) {
-            (Some(evidence), Some(tree)) => &evidence.tree == tree,
+        let commands = self.required_gate_commands();
+        let required_terminal = commands.last().cloned();
+        let fresh = match (&self.gate_evidence, &current, &required_terminal) {
+            (Some(evidence), Some(tree), Some(terminal)) => {
+                &evidence.tree == tree && &evidence.command == terminal
+            }
             _ => false,
         };
         if fresh {
             return Ok(());
         }
-        let reason = match (&self.gate_evidence, &current) {
+        let mut reason = match (&self.gate_evidence, &current) {
+            (Some(evidence), Some(tree)) if &evidence.tree == tree => format!(
+                "gate evidence `{}` does not cover this tree's required gate `{}`",
+                evidence.command,
+                required_terminal.as_deref().unwrap_or("")
+            ),
             (Some(evidence), Some(tree)) => format!(
                 "gate evidence stale: `{}` passed on tree {} but the tree is now {}",
                 evidence.command, evidence.tree, tree
             ),
             _ => "no tree-bound gate evidence for this segment's writes".to_string(),
         };
+        if commands != self.canonical_gate_commands() {
+            reason.push_str(
+                "; gate scope expanded to the full workspace because touched files fall in an excluded package or a Cargo manifest (ADR-154)",
+            );
+        }
         self.stats.stale_gate_reruns += 1;
-        let commands = self.canonical_gate_commands();
         for cmd in &commands {
             self.stats.verifications_run += 1;
             let res = self
@@ -3950,6 +4016,74 @@ mod tests {
         engine.run(&mut session, &mut planner).unwrap();
         assert_eq!(engine.stats().stale_gate_reruns, 0);
         assert_eq!(engine.stats().verifications_run, 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn scoped_gate_pass_cannot_certify_an_excluded_package_touch() {
+        // ADR-154: default-members scopes the bare gate to
+        // `core`; a patch breaking the excluded `gui` member
+        // passes that scoped gate, but Done must expand to the
+        // full workspace and refuse.
+        let repo =
+            std::env::temp_dir().join(format!("va-engine-gate-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        for (dir, name) in [("crates/core", "core"), ("crates/gui", "gui")] {
+            std::fs::create_dir_all(repo.join(dir).join("src")).unwrap();
+            std::fs::write(
+                repo.join(dir).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                repo.join(dir).join("src/lib.rs"),
+                "pub fn v() -> u32 { 1 }\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core\", \"crates/gui\"]\ndefault-members = [\"crates/core\"]\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "-A"],
+            vec!["commit", "-qm", "base"],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .expect("git must be available for these tests");
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        let before = "pub fn v() -> u32 { 1 }\n";
+        let broken = "pub fn v() -> u32 { missing() }\n";
+        let mut engine = Engine::new(&repo).with_gate_baseline(GateBaselineSetting::Off);
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![
+                Action::Rewrite {
+                    path: PathBuf::from("crates/gui/src/lib.rs"),
+                    content: broken.to_string(),
+                    expected_file_hash: crate::patcher::hash_file(before),
+                },
+                Action::Verify {
+                    command: "cargo test".to_string(),
+                },
+                Action::Done,
+            ],
+            index: 0,
+        };
+        let result = engine.run(&mut session, &mut planner);
+        assert!(
+            result.is_err(),
+            "scoped pass must not certify a broken excluded member"
+        );
+        assert_eq!(engine.stats().stale_gate_reruns, 1);
         let _ = std::fs::remove_dir_all(&repo);
     }
 
