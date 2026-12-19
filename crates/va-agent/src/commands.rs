@@ -39,8 +39,8 @@ use va_harness::agent_run::{
     should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    list_run_ids, load_record, now_ms, read_events, read_run_lock, request_cancel, run_diff,
-    summarize_run, CancelOutcome, RunRecord, RunSummary,
+    derive_run_next_action, list_run_ids, load_record, now_ms, read_events, read_run_lock,
+    request_cancel, run_diff, summarize_run, CancelOutcome, RunRecord, RunSummary,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
@@ -1006,6 +1006,14 @@ pub enum AgentCommand {
         /// Maximum Assembly nesting depth (1..=5)
         #[arg(long)]
         max_depth: Option<u32>,
+        /// Per-step transport-retry wall-clock budget in
+        /// milliseconds (10000..=600000, default 180000): how long
+        /// same-model retries and fallback candidates together may
+        /// wait in one step after a transport failure. Raise it
+        /// after a transport_retry_budget_exhausted stop, then
+        /// resume (ADR-151)
+        #[arg(long)]
+        transport_retry_budget_ms: Option<u64>,
         /// Per-role spend cap in micro-dollars for the --role being set
         /// (0 = no per-role cap; the run-wide cap still applies)
         #[arg(long)]
@@ -1639,13 +1647,14 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             }
             println!();
             println!(
-                " {}limits:{} steps {} · cost cap {} µ$ · deadline {} ms · depth {}",
+                " {}limits:{} steps {} · cost cap {} µ$ · deadline {} ms · depth {} · transport retry budget {} ms",
                 style.dim,
                 style.reset,
                 roles.limits.max_steps,
                 roles.limits.max_cost_micros,
                 roles.limits.run_timeout_ms,
-                roles.limits.max_depth
+                roles.limits.max_depth,
+                roles.limits.transport_retry_budget_ms
             );
             println!();
             ExitCode::SUCCESS
@@ -1660,6 +1669,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             max_cost_micros,
             run_timeout_ms,
             max_depth,
+            transport_retry_budget_ms,
             role_cap_micros,
             max_tokens,
             call_timeout_ms,
@@ -1750,6 +1760,12 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             }
             if let Some(n) = max_depth {
                 roles.limits.max_depth = *n;
+                changed = true;
+            }
+            if let Some(n) = transport_retry_budget_ms {
+                // Range enforced fail-closed by the strict
+                // round-trip parse below (ADR-091/151).
+                roles.limits.transport_retry_budget_ms = *n;
                 changed = true;
             }
             if let Some(cap) = role_cap_micros {
@@ -2408,10 +2424,18 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 let Ok(record) = load_record(root, &id) else {
                     continue;
                 };
+                // ADR-151: same structured next move as MCP list.
+                let (stop_reason, budget_kind, resumable, next_action, detail) =
+                    derive_run_next_action(root, &record, now);
                 rows.push(serde_json::json!({
                     "run_id": record.run_id,
                     "mode": record.mode,
                     "status": record.effective_status(now).as_str(),
+                    "stop_reason": stop_reason.as_str(),
+                    "budget_kind": budget_kind.map(|k| k.as_str()),
+                    "resumable": resumable,
+                    "next_action": next_action.as_str(),
+                    "next_action_detail": detail,
                     "steps": record.steps,
                     "cost_micros": record.cost_micros,
                     // ADR-143: cost_micros alone is a measured
@@ -2472,13 +2496,22 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 Ok(r) => r,
                 Err(e) => return agent_error_structured(&e, *json),
             };
+            // ADR-151: status carries the structured next move
+            // on both surfaces, same derivation as summary/MCP.
+            let now = now_ms();
+            let (stop_reason, budget_kind, resumable, next_action, next_action_detail) =
+                derive_run_next_action(root, &record, now);
             if *json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&record).unwrap_or_default()
-                );
+                let mut doc = serde_json::to_value(&record).unwrap_or_default();
+                doc["effective_status"] = serde_json::json!(record.effective_status(now).as_str());
+                doc["stop_reason"] = serde_json::json!(stop_reason.as_str());
+                doc["budget_kind"] = serde_json::json!(budget_kind.map(|k| k.as_str()));
+                doc["resumable"] = serde_json::json!(resumable);
+                doc["next_action"] = serde_json::json!(next_action.as_str());
+                doc["next_action_detail"] = serde_json::json!(next_action_detail);
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
-                let status = record.effective_status(now_ms());
+                let status = record.effective_status(now);
                 let elapsed = record
                     .finished_at_ms
                     .unwrap_or_else(now_ms)
@@ -2528,6 +2561,8 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 if record.resumes > 0 {
                     println!("   resumed {} time(s)", record.resumes);
                 }
+                println!("   stop reason: {stop_reason}");
+                println!("   next action: {next_action} — {next_action_detail}");
                 println!();
             }
             ExitCode::SUCCESS
@@ -2621,7 +2656,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 let record = load_record(root, run_id).ok()?;
                 match before {
                     Some(n) if record.resumes <= n => None,
-                    _ => Some(result_from_record(&record)),
+                    _ => Some(result_from_record(root, &record)),
                 }
             });
             result.auto_resume_attempts = attempts;
@@ -3226,6 +3261,10 @@ mod tests {
             error_kind: error_kind.map(str::to_string),
             stop_reason: va_harness::engine::StopReason::Other,
             budget_kind: None,
+            resumable: false,
+            next_action: va_harness::engine::NextAction::Inspect,
+            next_action_detail: "inspect the error, fix the cause, then start a fresh run"
+                .to_string(),
             estimated_cost_micros: None,
             cost_estimate_basis: None,
             escalate_tournament: false,

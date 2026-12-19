@@ -1043,6 +1043,68 @@ pub fn has_usable_checkpoint(root: &Path, run_id: &str) -> bool {
     load_checkpoint_session(root, run_id).is_ok()
 }
 
+/// The one derivation every surface reads a run's next move from
+/// (ADR-151): stop reason, budget kind, honest resumable
+/// (resumable status AND a checkpoint session that loads,
+/// ADR-040), the structured `next_action`, and its one-line
+/// detail with the concrete command. The summary, the MCP
+/// status/list rows, and `result_from_record` all call this so
+/// they can never disagree — before ADR-151 only the summary
+/// and the terminal event carried `next_action`, so a cold
+/// agent reading a run result or a status row had to guess
+/// where the next move lived.
+pub fn derive_run_next_action(
+    root: &Path,
+    record: &RunRecord,
+    now: u64,
+) -> (StopReason, Option<BudgetKind>, bool, NextAction, String) {
+    derive_run_next_action_with_status(root, record, now, record.effective_status(now))
+}
+
+/// [`derive_run_next_action`] with the effective status already
+/// resolved by the caller — the summary's dead-lock-owner
+/// override (ADR-103) reads interrupted where the bare record
+/// still reads running, and its next action must follow the
+/// status it reports.
+fn derive_run_next_action_with_status(
+    root: &Path,
+    record: &RunRecord,
+    now: u64,
+    status: RunStatus,
+) -> (StopReason, Option<BudgetKind>, bool, NextAction, String) {
+    let (stop_reason, budget_kind) = record.terminal_stop_reason(now);
+    let resumable = status.is_resumable() && has_usable_checkpoint(root, &record.run_id);
+    let finished = status.is_terminal();
+    // ADR-151 cold-drive: an interrupted run (process died, no
+    // terminal stop recorded — stop_reason reads `other`) with a
+    // checkpoint that loads has exactly one next move: resume.
+    // Reading `inspect` there made a cold agent guess against
+    // the summary's own open item ("resume to continue"). An
+    // unclassified terminal error still reads inspect: the
+    // status, not the stop reason, is what distinguishes them.
+    if status == RunStatus::Interrupted && resumable {
+        return (
+            stop_reason,
+            budget_kind,
+            resumable,
+            NextAction::Resume,
+            format!(
+                "run was interrupted (its process died) with a usable checkpoint — vibe-assembly-agent resume {}",
+                record.run_id
+            ),
+        );
+    }
+    let next_action = NextAction::derive(stop_reason, budget_kind, resumable, finished);
+    let detail = next_action.detail(
+        stop_reason,
+        budget_kind,
+        resumable,
+        finished,
+        &record.run_id,
+    );
+    (stop_reason, budget_kind, resumable, next_action, detail)
+}
+
 /// What `agent cancel` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelOutcome {
@@ -1882,13 +1944,13 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         unknown_cost_calls,
         usage_total.as_ref().map(|t| t.calls).unwrap_or(0),
     );
-    // Honest resumable (ADR-040): the status alone is not enough — a
-    // run that died before its first checkpoint has a resumable
-    // status but nothing to resume from, and `resume` refuses on the
-    // missing session file. The claim must match resume's own
-    // predicate: a resumable status AND a session file that loads.
-    let status_resumable = status.is_resumable();
-    let resumable = status_resumable && has_usable_checkpoint(root, run_id);
+    // Honest resumable (ADR-040) + the machine next action
+    // (ADR-072), from the one shared derivation (ADR-151) so the
+    // summary, status/list rows, and run results cannot
+    // disagree. The status override above (dead lock owner)
+    // feeds it, so the action follows the reported status.
+    let (stop_reason, budget_kind, resumable, next_action, next_action_detail) =
+        derive_run_next_action_with_status(root, &record, now, status);
     // What the operator does after fixing the cause: resume when a
     // usable checkpoint exists, start a fresh run when it does not.
     // A resumable status with no checkpoint must never be told to
@@ -1948,20 +2010,6 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         }
         RunStatus::Running => open_items.push("run is still in flight".to_string()),
     }
-    let (stop_reason, budget_kind) = record.terminal_stop_reason(now);
-    // ADR-072: the machine next action, derived from the typed
-    // stop state and the honest resumable claim above. A run still
-    // in flight is not finished, so it reads `inspect` whatever a
-    // previous segment's reason says.
-    let finished = status.is_terminal();
-    let next_action = NextAction::derive(stop_reason, budget_kind, resumable, finished);
-    let next_action_detail = next_action.detail(
-        stop_reason,
-        budget_kind,
-        resumable,
-        finished,
-        &record.run_id,
-    );
     // ADR-143: the headline carries the honest cost state —
     // a partial floor or an explicit unknown, never a fake $0.
     let headline_cost = match cost_state {
@@ -2216,7 +2264,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         "resumable: {}",
         if resumable {
             format!("yes — agent resume {}", record.run_id)
-        } else if status_resumable {
+        } else if status.is_resumable() {
             "no — no checkpoint was saved (resume would refuse)".to_string()
         } else {
             "no".to_string()
@@ -2577,6 +2625,35 @@ mod tests {
             CancelOutcome::FinalizedCancelled
         );
         assert!(!run_lock_path(&root).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupted_run_with_checkpoint_next_action_is_resume() {
+        // ADR-151 cold-drive: process died, checkpoint loads —
+        // the structured next move is resume, not inspect.
+        // Without a checkpoint it stays inspect (no resume lie).
+        let root = temp_root("interrupted-next-action");
+        let mut record = RunRecord::new("run-died", "do a thing", "code");
+        record.last_heartbeat_ms = 0;
+        save_record(&root, &record).unwrap();
+        let now = now_ms();
+        assert_eq!(record.effective_status(now), RunStatus::Interrupted);
+        let (_, _, resumable, action, _) = derive_run_next_action(&root, &record, now);
+        assert!(!resumable);
+        assert_eq!(action, NextAction::Inspect);
+        save_checkpoint_session(&root, "run-died", &Session::new()).unwrap();
+        let (reason, _, resumable, action, detail) = derive_run_next_action(&root, &record, now);
+        assert_eq!(reason, StopReason::Other);
+        assert!(resumable);
+        assert_eq!(action, NextAction::Resume);
+        assert!(
+            detail.contains("vibe-assembly-agent resume run-died"),
+            "{detail}"
+        );
+        let summary = summarize_run(&root, "run-died").unwrap();
+        assert_eq!(summary.next_action, NextAction::Resume);
+        assert!(summary.resumable);
         let _ = std::fs::remove_dir_all(&root);
     }
 

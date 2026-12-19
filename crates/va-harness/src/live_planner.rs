@@ -414,6 +414,34 @@ fn slow_model_timeout_skips_retry(observed_ms: Option<u64>) -> bool {
     matches!(observed_ms, Some(observed) if observed >= 60_000)
 }
 
+/// ADR-151 fair share of the remaining transport-retry budget
+/// for one charged attempt: the remaining budget divided by the
+/// candidates still in play (the current one included), rounded
+/// up. Measured shape behind it (waves 60/65 eval artifacts,
+/// 9/9 transport deaths): the primary failed fast, the first
+/// fallback hung, and because a charged attempt's timeout was
+/// the *whole* remaining budget (180 s, equal to one call
+/// timeout) that one hung fallback ate the entire budget — the
+/// remaining two configured fallbacks were never tried, in
+/// every single death. A fair share bounds one hung candidate
+/// to its slice so every untried candidate still gets an
+/// attempt inside the same budget; the last candidate (and a
+/// single-candidate chain) keeps the whole remainder, byte-
+/// identical to ADR-091. Successful role-run max latencies in
+/// the same artifacts: median 6.4 s, 39/40 at most 21.6 s, one
+/// 41.5 s — a default-budget share (180 s / 4..2 candidates =
+/// 45..90 s) sits above all of them, and the first attempt of
+/// each completion stays uncharged at its full call timeout,
+/// so a legitimately slow model is still never shrunk on its
+/// first try. Candidates the ADR-138 context assertion will
+/// skip still count in the divisor (unknowable before their
+/// turn): the share only ever shrinks, never grows past the
+/// budget — fail-closed.
+fn transport_fair_share_timeout_ms(remaining_budget_ms: u64, candidates_left: usize) -> u64 {
+    let left = (candidates_left.max(1)) as u64;
+    remaining_budget_ms.div_ceil(left)
+}
+
 /// One block the Boss wants Code to rewrite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
@@ -3172,6 +3200,12 @@ impl LiveRouterPlanner {
                     // full call timeout per chain link (the wave-10
                     // live eval waited 734 s this way: 180 s first +
                     // retry + fallback + fallback-retry).
+                    // ADR-151: the clamp is a fair share of the
+                    // remainder over the candidates still in play,
+                    // not the whole remainder — one hung fallback
+                    // must not eat the budget the untried fallbacks
+                    // behind it need (9/9 measured transport deaths
+                    // tried only 2 of 4 candidates that way).
                     let charged_to_retry_budget = attempt_number > 0;
                     if charged_to_retry_budget {
                         let remaining = self
@@ -3186,7 +3220,9 @@ impl LiveRouterPlanner {
                                 session,
                             ));
                         }
-                        attempt_timeout_ms = attempt_timeout_ms.min(remaining);
+                        let candidates_left = candidates.len().saturating_sub(candidate);
+                        attempt_timeout_ms = attempt_timeout_ms
+                            .min(transport_fair_share_timeout_ms(remaining, candidates_left));
                     }
                     attempt_number += 1;
                     let attempt_started = std::time::Instant::now();
@@ -3619,7 +3655,7 @@ impl LiveRouterPlanner {
             session,
         );
         EngineError::TransportRetryBudgetExhausted(format!(
-            "transport retry budget exhausted for role `{role}` in step {}:              retry/fallback attempts waited {spent_ms} ms of the {budget_ms} ms              per-step budget ({detail}); resume with a different model or raise              limits.transport_retry_budget_ms",
+            "transport retry budget exhausted for role `{role}` in step {}:              retry/fallback attempts waited {spent_ms} ms of the {budget_ms} ms              per-step budget ({detail}); change the model              (vibe-assembly-agent roles-set --role {role} --model <id>) or raise              the budget (vibe-assembly-agent roles-set              --transport-retry-budget-ms <10000..=600000>), then resume",
             self.step_index
         ))
     }
@@ -14854,6 +14890,71 @@ mod tests {
             )),
             "events: {kinds:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transport_fair_share_lets_untried_fallbacks_answer() {
+        // ADR-151, the measured wave-60/65 death shape scaled
+        // down: budget == one call timeout, primary fails fast
+        // (twice: first + same-model retry), first fallback
+        // hangs. Pre-ADR-151 the hung fallback's charged timeout
+        // was the whole remaining budget, so it ate everything
+        // and the second fallback was never tried (9/9 deaths
+        // tried 2 of 4 candidates). Now each charged attempt is
+        // capped at its fair share, the hang times out inside
+        // its slice, and the last fallback answers.
+        assert_eq!(transport_fair_share_timeout_ms(180_000, 4), 45_000);
+        assert_eq!(transport_fair_share_timeout_ms(180_000, 2), 90_000);
+        // Last candidate / single-candidate chain: whole
+        // remainder, ADR-091 byte-identical.
+        assert_eq!(transport_fair_share_timeout_ms(180_000, 1), 180_000);
+        assert_eq!(transport_fair_share_timeout_ms(180_000, 0), 180_000);
+        assert_eq!(transport_fair_share_timeout_ms(10, 3), 4);
+        let root = temp_root("transport-fair-share");
+        let (port, server, bodies) = run_fake_router_delayed(vec![
+            (500, r#"{"error":{"message":"boom"}}"#.to_string(), 0),
+            (500, r#"{"error":{"message":"boom"}}"#.to_string(), 0),
+            (200, chat_body("too late"), 5_000),
+            (200, chat_body("saved by last fallback"), 0),
+        ]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 400;
+        config.transport_retry_budget_ms = 400;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config.role_fallbacks.insert(
+            "code".to_string(),
+            vec!["hanging-fallback".to_string(), "last-fallback".to_string()],
+        );
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        let started = std::time::Instant::now();
+        let answer = planner
+            .complete("code", "do the thing", &session)
+            .expect("the untried fallback answers inside the same budget");
+        assert_eq!(answer, "saved by last fallback");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1_500),
+            "bounded by the budget, took {:?}",
+            started.elapsed()
+        );
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec![
+                "primary-model".to_string(),
+                "primary-model".to_string(),
+                "hanging-fallback".to_string(),
+                "last-fallback".to_string(),
+            ],
+            "every candidate tried: {bodies:?}"
+        );
+        drop(bodies);
         let _ = std::fs::remove_dir_all(&root);
     }
 

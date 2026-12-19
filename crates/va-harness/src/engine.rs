@@ -449,8 +449,19 @@ impl NextAction {
                     "upstream was unavailable; when the Router answers again — {resume}"
                 ),
             },
+            NextAction::ResumeWithDifferentModel
+                if stop_reason == StopReason::TransportRetryBudgetExhausted =>
+            {
+                // ADR-151: name both sanctioned moves with their
+                // exact command shape — a cold agent must not have
+                // to guess the flag names (the failing role is in
+                // the run's error text / summary).
+                format!(
+                    "transport died mid-step; change the failing role's model (vibe-assembly-agent roles-set --role <role> --model <id>) or raise the retry budget (vibe-assembly-agent roles-set --transport-retry-budget-ms <10000..=600000>), then {resume} — work already patched stays patched"
+                )
+            }
             NextAction::ResumeWithDifferentModel => format!(
-                "change the role's model first (vibe-assembly-agent roles-set), then {resume} — the same model repeats this stop"
+                "change the role's model first (vibe-assembly-agent roles-set --role <role> --model <id>), then {resume} — the same model repeats this stop"
             ),
             NextAction::FixTaskThenResume => match stop_reason {
                 StopReason::ReviewRejected => format!(
@@ -3603,6 +3614,21 @@ mod tests {
         );
         assert_eq!(NextAction::Inspect.as_str(), "inspect");
         assert_eq!(NextAction::default(), NextAction::Inspect);
+        // ADR-151: a transport death's detail names both exact
+        // sanctioned commands — a cold agent guesses no flags.
+        let detail = NextAction::ResumeWithDifferentModel.detail(
+            StopReason::TransportRetryBudgetExhausted,
+            None,
+            true,
+            true,
+            "run-abc123",
+        );
+        assert!(
+            detail.contains("roles-set --role <role> --model <id>")
+                && detail.contains("roles-set --transport-retry-budget-ms <10000..=600000>")
+                && detail.contains("vibe-assembly-agent resume run-abc123"),
+            "{detail}"
+        );
     }
 
     /// A planner that replays a fixed script - no network, fully deterministic.

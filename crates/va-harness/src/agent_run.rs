@@ -204,6 +204,24 @@ pub struct AgentRunResult {
     /// Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_kind: Option<BudgetKind>,
+    /// True only when this run can actually be resumed right now
+    /// (resumable status AND a checkpoint session that loads,
+    /// ADR-040). Stamped at finalization from the same shared
+    /// derivation as the summary (ADR-151); `false` for a
+    /// pre-start refusal, which has nothing to resume.
+    #[serde(default)]
+    pub resumable: bool,
+    /// What to do next with this run, structured (ADR-072/151) —
+    /// the field a cold outer agent switches on instead of
+    /// guessing from `status`/`stop_reason` or knowing to call
+    /// the summary action. `inspect` is the fail-closed default
+    /// for results serialized before ADR-151.
+    #[serde(default)]
+    pub next_action: NextAction,
+    /// One-line human detail for `next_action`, naming the
+    /// concrete command (with the run id) where one exists.
+    #[serde(default)]
+    pub next_action_detail: String,
     /// Pre-run cost estimate in micro-dollars, when it could be computed
     /// (0 when every model the run uses is free, or the run is an
     /// offline mock). `None` means unknown — the Router publishes no
@@ -326,10 +344,13 @@ pub fn should_auto_resume_with_stop_reason(
 /// `interrupted` with no error, which `should_auto_resume` refuses
 /// to retry. Chat answers are not carried: chat runs cannot resume,
 /// so a resumed record never has one to report.
-pub fn result_from_record(record: &RunRecord) -> AgentRunResult {
+pub fn result_from_record(root: &Path, record: &RunRecord) -> AgentRunResult {
     let now = now_ms();
     let status = record.effective_status(now);
-    let (stop_reason, budget_kind) = record.terminal_stop_reason(now);
+    // ADR-151: resumable/next_action from the shared derivation
+    // (the root is needed for the honest checkpoint predicate).
+    let (stop_reason, budget_kind, resumable, next_action, next_action_detail) =
+        crate::agent_runs::derive_run_next_action(root, record, now);
     AgentRunResult {
         status: status.as_str().to_string(),
         mode: record.mode.clone(),
@@ -347,6 +368,9 @@ pub fn result_from_record(record: &RunRecord) -> AgentRunResult {
         error_kind: record.error_kind.clone(),
         stop_reason,
         budget_kind,
+        resumable,
+        next_action,
+        next_action_detail,
         estimated_cost_micros: record.estimated_cost_micros,
         cost_estimate_basis: record.cost_estimate_basis.clone(),
         escalate_tournament: false,
@@ -385,6 +409,10 @@ impl AgentRunResult {
             error_kind: None,
             stop_reason: StopReason::Other,
             budget_kind: None,
+            resumable: false,
+            next_action: NextAction::Inspect,
+            next_action_detail: "inspect the error, fix the cause, then start a fresh run"
+                .to_string(),
             estimated_cost_micros: None,
             cost_estimate_basis: None,
             escalate_tournament: false,
@@ -2318,6 +2346,10 @@ fn execute_run(
                     error_kind: Some(err.code.to_string()),
                     stop_reason: StopReason::Other,
                     budget_kind: None,
+                    resumable: false,
+                    next_action: NextAction::Inspect,
+                    next_action_detail: "inspect the error, fix the cause, then start a fresh run"
+                        .to_string(),
                     estimated_cost_micros: None,
                     cost_estimate_basis: None,
                     escalate_tournament: false,
@@ -2359,6 +2391,10 @@ fn execute_run(
                     error_kind: Some(err.code.to_string()),
                     stop_reason: StopReason::Other,
                     budget_kind: None,
+                    resumable: false,
+                    next_action: NextAction::Inspect,
+                    next_action_detail: "inspect the error, fix the cause, then start a fresh run"
+                        .to_string(),
                     estimated_cost_micros: None,
                     cost_estimate_basis: None,
                     escalate_tournament: false,
@@ -2433,6 +2469,10 @@ fn execute_run(
                         error_kind: Some("unknown_model".to_string()),
                         stop_reason: StopReason::Other,
                         budget_kind: None,
+                        resumable: false,
+                        next_action: NextAction::Inspect,
+                        next_action_detail:
+                            "inspect the error, fix the cause, then start a fresh run".to_string(),
                         estimated_cost_micros: None,
                         cost_estimate_basis: None,
                         escalate_tournament: false,
@@ -2473,6 +2513,9 @@ fn execute_run(
                     error_kind: Some("router_unreachable".to_string()),
                     stop_reason: StopReason::UpstreamUnavailable,
                     budget_kind: None,
+                    resumable: false,
+                    next_action: NextAction::Inspect,
+                    next_action_detail: "inspect the error, fix the cause, then start a fresh run".to_string(),
                     estimated_cost_micros: None,
                     cost_estimate_basis: None,
                     escalate_tournament: false,
@@ -2524,6 +2567,10 @@ fn execute_run(
             error_kind: Some("local_unavailable".to_string()),
             stop_reason: StopReason::UpstreamUnavailable,
             budget_kind: None,
+            resumable: false,
+            next_action: NextAction::Inspect,
+            next_action_detail: "inspect the error, fix the cause, then start a fresh run"
+                .to_string(),
             estimated_cost_micros: None,
             cost_estimate_basis: None,
             escalate_tournament: false,
@@ -3008,6 +3055,9 @@ fn empty_result(
         error_kind: None,
         stop_reason: StopReason::Other,
         budget_kind: None,
+        resumable: false,
+        next_action: NextAction::Inspect,
+        next_action_detail: "inspect the error, fix the cause, then start a fresh run".to_string(),
         estimated_cost_micros: estimate,
         cost_estimate_basis: basis,
         escalate_tournament: false,
@@ -3132,8 +3182,15 @@ fn finalize_run(
     // the two surfaces cannot disagree. When the digest failed,
     // derive fail-closed from the typed stop state and the same
     // honest resumability predicate the summary uses (ADR-040).
-    let (next_action, next_action_detail) = match &summary {
-        Some(summary) => (summary.next_action, summary.next_action_detail.clone()),
+    // ADR-151: the returned result carries it too — before this
+    // a cold agent holding only the run_task result had to guess
+    // that the next move lived in a separate summary call.
+    let (next_action, next_action_detail, resumable) = match &summary {
+        Some(summary) => (
+            summary.next_action,
+            summary.next_action_detail.clone(),
+            summary.resumable,
+        ),
         None => {
             let resumable = {
                 let s = state.borrow();
@@ -3149,9 +3206,12 @@ fn finalize_run(
                 true,
                 &result.run_id,
             );
-            (action, detail)
+            (action, detail, resumable)
         }
     };
+    result.next_action = next_action;
+    result.next_action_detail = next_action_detail.clone();
+    result.resumable = resumable;
     let kind = if result.status == "cancelled" {
         AgentEventKind::RunCancelled {
             steps: result.steps,
@@ -4437,7 +4497,7 @@ mod tests {
         );
         assert_eq!(result.status, "ok");
         let record = crate::agent_runs::load_record(&root, &result.run_id).unwrap();
-        let rebuilt = result_from_record(&record);
+        let rebuilt = result_from_record(&root, &record);
         assert_eq!(rebuilt.status, "ok");
         assert_eq!(rebuilt.run_id, result.run_id);
         assert_eq!(rebuilt.mode, result.mode);
@@ -4460,7 +4520,7 @@ mod tests {
         stale.last_heartbeat_ms = 0;
         stale.error = None;
         stale.error_kind = None;
-        let rebuilt = result_from_record(&stale);
+        let rebuilt = result_from_record(&root, &stale);
         assert_eq!(rebuilt.status, "interrupted");
         assert!(!should_auto_resume(
             rebuilt.error.as_deref(),

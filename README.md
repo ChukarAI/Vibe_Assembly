@@ -672,7 +672,15 @@ rest of the run, and cost is tracked per model actually used. Fallbacks are
 validated against the Router pool exactly like primaries — an unknown model
 in the chain is rejected at set/validate time, never silently skipped at
 run time. Fallback never applies to `scope_denied`, `cost_exceeded`, or
-validation errors.
+validation errors. Transport retries and fallbacks together wait at most
+`limits.transport_retry_budget_ms` per step (default 180000, settable via
+`roles-set --transport-retry-budget-ms <10000..=600000>` or the MCP roles
+tool); each charged attempt is capped at a fair share of the remaining
+budget over the candidates still untried, so one hung fallback cannot eat
+the whole budget and starve the rest of the chain (ADR-151). A run that
+still dies on transport stops as `transport_retry_budget_exhausted` with
+`next_action: resume_with_different_model` — patched work stays patched,
+and the detail names the exact model/budget command before `resume`.
 
 Tool scopes (enforced in the engine, the thing that touches disk/shell):
 `patch` = writes, `verify` = shell. Defaults: boss read-only, code write /
@@ -719,7 +727,11 @@ The result carries `status` (`ok` | `stagnation` | `error` |
 `error_kind` (`role_external` when a step needed an external role's model, `router_unreachable`, `cost_exceeded`, `scope_denied`, …),
 `verifications`, `judge_rejections`, `cost_micros`, `duration_ms`,
 `files_touched`, a typed `stop_reason` (resume-vs-stop without parsing error
-text), `estimated_cost_micros` + `cost_estimate_basis` (0 only when
+text), `resumable`, and `next_action` + `next_action_detail` — the structured
+next move with its exact command (`resume`, `resume_with_different_model`,
+`fix_task_then_resume`, `raise_budget_then_resume`, `inspect`,
+`none_complete`); the same fields ride `runs` list rows, `status`, and the
+run summary, so no surface makes a caller guess where the next move lives, `estimated_cost_micros` + `cost_estimate_basis` (0 only when
 every model is free or the run is offline-mock; otherwise `null` — unknown,
 never invented), and `answer` / `error`. Exit codes: 0 ok, 3 stagnation,
 1 anything else. The session is persisted to `.ai/session.jsonl`, so the

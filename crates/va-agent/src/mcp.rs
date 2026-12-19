@@ -70,8 +70,8 @@ use va_harness::agent_run::{
     preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    load_record, now_ms, read_events, read_run_lock, request_cancel, run_diff, summarize_run,
-    CancelOutcome,
+    derive_run_next_action, load_record, now_ms, read_events, read_run_lock, request_cancel,
+    run_diff, summarize_run, CancelOutcome,
 };
 use va_harness::chat_store::{
     append_message, conversation_path, create_conversation, list_conversations, load_conversation,
@@ -250,13 +250,13 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_roles",
-                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat, finder) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error, a role may declare an optional \"max_tokens\" output cap (1..=131072) that wins over the 16384 default for that role, and a role may declare an optional \"call_timeout_ms\" per-call completion timeout (10000..=600000) that wins over the 180000 default for that role. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
+                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat, finder) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth, transport_retry_budget_ms: per-step wall-clock budget for transport retries/fallbacks, 10000..=600000, default 180000; absent from get output means the default). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error, a role may declare an optional \"max_tokens\" output cap (1..=131072) that wins over the 16384 default for that role, and a role may declare an optional \"call_timeout_ms\" per-call completion timeout (10000..=600000) that wins over the 180000 default for that role. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "action": { "type": "string", "enum": ["get", "validate", "set"], "description": "get: show the effective map; validate: check it against the live Router list; set: persist roles/limits" },
                             "roles": { "type": "object", "description": "For set: {role: {model, effort?}} — only the given roles change" },
-                            "limits": { "type": "object", "description": "For set: {max_steps?, max_cost_micros?, run_timeout_ms?, max_depth?}" }
+                            "limits": { "type": "object", "description": "For set: {max_steps?, max_cost_micros?, run_timeout_ms?, max_depth?, transport_retry_budget_ms? (10000..=600000)}" }
                         },
                         "required": ["action"]
                     }
@@ -274,7 +274,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_run_task",
-                    "description": "Run one task through Assembly's Observe -> Think -> Patch -> Verify -> Debug -> Judge loop in the given mode (code, web, chat, debug), with the agent role map applied. Chat mode is a single read-only ask. The run enforces the recursion guard, a cost cap, and a wall-clock deadline, pre-flights the Router, and returns a structured result (status, models used, steps, patches, cost, duration, files touched). This call blocks until the run finishes; set max_steps / run_timeout_ms to bound it.",
+                    "description": "Run one task through Assembly's Observe -> Think -> Patch -> Verify -> Debug -> Judge loop in the given mode (code, web, chat, debug), with the agent role map applied. Chat mode is a single read-only ask. The run enforces the recursion guard, a cost cap, and a wall-clock deadline, pre-flights the Router, and returns a structured result (status, stop_reason, resumable, next_action + next_action_detail naming the exact next command, models used, steps, patches, cost, duration, files touched). On a non-ok result switch on next_action (resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete) — do not parse the error prose. This call blocks until the run finishes; set max_steps / run_timeout_ms to bound it.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -331,7 +331,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_runs",
-                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any). status: state, current step, cost so far, elapsed, models used. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint.",
+                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any); each row carries stop_reason, resumable, next_action and next_action_detail. status: state, current step, cost so far, elapsed, models used, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1484,9 +1484,19 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                                 "max_cost_micros" => roles.limits.max_cost_micros = n,
                                 "run_timeout_ms" => roles.limits.run_timeout_ms = n,
                                 "max_depth" => roles.limits.max_depth = n as u32,
+                                // ADR-151: the transport-death error
+                                // tells the caller to raise this
+                                // limit — it must be settable here,
+                                // not only by hand-editing the file.
+                                // Range (10000..=600000) is enforced
+                                // fail-closed by the strict round-trip
+                                // parse below.
+                                "transport_retry_budget_ms" => {
+                                    roles.limits.transport_retry_budget_ms = n
+                                }
                                 other => {
                                     return Err(
-                                        json!({"code": -32602, "message": format!("Unknown limit `{other}` (expected max_steps|max_cost_micros|run_timeout_ms|max_depth)")}),
+                                        json!({"code": -32602, "message": format!("Unknown limit `{other}` (expected max_steps|max_cost_micros|run_timeout_ms|max_depth|transport_retry_budget_ms)")}),
                                     );
                                 }
                             }
@@ -1657,10 +1667,20 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     let Ok(record) = load_record(r, &id) else {
                         continue;
                     };
+                    // ADR-151: every row carries the structured
+                    // next move, so a cold agent scanning the list
+                    // never guesses which runs need a resume.
+                    let (stop_reason, budget_kind, resumable, next_action, detail) =
+                        derive_run_next_action(r, &record, now);
                     rows.push(json!({
                         "run_id": record.run_id,
                         "mode": record.mode,
                         "status": record.effective_status(now).as_str(),
+                        "stop_reason": stop_reason.as_str(),
+                        "budget_kind": budget_kind.map(|k| k.as_str()),
+                        "resumable": resumable,
+                        "next_action": next_action.as_str(),
+                        "next_action_detail": detail,
                         "steps": record.steps,
                         "cost_micros": record.cost_micros,
                         // ADR-143: cost_micros is a measured
@@ -1687,7 +1707,18 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 "status" => {
                     let record = load_record(r, &run_id).map_err(|e| agent_error_json(&e))?;
                     let mut doc = serde_json::to_value(&record).unwrap_or(Value::Null);
-                    doc["effective_status"] = json!(record.effective_status(now_ms()).as_str());
+                    let now = now_ms();
+                    doc["effective_status"] = json!(record.effective_status(now).as_str());
+                    // ADR-151: status carries the same structured
+                    // next move as summary/result — a cold agent
+                    // must not guess that it lives elsewhere.
+                    let (stop_reason, budget_kind, resumable, next_action, detail) =
+                        derive_run_next_action(r, &record, now);
+                    doc["stop_reason"] = json!(stop_reason.as_str());
+                    doc["budget_kind"] = json!(budget_kind.map(|k| k.as_str()));
+                    doc["resumable"] = json!(resumable);
+                    doc["next_action"] = json!(next_action.as_str());
+                    doc["next_action_detail"] = json!(detail);
                     Ok(tool_text(&doc))
                 }
                 "logs" => {
@@ -3379,6 +3410,44 @@ mod tests {
     }
 
     #[test]
+    fn mcp_agent_roles_set_round_trips_transport_retry_budget() {
+        // ADR-151: the transport-death error tells the caller to
+        // raise limits.transport_retry_budget_ms — the MCP roles
+        // tool must accept it (before, it was an unknown limit
+        // and only hand-editing the file worked).
+        let root = mcp_temp_root("roles-transport-budget");
+        let set = call_tool(
+            &root,
+            "vibe_assembly_agent_roles",
+            json!({
+                "action": "set",
+                "limits": {"transport_retry_budget_ms": 300000}
+            }),
+        );
+        assert_eq!(set["result"]["isError"], false, "resp: {set}");
+        let doc = tool_doc(&set);
+        assert_eq!(doc["limits"]["transport_retry_budget_ms"], 300000);
+        let on_disk = std::fs::read_to_string(root.join(".ai").join("agent_roles.json")).unwrap();
+        assert!(on_disk.contains("\"transport_retry_budget_ms\": 300000"));
+        // Out-of-range values are refused fail-closed by the
+        // strict round-trip parse, file untouched.
+        for bad in [0, 9_999, 600_001] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "limits": {"transport_retry_budget_ms": bad}}),
+            );
+            assert_eq!(
+                resp["error"]["code"], -32602,
+                "transport_retry_budget_ms {bad}: {resp}"
+            );
+        }
+        let on_disk = std::fs::read_to_string(root.join(".ai").join("agent_roles.json")).unwrap();
+        assert!(on_disk.contains("\"transport_retry_budget_ms\": 300000"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn mcp_agent_runs_status_logs_and_cancel() {
         let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let root = mcp_temp_root("agent-runs");
@@ -3390,10 +3459,24 @@ mod tests {
         );
         let doc = tool_doc(&run);
         assert_eq!(doc["run_id"], "run-mcp-1");
+        // ADR-151: the run result itself carries the structured
+        // next move — no guessing, no extra summary call.
+        assert_eq!(doc["next_action"], "none_complete", "run doc: {doc}");
+        assert_eq!(doc["resumable"], false);
+        assert!(
+            doc["next_action_detail"]
+                .as_str()
+                .unwrap()
+                .contains("no next action"),
+            "run doc: {doc}"
+        );
         let listed = call_tool(&root, "vibe_assembly_agent_runs", json!({"action": "list"}));
         let doc = tool_doc(&listed);
         assert_eq!(doc["runs"][0]["run_id"], "run-mcp-1");
         assert_eq!(doc["runs"][0]["status"], "ok");
+        assert_eq!(doc["runs"][0]["stop_reason"], "complete");
+        assert_eq!(doc["runs"][0]["next_action"], "none_complete");
+        assert_eq!(doc["runs"][0]["resumable"], false);
         let status = call_tool(
             &root,
             "vibe_assembly_agent_runs",
@@ -3403,6 +3486,11 @@ mod tests {
         let doc = tool_doc(&status);
         assert_eq!(doc["status"], "ok");
         assert_eq!(doc["effective_status"], "ok");
+        // ADR-151: status carries the same next move as summary.
+        assert_eq!(doc["stop_reason"], "complete");
+        assert_eq!(doc["next_action"], "none_complete");
+        assert_eq!(doc["resumable"], false);
+        assert!(doc["next_action_detail"].as_str().is_some());
         let logs = call_tool(
             &root,
             "vibe_assembly_agent_runs",
