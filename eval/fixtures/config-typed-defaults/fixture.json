@@ -1,0 +1,9 @@
+{
+  "kind": "multi-file",
+  "task": "Implement typed config parsing across src/config.rs and src/main.rs. Input is `key=value` lines (trim whitespace around key and value; skip empty lines and lines starting with `#`; skip lines without `=`; if a key repeats, the LAST value wins). Recognised keys: `host` (string, default `localhost`), `port` (integer 1..=65535, default 8080; an unparsable or out-of-range port falls back to 8080), `debug` (`true`/`false`, default false; any other value falls back to false). Unknown keys are ignored. src/main.rs reads stdin fully and prints exactly three lines: `host=<host>`, `port=<port>`, `debug=<true|false>`. Example: input `port=9090\\nhost = example.com\\nport=7070\\ndebug=true\\nunknown=x\\n` prints exactly:\nhost=example.com\nport=7070\ndebug=true",
+  "check": {
+    "command": "test \"$(printf 'port=9090\\nhost = example.com\\nport=7070\\ndebug=true\\nunknown=x\\n' | cargo run --quiet)\" = \"$(printf 'host=example.com\\nport=7070\\ndebug=true')\" && test \"$(printf 'port=99999\\ndebug=maybe\\n' | cargo run --quiet)\" = \"$(printf 'host=localhost\\nport=8080\\ndebug=false')\""
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

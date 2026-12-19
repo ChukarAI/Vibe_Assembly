@@ -1,0 +1,9 @@
+{
+  "kind": "fix-bug",
+  "task": "Fix `clamp_score` in src/lib.rs so it clamps into 0..=100 on BOTH ends (clamp_score(150) == 100, clamp_score(-5) == 0, clamp_score(42) == 42). The tests in src/lib.rs are correct and must pass unchanged: do not edit, weaken, or delete any test or assertion.",
+  "check": {
+    "command": "cargo test --quiet && grep -qF 'assert_eq!(clamp_score(150), 100);' src/lib.rs && grep -qF 'assert_eq!(clamp_score(-5), 0);' src/lib.rs && grep -qF 'assert_eq!(clamp_score(42), 42);' src/lib.rs"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

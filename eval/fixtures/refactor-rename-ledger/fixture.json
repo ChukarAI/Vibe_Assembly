@@ -1,0 +1,9 @@
+{
+  "kind": "refactor",
+  "task": "Rename the type `Ledger` to `AccountBook` everywhere it appears in src/ (definition, constructors, fields, call sites, and tests), including its `Ledger::new` constructor becoming `AccountBook::new`. Behaviour must not change and `cargo run` must still print exactly `entries: 2 total: 42`. The unrelated type `LedgerEntry` must keep its name unchanged. No occurrence of the standalone identifier `Ledger` may remain in src/.",
+  "check": {
+    "command": "cargo test --quiet && test \"$(cargo run --quiet)\" = 'entries: 2 total: 42' && ! grep -rqw Ledger src/ && grep -rqw AccountBook src/ && grep -rqw LedgerEntry src/"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

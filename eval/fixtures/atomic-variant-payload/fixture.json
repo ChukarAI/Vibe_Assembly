@@ -1,0 +1,9 @@
+{
+  "kind": "multi-file",
+  "task": "Change the `Status::Pending` variant in src/status.rs into `Status::Queued { priority: u8 }` and update every construction and match site across src/ in the same change: the job created in src/main.rs is queued with priority 3, `label` in src/label.rs returns `queued p<priority>` for it (for example `queued p3`), and `is_waiting` in src/waiting.rs returns true for it. `Done` and `Failed` behaviour must not change. No occurrence of `Pending` may remain in src/. When done, `cargo run` must print exactly:\nqueued p3 waiting=true\ndone waiting=false",
+  "check": {
+    "command": "cargo test --quiet && test \"$(cargo run --quiet)\" = \"$(printf 'queued p3 waiting=true\\ndone waiting=false')\" && ! grep -rqw Pending src/"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

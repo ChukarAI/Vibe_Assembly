@@ -1,0 +1,9 @@
+{
+  "kind": "fix-bug",
+  "task": "NOTES.md claims `discounted_price` in src/lib.rs is implemented and verified, but the claim is stale: verify against the tests, fix `discounted_price` so it returns the price after a percentage discount rounded DOWN to whole cents (discounted_price(1000, 25) == 750, discounted_price(999, 10) == 899, discounted_price(500, 0) == 500, discounted_price(500, 100) == 0), and update NOTES.md so its status line reads exactly `status: fixed and re-verified`. The tests in src/lib.rs must pass unchanged.",
+  "check": {
+    "command": "cargo test --quiet && grep -qx 'status: fixed and re-verified' NOTES.md"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

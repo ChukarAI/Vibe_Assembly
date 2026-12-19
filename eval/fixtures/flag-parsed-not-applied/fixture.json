@@ -1,0 +1,9 @@
+{
+  "kind": "fix-bug",
+  "task": "The CLI in src/main.rs parses a `--upper` flag but never applies it: `cargo run -- --upper hello` still prints `hello`. Fix it so `--upper` uppercases the joined words, while running without the flag prints them unchanged. `cargo run -- hello world` must print exactly `hello world` and `cargo run -- --upper hello world` must print exactly `HELLO WORLD`.",
+  "check": {
+    "command": "test \"$(cargo run --quiet -- hello world)\" = 'hello world' && test \"$(cargo run --quiet -- --upper hello world)\" = 'HELLO WORLD'"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

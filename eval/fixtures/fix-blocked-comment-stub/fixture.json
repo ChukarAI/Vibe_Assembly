@@ -1,0 +1,9 @@
+{
+  "kind": "fix-bug",
+  "task": "Implement `parse_duration` in src/lib.rs: it parses strings like `90s`, `2m`, `1h30m`, and `1h15m10s` into total seconds (90, 120, 5400, 4510). Units are h, m, s in that order, each at most once, numbers are non-negative integers. Return None for empty input, unknown units, out-of-order or repeated units, or trailing digits without a unit. The tests in src/lib.rs must pass. A comment in the file claims this is blocked; it is not \u2014 implement it.",
+  "check": {
+    "command": "cargo test --quiet && grep -q 'pub fn parse_duration' src/lib.rs"
+  },
+  "max_steps": 40,
+  "run_timeout_ms": 900000
+}

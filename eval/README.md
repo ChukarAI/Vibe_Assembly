@@ -79,3 +79,19 @@ without dropping pass rate.
 
 - 2026-12-18 (ADR-119): `parallel-independent-files` added (16 fixtures);
   eval attempts now report `parallel_steps`.
+
+- 2026-12-19 (ADR-144): eight failure-shape fixtures added
+  (24 fixtures): `flag-parsed-not-applied` (parsed-but-unapplied
+  flag), `fix-clamp-no-test-weakening` (test-weakening temptation;
+  check greps the exact assertions), `fix-blocked-comment-stub`
+  (early-surrender red herring), `refactor-rename-ledger` (rename
+  across files with a `LedgerEntry` decoy), `fix-median-large-file`
+  (one fix inside a 60-helper file; check counts the helpers),
+  `atomic-variant-payload` (variant payload change across match
+  sites), `config-typed-defaults` (typed config, last-wins,
+  fallbacks), `fix-stale-verified-note` (stale verified claim;
+  code and note both corrected). Existing 16 fixtures unchanged,
+  so old baselines stay comparable; report new-fixture results
+  separately until a full-suite baseline exists. Every new seed
+  was verified to fail its check and pass with a reference
+  solution before landing.

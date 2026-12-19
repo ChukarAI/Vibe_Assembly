@@ -702,14 +702,66 @@ struct CheckOutcome {
     output_tail: String,
 }
 
+/// Split a check command on `&`/`|`/`;` separators that sit
+/// outside single/double quotes. A quoted pattern may itself
+/// contain separators (ADR-144: `grep -qF 'assert_eq!(f(1), 2);'`
+/// split naively produced an empty "program" and the preflight
+/// refused a valid fixture). Backslash escapes the next character
+/// outside single quotes, as in shell.
+fn check_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in command.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                current.push(ch);
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => {
+                current.push(ch);
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    current.push(ch);
+                }
+                '\\' => {
+                    escaped = true;
+                    current.push(ch);
+                }
+                '&' | '|' | ';' => {
+                    segments.push(std::mem::take(&mut current));
+                }
+                _ => current.push(ch),
+            },
+        }
+    }
+    segments.push(current);
+    segments
+}
+
 /// Programs a check command invokes: the first word of each
 /// `&&`/`||`/`;`/`|` segment, skipping a leading `!` negation and
-/// `NAME=value` environment assignments. Quoting inside a segment
-/// is fixture data this deliberately does not parse — only the
-/// segment-leading program matters for the preflight.
+/// `NAME=value` environment assignments. Only the segment-leading
+/// program matters for the preflight; quoted separators inside a
+/// segment are fixture data, not segment boundaries.
 fn check_programs(command: &str) -> Vec<String> {
     let mut programs = Vec::new();
-    for segment in command.split(['&', '|', ';']) {
+    for segment in check_segments(command) {
         for word in segment.split_whitespace() {
             if word == "!" {
                 continue;
@@ -1259,6 +1311,18 @@ mod tests {
             vec!["./run.sh", "cat"]
         );
         assert_eq!(check_programs("true"), vec!["true"]);
+        // Separators inside quotes are pattern data, not segments
+        // (ADR-144): a quoted `;` must not invent an empty program.
+        assert_eq!(
+            check_programs(
+                "cargo test --quiet && grep -qF 'assert_eq!(clamp_score(150), 100);' src/lib.rs"
+            ),
+            vec!["cargo", "grep"]
+        );
+        assert_eq!(
+            check_programs("test \"$(cargo run --quiet)\" = \"$(printf 'a;b')\" && grep -q x f"),
+            vec!["test", "grep"]
+        );
     }
 
     // The preflight is Unix-only (Windows cmd resolution is not
@@ -1282,5 +1346,38 @@ mod tests {
         assert!(program_resolves("true", None));
         assert!(!program_resolves("cargo", None));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repo_fixtures_load_and_cover_observed_failure_shapes() {
+        // ADR-144: the shipped fixture set is part of the measuring
+        // instrument. Pin its size and the failure-shape fixtures so
+        // a fixture cannot silently vanish or stop loading; adding
+        // fixtures updates this count deliberately, and existing
+        // fixtures stay byte-identical for baseline comparability.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/fixtures");
+        let fixtures = load_fixtures(&root).expect("repo fixtures load");
+        assert_eq!(fixtures.len(), 24, "fixtures: {fixtures:?}");
+        let names: Vec<&str> = fixtures.iter().map(|f| f.name.as_str()).collect();
+        for expected in [
+            "flag-parsed-not-applied",
+            "fix-clamp-no-test-weakening",
+            "fix-blocked-comment-stub",
+            "refactor-rename-ledger",
+            "fix-median-large-file",
+            "atomic-variant-payload",
+            "config-typed-defaults",
+            "fix-stale-verified-note",
+        ] {
+            assert!(names.contains(&expected), "missing {expected}: {names:?}");
+        }
+        for fixture in &fixtures {
+            assert!(!fixture.kind.trim().is_empty(), "{}", fixture.name);
+            assert!(
+                fixture.seed_dir.join("Cargo.toml").is_file(),
+                "{}: seed has no Cargo.toml",
+                fixture.name
+            );
+        }
     }
 }
