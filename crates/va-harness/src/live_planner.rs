@@ -822,6 +822,11 @@ pub struct LiveRouterPlanner {
     /// planning round of the task carries the identical section.
     /// `None` until first rendered; reset by `begin_task`.
     run_experience: Option<String>,
+    /// ADR-156 error-recall section for the next debug prompt:
+    /// rendered by `on_failure` from this workspace's own past
+    /// run logs (exact normalized-core match), empty when nothing
+    /// matched so ordinary prompts stay byte-identical.
+    error_recall_section: String,
     /// Per-role prompt/completion byte accounting (ADR-075),
     /// cumulative for this planner's lifetime. `begin_task` does
     /// not reset it: a resumed segment builds a fresh planner, and
@@ -1351,6 +1356,7 @@ impl LiveRouterPlanner {
             last_patch_replacement: None,
             experience,
             run_experience: None,
+            error_recall_section: String::new(),
             prompt_usage: BTreeMap::new(),
             graph_query_count: 0,
             code_read_count: 0,
@@ -2012,6 +2018,7 @@ impl LiveRouterPlanner {
         // A new task re-reads the run records (ADR-067): runs that
         // finished since the last task are history for this one.
         self.run_experience = None;
+        self.error_recall_section.clear();
         // ADR-096: the live graph survives task boundaries;
         // `ensure_repomap` stat-sweeps and incrementally
         // refreshes before any planning use, so a new task
@@ -6453,6 +6460,10 @@ impl LiveRouterPlanner {
                 diagnostics.push('\n');
             }
         }
+        // ADR-156: the prior-fix hint rides after the raw
+        // evidence it refers to, before the strategy instruction
+        // (which keeps recency). Empty on no match.
+        diagnostics.push_str(&self.error_recall_section);
         // ADR-122: stale references / error-named files ride
         // after the raw evidence, before the stagnation
         // instruction: they name files this round targets
@@ -10537,6 +10548,20 @@ impl Planner for LiveRouterPlanner {
                 }
             }
         }
+        // ADR-156: lexical error recall from this workspace's own
+        // past run logs, rendered once per failure — before
+        // `reflect` below writes this failure's own lesson, so a
+        // run never recalls itself. Atomic expected-progress is
+        // not a debug round, so no hint there.
+        self.error_recall_section = if atomic_expected_progress {
+            String::new()
+        } else {
+            crate::experience::error_recall_section(
+                &self.config.repo_root,
+                &self.run_id,
+                &failure.detail,
+            )
+        };
         if !atomic_expected_progress {
             let evidence = failure.detail.lines().take(5).collect::<Vec<_>>().join(" ");
             if let Some(base) = self.layers.get("c3_memory").map(str::to_string) {
@@ -22628,6 +22653,72 @@ mod tests {
                 .to_string(),
             write_shape: None,
         }
+    }
+
+    #[test]
+    fn debug_prompt_carries_error_recall_from_prior_run() {
+        // ADR-156: a first failure whose normalized core matches
+        // a prior run's stagnation signature carries the prior-fix
+        // hint (files patched before the pass, provenance) in the
+        // debug prompt, after the raw evidence; without the prior
+        // run the prompt has no recall section.
+        let (root, _short, _valid) = patch_lib_root("error-recall");
+        let (port, server, _bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        assert!(planner.on_failure(&invented_api_failure(), &session));
+        let prompt = planner.code_prompt(&session).expect("debug prompt");
+        assert!(
+            !prompt.contains("PRIOR FIX FOR THIS EXACT ERROR"),
+            "no prior run, no recall: {prompt}"
+        );
+        // Seed the prior run that fixed this exact error.
+        let mut prior = crate::agent_runs::RunRecord::new("run-prior", "Fix CLI", "code");
+        prior.status = crate::agent_runs::RunStatus::Ok;
+        prior.finished_at_ms = Some(1_700_000_000_000);
+        crate::agent_runs::save_record(&root, &prior).unwrap();
+        let core = crate::experience::failure_core(&invented_api_failure().detail);
+        for kind in [
+            AgentEventKind::StagnationBreak {
+                attempts: 2,
+                action: "strategy_change".into(),
+                signature: format!("src/lib.rs|-|cargo test|{core}"),
+            },
+            AgentEventKind::PatchApplied {
+                path: "src/lib.rs".into(),
+                bytes_before: 1,
+                bytes_after: 2,
+                edit_tier: "exact_hash".into(),
+            },
+            AgentEventKind::Verification {
+                command: "cargo test".into(),
+                passed: true,
+                excluded_baseline_failures: vec![],
+            },
+        ] {
+            crate::agent_runs::append_event(
+                &root,
+                "run-prior",
+                &AgentEvent::new("run-prior".to_string(), 1, 0, kind),
+            );
+        }
+        assert!(planner.on_failure(&invented_api_failure(), &session));
+        let prompt = planner.code_prompt(&session).expect("debug prompt");
+        for needle in [
+            "PRIOR FIX FOR THIS EXACT ERROR",
+            "run-prior",
+            "patched src/lib.rs",
+            "`cargo test` passed",
+            ".ai/agent_runs/run-prior.events.jsonl",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
+        }
+        let raw_at = prompt.find("RAW FAILURE OUTPUT").expect("raw evidence");
+        let recall_at = prompt.find("PRIOR FIX").expect("recall");
+        assert!(raw_at < recall_at, "recall after evidence: {prompt}");
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

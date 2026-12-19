@@ -179,6 +179,11 @@ and the MCP-first agent binary.
   `gate_exclude_packages`); touching an excluded member, any manifest,
   or build config expands the terminal gate to the full workspace, and
   a scoped pass cannot certify an excluded touch.
+- **Lexical error recall (ADR-156)** — a Debug round whose normalized
+  error core matches a prior run in the same workspace carries a
+  bounded, secret-redacted prior-fix hint (files patched before
+  verification passed, run/date/source provenance); exact lexical
+  match only, no embeddings, empty when nothing matches.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

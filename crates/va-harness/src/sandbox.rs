@@ -442,7 +442,17 @@ impl SandboxExecutor {
             }
         }
         argv.push("--chdir".into());
-        argv.push(work_dir.display().to_string());
+        // ADR-156 cold-drive: a relative workspace root (`--root .`)
+        // made bwrap chdir relative to the sandbox root, so every
+        // gate ran outside the workspace and failed with "could
+        // not find Cargo.toml" — the chdir target is absolute.
+        argv.push(
+            work_dir
+                .canonicalize()
+                .unwrap_or_else(|_| work_dir.to_path_buf())
+                .display()
+                .to_string(),
+        );
         argv.push("sh".into());
         argv.push("-c".into());
         argv.push(command.to_string());
@@ -849,6 +859,30 @@ mod tests {
             );
             let _ = std::fs::remove_file(&outside);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relative_root_gate_runs_inside_the_workspace() {
+        // ADR-156 cold-drive: `--root .` from inside the workspace
+        // must still run the gate there under bwrap confinement.
+        let root = std::env::temp_dir().join("va_sandbox_relative_root");
+        let _ = std::fs::create_dir_all(&root);
+        std::fs::write(root.join("marker.txt"), "inside").unwrap();
+        let sandbox = SandboxExecutor::new(
+            SandboxConfig::default_for(Path::new(".")).with_timeout(Duration::from_secs(15)),
+        );
+        // The relative work dir resolves against this process's
+        // cwd, exactly as `--root .` does for the CLI; `pwd` must
+        // name a real directory, never the sandbox root.
+        let res = sandbox.execute("pwd", Some(Path::new("."))).unwrap();
+        assert!(res.success, "{}", res.stderr);
+        let pwd = res.stdout.trim();
+        assert!(
+            Path::new(pwd).is_absolute() && pwd != "/",
+            "gate cwd escaped the workspace: {pwd:?} ({})",
+            res.confinement
+        );
     }
 
     #[test]

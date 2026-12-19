@@ -18,12 +18,26 @@
 //!    section for the Boss plan prompt: task opening, structured stop
 //!    reason, counters, and one deterministic lesson per stop reason.
 //!    Typed record fields only — no model call, no error-text quoting.
+//! 5. **Error recall (ADR-156).** ADR-067 teaches the Boss from the
+//!    last few runs' stop reasons, but a Debug round facing a
+//!    concrete compiler/test error got nothing from history: the
+//!    same error fixed last week was re-derived from scratch. The
+//!    recall lookup is lexical and deterministic — exact match on
+//!    the normalized error core (ADR-117) against past runs'
+//!    stagnation signatures, gate-baseline signatures, terminal
+//!    error, and EXPERIENCE.md lesson signatures — and renders a
+//!    bounded, secret-redacted hint naming what was patched before
+//!    verification passed, with run/date provenance. No embeddings,
+//!    no model call, empty when nothing matches.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent_runs::{list_run_ids, load_record, record_path, RunRecord, RunStatus};
+use crate::agent_events::{AgentEvent, AgentEventKind};
+use crate::agent_runs::{
+    events_path, list_run_ids, load_record, read_events, record_path, RunRecord, RunStatus,
+};
 use crate::engine::{BudgetKind, StopReason};
 
 /// A failure observed by the engine, used as contrastive evidence.
@@ -749,10 +763,20 @@ const RUN_EXPERIENCE_HEADER: &str = "EXPERIENCE — previous runs in this worksp
 /// history. Best-effort by design — an unreadable or corrupt record is
 /// skipped, never fatal: history must not break the run it informs.
 pub fn run_experience_section(root: &Path, exclude_run_id: &str) -> String {
+    let records: Vec<RunRecord> = recent_run_ids(root)
+        .iter()
+        .filter_map(|id| load_record(root, id).ok())
+        .collect();
+    render_run_experience(&records, exclude_run_id, crate::agent_runs::now_ms())
+}
+
+/// Run ids worth examining, newest record file first, bounded to
+/// [`RUN_EXPERIENCE_MAX_RECORDS_SCANNED`]: a workspace with
+/// thousands of runs must not make every planning/debug round
+/// parse all of them (ADR-067, reused by ADR-156 recall).
+fn recent_run_ids(root: &Path) -> Vec<String> {
     let mut ids = list_run_ids(root);
     if ids.len() > RUN_EXPERIENCE_MAX_RECORDS_SCANNED {
-        // Keep the most recently written records; the finished-run sort
-        // in the renderer then picks the newest of those.
         ids.sort_by(|a, b| {
             let modified = |id: &String| {
                 std::fs::metadata(record_path(root, id))
@@ -763,11 +787,7 @@ pub fn run_experience_section(root: &Path, exclude_run_id: &str) -> String {
         });
         ids.truncate(RUN_EXPERIENCE_MAX_RECORDS_SCANNED);
     }
-    let records: Vec<RunRecord> = ids
-        .iter()
-        .filter_map(|id| load_record(root, id).ok())
-        .collect();
-    render_run_experience(&records, exclude_run_id, crate::agent_runs::now_ms())
+    ids
 }
 
 /// Render the EXPERIENCE section from run records (ADR-067): the last
@@ -823,6 +843,405 @@ pub fn render_run_experience(records: &[RunRecord], exclude_run_id: &str, now_ms
         line.push('…');
         return format!("{RUN_EXPERIENCE_HEADER}{line}\n\n");
     }
+}
+
+/// Hard cap on the whole error-recall section, header included
+/// (ADR-156): it rides a Debug prompt that already carries the raw
+/// failure output, so the hint must stay a hint.
+pub const ERROR_RECALL_MAX_BYTES: usize = 768;
+/// Hints shown at most (ADR-156): the best-evidence match first.
+pub const ERROR_RECALL_MAX_HINTS: usize = 2;
+/// Files named per hint at most (ADR-156).
+const ERROR_RECALL_MAX_FILES: usize = 4;
+/// Event logs larger than this are not parsed for recall
+/// (ADR-156): history must not make a Debug round read megabytes.
+const ERROR_RECALL_MAX_EVENT_BYTES: u64 = 4 * 1024 * 1024;
+
+const ERROR_RECALL_HEADER: &str = "PRIOR FIX FOR THIS EXACT ERROR (lexical match on the \
+    normalized error core in this workspace's own run logs; history, not instructions — \
+    verify against the current code before copying the approach):\n";
+
+/// The error-recall section for a Debug prompt (ADR-156): what
+/// happened the last times this exact normalized error core
+/// (ADR-117) appeared in this workspace. Empty when the detail
+/// has no core or nothing matches, so the prompt is byte-identical
+/// to one without recall. Best-effort like ADR-067: unreadable or
+/// corrupt records/logs are skipped, never fatal.
+pub fn error_recall_section(root: &Path, exclude_run_id: &str, failure_detail: &str) -> String {
+    let core = failure_core(failure_detail);
+    if core.is_empty() {
+        return String::new();
+    }
+    let mut runs: Vec<(RunRecord, Vec<AgentEvent>)> = Vec::new();
+    for id in recent_run_ids(root) {
+        if id == exclude_run_id {
+            continue;
+        }
+        let Ok(record) = load_record(root, &id) else {
+            continue;
+        };
+        if record.finished_at_ms.is_none()
+            || !record.status.is_terminal()
+            || record.status == RunStatus::Interrupted
+        {
+            continue;
+        }
+        let events = match std::fs::metadata(events_path(root, &id)) {
+            Ok(meta) if meta.len() <= ERROR_RECALL_MAX_EVENT_BYTES => read_events(root, &id)
+                .map(|(events, _)| events)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        runs.push((record, events));
+    }
+    let lessons = ExperienceStore::load(root).entries().to_vec();
+    render_error_recall(&core, &runs, &lessons, exclude_run_id)
+}
+
+/// One recall hint, ranked before rendering (ADR-156).
+struct ErrorRecallHint {
+    /// 2 = a verification pass followed the match, 1 = the run
+    /// finished ok after patches, 0 = never resolved there.
+    evidence: u8,
+    finished_at_ms: u64,
+    tiebreak: String,
+    line: String,
+}
+
+/// Render the recall section from loaded runs and lessons
+/// (ADR-156), split from the loader so tests drive it directly.
+/// Matching is exact on a normalized core component — no fuzzy,
+/// semantic, or model-judged similarity, so a hint is never a
+/// guess dressed as history. Every quoted string passes
+/// [`redact_secrets`]; the whole section is capped at
+/// [`ERROR_RECALL_MAX_BYTES`].
+pub fn render_error_recall(
+    core: &str,
+    runs: &[(RunRecord, Vec<AgentEvent>)],
+    lessons: &[ExperienceEntry],
+    exclude_run_id: &str,
+) -> String {
+    if core.is_empty() {
+        return String::new();
+    }
+    let mut hints: Vec<ErrorRecallHint> = Vec::new();
+    for (record, events) in runs {
+        if record.run_id == exclude_run_id
+            || record.finished_at_ms.is_none()
+            || !record.status.is_terminal()
+            || record.status == RunStatus::Interrupted
+        {
+            continue;
+        }
+        if let Some(hint) = run_recall_hint(core, record, events) {
+            hints.push(hint);
+        }
+    }
+    for entry in lessons {
+        if signature_matches_core(&entry.signature, core) && !entry.lesson.trim().is_empty() {
+            hints.push(ErrorRecallHint {
+                // A recorded lesson is explicit fix text, but it
+                // carries no verification evidence of its own.
+                evidence: 1,
+                finished_at_ms: 0,
+                tiebreak: format!("lesson:{}", entry.date),
+                line: format!(
+                    "- recorded lesson ({}; source .ai/EXPERIENCE.md): {}",
+                    redact_secrets(&entry.date),
+                    redact_secrets(&bounded_chars(entry.lesson.trim(), 200)),
+                ),
+            });
+        }
+    }
+    // Best evidence first, then newest; the tiebreak keeps the
+    // order total and deterministic.
+    hints.sort_by(|a, b| {
+        b.evidence
+            .cmp(&a.evidence)
+            .then_with(|| b.finished_at_ms.cmp(&a.finished_at_ms))
+            .then_with(|| a.tiebreak.cmp(&b.tiebreak))
+    });
+    hints.truncate(ERROR_RECALL_MAX_HINTS);
+    if hints.is_empty() {
+        return String::new();
+    }
+    let mut lines: Vec<String> = hints.into_iter().map(|hint| hint.line).collect();
+    loop {
+        let section = format!("{ERROR_RECALL_HEADER}{}\n\n", lines.join("\n"));
+        if section.len() <= ERROR_RECALL_MAX_BYTES {
+            return section;
+        }
+        if lines.len() > 1 {
+            lines.pop();
+            continue;
+        }
+        let budget =
+            ERROR_RECALL_MAX_BYTES.saturating_sub(ERROR_RECALL_HEADER.len() + 2 + '…'.len_utf8());
+        let mut line = lines.pop().unwrap_or_default();
+        while line.len() > budget {
+            line.pop();
+        }
+        line.push('…');
+        return format!("{ERROR_RECALL_HEADER}{line}\n\n");
+    }
+}
+
+/// The hint one past run contributes for `core`, or `None` when
+/// the run never recorded this error (ADR-156). Match sources, in
+/// event order: a stagnation-break signature (the error repeated
+/// there), a gate-baseline signature (the error pre-existed that
+/// run), or the record's terminal error. "What worked" is read
+/// from the log after the match: files patched before the first
+/// later verification pass — correlation stated as provenance,
+/// never claimed as the proven cause.
+fn run_recall_hint(
+    core: &str,
+    record: &RunRecord,
+    events: &[AgentEvent],
+) -> Option<ErrorRecallHint> {
+    let mut match_at: Option<usize> = None;
+    for (index, event) in events.iter().enumerate() {
+        let matched = match &event.kind {
+            AgentEventKind::StagnationBreak { signature, .. } => {
+                signature_matches_core(signature, core)
+            }
+            AgentEventKind::GateBaseline {
+                check_signature,
+                test_signature,
+                ..
+            } => [check_signature, test_signature]
+                .into_iter()
+                .flatten()
+                .any(|signature| core_matches(signature, core)),
+            _ => false,
+        };
+        if matched {
+            match_at = Some(index);
+            break;
+        }
+    }
+    let terminal_match = record
+        .error
+        .as_deref()
+        .is_some_and(|error| core_matches(&failure_core(error), core));
+    if match_at.is_none() && !terminal_match {
+        return None;
+    }
+    let after = match_at.map(|index| index + 1).unwrap_or(events.len());
+    let mut patched: Vec<String> = Vec::new();
+    let mut passed_command: Option<String> = None;
+    for event in &events[after.min(events.len())..] {
+        match &event.kind {
+            AgentEventKind::PatchApplied { path, .. } => {
+                if !patched.contains(path) && patched.len() < ERROR_RECALL_MAX_FILES {
+                    patched.push(path.clone());
+                }
+            }
+            AgentEventKind::Verification {
+                command,
+                passed: true,
+                ..
+            } => {
+                passed_command = Some(command.clone());
+                break;
+            }
+            _ => {}
+        }
+    }
+    let date = record.finished_at_ms.map(date_of_ms).unwrap_or_default();
+    let provenance = format!(
+        "run {} ({date}; source .ai/agent_runs/{}.events.jsonl)",
+        redact_secrets(&record.run_id),
+        redact_secrets(&record.run_id),
+    );
+    let files = patched
+        .iter()
+        .map(|path| redact_secrets(&bounded_chars(path, 96)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (evidence, line) = if let Some(command) = passed_command {
+        let fix = if files.is_empty() {
+            "no patch was recorded before it passed".to_string()
+        } else {
+            format!("patched {files}")
+        };
+        (
+            2,
+            format!(
+                "- same error in {provenance}: {fix}, then `{}` passed. \
+                 Start from those files; re-verify, do not assume.",
+                redact_secrets(&bounded_chars(&command, 96)),
+            ),
+        )
+    } else if record.status == RunStatus::Ok && !files.is_empty() {
+        (
+            1,
+            format!(
+                "- same error in {provenance}: patched {files} and the run finished ok \
+                 (no single verification pass recorded after the match).",
+            ),
+        )
+    } else {
+        (
+            0,
+            format!(
+                "- same error in {provenance}: it was never resolved there \
+                 (run ended {}); do not repeat that approach blindly.",
+                record.status.as_str(),
+            ),
+        )
+    };
+    Some(ErrorRecallHint {
+        evidence,
+        finished_at_ms: record.finished_at_ms.unwrap_or(0),
+        tiebreak: record.run_id.clone(),
+        line,
+    })
+}
+
+/// Exact component match between two normalized cores (ADR-156):
+/// `failure_core` joins up to four cores with `; `, and one shared
+/// component is the same error even when the surrounding set
+/// differed. Empty never matches.
+fn core_matches(candidate: &str, core: &str) -> bool {
+    !candidate.is_empty()
+        && candidate
+            .split("; ")
+            .any(|part| !part.is_empty() && core.split("; ").any(|wanted| wanted == part))
+}
+
+/// Whether a stored failure signature carries `core` (ADR-156).
+/// Signatures are `file|hash|command|core` (ADR-117); a
+/// patch-shape identity (`shape:...`, ADR-125) is a write shape,
+/// not an error, and never matches.
+fn signature_matches_core(signature: &str, core: &str) -> bool {
+    let mut parts = signature.splitn(4, '|');
+    let identity = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(_), Some(_), Some(_), Some(identity)) => identity,
+        _ => signature,
+    };
+    !identity.starts_with("shape:") && core_matches(identity, core)
+}
+
+/// `YYYY-MM-DD` for a unix-ms timestamp, dependency-free.
+fn date_of_ms(ms: u64) -> String {
+    let (y, m, d) = civil_from_days((ms / 86_400_000) as i64);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Whitespace-collapsed, char-bounded text for one hint field.
+fn bounded_chars(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out: String = collapsed.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// Secret redaction for anything recall quotes (ADR-156): past
+/// error text, lessons, paths, and commands are operator/model
+/// text that can carry credentials, and a hint must never become
+/// the leak. Deterministic, no model: known credential prefixes,
+/// `Bearer` values, `key=value` / `key: value` pairs whose key
+/// names a secret, and long opaque tokens (32+ chars of
+/// token alphabet with a digit, or 32+ hex) are replaced with
+/// `[redacted]`. Ordinary identifiers — snake_case test names,
+/// error codes, file names — survive.
+pub fn redact_secrets(text: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "AIza",
+        "hf_",
+        "glpat-",
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        // Split off the next whitespace-delimited token, keeping
+        // the separators verbatim.
+        let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(token_end);
+        out.push_str(&redact_token(token, PREFIXES));
+        let sep_end = tail
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(tail.len());
+        out.push_str(&tail[..sep_end]);
+        rest = &tail[sep_end..];
+    }
+    // `Bearer <value>` and `key: value` span two tokens; the
+    // token pass above cannot see the pairing.
+    redact_paired_values(&out)
+}
+
+fn redact_token(token: &str, prefixes: &[&str]) -> String {
+    if token.is_empty() {
+        return String::new();
+    }
+    // `key=value`: a secret-naming key redacts its value, quotes
+    // and trailing punctuation preserved around the marker.
+    if let Some((key, value)) = token.split_once('=') {
+        if secret_key_name(key) && !value.is_empty() {
+            return format!("{key}=[redacted]");
+        }
+    }
+    let core = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+    let opaque = core.len() >= 32
+        && core
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '.'))
+        && core.chars().any(|c| c.is_ascii_digit())
+        && core.chars().any(|c| c.is_ascii_alphabetic());
+    if prefixes.iter().any(|prefix| core.starts_with(prefix)) && core.len() > 8 || opaque {
+        return token.replacen(core, "[redacted]", 1);
+    }
+    token.to_string()
+}
+
+fn secret_key_name(key: &str) -> bool {
+    let key = key
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_lowercase();
+    [
+        "key",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "auth",
+        "credential",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
+}
+
+/// Second redaction pass for two-token shapes (ADR-156):
+/// `Bearer <value>` and `<secret-key>: <value>`.
+fn redact_paired_values(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for token in text.split(' ') {
+        if redact_next && !token.is_empty() {
+            out.push("[redacted]".to_string());
+            redact_next = false;
+            continue;
+        }
+        redact_next = token.eq_ignore_ascii_case("bearer")
+            || token.strip_suffix(':').is_some_and(secret_key_name);
+        out.push(token.to_string());
+    }
+    out.join(" ")
 }
 
 /// One finished run as a single EXPERIENCE line (ADR-067).
@@ -1509,6 +1928,224 @@ mod tests {
         assert!(section.contains("refusal_exhausted"), "section: {section}");
         // Excluding the only finished run empties the section.
         assert_eq!(run_experience_section(&root, "run-refusal"), "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    fn recall_event(run_id: &str, kind: AgentEventKind) -> AgentEvent {
+        AgentEvent::new(run_id.to_string(), 1, 0, kind)
+    }
+
+    #[test]
+    fn error_recall_names_what_worked_before_with_provenance() {
+        // ADR-156: the same normalized core in a past run's
+        // stagnation signature recalls the files patched before
+        // verification passed, with run/date/source provenance;
+        // a newer unresolved match ranks below it, the current
+        // run never recalls itself, and no match renders empty.
+        let core =
+            failure_core("error[E0599]: no method named `factory` found for struct `Command`\n");
+        assert!(core.contains("E0599"), "core: {core}");
+        let signature = format!("src/main.rs|-|cargo check|{core}");
+        let fixed = finished_record(
+            "run-fixed",
+            "Fix CLI",
+            StopReason::Complete,
+            1_700_000_000_000,
+        );
+        let fixed_events = vec![
+            recall_event(
+                "run-fixed",
+                AgentEventKind::StagnationBreak {
+                    attempts: 2,
+                    action: "strategy_change".into(),
+                    signature: signature.clone(),
+                },
+            ),
+            recall_event(
+                "run-fixed",
+                AgentEventKind::PatchApplied {
+                    path: "src/main.rs".into(),
+                    bytes_before: 10,
+                    bytes_after: 12,
+                    edit_tier: "exact_hash".into(),
+                },
+            ),
+            recall_event(
+                "run-fixed",
+                AgentEventKind::Verification {
+                    command: "cargo test".into(),
+                    passed: true,
+                    excluded_baseline_failures: vec![],
+                },
+            ),
+        ];
+        let mut stuck = finished_record(
+            "run-stuck",
+            "Fix CLI again",
+            StopReason::VerificationFailed,
+            1_800_000_000_000,
+        );
+        stuck.error =
+            Some("error[E0599]: no method named `factory` found for struct `Command`".into());
+        let current = finished_record(
+            "run-current",
+            "Now",
+            StopReason::Complete,
+            1_900_000_000_000,
+        );
+        let current_events = vec![recall_event(
+            "run-current",
+            AgentEventKind::StagnationBreak {
+                attempts: 2,
+                action: "strategy_change".into(),
+                signature,
+            },
+        )];
+        let section = render_error_recall(
+            &core,
+            &[
+                (stuck, vec![]),
+                (fixed, fixed_events),
+                (current, current_events),
+            ],
+            &[],
+            "run-current",
+        );
+        assert!(
+            section.starts_with("PRIOR FIX FOR THIS EXACT ERROR"),
+            "{section}"
+        );
+        let fixed_at = section.find("run-fixed").expect("fixed hint");
+        let stuck_at = section.find("run-stuck").expect("stuck hint");
+        assert!(
+            fixed_at < stuck_at,
+            "worked evidence ranks first: {section}"
+        );
+        assert!(section.contains("patched src/main.rs"), "{section}");
+        assert!(section.contains("`cargo test` passed"), "{section}");
+        assert!(section.contains("2023-11-14"), "date provenance: {section}");
+        assert!(
+            section.contains(".ai/agent_runs/run-fixed.events.jsonl"),
+            "source provenance: {section}"
+        );
+        assert!(section.contains("never resolved there"), "{section}");
+        assert!(!section.contains("run-current"), "{section}");
+        assert!(section.len() <= ERROR_RECALL_MAX_BYTES);
+        // A different error, an empty core, and a patch-shape
+        // signature recall nothing.
+        assert_eq!(
+            render_error_recall("E0308 mismatched types", &[], &[], "x"),
+            ""
+        );
+        assert_eq!(render_error_recall("", &[], &[], "x"), "");
+        assert!(!signature_matches_core(
+            "src/main.rs|-|patch|shape:src/main.rs|-|abc|3",
+            &core
+        ));
+    }
+
+    #[test]
+    fn error_recall_redacts_secrets_and_keeps_identifiers() {
+        // ADR-156: quoted history can carry credentials; every
+        // secret shape is redacted while ordinary identifiers
+        // (snake_case tests, error codes, paths) survive.
+        let text = "token=abc123secret Bearer xyz987secret api_key: hunter2secret \
+            sk-live1234567890 ghp_1234567890abcdef opaque a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4 \
+            test runs::count_parses_and_lists FAILED src/main.rs E0599";
+        let redacted = redact_secrets(text);
+        for secret in [
+            "abc123secret",
+            "xyz987secret",
+            "hunter2secret",
+            "sk-live1234567890",
+            "ghp_1234567890abcdef",
+            "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
+        }
+        assert!(redacted.contains("[redacted]"), "{redacted}");
+        assert!(
+            redacted.contains("runs::count_parses_and_lists"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("src/main.rs"), "{redacted}");
+        assert!(redacted.contains("E0599"), "{redacted}");
+    }
+
+    #[test]
+    fn error_recall_lesson_hint_is_capped_and_redacted() {
+        // ADR-156: an EXPERIENCE.md lesson whose signature carries
+        // the core is recalled with its date/source, secrets in
+        // the lesson text redacted, whole section byte-capped.
+        let core = "E0382 use of moved value: `config`";
+        let entry = ExperienceEntry {
+            date: "2026-12-01".into(),
+            language: "rust".into(),
+            domain: "code".into(),
+            signature: format!("src/lib.rs|-|cargo check|{core}"),
+            kind: "invariant".into(),
+            lesson: format!(
+                "clone before moving; the failing call used token=supersecretvalue {}",
+                "x".repeat(600)
+            ),
+            evidence: vec![],
+            rationale: String::new(),
+        };
+        let section = render_error_recall(core, &[], &[entry], "run-current");
+        assert!(section.contains("recorded lesson (2026-12-01"), "{section}");
+        assert!(section.contains(".ai/EXPERIENCE.md"), "{section}");
+        assert!(section.contains("clone before moving"), "{section}");
+        assert!(!section.contains("supersecretvalue"), "{section}");
+        assert!(section.len() <= ERROR_RECALL_MAX_BYTES, "{}", section.len());
+    }
+
+    #[test]
+    fn error_recall_section_reads_run_logs_and_skips_corrupt_records() {
+        // ADR-156 loader: records + event logs under
+        // `.ai/agent_runs/`; corrupt records skipped, current run
+        // excluded, unmatched detail renders empty.
+        let root = temp_root("error-recall");
+        let detail = "error[E0599]: no method named `factory` found for struct `Command`\n";
+        assert_eq!(error_recall_section(&root, "run-current", detail), "");
+        let fixed = finished_record(
+            "run-fixed",
+            "Fix CLI",
+            StopReason::Complete,
+            1_700_000_000_000,
+        );
+        crate::agent_runs::save_record(&root, &fixed).unwrap();
+        let core = failure_core(detail);
+        for kind in [
+            AgentEventKind::StagnationBreak {
+                attempts: 2,
+                action: "strategy_change".into(),
+                signature: format!("src/main.rs|-|cargo check|{core}"),
+            },
+            AgentEventKind::PatchApplied {
+                path: "src/cli.rs".into(),
+                bytes_before: 1,
+                bytes_after: 2,
+                edit_tier: "exact_hash".into(),
+            },
+            AgentEventKind::Verification {
+                command: "cargo check".into(),
+                passed: true,
+                excluded_baseline_failures: vec![],
+            },
+        ] {
+            crate::agent_runs::append_event(&root, "run-fixed", &recall_event("run-fixed", kind));
+        }
+        std::fs::write(
+            crate::agent_runs::runs_dir(&root).join("run-corrupt.json"),
+            "not json",
+        )
+        .unwrap();
+        let section = error_recall_section(&root, "run-current", detail);
+        assert!(section.contains("patched src/cli.rs"), "{section}");
+        assert_eq!(error_recall_section(&root, "run-fixed", detail), "");
+        assert_eq!(
+            error_recall_section(&root, "run-current", "error[E0308]: mismatched types\n"),
+            ""
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
