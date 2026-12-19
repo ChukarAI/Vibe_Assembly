@@ -3730,8 +3730,9 @@ impl LiveRouterPlanner {
     /// structured rejection naming the field — the model gets
     /// exactly one denial re-prompt stating the sanctioned next
     /// move (re-emit with only known fields, under the same
-    /// schema, original prompt repeated per ADR-054), and a
-    /// repeat stops the step as `envelope_rejected`. Each
+    /// schema, original prompt repeated per ADR-054, plus the
+    /// exact corrected reply, ADR-153), and repeating a denied
+    /// field stops the step as `envelope_rejected`. Each
     /// rejection counts toward the ADR-083 format budget, so a
     /// rejection arriving on a streak of two fires the budget
     /// instead of spending the re-prompt. A denial reply that
@@ -3748,69 +3749,78 @@ impl LiveRouterPlanner {
         session: &Session,
         value: Value,
     ) -> Result<Value, EngineError> {
-        let value = self.accept_envelope(role, kind, value, session);
-        let rejection = match check_envelope(kind, &value) {
-            Ok(()) => return Ok(value),
-            Err(rejection) => rejection,
-        };
-        let detail = rejection.detail();
-        self.emit(
-            AgentEventKind::EnvelopeRejected {
-                role: role.to_string(),
-                field: rejection.field.clone(),
-                detail: detail.clone(),
-            },
-            session,
-        );
-        self.note_format_failure(role, &format!("envelope rejected ({detail})"), session)?;
-        let denial_prompt = follow_up_prompt(
-            prompt,
-            &format!(
-                "Your previous reply was rejected: {detail}. \
-                 Reply with ONLY JSON using exactly this schema:\n\
-                 {schema}\n\
-                 No prose, no markdown fences, no commentary."
-            ),
-        );
-        let response = self.complete(role, &denial_prompt, session)?;
-        let Some(value) = self.parse_reply(role, kind, &response, session) else {
-            self.note_format_failure(
-                role,
-                &format!(
-                    "denial re-prompt reply was not usable JSON (after unknown field `{}`)",
-                    rejection.field
-                ),
+        // ADR-153: one denial re-prompt per DISTINCT unknown
+        // field (bounded by the ADR-083 format budget of 3
+        // consecutive failures), each carrying the exact
+        // corrected reply — the model's own envelope minus the
+        // offending field — instead of only the abstract
+        // schema. Repeating a field already denied stops as
+        // `envelope_rejected` exactly as before; progress to a
+        // different field is progress, not a repeat.
+        let mut denied_fields: Vec<String> = Vec::new();
+        let mut value = value;
+        loop {
+            value = self.accept_envelope(role, kind, value, session);
+            let rejection = match check_envelope(kind, &value) {
+                Ok(()) => return Ok(value),
+                Err(rejection) => rejection,
+            };
+            let detail = rejection.detail();
+            self.emit(
+                AgentEventKind::EnvelopeRejected {
+                    role: role.to_string(),
+                    field: rejection.field.clone(),
+                    detail: detail.clone(),
+                },
                 session,
-            )?;
-            return Err(EngineError::EnvelopeRejected(format!(
-                "{} envelope rejected ({detail}); the denial re-prompt reply was not parseable JSON: {}",
-                kind.label(),
-                first_line(&response)
-            )));
-        };
-        let value = self.accept_envelope(role, kind, value, session);
-        match check_envelope(kind, &value) {
-            Ok(()) => Ok(value),
-            Err(rejection) => {
-                let detail = rejection.detail();
-                self.emit(
-                    AgentEventKind::EnvelopeRejected {
-                        role: role.to_string(),
-                        field: rejection.field.clone(),
-                        detail: detail.clone(),
-                    },
-                    session,
-                );
+            );
+            if denied_fields.contains(&rejection.field) {
                 self.note_format_failure(
                     role,
                     &format!("envelope rejected again ({detail})"),
                     session,
                 )?;
-                Err(EngineError::EnvelopeRejected(format!(
+                return Err(EngineError::EnvelopeRejected(format!(
                     "{} envelope rejected after denial re-prompt: {detail}",
                     kind.label()
-                )))
+                )));
             }
+            self.note_format_failure(role, &format!("envelope rejected ({detail})"), session)?;
+            denied_fields.push(rejection.field.clone());
+            let example = corrected_envelope_example(&value, &rejection.field)
+                .map(|exact| {
+                    format!(
+                        " Reply with exactly this corrected JSON (your reply with `{}` removed), changing nothing else unless it is wrong:\n{exact}",
+                        rejection.field
+                    )
+                })
+                .unwrap_or_default();
+            let denial_prompt = follow_up_prompt(
+                prompt,
+                &format!(
+                    "Your previous reply was rejected: {detail}. \
+                     Reply with ONLY JSON using exactly this schema:\n\
+                     {schema}\n\
+                     No prose, no markdown fences, no commentary.{example}"
+                ),
+            );
+            let response = self.complete(role, &denial_prompt, session)?;
+            let Some(next) = self.parse_reply(role, kind, &response, session) else {
+                self.note_format_failure(
+                    role,
+                    &format!(
+                        "denial re-prompt reply was not usable JSON (after unknown field `{}`)",
+                        rejection.field
+                    ),
+                    session,
+                )?;
+                return Err(EngineError::EnvelopeRejected(format!(
+                    "{} envelope rejected ({detail}); the denial re-prompt reply was not parseable JSON: {}",
+                    kind.label(),
+                    first_line(&response)
+                )));
+            };
+            value = next;
         }
     }
 
@@ -4290,7 +4300,12 @@ impl LiveRouterPlanner {
         // ADR-098: the validated atomic declaration for this
         // plan, if any; caps and snapshot below key off it.
         let mut atomic_decl: Option<(String, Vec<PathBuf>)> = None;
-        let mut denial_used = false;
+        // ADR-153: denial is per distinct field, not one
+        // shared token — a graph_query denial must not spend
+        // the atomic denial (and vice versa); repeating the
+        // same denied field still stops. The ADR-083 format
+        // budget bounds the total.
+        let mut denied_fields: Vec<&'static str> = Vec::new();
         // ADR-140: empty-plan protocol replies from the answering
         // Boss model in this planning round, and the models that
         // already surrendered here (escalation never revisits).
@@ -4482,12 +4497,12 @@ impl LiveRouterPlanner {
                             &format!("envelope rejected ({detail})"),
                             session,
                         )?;
-                        if denial_used {
+                        if denied_fields.contains(&"graph_query") {
                             return Err(EngineError::EnvelopeRejected(format!(
                                 "boss envelope rejected after denial re-prompt: {detail}"
                             )));
                         }
-                        denial_used = true;
+                        denied_fields.push("graph_query");
                         denial_hint = Some(format!(
                             "Your previous reply was rejected: {detail}. Graph answers so far:\n{}\nDo NOT send graph_query again. Reply with a plan carrying non-empty targets now, using ONLY JSON with exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
                             graph_answers.join("\n")
@@ -4508,12 +4523,12 @@ impl LiveRouterPlanner {
                             &format!("envelope rejected ({detail})"),
                             session,
                         )?;
-                        if denial_used {
+                        if denied_fields.contains(&"graph_query") {
                             return Err(EngineError::EnvelopeRejected(format!(
                                 "boss envelope rejected after denial re-prompt: {detail}"
                             )));
                         }
-                        denial_used = true;
+                        denied_fields.push("graph_query");
                         denial_hint = Some(format!(
                             "Your previous reply was rejected: {detail}. Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary."
                         ));
@@ -4569,12 +4584,12 @@ impl LiveRouterPlanner {
                         &format!("envelope rejected ({detail})"),
                         session,
                     )?;
-                    if denial_used {
+                    if denied_fields.contains(&"finder") {
                         return Err(EngineError::EnvelopeRejected(format!(
                             "boss envelope rejected after denial re-prompt: {detail}"
                         )));
                     }
-                    denial_used = true;
+                    denied_fields.push("finder");
                     denial_hint = Some(format!(
                         "Your previous reply was rejected: {detail}. Orientation answers so far:\n{}\nDo NOT send finder again this round. Reply with a plan carrying non-empty targets now, using ONLY JSON with exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
                         graph_answers.join("\n")
@@ -4756,17 +4771,31 @@ impl LiveRouterPlanner {
                         &format!("envelope rejected ({detail})"),
                         session,
                     )?;
-                    if denial_used {
+                    if denied_fields.contains(&field) {
                         return Err(EngineError::EnvelopeRejected(format!(
                             "boss envelope rejected after denial re-prompt: {detail}"
                         )));
                     }
-                    denial_used = true;
+                    denied_fields.push(field);
+                    // ADR-153: show the exact corrected plan —
+                    // the model's own targets with every
+                    // optional declaration nulled — so the
+                    // sanctioned ordinary step is copyable, not
+                    // re-derived from a schema that (before
+                    // ADR-153) re-taught the populated shape
+                    // that was just rejected.
+                    let example = corrected_boss_plan_example(&value)
+                        .map(|exact| {
+                            format!(
+                                " Reply with exactly this corrected JSON (your targets, optional declarations nulled), changing nothing else unless a target is wrong:\n{exact}"
+                            )
+                        })
+                        .unwrap_or_default();
                     denial_hint = Some(format!(
                         "Your previous reply was rejected: {detail}. \
                          Reply with ONLY JSON using exactly this schema:\n\
                          {BOSS_PLAN_SCHEMA}\n\
-                         No prose, no markdown fences, no commentary."
+                         No prose, no markdown fences, no commentary.{example}"
                     ));
                 }
             }
@@ -10917,7 +10946,7 @@ const MAX_CONSECUTIVE_FORMAT_FAILURES: u32 = 3;
 /// repair asks for the same shape the first call asked for. The
 /// text is the schema the plan prompt always carried inline,
 /// extracted unchanged.
-const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\",\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"atomic\":{\"symbol\":\"defined-name\",\"files\":[\"relative/path\"]},\"parallel\":false,\"finder\":null,\"spec\":{\"success\":\"command-or-null\",\"retry\":\"standard\"}}";
+const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":null,\"graph_query\":null,\"atomic\":null,\"parallel\":false,\"finder\":null,\"spec\":null}";
 
 /// The Boss completion-review reply schema (ADR-050), shared by the
 /// review prompt and its JSON-repair re-prompt like the patch schema.
@@ -13039,6 +13068,61 @@ fn malformed_read_detail(value: &Value) -> String {
 /// identical sections stored once).
 fn follow_up_prompt(original: &str, follow_up: &str) -> String {
     format!("{original}\n\n---\nFOLLOW-UP\n{follow_up}")
+}
+
+/// ADR-153: the exact corrected reply a denial re-prompt shows
+/// the model — its own envelope with the one offending field
+/// removed (`thought`, `patches[1].read`, `atomic.force`).
+/// The harness never executes this stripped value itself: the
+/// model must re-emit it, so strict decoding stays fail-closed
+/// and ambiguous content never runs on a guess. Bounded: a
+/// giant envelope (a whole-file rewrite) is not echoed back.
+fn corrected_envelope_example(value: &Value, field: &str) -> Option<String> {
+    let mut corrected = value.clone();
+    // Split `patches[1].read` into key/index segments.
+    let mut segments: Vec<String> = Vec::new();
+    for part in field.split('.') {
+        if let Some(open) = part.find('[') {
+            if open > 0 {
+                segments.push(part[..open].to_string());
+            }
+            segments.push(part[open..].trim_matches(['[', ']']).to_string());
+        } else if !part.is_empty() {
+            segments.push(part.to_string());
+        }
+    }
+    let (last, parents) = segments.split_last()?;
+    let mut cursor = &mut corrected;
+    for segment in parents {
+        cursor = match cursor {
+            Value::Object(map) => map.get_mut(segment)?,
+            Value::Array(items) => items.get_mut(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    match cursor {
+        Value::Object(map) => {
+            map.remove(last);
+        }
+        _ => return None,
+    }
+    let text = corrected.to_string();
+    (text.len() <= 4096).then_some(text)
+}
+
+/// ADR-153: the exact corrected Boss plan a denial shows —
+/// the model's own targets/files/verify with every optional
+/// mutually-exclusive declaration nulled (the ordinary step).
+/// Same fail-closed rule as above: shown, never executed
+/// until the model re-emits it.
+fn corrected_boss_plan_example(value: &Value) -> Option<String> {
+    let mut corrected = value.clone();
+    let map = corrected.as_object_mut()?;
+    for key in ["recipe", "graph_query", "atomic", "finder", "spec"] {
+        map.insert(key.to_string(), Value::Null);
+    }
+    let text = corrected.to_string();
+    (text.len() <= 4096).then_some(text)
 }
 
 /// The API-shaped tokens of a patch replacement (ADR-117): the
@@ -17466,6 +17550,53 @@ mod tests {
             .filter(|k| matches!(k, AgentEventKind::EnvelopeRejected { .. }))
             .count();
         assert_eq!(rejected, 2, "both rejections logged: {:?}", events.borrow());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn distinct_unknown_fields_each_get_a_denial_with_exact_correction() {
+        // ADR-153: progress to a DIFFERENT unknown field is
+        // not a repeat — each distinct field earns its own
+        // denial carrying the exact corrected reply (own
+        // envelope minus that field); only repeating a denied
+        // field stops (previous test). Fail-closed throughout:
+        // nothing executes until a clean envelope is re-emitted.
+        let (root, _short, valid) = patch_lib_root("envelope-denial-distinct");
+        let with_thought = format!("{{\"thought\":\"let me think\",{}", &valid[1..]);
+        let with_note = format!("{{\"note\":\"hi\",{}", &valid[1..]);
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&with_thought)),
+            (200, chat_body(&with_note)),
+            (200, chat_body(&valid)),
+        ]);
+        let (mut planner, events) = patch_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("second distinct denial still recovers");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3, "two denials then the clean reply");
+        let first_denial = user_prompt_of(&bodies[1]);
+        assert!(
+            first_denial.contains("exactly this corrected JSON")
+                && first_denial.contains("`thought` removed"),
+            "exact correction in first denial: {first_denial}"
+        );
+        assert!(
+            user_prompt_of(&bodies[2]).contains("unknown field `note`"),
+            "second denial names the new field"
+        );
+        let rejected: Vec<String> = events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::EnvelopeRejected { field, .. } => Some(field.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected, vec!["thought".to_string(), "note".to_string()]);
+        assert!(matches!(action, Action::Patch { .. }), "action: {action:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -25346,9 +25477,29 @@ mod tests {
         assert!(rejected[0].contains("unrelated"), "{}", rejected[0]);
         let bodies = bodies.lock().unwrap();
         assert_eq!(bodies.len(), 2, "one denial re-prompt");
+        let denial = user_prompt_of(&bodies[1]);
         assert!(
-            user_prompt_of(&bodies[1]).contains("Your previous reply was rejected"),
+            denial.contains("Your previous reply was rejected"),
             "denial hint rides the re-prompt"
+        );
+        // ADR-153: the denial shows the exact corrected plan
+        // (own targets, optional declarations nulled) and the
+        // schema itself defaults every optional declaration to
+        // null, so neither re-teaches the populated shape.
+        assert!(
+            denial.contains("exactly this corrected JSON"),
+            "exact corrected example rides the denial: {denial}"
+        );
+        assert!(
+            denial.contains("\"atomic\":null"),
+            "corrected example nulls atomic: {denial}"
+        );
+        assert!(
+            BOSS_PLAN_SCHEMA.contains("\"atomic\":null")
+                && BOSS_PLAN_SCHEMA.contains("\"graph_query\":null")
+                && BOSS_PLAN_SCHEMA.contains("\"spec\":null")
+                && BOSS_PLAN_SCHEMA.contains("\"recipe\":null"),
+            "schema defaults optional declarations to null: {BOSS_PLAN_SCHEMA}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

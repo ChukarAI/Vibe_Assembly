@@ -277,7 +277,7 @@ enum Command {
         /// Independent judge model (default: deterministic judge)
         #[arg(long)]
         judge_model: Option<String>,
-        /// Deterministic offline synthesis; never calls the router
+        /// Deterministic offline no-op smoke run (does NOT implement the task); never calls the router
         #[arg(long)]
         offline_mock: bool,
         /// Explicit task text instead of .ai/active_task.md
@@ -309,7 +309,7 @@ enum Command {
         /// Maximum engine steps
         #[arg(long, default_value_t = 50)]
         max_steps: u32,
-        /// Deterministic offline synthesis; never calls the router
+        /// Deterministic offline no-op smoke run (does NOT implement the task); never calls the router
         #[arg(long)]
         offline_mock: bool,
         /// Reasoning effort: auto | low | medium | high | xhigh

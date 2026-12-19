@@ -1105,7 +1105,7 @@ pub enum AgentCommand {
         /// left minus a 5 s finalization reserve.
         #[arg(long)]
         call_timeout_ms: Option<u64>,
-        /// Deterministic offline synthesis; never calls the Router
+        /// Deterministic offline no-op smoke run (does NOT implement the task); never calls the Router
         #[arg(long)]
         offline_mock: bool,
         /// Ephemeral per-role override for this run only, `role=model`
@@ -1189,7 +1189,7 @@ pub enum AgentCommand {
         /// `run --call-timeout-ms`)
         #[arg(long)]
         call_timeout_ms: Option<u64>,
-        /// Deterministic offline synthesis for model step previews;
+        /// Deterministic offline no-op smoke preview (does NOT implement the task);
         /// never calls the Router
         #[arg(long)]
         offline_mock: bool,
@@ -1242,7 +1242,7 @@ pub enum AgentCommand {
         /// `run --call-timeout-ms`)
         #[arg(long)]
         call_timeout_ms: Option<u64>,
-        /// Deterministic offline synthesis for model steps; never calls
+        /// Deterministic offline no-op smoke steps (do NOT implement the task); never calls
         /// the Router
         #[arg(long)]
         offline_mock: bool,
