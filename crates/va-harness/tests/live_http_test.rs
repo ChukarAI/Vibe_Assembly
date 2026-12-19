@@ -410,7 +410,7 @@ fn reasoning_effort_payload_emission_follows_model_capability() {
             &ctx,
             model,
             &[ChatMessage::user("hi")],
-            0.2,
+            Some(0.2),
             None,
             5_000,
         );
@@ -426,6 +426,38 @@ fn reasoning_effort_payload_emission_follows_model_capability() {
             None => assert!(
                 body.get("reasoning_effort").is_none(),
                 "{model} requested {effort} must omit the field, got {body}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn temperature_omission_reaches_the_wire() {
+    // ADR-141: None sends no `temperature` field at all (the
+    // Qwen4 registry row), Some sends exactly that value.
+    for (temperature, expected) in [(None, None), (Some(0.7), Some(0.7))] {
+        let (port, captured, server) = capture_one_completion();
+        let result = chat_completion(
+            "127.0.0.1",
+            port,
+            "/v1/chat/completions",
+            &RouterAuth::default(),
+            &RequestContext::default(),
+            "qwen/qwen4-35b-a3b",
+            &[ChatMessage::user("hi")],
+            temperature,
+            None,
+            5_000,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        server.join().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&captured.lock().unwrap()).expect("request body must be JSON");
+        match expected {
+            Some(value) => assert_eq!(body["temperature"], serde_json::json!(value)),
+            None => assert!(
+                body.get("temperature").is_none(),
+                "omitted temperature must not ride the wire, got {body}"
             ),
         }
     }

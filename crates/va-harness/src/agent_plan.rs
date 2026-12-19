@@ -1040,6 +1040,7 @@ mod tests {
                 max_tokens: None,
                 call_timeout_ms: None,
                 tier: None,
+                temperature_milli: None,
             },
         );
         let base = AgentRunRequest {
@@ -1139,6 +1140,7 @@ mod tests {
                 max_tokens: None,
                 call_timeout_ms: None,
                 tier: None,
+                temperature_milli: None,
             },
         );
         let base = AgentRunRequest {

@@ -58,7 +58,13 @@
 //! (`weak|standard|strong`, ADR-081) that overrides the tier derived
 //! from Router-advertised signals for step sizing and harness weight;
 //! same additive-optional shape, fail-closed on an unknown slug. A
-//! role's `model` (or a fallback) may also be `local:<model-id>`
+//! A role may likewise declare an optional `temperature`
+//! (ADR-141): a number 0..=2 with at most three decimals, stored
+//! as milli-units. It wins over the per-model wire-contract
+//! registry for every candidate in the role's chain; absent, the
+//! registry decides (which may omit the field so the model
+//! default applies). Same additive-optional shape. A role's
+//! `model` (or a fallback) may also be `local:<model-id>`
 //! (ADR-113): the role targets the accepted Vibe Local endpoint
 //! instead of the Router, with the tier stated from the model id
 //! (unknown size is Weak). The prefix is the target statement — a
@@ -227,6 +233,14 @@ pub struct RoleModel {
     /// means derive (and, with no signals at all, today's Standard
     /// behaviour). Written only when set, like `call_timeout_ms`.
     pub tier: Option<StrengthTier>,
+    /// Operator temperature for this role's model calls, in
+    /// milli-units (700 = 0.7), when set (ADR-141). Wins over
+    /// the per-model wire-contract registry for every candidate
+    /// in the chain; `None` means the registry decides, which
+    /// may omit the field so the model default applies.
+    /// Validated 0..=2000 on read. Milli-units keep the struct
+    /// `Eq` and the JSON round-trip exact.
+    pub temperature_milli: Option<u32>,
 }
 
 impl RoleModel {
@@ -240,6 +254,7 @@ impl RoleModel {
             max_tokens: None,
             call_timeout_ms: None,
             tier: None,
+            temperature_milli: None,
         }
     }
 
@@ -362,6 +377,12 @@ impl AgentRoles {
         self.model_for(role).and_then(|m| m.tier)
     }
 
+    /// The operator temperature for a role in milli-units, when
+    /// the map sets one (ADR-141).
+    pub fn role_temperature_milli(&self, role: &str) -> Option<u32> {
+        self.model_for(role).and_then(|m| m.temperature_milli)
+    }
+
     /// The effective tool scope for a role: the map's override when set,
     /// else the role's default. Unmapped roles get their default too —
     /// the scope only matters once the role acts.
@@ -399,6 +420,7 @@ impl AgentRoles {
             max_tokens: existing.and_then(|e| e.max_tokens),
             call_timeout_ms: existing.and_then(|e| e.call_timeout_ms),
             tier: existing.and_then(|e| e.tier),
+            temperature_milli: existing.and_then(|e| e.temperature_milli),
         };
         self.roles.insert(role.as_str().to_string(), entry);
     }
@@ -460,7 +482,7 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
             for ekey in entry_obj.keys() {
                 let v3_only = matches!(
                     ekey.as_str(),
-                    "fallbacks" | "max_tokens" | "call_timeout_ms" | "tier"
+                    "fallbacks" | "max_tokens" | "call_timeout_ms" | "tier" | "temperature"
                 );
                 let known = matches!(
                     ekey.as_str(),
@@ -477,6 +499,8 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                             " (call_timeout_ms needs schema version 3)"
                         } else if ekey == "tier" {
                             " (tier needs schema version 3)"
+                        } else if ekey == "temperature" {
+                            " (temperature needs schema version 3)"
                         } else {
                             ""
                         }
@@ -603,6 +627,31 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                 }
                 None => None,
             };
+            // Operator temperature (ADR-141): a number 0..=2
+            // with at most three decimals, stored as milli-units
+            // so the round-trip is exact. Out of range or finer
+            // precision is a schema error, never clamped/rounded
+            // silently.
+            let temperature_milli = match entry_obj.get("temperature") {
+                Some(v) => {
+                    let n = v.as_f64().ok_or_else(|| {
+                        format!(
+                            "invalid {AGENT_ROLES_FILE}: role `{key}` `temperature` must be a number 0..=2"
+                        )
+                    })?;
+                    let milli = (n * 1000.0).round();
+                    if !n.is_finite()
+                        || !(0.0..=2.0).contains(&n)
+                        || (milli / 1000.0 - n).abs() > 1e-9
+                    {
+                        return Err(format!(
+                            "invalid {AGENT_ROLES_FILE}: role `{key}` `temperature` must be 0..=2 with at most three decimals"
+                        ));
+                    }
+                    Some(milli as u32)
+                }
+                None => None,
+            };
             let tools = match entry_obj.get("tools") {
                 Some(v) => {
                     let tools_obj = v.as_object().ok_or_else(|| {
@@ -701,6 +750,7 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                     max_tokens,
                     call_timeout_ms,
                     tier,
+                    temperature_milli,
                 },
             );
         }
@@ -874,6 +924,18 @@ pub fn serialize_agent_roles(roles: &AgentRoles) -> String {
         }
         if let Some(tier) = entry.tier {
             e.insert("tier".to_string(), Value::String(tier.as_str().to_string()));
+        }
+        if let Some(milli) = entry.temperature_milli {
+            // Milli-units back to the exact decimal the operator
+            // wrote (700 -> 0.7, 0 -> 0).
+            let value = if milli == 0 {
+                Value::from(0)
+            } else {
+                serde_json::Number::from_f64(f64::from(milli) / 1000.0)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null)
+            };
+            e.insert("temperature".to_string(), value);
         }
         if let Some(tools) = entry.tools {
             let mut t = serde_json::Map::new();
@@ -1321,6 +1383,49 @@ mod tests {
             let err = parse_agent_roles(doc).unwrap_err();
             assert!(err.contains(needle), "doc {doc} -> {err}");
         }
+    }
+
+    #[test]
+    fn version_three_adds_per_role_temperature() {
+        let parsed = parse_agent_roles(
+            r#"{"version": 3, "roles": {
+                "boss": {"model": "qwen/qwen4-35b-a3b", "temperature": 0.7},
+                "code": {"model": "x", "temperature": 0},
+                "debug": {"model": "y", "temperature": 2}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.role_temperature_milli("boss"), Some(700));
+        assert_eq!(parsed.role_temperature_milli("code"), Some(0));
+        assert_eq!(parsed.role_temperature_milli("debug"), Some(2000));
+        assert_eq!(parsed.role_temperature_milli("judge"), None);
+        let written = serialize_agent_roles(&parsed);
+        assert!(written.contains("\"temperature\": 0.7"), "{written}");
+        assert!(written.contains("\"temperature\": 0"), "{written}");
+        // Round-trip is exact.
+        assert_eq!(parse_agent_roles(&written).unwrap(), parsed);
+        // A map without the key stays minimal.
+        let plain =
+            parse_agent_roles(r#"{"version": 3, "roles": {"code": {"model": "x"}}}"#).unwrap();
+        assert!(!serialize_agent_roles(&plain).contains("temperature"));
+    }
+
+    #[test]
+    fn version_three_rejects_bad_temperature() {
+        for bad in ["-0.1", "2.1", "0.1234", "\"warm\"", "true"] {
+            let text = format!(
+                r#"{{"version": 3, "roles": {{"code": {{"model": "x", "temperature": {bad}}}}}}}"#
+            );
+            assert!(
+                parse_agent_roles(&text).is_err(),
+                "temperature {bad} must fail"
+            );
+        }
+        // v2 files do not know the key.
+        assert!(parse_agent_roles(
+            r#"{"version": 2, "roles": {"code": {"model": "x", "temperature": 0.7}}}"#
+        )
+        .is_err());
     }
 
     #[test]

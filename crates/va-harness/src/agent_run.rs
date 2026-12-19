@@ -2466,6 +2466,9 @@ fn execute_run(
         if let Some(tier) = roles.role_tier(role) {
             config.role_tier_overrides.insert(role.clone(), tier);
         }
+        if let Some(milli) = roles.role_temperature_milli(role) {
+            config.role_temperature_milli.insert(role.clone(), milli);
+        }
     }
     let mut planner = LiveRouterPlanner::with_config(config)
         .with_event_sink(make_sink(state.clone()))

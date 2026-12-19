@@ -20,6 +20,7 @@ pub mod runtime;
 pub mod sandbox;
 pub mod state;
 pub mod winhttp;
+pub mod wire_contract;
 
 // Re-export common types
 pub use agent_roles::{

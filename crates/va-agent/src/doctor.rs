@@ -10,6 +10,13 @@
 //! *advertised*, not that it *answers*. `doctor --probe` (ADR-063)
 //! closes that gap with one tiny completion per mapped model; it is
 //! opt-in precisely because it spends (a little) and waits (bounded).
+//! Since ADR-141 the probe sends the wire a run sends — the resolved
+//! temperature (role-map operator value, else the per-model
+//! wire-contract registry, which may omit the field) and the resolved
+//! effort (ADR-109 role default, coerced per model) — and demands the
+//! exact JSON envelope shape, failing loud with the exact mismatch
+//! (reasoning-only, prose, truncated) before a run burns budget on a
+//! candidate that answers in a shape the planner cannot use.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -27,6 +34,9 @@ use va_core::modes::ReasoningEffort;
 use va_core::router_client::{
     chat_completion, fetch_v1_models_detailed_default, resolve_models_timeout_ms,
     resolve_router_endpoint, ChatMessage, GatewayModel, RequestContext, RouterAuth, RouterEndpoint,
+};
+use va_core::wire_contract::{
+    classify_probe_reply, probe_prompt, resolve_temperature, wire_contract_for, ProbeShape,
 };
 use va_harness::live_planner::completion_failure_is_fallback_eligible;
 
@@ -479,10 +489,11 @@ pub const PROBE_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub const PROBE_MIN_TIMEOUT_MS: u64 = 100;
 pub const PROBE_MAX_TIMEOUT_MS: u64 = 300_000;
 /// Output cap for the probe completion. A ceiling, not a target: the
-/// model stops after "OK" and spends nothing extra, but a reasoning
-/// model needs room to think before it answers — too small a cap
-/// comes back as null content and would fail a healthy model.
-const PROBE_MAX_TOKENS: u32 = 256;
+/// model stops after the tiny envelope and spends nothing extra, but
+/// a reasoning model needs room to think before it answers — too
+/// small a cap comes back reasoning-only/truncated and would fail a
+/// healthy model (ADR-141 shape probe).
+const PROBE_MAX_TOKENS: u32 = 1024;
 
 /// Validate an explicit probe timeout (fail-closed, never clamped).
 pub fn validate_probe_timeout_ms(value: u64) -> Result<u64, String> {
@@ -500,10 +511,39 @@ pub struct ProbeModelResult {
     pub model: String,
     pub ok: bool,
     pub latency_ms: u64,
+    /// Temperature sent on the probe wire (ADR-141): the role-map
+    /// operator value when set, else the per-model registry row.
+    /// `null` means the field was omitted and the model default
+    /// decided — exactly what a run would send.
+    pub temperature: Option<f64>,
+    /// Where that temperature came from, in auditable words
+    /// (measured row, operator value, or unmeasured legacy).
+    pub temperature_source: &'static str,
+    /// True when a measured/stated registry row backs this model;
+    /// false is the fail-closed unknown (legacy wire, labelled).
+    pub contract_known: bool,
+    /// `reasoning_effort` value sent, after ADR-109 role sizing
+    /// and per-model coercion; `null` when omitted, as in a run.
+    pub effort_wire: Option<&'static str>,
+    /// Reply-shape verdict (ADR-141): `ok` (exact JSON envelope),
+    /// `mismatch` (answered in an unusable shape; `error` names
+    /// it), or `unanswered` (transport/auth failure, no shape to
+    /// judge).
+    pub shape: &'static str,
+    /// Model id the gateway echoed, when present. Reported, not
+    /// judged: a router may legitimately serve an alias.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<String>,
+    /// Reasoning wire field the reply carried beside (or instead
+    /// of) final content, when seen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_field_seen: Option<&'static str>,
     /// ADR-061 vocabulary: `upstream_unavailable` for the
     /// fallback-eligible classes (429 / 5xx / transport / timeout /
-    /// null content), `other` for everything else (auth, other 4xx,
-    /// malformed replies). Present only on failure.
+    /// null content), `shape_mismatch` when the candidate answered
+    /// in a shape a run cannot use (ADR-141), `other` for
+    /// everything else (auth, other 4xx, malformed replies).
+    /// Present only on failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_class: Option<&'static str>,
     /// The failure in words, bounded and credential-scrubbed.
@@ -549,7 +589,9 @@ pub struct DoctorProbe {
 /// fallback-eligibility classifier a run's chain walk uses — a probe
 /// failure a fallback could survive is exactly `upstream_unavailable`.
 fn probe_error_class(error: &str) -> &'static str {
-    if completion_failure_is_fallback_eligible(error) {
+    if error.starts_with("shape mismatch:") {
+        "shape_mismatch"
+    } else if completion_failure_is_fallback_eligible(error) {
         "upstream_unavailable"
     } else {
         "other"
@@ -567,7 +609,12 @@ fn bound_error(error: &str) -> String {
     format!("{truncated}…")
 }
 
-/// Probe every mapped role through `complete` (role, model, effort).
+/// One probe completion: (role, model, configured effort,
+/// operator temperature milli-units) -> shape verdict (ADR-141).
+type ProbeCompleter<'a> =
+    dyn FnMut(&str, &str, ReasoningEffort, Option<u32>) -> Result<ProbeShape, String> + 'a;
+
+/// Probe every mapped role through `complete`.
 ///
 /// The first fallback is probed **always**, not only when the primary
 /// fails: the fallback is insurance, and insurance discovered dead at
@@ -581,7 +628,7 @@ fn bound_error(error: &str) -> String {
 fn probe_roles(
     roles: &AgentRoles,
     timeout_ms: u64,
-    complete: &mut dyn FnMut(&str, &str, ReasoningEffort) -> Result<(), String>,
+    complete: &mut ProbeCompleter<'_>,
 ) -> DoctorProbe {
     let mut report = DoctorProbe {
         timeout_ms,
@@ -596,25 +643,60 @@ fn probe_roles(
         );
         return report;
     }
-    let mut probe_one = |role: &str, model: &str, effort: ReasoningEffort| {
+    let mut probe_one = |role: &str,
+                         model: &str,
+                         effort: ReasoningEffort,
+                         operator_temperature_milli: Option<u32>| {
+        // The wire facts are resolved before the call so the
+        // report states them even when the candidate never answers.
+        let contract = wire_contract_for(model);
+        let temperature = resolve_temperature(operator_temperature_milli, model);
+        let temperature_source = if operator_temperature_milli.is_some() {
+            "operator value from the role map"
+        } else {
+            contract.temperature_source
+        };
+        let effort_wire = ReasoningEffort::role_default(role, effort)
+            .resolve_for_model(model, false)
+            .0;
         let started = Instant::now();
-        let outcome = complete(role, model, effort);
+        let outcome = complete(role, model, effort, operator_temperature_milli);
         let latency_ms = started.elapsed().as_millis() as u64;
+        let base = ProbeModelResult {
+            model: model.to_string(),
+            ok: false,
+            latency_ms,
+            temperature,
+            temperature_source,
+            contract_known: contract.known,
+            effort_wire,
+            shape: "unanswered",
+            served_model: None,
+            reasoning_field_seen: None,
+            error_class: None,
+            error: None,
+        };
         match outcome {
-            Ok(()) => ProbeModelResult {
-                model: model.to_string(),
+            Ok(shape) => ProbeModelResult {
                 ok: true,
-                latency_ms,
-                error_class: None,
-                error: None,
+                shape: "ok",
+                served_model: shape.served_model,
+                reasoning_field_seen: shape.reasoning_field_seen,
+                ..base
             },
-            Err(e) => ProbeModelResult {
-                model: model.to_string(),
-                ok: false,
-                latency_ms,
-                error_class: Some(probe_error_class(&e)),
-                error: Some(bound_error(&e)),
-            },
+            Err(e) => {
+                let class = probe_error_class(&e);
+                ProbeModelResult {
+                    shape: if class == "shape_mismatch" {
+                        "mismatch"
+                    } else {
+                        "unanswered"
+                    },
+                    error_class: Some(class),
+                    error: Some(bound_error(&e)),
+                    ..base
+                }
+            }
         }
     };
     for (role, entry) in &roles.roles {
@@ -627,11 +709,11 @@ fn probe_roles(
             });
             continue;
         }
-        let primary = probe_one(role, &entry.model, entry.effort);
+        let primary = probe_one(role, &entry.model, entry.effort, entry.temperature_milli);
         let fallback = entry
             .fallbacks
             .first()
-            .map(|model| probe_one(role, model, entry.effort));
+            .map(|model| probe_one(role, model, entry.effort, entry.temperature_milli));
         let status = match (&primary, &fallback) {
             (p, None) if p.ok => "pass",
             (p, Some(f)) if p.ok && f.ok => "pass",
@@ -699,7 +781,10 @@ fn probe_roles_at(
         .collect();
     let endpoint = endpoint.clone();
     let auth = auth.clone();
-    let mut complete = move |role: &str, model: &str, effort: ReasoningEffort| {
+    let mut complete = move |role: &str,
+                             model: &str,
+                             effort: ReasoningEffort,
+                             operator_temperature_milli: Option<u32>| {
         let endpoint = endpoint.clone();
         let auth = auth.clone();
         let local = local.clone();
@@ -708,16 +793,26 @@ fn probe_roles_at(
         let model = model.to_string();
         call_bounded(timeout_ms, move || {
             let ctx = RequestContext {
-                role: Some(role),
+                role: Some(role.clone()),
                 node_id: None,
                 profile: Some("doctor-probe".to_string()),
                 is_retry: false,
-                reasoning_effort: effort,
+                // ADR-141: the effort a run resolves (ADR-109 role
+                // sizing), not the raw map value — probing `auto`
+                // while a run sends `low` would verify a wire no
+                // run ever sends. Per-model coercion happens in
+                // the client, as in a run.
+                reasoning_effort: ReasoningEffort::role_default(&role, effort),
             };
-            let messages = [ChatMessage::user("Reply with OK")];
+            let messages = [ChatMessage::user(probe_prompt())];
+            // ADR-141: the temperature a run resolves for this
+            // candidate (operator value, else registry row, which
+            // may omit the field) — never a probe-only constant.
+            let temperature = resolve_temperature(operator_temperature_milli, &model);
             // The same completion path a run uses (ADR-057): the one
-            // resolved endpoint, discovered auth, the role's effort —
-            // only the prompt, the output cap, and the timeout differ.
+            // resolved endpoint, discovered auth, the resolved wire
+            // contract — only the prompt, the output cap, and the
+            // timeout differ.
             // A `local:` target probes the accepted local endpoint
             // with the inner id (ADR-113); without an accepted node
             // it fails closed here and is never sent to the Router.
@@ -734,7 +829,7 @@ fn probe_roles_at(
                         &ctx,
                         inner,
                         &messages,
-                        0.0,
+                        temperature,
                         Some(PROBE_MAX_TOKENS),
                         timeout_ms,
                     ),
@@ -750,18 +845,16 @@ fn probe_roles_at(
                     &ctx,
                     &model,
                     &messages,
-                    0.0,
+                    temperature,
                     Some(PROBE_MAX_TOKENS),
                     timeout_ms,
                 ),
             }
             .map_err(|e| scrub_secrets(&e, &secrets))?;
-            if completion.content.trim().is_empty() {
-                return Err(
-                    "chat completion contained no assistant content (empty reply)".to_string(),
-                );
-            }
-            Ok(())
+            // ADR-141: answering is not enough — the reply must
+            // be the exact JSON envelope shape a run parses, or
+            // the probe fails loud with the exact mismatch.
+            classify_probe_reply(&wire_contract_for(&model), &completion)
         })
     };
     probe_roles(roles, timeout_ms, &mut complete)
@@ -776,9 +869,11 @@ fn scrub_secrets(text: &str, secrets: &[String]) -> String {
     out
 }
 
-/// `doctor --probe` (ADR-063): prove each mapped non-external role's
-/// primary and first fallback actually answer, one tiny completion
-/// each, against the ADR-057 resolved endpoint. A probe that cannot
+/// `doctor --probe` (ADR-063, shape contract ADR-141): prove each
+/// mapped non-external role's primary and first fallback actually
+/// answer in the exact JSON envelope shape, on the wire a run
+/// sends, one tiny completion each, against the ADR-057 resolved
+/// endpoint. A probe that cannot
 /// run at all (unparseable role map, malformed endpoint override)
 /// reports `failed` with the reason in `note` and sends nothing —
 /// fail-closed, in-band, like every other doctor check.
@@ -904,7 +999,7 @@ mod tests {
     }
 
     fn ok_body() -> String {
-        r#"{"choices":[{"message":{"content":"OK"}}],"model":"m"}"#.to_string()
+        r#"{"choices":[{"message":{"content":"{\"ok\":true}"}}],"model":"m"}"#.to_string()
     }
 
     #[test]
@@ -941,12 +1036,132 @@ mod tests {
             requests[0]
         );
         assert!(requests[0].contains("healthy-model"), "{}", requests[0]);
-        assert!(requests[0].contains("Reply with OK"), "{}", requests[0]);
+        assert!(requests[0].contains("exactly this JSON"), "{}", requests[0]);
         assert!(
-            requests[0].contains("\"max_tokens\":256"),
+            requests[0].contains("\"max_tokens\":1024"),
             "{}",
             requests[0]
         );
+        // ADR-141 wire facts: unknown model keeps the labelled
+        // legacy temperature, code-role auto effort sizes to low,
+        // and the exact envelope shape passed.
+        assert_eq!(primary.temperature, Some(0.2));
+        assert!(!primary.contract_known);
+        assert!(primary.temperature_source.contains("unmeasured"));
+        assert_eq!(primary.effort_wire, Some("low"));
+        assert_eq!(primary.shape, "ok");
+        assert_eq!(primary.served_model.as_deref(), Some("m"));
+        assert!(
+            requests[0].contains("\"temperature\":0.2"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("\"reasoning_effort\":\"low\""),
+            "{}",
+            requests[0]
+        );
+    }
+
+    #[test]
+    fn probe_qwen4_omits_temperature_and_operator_value_wins() {
+        // ADR-141: the measured Qwen4 row omits `temperature` on
+        // the probe wire exactly as a run does; an operator value
+        // in the role map overrides the row.
+        let roles = roles_from(r#"{"version":3,"roles":{"code":{"model":"qwen/qwen4-35b-a3b"}}}"#);
+        let (port, server, seen) = run_mock_router(vec![(200, ok_body())]);
+        let report = probe_roles_at(
+            &roles,
+            5_000,
+            &endpoint_at(port),
+            &RouterAuth::default(),
+            None,
+        );
+        server.join().unwrap();
+        assert!(!report.failed, "{report:?}");
+        let primary = report.roles[0].primary.as_ref().unwrap();
+        assert_eq!(primary.temperature, None);
+        assert!(primary.contract_known);
+        assert!(primary.temperature_source.contains("measured"));
+        let requests = seen.lock().unwrap();
+        assert!(
+            !requests[0].contains("\"temperature\""),
+            "omitted temperature must not ride the wire: {}",
+            requests[0]
+        );
+        drop(requests);
+
+        let roles = roles_from(
+            r#"{"version":3,"roles":{"code":{"model":"qwen/qwen4-35b-a3b","temperature":0.7}}}"#,
+        );
+        let (port, server, seen) = run_mock_router(vec![(200, ok_body())]);
+        let report = probe_roles_at(
+            &roles,
+            5_000,
+            &endpoint_at(port),
+            &RouterAuth::default(),
+            None,
+        );
+        server.join().unwrap();
+        assert!(!report.failed, "{report:?}");
+        let primary = report.roles[0].primary.as_ref().unwrap();
+        assert_eq!(primary.temperature, Some(0.7));
+        assert!(primary.temperature_source.contains("operator"));
+        let requests = seen.lock().unwrap();
+        assert!(
+            requests[0].contains("\"temperature\":0.7"),
+            "{}",
+            requests[0]
+        );
+    }
+
+    #[test]
+    fn probe_shape_mismatch_fails_loud_with_exact_reason() {
+        // ADR-141: answering in prose is not answering in shape.
+        let roles = roles_from(r#"{"version":3,"roles":{"code":{"model":"prose-model"}}}"#);
+        let (port, server, _seen) = run_mock_router(vec![(
+            200,
+            r#"{"choices":[{"message":{"content":"Sure, here you go!"}}],"model":"m"}"#.to_string(),
+        )]);
+        let report = probe_roles_at(
+            &roles,
+            5_000,
+            &endpoint_at(port),
+            &RouterAuth::default(),
+            None,
+        );
+        server.join().unwrap();
+        assert!(report.failed, "a shape mismatch with no fallback fails");
+        let primary = report.roles[0].primary.as_ref().unwrap();
+        assert!(!primary.ok);
+        assert_eq!(primary.shape, "mismatch");
+        assert_eq!(primary.error_class, Some("shape_mismatch"));
+        let error = primary.error.as_deref().unwrap();
+        assert!(error.contains("shape mismatch"), "{error}");
+        assert!(error.contains("Sure, here you go!"), "{error}");
+
+        // Reasoning-only is named with its wire field, not
+        // mistaken for a transport failure.
+        let (port, server, _seen) = run_mock_router(vec![(
+            200,
+            r#"{"choices":[{"message":{"content":null,"reasoning_content":"thinking hard"}}],"model":"m"}"#
+                .to_string(),
+        )]);
+        let report = probe_roles_at(
+            &roles,
+            5_000,
+            &endpoint_at(port),
+            &RouterAuth::default(),
+            None,
+        );
+        server.join().unwrap();
+        assert!(report.failed);
+        let primary = report.roles[0].primary.as_ref().unwrap();
+        assert_eq!(primary.shape, "mismatch");
+        assert_eq!(primary.error_class, Some("shape_mismatch"));
+        let error = primary.error.as_deref().unwrap();
+        assert!(error.contains("reasoning-only"), "{error}");
+        assert!(error.contains("reasoning_content"), "{error}");
     }
 
     #[test]

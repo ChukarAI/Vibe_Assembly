@@ -863,7 +863,8 @@ fn http_get(
 /// The request carries the full Vibe-Link header set (`X-Vibe-Role`,
 /// `X-Vibe-Node-Id`, `X-Vibe-Profile`, `X-Vibe-Retry`), optional
 /// `Authorization: Bearer` / `X-API-Key`, and a JSON body in the standard
-/// `{"model", "messages", "temperature"}` shape used by OpenAI-compatible
+/// `{"model", "messages"}` shape used by OpenAI-compatible
+/// routers; `temperature` rides only when `Some` (ADR-141).
 /// routers (Vibe Router, 9router, LiteLLM, Ollama, OpenRouter proxies).
 #[allow(clippy::too_many_arguments)]
 pub fn chat_completion(
@@ -874,7 +875,7 @@ pub fn chat_completion(
     ctx: &RequestContext,
     model: &str,
     messages: &[ChatMessage],
-    temperature: f32,
+    temperature: Option<f64>,
     max_tokens: Option<u32>,
     timeout_ms: u64,
 ) -> Result<ChatCompletion, String> {
@@ -905,7 +906,7 @@ pub fn chat_completion_tls(
     ctx: &RequestContext,
     model: &str,
     messages: &[ChatMessage],
-    temperature: f32,
+    temperature: Option<f64>,
     max_tokens: Option<u32>,
     timeout_ms: u64,
 ) -> Result<ChatCompletion, String> {
@@ -933,7 +934,7 @@ fn chat_completion_impl(
     ctx: &RequestContext,
     model: &str,
     messages: &[ChatMessage],
-    temperature: f32,
+    temperature: Option<f64>,
     max_tokens: Option<u32>,
     timeout_ms: u64,
     tls: bool,
@@ -941,10 +942,15 @@ fn chat_completion_impl(
     let mut payload = serde_json::json!({
         "model": model,
         "messages": messages,
-        "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": false,
     });
+    // ADR-141: `None` omits the field entirely so the model
+    // default decides; a sent temperature is always a registry
+    // row or an operator value, never a hardcoded constant.
+    if let Some(temperature) = temperature {
+        payload["temperature"] = serde_json::json!(temperature);
+    }
     // This client never sends tools, so `has_tools` is false; unsupported
     // models still coerce or omit the field rather than risk a 400.
     if let (Some(level), _) = ctx.reasoning_effort.resolve_for_model(model, false) {
@@ -994,7 +1000,7 @@ fn chat_completion_impl(
 pub fn anthropic_payload(
     model: &str,
     messages: &[ChatMessage],
-    temperature: f32,
+    temperature: Option<f64>,
     max_tokens: Option<u32>,
 ) -> serde_json::Value {
     let mut system_parts: Vec<&str> = Vec::new();
@@ -1015,8 +1021,10 @@ pub fn anthropic_payload(
         "model": model,
         "messages": turns,
         "max_tokens": max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
-        "temperature": temperature,
     });
+    if let Some(temperature) = temperature {
+        payload["temperature"] = serde_json::json!(temperature);
+    }
     if !system_parts.is_empty() {
         payload["system"] = serde_json::Value::String(system_parts.join("\n\n"));
     }
@@ -1079,7 +1087,7 @@ pub fn anthropic_chat_completion(
     ctx: &RequestContext,
     model: &str,
     messages: &[ChatMessage],
-    temperature: f32,
+    temperature: Option<f64>,
     max_tokens: Option<u32>,
     timeout_ms: u64,
 ) -> Result<ChatCompletion, String> {
@@ -1528,7 +1536,7 @@ pub fn chat_completion_streaming(
     ctx: &RequestContext,
     model: &str,
     messages: &[ChatMessage],
-    temperature: f32,
+    temperature: Option<f64>,
     max_tokens: Option<u32>,
     timeout_ms: u64,
     on_delta: &mut dyn FnMut(&str),
@@ -1536,10 +1544,12 @@ pub fn chat_completion_streaming(
     let mut payload = serde_json::json!({
         "model": model,
         "messages": messages,
-        "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": true,
     });
+    if let Some(temperature) = temperature {
+        payload["temperature"] = serde_json::json!(temperature);
+    }
     if let (Some(level), _) = ctx.reasoning_effort.resolve_for_model(model, false) {
         payload["reasoning_effort"] = serde_json::Value::String(level.to_string());
     }
@@ -2716,7 +2726,7 @@ pub fn chat_completion_default(
     ctx: &RequestContext,
     model: &str,
     messages: &[ChatMessage],
-    temperature: f32,
+    temperature: Option<f64>,
     max_tokens: Option<u32>,
 ) -> Result<ChatCompletion, String> {
     let endpoint = resolve_router_endpoint()?;
@@ -2869,7 +2879,7 @@ mod tests {
             &ctx,
             "m",
             &messages,
-            0.0,
+            None,
             None,
             5_000,
             &mut |text| deltas.push(text.to_string()),
@@ -2889,7 +2899,7 @@ mod tests {
             &ctx,
             "m",
             &messages,
-            0.0,
+            None,
             None,
             5_000,
             &mut |text| deltas.push(text.to_string()),
@@ -2939,7 +2949,7 @@ mod tests {
             ChatMessage::system("Also be kind."),
             ChatMessage::assistant("Hi there."),
         ];
-        let payload = anthropic_payload("claude-sonnet-4-5", &messages, 0.7, None);
+        let payload = anthropic_payload("claude-sonnet-4-5", &messages, Some(0.7), None);
         assert_eq!(payload["model"], "claude-sonnet-4-5");
         // max_tokens is required by the Messages API: default fills in.
         // The default is DEFAULT_MAX_TOKENS (16384, ADR-027), not the
@@ -2955,11 +2965,14 @@ mod tests {
         // The OpenAI-shape effort field is never sent to Anthropic.
         assert!(payload.get("reasoning_effort").is_none());
 
-        let explicit = anthropic_payload("claude-sonnet-4-5", &messages, 0.7, Some(512));
+        let explicit = anthropic_payload("claude-sonnet-4-5", &messages, Some(0.7), Some(512));
         assert_eq!(explicit["max_tokens"], 512);
 
-        let no_system = anthropic_payload("m", &[ChatMessage::user("hi")], 0.0, None);
+        let no_system = anthropic_payload("m", &[ChatMessage::user("hi")], None, None);
         assert!(no_system.get("system").is_none());
+        // ADR-141: no temperature means no field, not a default.
+        assert!(no_system.get("temperature").is_none());
+        assert_eq!(payload["temperature"], serde_json::json!(0.7));
     }
 
     #[test]

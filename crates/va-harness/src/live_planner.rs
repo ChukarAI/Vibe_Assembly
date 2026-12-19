@@ -32,6 +32,7 @@ use va_core::router_client::{
     ChatMessage, RequestContext, RouterAuth, RouterEndpoint, RouterStatus, StreamingDecision,
     WireFormat, DEFAULT_CHAT_TIMEOUT_MS,
 };
+use va_core::wire_contract::wire_contract_for;
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::chat_store::ChatCall;
@@ -178,7 +179,19 @@ pub struct LivePlannerConfig {
     pub reasoning_effort: ReasoningEffort,
     /// Deterministic local synthesis. Never enabled for a real live run.
     pub offline_mock: bool,
-    pub temperature: f32,
+    /// Operator run-wide temperature override (ADR-141). `None`
+    /// (the default) means the per-model wire-contract registry
+    /// decides per candidate — which may omit the field so the
+    /// model default applies. A role-map `temperature` wins over
+    /// this; this wins over the registry. There is deliberately
+    /// no hardcoded default: the historical global 0.2 is the
+    /// measured Qwen4 clash the registry exists to avoid.
+    pub temperature: Option<f64>,
+    /// Per-role operator temperatures from `.ai/agent_roles.json`
+    /// (role slug -> milli-units, ADR-141). Wins over the
+    /// run-wide override and the registry for every candidate in
+    /// the role's chain. Validated 0..=2000 when the map was read.
+    pub role_temperature_milli: BTreeMap<String, u32>,
     /// Per-call output cap (`max_tokens`) for every model call in this
     /// run: the highest-precedence override (CLI `--max-tokens`, MCP
     /// `max_tokens`). `None` means "no per-call override".
@@ -288,7 +301,8 @@ impl LivePlannerConfig {
             judge_model: None,
             reasoning_effort: ReasoningEffort::Auto,
             offline_mock: false,
-            temperature: 0.2,
+            temperature: None,
+            role_temperature_milli: BTreeMap::new(),
             max_tokens: None,
             role_max_tokens: BTreeMap::new(),
             call_timeout_ms: None,
@@ -1686,26 +1700,27 @@ impl LiveRouterPlanner {
             .get(role)
             .copied()
             .unwrap_or(self.config.reasoning_effort);
-        if configured != ReasoningEffort::Auto {
-            return configured;
+        // ADR-109 role sizing lives in va-core so the doctor
+        // probe (ADR-141) resolves effort exactly as a run does.
+        ReasoningEffort::role_default(role, configured)
+    }
+
+    /// The temperature for one candidate call (ADR-141),
+    /// resolved per candidate model: role-map operator value,
+    /// then run-wide operator override, then the per-model
+    /// wire-contract registry (which may omit the field so the
+    /// model default applies — the measured-correct choice for
+    /// Qwen4, whose reasoning hangs at the historical hardcoded
+    /// 0.2). Unknown models keep that legacy 0.2, labelled
+    /// unmeasured in the registry and the doctor probe report.
+    fn temperature_for(&self, role: &str, model: &str) -> Option<f64> {
+        if let Some(milli) = self.config.role_temperature_milli.get(role) {
+            return Some(f64::from(*milli) / 1000.0);
         }
-        // ADR-109: Auto used to omit `reasoning_effort`, leaving
-        // the provider default in charge. Live dogfood (wave 23):
-        // reasoning models burned 60 KB of reasoning on a 12 KB
-        // coder prompt and timed out on both chain links, while
-        // the same task at low effort answered in seconds. The
-        // harness asks bounded JSON questions; effort is sized
-        // by role, and an explicit role/run setting always wins.
-        // `resolve_for_model` still omits the field for model
-        // classes that reject it.
-        // Low, not Medium, even for Boss: live, one upstream
-        // 502s on `medium` while answering `low` in ~1 s, and
-        // a bounded plan needs no deep trace. An operator who
-        // wants deeper Boss reasoning sets it explicitly.
-        match role {
-            "boss" | "code" | "debug" | "judge" => ReasoningEffort::Low,
-            _ => ReasoningEffort::Auto,
+        if let Some(temperature) = self.config.temperature {
+            return Some(temperature);
         }
+        wire_contract_for(model).temperature.wire_value()
     }
 
     /// The output cap for one role's model call, resolved in precedence
@@ -2951,6 +2966,7 @@ impl LiveRouterPlanner {
                         },
                     );
                     let want_stream = sink.is_some() && decision == StreamingDecision::Stream;
+                    let temperature = self.temperature_for(role, &model);
                     let completion: Result<(ChatCompletion, ChatDelivery), String> = if let Some(
                         inner,
                     ) =
@@ -2976,7 +2992,7 @@ impl LiveRouterPlanner {
                                             &ctx,
                                             inner,
                                             &messages,
-                                            self.config.temperature,
+                                            temperature,
                                             Some(self.effective_max_tokens(role)),
                                             attempt_timeout_ms,
                                             &mut counting,
@@ -3005,7 +3021,7 @@ impl LiveRouterPlanner {
                                             &ctx,
                                             inner,
                                             &messages,
-                                            self.config.temperature,
+                                            temperature,
                                             Some(self.effective_max_tokens(role)),
                                             attempt_timeout_ms,
                                         )
@@ -3041,7 +3057,7 @@ impl LiveRouterPlanner {
                                     &ctx,
                                     &model,
                                     &messages,
-                                    self.config.temperature,
+                                    temperature,
                                     Some(self.effective_max_tokens(role)),
                                     attempt_timeout_ms,
                                 )
@@ -3060,7 +3076,7 @@ impl LiveRouterPlanner {
                                     &ctx,
                                     &model,
                                     &messages,
-                                    self.config.temperature,
+                                    temperature,
                                     Some(self.effective_max_tokens(role)),
                                     attempt_timeout_ms,
                                 )
@@ -3080,7 +3096,7 @@ impl LiveRouterPlanner {
                                     &ctx,
                                     &model,
                                     &messages,
-                                    self.config.temperature,
+                                    temperature,
                                     Some(self.effective_max_tokens(role)),
                                     attempt_timeout_ms,
                                     &mut counting,
@@ -3109,7 +3125,7 @@ impl LiveRouterPlanner {
                                 &ctx,
                                 &model,
                                 &messages,
-                                self.config.temperature,
+                                temperature,
                                 Some(self.effective_max_tokens(role)),
                                 attempt_timeout_ms,
                             )
@@ -13590,6 +13606,35 @@ mod tests {
         let mut pinned = LiveRouterPlanner::with_config(config);
         assert_eq!(pinned.active_model("code"), "pinned-model");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn temperature_resolves_registry_then_operator_overrides() {
+        // ADR-141: Qwen4 omits (measured 0.2 clash), unknown
+        // keeps labelled legacy, operator values win in order
+        // role map > run-wide > registry.
+        let root = temp_root("temperature-registry");
+        let mut config = LivePlannerConfig::default_for(&root);
+        let planner = LiveRouterPlanner::with_config(config.clone());
+        assert_eq!(planner.temperature_for("code", "qwen/qwen4-35b-a3b"), None);
+        assert_eq!(
+            planner.temperature_for("code", "moonshotai/kimi-k3.1-pro"),
+            Some(0.2)
+        );
+        config.temperature = Some(0.5);
+        config
+            .role_temperature_milli
+            .insert("code".to_string(), 700);
+        let planner = LiveRouterPlanner::with_config(config);
+        assert_eq!(
+            planner.temperature_for("code", "qwen/qwen4-35b-a3b"),
+            Some(0.7)
+        );
+        assert_eq!(
+            planner.temperature_for("boss", "qwen/qwen4-35b-a3b"),
+            Some(0.5)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

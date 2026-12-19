@@ -658,6 +658,29 @@ impl ReasoningEffort {
         (Some(effective.as_str()), Some(effective))
     }
 
+    /// The effort a role actually runs at (ADR-109): an explicit
+    /// configured level wins; `Auto` sizes by role — Low for the
+    /// bounded-JSON planner roles, Auto (provider default) for
+    /// the rest. Auto used to omit `reasoning_effort` entirely,
+    /// and live dogfood showed reasoning models burning 60 KB of
+    /// reasoning on a 12 KB coder prompt and timing out, while
+    /// the same task at low effort answered in seconds. Low, not
+    /// Medium, even for Boss: one upstream 502s on `medium` while
+    /// answering `low` in ~1 s, and a bounded plan needs no deep
+    /// trace. Shared by the planner and the doctor probe
+    /// (ADR-141) so the probe sends the wire a run sends;
+    /// `resolve_for_model` still omits the field for model
+    /// classes that reject it.
+    pub fn role_default(role: &str, configured: ReasoningEffort) -> ReasoningEffort {
+        if configured != ReasoningEffort::Auto {
+            return configured;
+        }
+        match role {
+            "boss" | "code" | "debug" | "judge" => ReasoningEffort::Low,
+            _ => ReasoningEffort::Auto,
+        }
+    }
+
     /// The explicit levels a model supports, in ladder order, excluding
     /// `Auto` (which is always available: it just omits the field). This is
     /// the single source of truth UIs use to build a per-model effort
