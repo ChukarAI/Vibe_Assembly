@@ -406,16 +406,24 @@ impl RepoMap {
         self.render_ranked(max_tokens, priority_files, None, &[])
     }
 
-    /// Ranked repomap render (ADR-100, graph decision engine II).
+    /// Ranked repomap render (ADR-100, graph decision engine II;
+    /// ADR-149 personalized PageRank).
     ///
     /// When everything fits the budget the render is the old
     /// priority-then-alphabetical map, byte for byte. When it does
-    /// not fit, the graph decides what survives: task-mentioned
-    /// symbols first, then priority-file symbols, then hubs before
-    /// leaves by degree over exact/resolved edges only (ambiguous
-    /// edges never rank anything — their target is not claimed).
-    /// The rendered map states how many symbols were omitted and
-    /// why, so a truncated map never masquerades as the whole repo.
+    /// not fit, the graph decides what survives. With a task or
+    /// priority signal, symbols rank by personalized PageRank over
+    /// exact/resolved edges (task-mentioned x50, priority-file x10,
+    /// edge weight sqrt(refs), undirected — the Boss needs callers
+    /// and callees alike), task-mentioned pinned first; measured on
+    /// this repo that shows 180/219 one-hop task neighbours vs
+    /// degree ranking's 75/219 at the same budget (ADR-149). With
+    /// no signal the ADR-100 degree ranking stands unchanged —
+    /// plain PageRank measured as churn without gain there.
+    /// Ambiguous edges never rank anything — their target is not
+    /// claimed. The rendered map states how many symbols were
+    /// omitted and why, so a truncated map never masquerades as
+    /// the whole repo.
     pub fn render_ranked(
         &self,
         max_tokens: usize,
@@ -431,6 +439,7 @@ impl RepoMap {
             line: String,
             name: String,
             degree: usize,
+            score: f64,
             mentioned: bool,
             priority: bool,
             is_symbol: bool,
@@ -473,6 +482,7 @@ impl RepoMap {
                         ),
                         name: String::new(),
                         degree: 0,
+                        score: 0.0,
                         mentioned: false,
                         priority: priority.contains(path),
                         is_symbol: false,
@@ -494,6 +504,7 @@ impl RepoMap {
                             .get(&(path.clone(), sym.name.clone()))
                             .copied()
                             .unwrap_or(0),
+                        score: 0.0,
                         mentioned: task.is_some_and(|t| task_mentions_symbol(t, &sym.name)),
                         priority: priority.contains(path),
                         name: sym.name.clone(),
@@ -550,11 +561,40 @@ impl RepoMap {
             .flat_map(|items| items.iter())
             .filter(|i| !i.is_symbol)
             .count();
+        // ADR-149: personalized PageRank only when a signal
+        // exists; no signal keeps ADR-100 degree order exactly
+        // (priority is empty then, so the old sort is preserved).
+        let has_signal = per_file
+            .values()
+            .flat_map(|items| items.iter())
+            .any(|i| i.mentioned || i.priority);
+        if has_signal {
+            let rank_items: Vec<((PathBuf, String), bool, bool)> = per_file
+                .iter()
+                .flat_map(|(file, items)| {
+                    items
+                        .iter()
+                        .filter(|i| i.is_symbol)
+                        .map(move |i| ((file.clone(), i.name.clone()), i.mentioned, i.priority))
+                })
+                .collect();
+            let scores = personalized_pagerank(&rank_items, &edges);
+            for items in per_file.values_mut() {
+                for item in items.iter_mut() {
+                    if item.is_symbol {
+                        item.score = scores
+                            .get(&(item.file.clone(), item.name.clone()))
+                            .copied()
+                            .unwrap_or(0.0);
+                    }
+                }
+            }
+        }
         let mut ranked: Vec<&Item> = per_file.values().flat_map(|items| items.iter()).collect();
         ranked.sort_by(|a, b| {
             b.mentioned
                 .cmp(&a.mentioned)
-                .then(b.priority.cmp(&a.priority))
+                .then(b.score.total_cmp(&a.score))
                 .then(b.degree.cmp(&a.degree))
                 .then(a.file.cmp(&b.file))
                 .then(a.name.cmp(&b.name))
@@ -599,8 +639,18 @@ impl RepoMap {
             }
             out.push('\n');
         }
+        let ranking = if has_signal {
+            "ranked by personalized PageRank over exact/resolved edges (task-mentioned x50, priority x10, sqrt refs; task-mentioned first)"
+        } else {
+            "ranked by graph degree (exact/resolved edges only, task-mentioned first)"
+        };
+        let omitted_order = if has_signal {
+            "lowest rank first"
+        } else {
+            "lowest degree first"
+        };
         out.push_str(&format!(
-            "[... repomap truncated to fit token budget of {token_budget} tokens: ranked by graph degree (exact/resolved edges only, task-mentioned first); {shown_symbols} of {total_symbols} symbols shown, {} omitted (lowest degree first){} ...]\n",
+            "[... repomap truncated to fit token budget of {token_budget} tokens: {ranking}; {shown_symbols} of {total_symbols} symbols shown, {} omitted ({omitted_order}){} ...]\n",
             total_symbols - shown_symbols,
             if total_blocks > shown_blocks {
                 format!("; {} block outline(s) omitted", total_blocks - shown_blocks)
@@ -610,6 +660,95 @@ impl RepoMap {
         ));
         out
     }
+}
+
+/// Personalized PageRank over symbol nodes (ADR-149, Aider-style
+/// weights): personalization 1 per symbol, x10 in a priority
+/// file, x50 when task-mentioned (both multiply); undirected
+/// edges weighted sqrt(ref count) over exact/resolved edges
+/// only — ambiguous targets are never claimed, so they never
+/// rank. Damping 0.85, dangling mass redistributed by the
+/// personalization vector, fixed iteration cap with an early
+/// stop; node order is BTreeMap order, so scores are
+/// deterministic for a given map.
+fn personalized_pagerank(
+    items: &[((PathBuf, String), bool, bool)],
+    edges: &[RepoEdge],
+) -> BTreeMap<(PathBuf, String), f64> {
+    let mut personal: BTreeMap<(PathBuf, String), f64> = BTreeMap::new();
+    for (key, mentioned, priority) in items {
+        let mut weight = 1.0;
+        if *priority {
+            weight *= 10.0;
+        }
+        if *mentioned {
+            weight *= 50.0;
+        }
+        // Same-name symbols in one file share a key (as in
+        // symbol_degrees); keep the strongest signal.
+        let entry = personal.entry(key.clone()).or_insert(0.0);
+        *entry = entry.max(weight);
+    }
+    if personal.is_empty() {
+        return personal;
+    }
+    let nodes: Vec<(PathBuf, String)> = personal.keys().cloned().collect();
+    let index: BTreeMap<&(PathBuf, String), usize> =
+        nodes.iter().enumerate().map(|(i, k)| (k, i)).collect();
+    let mut refs: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for edge in edges {
+        if edge.confidence == EdgeConfidence::Ambiguous {
+            continue;
+        }
+        let (Some(from), Some(to_file)) = (&edge.from_symbol, &edge.to_file) else {
+            continue;
+        };
+        let from_key = (edge.from_file.clone(), from.clone());
+        let to_key = (to_file.clone(), edge.to_symbol.clone());
+        if from_key == to_key {
+            continue;
+        }
+        if let (Some(&a), Some(&b)) = (index.get(&from_key), index.get(&to_key)) {
+            *refs.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    let n = nodes.len();
+    let mut adjacency: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut out_sum = vec![0.0f64; n];
+    for (&(a, b), &count) in &refs {
+        let weight = (count as f64).sqrt();
+        adjacency[a].push((b, weight));
+        adjacency[b].push((a, weight));
+        out_sum[a] += weight;
+        out_sum[b] += weight;
+    }
+    let personal_sum: f64 = personal.values().sum();
+    let teleport: Vec<f64> = nodes.iter().map(|k| personal[k] / personal_sum).collect();
+    const DAMPING: f64 = 0.85;
+    let mut rank = teleport.clone();
+    for _ in 0..200 {
+        let mut next: Vec<f64> = teleport.iter().map(|t| (1.0 - DAMPING) * t).collect();
+        let mut dangling = 0.0;
+        for i in 0..n {
+            if out_sum[i] == 0.0 {
+                dangling += rank[i];
+                continue;
+            }
+            for &(j, weight) in &adjacency[i] {
+                next[j] += DAMPING * rank[i] * weight / out_sum[i];
+            }
+        }
+        let mut delta = 0.0;
+        for i in 0..n {
+            next[i] += DAMPING * dangling * teleport[i];
+            delta += (next[i] - rank[i]).abs();
+        }
+        rank = next;
+        if delta < 1e-12 {
+            break;
+        }
+    }
+    nodes.into_iter().zip(rank).collect()
 }
 
 fn normalize_rel_path(p: &Path) -> PathBuf {
@@ -4536,6 +4675,61 @@ mod edge_tests {
         assert!(
             full.find("aaa_leaf00").unwrap() < full.find("zzz_hub").unwrap(),
             "alphabetical when it fits: {full}"
+        );
+    }
+
+    #[test]
+    fn personalized_pagerank_surfaces_task_neighbours_over_unrelated_hubs() {
+        // ADR-149: with a task signal, the mentioned symbol's
+        // caller (degree 1) outranks an unrelated hub's callers
+        // under a tight budget; without a signal the ADR-100
+        // degree ranking and its wording stand unchanged.
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(Path::new("src/target.rs"), "pub fn target_fn() {}\n");
+        map.add_file(
+            Path::new("src/caller.rs"),
+            "pub fn caller_fn() { target_fn(); }\n",
+        );
+        map.add_file(Path::new("src/zzz_hub.rs"), "pub fn hub_function() {}\n");
+        for i in 0..6 {
+            map.add_file(
+                Path::new(&format!("src/hub_caller{i}.rs")),
+                &format!("pub fn hub_caller{i}() {{ hub_function(); }}\n"),
+            );
+        }
+        for i in 0..20 {
+            map.add_file(
+                Path::new(&format!("src/aaa_leaf{i:02}.rs")),
+                &format!("fn lonely_leaf_{i}() {{}}\n"),
+            );
+        }
+        let tasked = map.render_ranked(200, &[], Some("fix target_fn please"), &[]);
+        assert!(tasked.contains("target_fn"), "{tasked}");
+        assert!(tasked.contains("caller_fn"), "neighbour shown: {tasked}");
+        assert!(
+            tasked.find("caller_fn").unwrap() < tasked.find("hub_caller0").unwrap_or(usize::MAX),
+            "neighbour before unrelated hub callers: {tasked}"
+        );
+        assert!(
+            tasked.contains("ranked by personalized PageRank"),
+            "{tasked}"
+        );
+        // Deterministic: same map + task, byte-identical render.
+        assert_eq!(
+            tasked,
+            map.render_ranked(200, &[], Some("fix target_fn please"), &[])
+        );
+        // No signal: degree ranking, old wording, hub survives.
+        let plain = map.render_ranked(120, &[], None, &[]);
+        assert!(plain.contains("ranked by graph degree"), "{plain}");
+        assert!(plain.contains("hub_function"), "{plain}");
+        // Priority signal alone also personalizes (x10): the
+        // priority file's leaf survives a tight budget.
+        let prioritized = map.render_ranked(120, &[PathBuf::from("src/aaa_leaf03.rs")], None, &[]);
+        assert!(prioritized.contains("lonely_leaf_3"), "{prioritized}");
+        assert!(
+            prioritized.contains("ranked by personalized PageRank"),
+            "{prioritized}"
         );
     }
 
