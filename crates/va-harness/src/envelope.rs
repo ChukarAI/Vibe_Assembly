@@ -212,6 +212,23 @@ const BOSS_PLAN_FIELDS: &[FieldSpec] = &[
     // instead of a plan, when the graph cannot answer. Shape is
     // strict-decoded here; bounds are validated in the planner.
     optional_nested("finder", FieldKind::Object, FINDER_FIELDS),
+    // Slice spec (ADR-147): declared success check + retry
+    // policy; wire/termination refs are harness-stamped and
+    // only echoable. Values are validated in the planner
+    // (`slice_spec::resolve_slice_spec`); strict decoding
+    // here bounds the keys.
+    optional_nested("spec", FieldKind::Object, SPEC_FIELDS),
+];
+
+/// Slice-spec declaration (ADR-147): every key optional, null
+/// means standing terms. Unknown keys reject by name here and
+/// again in the planner's resolver (defence in depth: the
+/// resolver also judges plans that bypass the envelope).
+const SPEC_FIELDS: &[FieldSpec] = &[
+    optional_field("success", FieldKind::Text),
+    optional_field("retry", FieldKind::Text),
+    optional_field("wire", FieldKind::Text),
+    optional_field("termination", FieldKind::Text),
 ];
 
 /// Finder request (ADR-146): one narrow location question plus
@@ -906,6 +923,26 @@ mod tests {
         .unwrap();
         let rejection = check_envelope(EnvelopeKind::BossPlan, &bad).unwrap_err();
         assert_eq!(rejection.field, "finder.radius");
+    }
+
+    #[test]
+    fn slice_spec_envelope_strict_on_boss_only() {
+        // ADR-147: spec is a known nested field on the boss
+        // envelope only; unknown nested keys reject by name,
+        // and the code envelope does not sanction it (the
+        // coder receives declared terms, never declares them).
+        let value: Value = serde_json::from_str(
+            r#"{"spec":{"success":"cargo test","retry":"persist"},"done":false}"#,
+        )
+        .unwrap();
+        assert!(check_envelope(EnvelopeKind::BossPlan, &value).is_ok());
+        let rejection = check_envelope(EnvelopeKind::CodePatch, &value).unwrap_err();
+        assert_eq!(rejection.field, "spec");
+        let bad: Value =
+            serde_json::from_str(r#"{"spec":{"retry":"persist","budget":3},"done":false}"#)
+                .unwrap();
+        let rejection = check_envelope(EnvelopeKind::BossPlan, &bad).unwrap_err();
+        assert_eq!(rejection.field, "spec.budget");
     }
 
     #[test]

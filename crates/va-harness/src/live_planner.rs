@@ -59,6 +59,7 @@ use crate::repomap::{
     RepoMap,
 };
 use crate::session::{hash_str, ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
+use crate::slice_spec::{resolve_slice_spec, RetryPolicy, SliceSpec};
 
 /// How much per-file evidence a workspace inventory carries.
 /// `Lean` is the Boss-plan inventory (paths and counts only).
@@ -858,6 +859,19 @@ pub struct LiveRouterPlanner {
     /// is re-chosen on every planning round. `None` = no recipe
     /// chosen, the coder prompt carries no recipe text.
     plan_recipe: Option<Recipe>,
+    /// The current step's resolved slice spec (ADR-147):
+    /// explicit success check, retry/escalation policy, and
+    /// the harness-stamped wire/termination contract refs.
+    /// Set on every accepted non-done plan (declared or
+    /// defaulted), cleared on done/new task; the engine reads
+    /// the retry policy at each gate failure.
+    plan_spec: Option<SliceSpec>,
+    /// Slice specs the Boss explicitly declared this planner's
+    /// lifetime (ADR-147), and how many carried a
+    /// non-standard retry policy. Eval reports both so spec
+    /// use is measured, not assumed.
+    spec_declared_count: u32,
+    spec_nonstandard_retry_count: u32,
     /// The atomic step in flight (ADR-098), if the Boss
     /// declared one and it has neither passed the gate nor
     /// rolled back. Scoped to that step: a non-atomic plan
@@ -1306,6 +1320,9 @@ impl LiveRouterPlanner {
             transport_retry_spent_ms: 0,
             transport_retry_step: 0,
             plan_recipe: None,
+            plan_spec: None,
+            spec_declared_count: 0,
+            spec_nonstandard_retry_count: 0,
             plan_atomic: None,
             plan_parallel_groups: Vec::new(),
             parallel_step_count: 0,
@@ -1660,6 +1677,13 @@ impl LiveRouterPlanner {
         self.atomic_step_count
     }
 
+    /// Slice-spec counters (ADR-147): (specs the Boss
+    /// explicitly declared, of those how many carried a
+    /// non-standard retry policy).
+    pub fn slice_spec_counts(&self) -> (u32, u32) {
+        (self.spec_declared_count, self.spec_nonstandard_retry_count)
+    }
+
     /// Parallel steps declared so far (ADR-119).
     pub fn parallel_step_count(&self) -> u32 {
         self.parallel_step_count
@@ -1841,6 +1865,7 @@ impl LiveRouterPlanner {
         self.transport_retry_spent_ms = 0;
         self.transport_retry_step = 0;
         self.plan_recipe = None;
+        self.plan_spec = None;
         self.plan_atomic = None;
         self.atomic_rollbacks.clear();
         self.pending_atomic_failure = None;
@@ -4079,6 +4104,7 @@ impl LiveRouterPlanner {
              - Finder (search-only, last resort): when the graph cannot answer where something lives — a string literal, config key, error message, comment, or which same-named definition the task means — reply {{\"finder\":{{\"question\":\"one narrow location question\",\"terms\":[\"literal search term\"]}}}} with no targets. A deterministic sweep finds candidates, a cheap finder model ranks them, and only workspace-verified file:line locations come back. At most one dispatch per planning round, {MAX_FINDER_CALLS_PER_RUN} dispatches per run; never dispatch for a symbol the graph can resolve.\n\
              - Atomic change: if the TASK changes a function signature, an enum variant, or renames a symbol used in other files (definition + sites must compile together; a split rename leaves stale imports), declare \"atomic\":{{\"symbol\":\"<defined function/type name>\",\"files\":[definition file + EVERY caller/match-site file]}} and target every atomic file in this one plan; caps raise for this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Every atomic file must be linked to the symbol (graph edge or reference); an unrelated or over-cap atomic declaration is rejected. Otherwise reply \"atomic\":null. Graph_query first only if you do not know the sites. A partial signature/variant change does not compile, so never plan only some of the sites.\n\
              - Parallel independent step: when this step's targets sit in different files that do not depend on each other (no shared symbols, neither file uses the other), reply \"parallel\":true and the coder calls run concurrently, one per file; the graph verifies independence and an unproven mark simply stays serial. Otherwise reply \"parallel\":false. Never mark an atomic step parallel.\n\
+             - Slice spec: declare this step's terms as \"spec\":{{\"success\":\"<one command that must pass for this slice, or null>\",\"retry\":\"standard|escalate_early|persist|abort_on_failure\"}} or \"spec\":null for the standing terms (canonical gate, standard retry: escalate at 3 consecutive gate failures, stop at 5). escalate_early escalates at 2 and stops at 4 (risky slice); persist escalates at 4 and stops at 7 (slow-converging mechanical change); abort_on_failure stops at the first gate failure with no repair round (probe slice). The harness stamps the wire/termination contract refs itself; never invent them.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
@@ -4149,6 +4175,7 @@ impl LiveRouterPlanner {
             )?;
             if value.get("done").and_then(Value::as_bool) == Some(true) {
                 self.plan_recipe = None;
+                self.plan_spec = None;
                 break value;
             }
             // ADR-096: a graph query with no targets is
@@ -4507,15 +4534,32 @@ impl LiveRouterPlanner {
             // whose hint names the sanctioned next move, one
             // denial re-prompt, then `envelope_rejected` —
             // exactly the recipe path.
+            // ADR-147: the slice spec resolves with the plan —
+            // declared success check + retry policy strict-
+            // decoded fail-closed, wire/termination contract
+            // refs stamped by the harness from the resolved
+            // code model; a malformed spec or a mismatched
+            // contract echo is the same structured denial.
+            let inherited_success = self
+                .config
+                .verification_command
+                .clone()
+                .unwrap_or_else(|| self.canonical_verification_command());
+            let code_model = self.resolve_model("code");
             let chosen = chosen
                 .map_err(|detail| ("recipe", detail))
                 .and_then(|recipe| {
                     self.validate_atomic_declaration(&value, code_tier)
                         .map(|atomic| (recipe, atomic))
                         .map_err(|detail| ("atomic", detail))
+                })
+                .and_then(|(recipe, atomic)| {
+                    resolve_slice_spec(&value, &inherited_success, &code_model)
+                        .map(|spec| (recipe, atomic, spec))
+                        .map_err(|detail| ("spec", detail))
                 });
             match chosen {
-                Ok((recipe, atomic)) => {
+                Ok((recipe, atomic, spec)) => {
                     if let Some(recipe) = &recipe {
                         self.emit(
                             AgentEventKind::RecipeAttached {
@@ -4527,6 +4571,32 @@ impl LiveRouterPlanner {
                     }
                     self.plan_recipe = recipe;
                     atomic_decl = atomic;
+                    // ADR-147: stamp the slice's terms into the
+                    // log and arm them — a declared success
+                    // check becomes the planned gate command,
+                    // the retry policy rides `plan_spec` for the
+                    // engine's gate-failure thresholds.
+                    if spec.declared {
+                        self.spec_declared_count += 1;
+                        if spec.retry != RetryPolicy::Standard {
+                            self.spec_nonstandard_retry_count += 1;
+                        }
+                    }
+                    if spec.success_declared {
+                        self.config.verification_command = Some(spec.success_check.clone());
+                    }
+                    self.emit(
+                        AgentEventKind::SliceSpecDeclared {
+                            success_check: spec.success_check.clone(),
+                            success_declared: spec.success_declared,
+                            retry: spec.retry.as_str().to_string(),
+                            declared: spec.declared,
+                            wire_ref: spec.wire_ref.clone(),
+                            termination_ref: spec.termination_ref.to_string(),
+                        },
+                        session,
+                    );
+                    self.plan_spec = Some(spec);
                     break value;
                 }
                 Err((field, detail)) => {
@@ -6210,6 +6280,15 @@ impl LiveRouterPlanner {
         // this step's slice only. No recipe chosen = no section,
         // byte-identical to before; the catalog never reaches
         // the coder.
+        // ADR-147: declared slice terms ride the coder slice
+        // (success check + non-standard retry policy); an
+        // undeclared/default spec renders empty and the prompt
+        // stays byte-identical.
+        let spec_section = self
+            .plan_spec
+            .as_ref()
+            .map(|spec| spec.coder_section())
+            .unwrap_or_default();
         let recipe_section = match &self.plan_recipe {
             Some(recipe) => format!(
                 "\nRECIPE {} (guidance for this step only; follow it while editing the blocks below)\n{}\n",
@@ -6283,12 +6362,13 @@ impl LiveRouterPlanner {
              - A FULL FILE marked \"for reference\" is context to reuse (structs, methods, dispatch), not a rewrite offer — patch the EXACT BLOCKS.\n\
              - Orient via graph before reading: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2, path takes \"to\" + hop bound; ambiguous claims no target; half a read round).\n\
              - Need unseen content? {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches; it is inlined and you are asked again. Non-empty workspace path only, secret-looking files refused, at most {MAX_READ_ROUNDS} read rounds per step. Files ≤{REFERENCE_MAX_BYTES} bytes inline whole; reads stay inlined later this step, so never re-ask.\n\
-             - No change needed: {{\"done\":true}}.\n{}\n{}{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
+             - No change needed: {{\"done\":true}}.\n{}\n{}{}{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
             self.task_text(),
             self.patch_schema(),
             edit_rules,
             rewrite_rules,
             self.step_scope_line(),
+            spec_section,
             recipe_section,
             rules_section,
             block_sections,
@@ -6364,6 +6444,7 @@ impl LiveRouterPlanner {
                 let run_id = self.run_id.clone();
                 let step_index = self.step_index;
                 let recipe = self.plan_recipe.clone();
+                let spec = self.plan_spec.clone();
                 let other_files: Vec<PathBuf> = groups
                     .iter()
                     .filter(|g| g[0].file != group[0].file)
@@ -6390,6 +6471,7 @@ impl LiveRouterPlanner {
                     child.cancel_file = cancel_file;
                     child.step_index = step_index;
                     child.plan_recipe = recipe;
+                    child.plan_spec = spec;
                     child.parallel_child = true;
                     child.boss_done = true;
                     child.plan_targets = group.clone();
@@ -9747,6 +9829,15 @@ impl Planner for LiveRouterPlanner {
         self.action_role.as_deref()
     }
 
+    /// ADR-147: the in-flight slice's declared retry policy;
+    /// no spec in flight (chat, review, done) is standard.
+    fn slice_retry_policy(&self) -> RetryPolicy {
+        self.plan_spec
+            .as_ref()
+            .map(|spec| spec.retry)
+            .unwrap_or_default()
+    }
+
     /// Store the run deadline the engine hands over, so `complete`
     /// can enforce the reserve (ADR-036).
     fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
@@ -10353,6 +10444,7 @@ impl Planner for LiveRouterPlanner {
         self.plan_parallel_groups.clear();
         self.pending_parallel_failure = None;
         self.plan_recipe = None;
+        self.plan_spec = None;
         self.last_patch = None;
         self.last_diagnostics.clear();
         self.last_failure_detail = None;
@@ -10650,7 +10742,7 @@ const MAX_CONSECUTIVE_FORMAT_FAILURES: u32 = 3;
 /// repair asks for the same shape the first call asked for. The
 /// text is the schema the plan prompt always carried inline,
 /// extracted unchanged.
-const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\",\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"atomic\":{\"symbol\":\"defined-name\",\"files\":[\"relative/path\"]},\"parallel\":false,\"finder\":null}";
+const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\",\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"atomic\":{\"symbol\":\"defined-name\",\"files\":[\"relative/path\"]},\"parallel\":false,\"finder\":null,\"spec\":{\"success\":\"command-or-null\",\"retry\":\"standard\"}}";
 
 /// The Boss completion-review reply schema (ADR-050), shared by the
 /// review prompt and its JSON-repair re-prompt like the patch schema.
@@ -17215,6 +17307,122 @@ mod tests {
         );
         let code_prompt = user_prompt_of(&bodies[2]);
         assert!(!code_prompt.contains("RECIPE"), "{code_prompt}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn declared_slice_spec_arms_success_retry_and_stamped_refs() {
+        // ADR-147: the Boss declares the slice's success check
+        // and retry policy; the harness stamps the wire and
+        // termination contract refs, logs the resolved spec,
+        // arms the declared check as the planned gate, and the
+        // coder slice carries the declared terms.
+        let (root, short, valid_patch) = patch_lib_root("slice-spec-declared");
+        let boss = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"done\":false,\"recipe\":null,\"spec\":{{\"success\":\"cargo test greet\",\"retry\":\"escalate_early\"}}}}"
+        );
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&boss)),
+            (200, chat_body(&valid_patch)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        let session = Session::new();
+        planner.boss_plan(&session).expect("boss plan parses");
+        let spec = planner.plan_spec.clone().expect("spec resolved");
+        assert_eq!(spec.success_check, "cargo test greet");
+        assert!(spec.success_declared && spec.declared);
+        assert_eq!(spec.retry, RetryPolicy::EscalateEarly);
+        assert_eq!(planner.slice_retry_policy(), RetryPolicy::EscalateEarly);
+        assert_eq!(planner.slice_spec_counts(), (1, 1));
+        assert_eq!(
+            planner.config.verification_command.as_deref(),
+            Some("cargo test greet")
+        );
+        assert!(events.borrow().iter().any(|k| matches!(
+            k,
+            AgentEventKind::SliceSpecDeclared {
+                success_check,
+                retry,
+                declared: true,
+                wire_ref,
+                termination_ref,
+                ..
+            } if success_check == "cargo test greet"
+                && retry == "escalate_early"
+                && wire_ref.starts_with("adr141:")
+                && termination_ref == "adr140:protocol-termination"
+        )));
+        planner.code_action(&session).expect("code patch parses");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        let boss_prompt = user_prompt_of(&bodies[0]);
+        assert!(boss_prompt.contains("Slice spec:"), "{boss_prompt}");
+        assert!(boss_prompt.contains("abort_on_failure"), "{boss_prompt}");
+        let code_prompt = user_prompt_of(&bodies[1]);
+        assert!(code_prompt.contains("SLICE SPEC"), "{code_prompt}");
+        assert!(
+            code_prompt.contains("Success check: `cargo test greet`"),
+            "{code_prompt}"
+        );
+        assert!(code_prompt.contains("escalate_early"), "{code_prompt}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_slice_spec_denied_then_fixed_plan_lands() {
+        // ADR-147 fail-closed: an unknown retry policy (and a
+        // forged wire ref) is a structured denial naming the
+        // sanctioned shape; the corrected re-emit plans clean
+        // and an undeclared spec still resolves to stamped
+        // defaults in the log.
+        let (root, short, valid_patch) = patch_lib_root("slice-spec-denied");
+        let boss_bad = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"done\":false,\"spec\":{{\"success\":\"cargo test\",\"retry\":\"forever\"}}}}"
+        );
+        let boss_good = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"done\":false,\"spec\":null}}"
+        );
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&boss_bad)),
+            (200, chat_body(&boss_good)),
+            (200, chat_body(&valid_patch)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        let session = Session::new();
+        planner.boss_plan(&session).expect("denial re-prompt plans");
+        let spec = planner.plan_spec.clone().expect("defaults resolved");
+        assert!(!spec.declared && !spec.success_declared);
+        assert_eq!(spec.retry, RetryPolicy::Standard);
+        assert_eq!(planner.slice_spec_counts(), (0, 0));
+        assert!(events.borrow().iter().any(|k| matches!(
+            k,
+            AgentEventKind::EnvelopeRejected { field, .. } if field == "spec"
+        )));
+        assert!(events.borrow().iter().any(|k| matches!(
+            k,
+            AgentEventKind::SliceSpecDeclared {
+                declared: false,
+                retry,
+                ..
+            } if retry == "standard"
+        )));
+        planner.code_action(&session).expect("code patch parses");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3);
+        let denial = user_prompt_of(&bodies[1]);
+        assert!(denial.contains("unknown spec.retry `forever`"), "{denial}");
+        assert!(denial.contains("abort_on_failure"), "{denial}");
+        let code_prompt = user_prompt_of(&bodies[2]);
+        assert!(!code_prompt.contains("SLICE SPEC"), "{code_prompt}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

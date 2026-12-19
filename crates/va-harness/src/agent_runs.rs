@@ -1493,6 +1493,13 @@ pub struct RunSummary {
     pub finder_verified: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub finder_dropped: u32,
+    /// Slice specs the Boss explicitly declared (ADR-147),
+    /// counted from the event log, and how many carried a
+    /// non-standard retry policy.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub slice_specs_declared: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub slice_specs_nonstandard_retry: u32,
     /// Stale-running recoveries (ADR-103), counted from the log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stale_recoveries: u32,
@@ -1622,6 +1629,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut finder_dispatches = 0u32;
     let mut finder_verified = 0u32;
     let mut finder_dropped = 0u32;
+    let mut slice_specs_declared = 0u32;
+    let mut slice_specs_nonstandard_retry = 0u32;
     let mut stale_recoveries = 0u32;
     let mut test_selection = String::new();
     let mut gate_baseline = String::new();
@@ -1703,6 +1712,16 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                 finder_dispatches += 1;
                 finder_verified += *verified as u32;
                 finder_dropped += *dropped as u32;
+            }
+            AgentEventKind::SliceSpecDeclared {
+                declared, retry, ..
+            } => {
+                if *declared {
+                    slice_specs_declared += 1;
+                    if retry != "standard" {
+                        slice_specs_nonstandard_retry += 1;
+                    }
+                }
             }
             AgentEventKind::StaleRunRecovered { .. } => stale_recoveries += 1,
             AgentEventKind::TestSelection {
@@ -2106,6 +2125,11 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             "finder dispatches: {finder_dispatches} ({finder_verified} location(s) verified, {finder_dropped} claim(s) dropped)"
         ));
     }
+    if slice_specs_declared > 0 {
+        lines.push(format!(
+            "slice specs declared: {slice_specs_declared} ({slice_specs_nonstandard_retry} non-standard retry)"
+        ));
+    }
     if stale_recoveries > 0 {
         lines.push(format!("stale-run recoveries: {stale_recoveries}"));
     }
@@ -2217,6 +2241,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         graph_queries,
         duplicate_orientation,
         finder_dispatches,
+        slice_specs_declared,
+        slice_specs_nonstandard_retry,
         finder_verified,
         finder_dropped,
         stale_recoveries,

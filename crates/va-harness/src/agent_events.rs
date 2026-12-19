@@ -450,6 +450,22 @@ pub enum AgentEventKind {
         name: String,
         source: String,
     },
+    /// One accepted Boss plan's resolved slice spec (ADR-147):
+    /// the explicit success check the gate will run, the
+    /// retry/escalation policy in force, and the wire (ADR-141)
+    /// and termination (ADR-140) contract references the
+    /// harness stamped. Emitted for every accepted non-done
+    /// plan, declared or defaulted (`declared` says which), so
+    /// a slice's terms are auditable from the log alone. Old
+    /// logs have no such events.
+    SliceSpecDeclared {
+        success_check: String,
+        success_declared: bool,
+        retry: String,
+        declared: bool,
+        wire_ref: String,
+        termination_ref: String,
+    },
     /// An atomic multi-file step moved (ADR-098): `phase` is
     /// `declared` (Boss declaration justified, caps raised for
     /// this step only), `remainder_pending` (a partial edit is

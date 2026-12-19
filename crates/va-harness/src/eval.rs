@@ -242,6 +242,12 @@ pub struct EvalRunReport {
     pub finder_verified: u32,
     #[serde(default)]
     pub finder_dropped: u32,
+    /// Slice specs the Boss explicitly declared (ADR-147),
+    /// and how many carried a non-standard retry policy.
+    #[serde(default)]
+    pub slice_specs_declared: u32,
+    #[serde(default)]
+    pub slice_specs_nonstandard_retry: u32,
     /// Atomic steps declared (ADR-098): whether the Boss used
     /// the definition+sites mechanism at all.
     #[serde(default)]
@@ -684,6 +690,8 @@ fn run_attempt_in(
         finder_calls: planner.finder_counts().0,
         finder_verified: planner.finder_counts().1,
         finder_dropped: planner.finder_counts().2,
+        slice_specs_declared: planner.slice_spec_counts().0,
+        slice_specs_nonstandard_retry: planner.slice_spec_counts().1,
         atomic_steps: planner.atomic_step_count(),
         parallel_steps: planner.parallel_step_count(),
         test_selected: planner.last_test_selection().map(|d| d.0).unwrap_or(0),
@@ -1140,6 +1148,26 @@ pub fn render_human(report: &EvalReport) -> String {
             .sum();
         out.push_str(&format!(
             "  finder: {finder_calls} search call(s), {finder_verified} location(s) verified, {finder_dropped} claim(s) dropped by verification\n"
+        ));
+    }
+    // ADR-147: declared slice specs beside the other
+    // mechanism counters, so spec use (and non-standard
+    // retry policies) is measured, not inferred.
+    let specs_declared: u64 = report
+        .fixtures
+        .iter()
+        .flat_map(|f| &f.runs)
+        .map(|r| r.slice_specs_declared as u64)
+        .sum();
+    if specs_declared > 0 {
+        let specs_nonstandard: u64 = report
+            .fixtures
+            .iter()
+            .flat_map(|f| &f.runs)
+            .map(|r| r.slice_specs_nonstandard_retry as u64)
+            .sum();
+        out.push_str(&format!(
+            "  slice specs: {specs_declared} declared by the Boss, {specs_nonstandard} with a non-standard retry policy\n"
         ));
     }
     out.push_str(&format!(

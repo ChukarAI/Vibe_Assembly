@@ -30,6 +30,7 @@ use crate::patcher::{apply_hashline, apply_patch_with_tier, segment_blocks, Hash
 use crate::review::{ReviewError, Reviewer};
 use crate::sandbox::{SandboxConfig, SandboxExecutor};
 use crate::session::{ContextWindowConfig, NodeKind, Session, WorkingSetEntry};
+use crate::slice_spec::RetryPolicy;
 
 /// The sentinel that terminates a review loop, mirroring the upstream's
 /// `DONE` convention.
@@ -159,6 +160,16 @@ pub trait Planner {
         _restored: &[PathBuf],
         _session: &Session,
     ) {
+    }
+
+    /// The current slice's declared retry/escalation policy
+    /// (ADR-147): the engine reads it at each gate failure to
+    /// set the consecutive-failure escalation threshold and
+    /// repair-round cap for the slice in flight. Default:
+    /// standard (ADR-135 thresholds), so scripted planners
+    /// keep the standing behaviour.
+    fn slice_retry_policy(&self) -> RetryPolicy {
+        RetryPolicy::Standard
     }
 }
 
@@ -1017,6 +1028,9 @@ fn baseline_capture_budget(deadline: Option<std::time::Instant>) -> BaselineCapt
 /// not have — so escalation lands on the third failure,
 /// aligned with the identical ladder's escalation round,
 /// instead of burning the fallback chain on the second.
+/// The standard policy's escalation threshold; a declared
+/// slice spec (ADR-147) overrides it per slice via
+/// `RetryPolicy::escalation_at`.
 const GATE_PRESSURE_ESCALATION_AT: u32 = 3;
 
 /// Consecutive verification failures at which the run stops
@@ -1028,7 +1042,16 @@ const GATE_PRESSURE_ESCALATION_AT: u32 = 3;
 /// change or its escalation) is never pre-empted by the cap,
 /// so alternating signatures stop at the first failure at or
 /// past the cap that earns no identical round.
+/// The standard policy's repair-round cap; a declared slice
+/// spec (ADR-147) overrides it per slice via
+/// `RetryPolicy::cap`.
 const GATE_PRESSURE_CAP: u32 = 5;
+
+// ADR-147: the standard slice retry policy reproduces the
+// ADR-135 thresholds exactly — pinned at compile time so the
+// policy table and the standing behaviour cannot drift apart.
+const _: () = assert!(RetryPolicy::Standard.escalation_at() == GATE_PRESSURE_ESCALATION_AT);
+const _: () = assert!(RetryPolicy::Standard.cap() == GATE_PRESSURE_CAP);
 
 /// Per-slice checkpoint caps (ADR-139): bounded storage is
 /// the price of keeping before-images in memory. A window
@@ -2898,6 +2921,27 @@ impl Engine {
             }
         }
         let gate_pressure = self.gate_failure_pressure;
+        // ADR-147: the slice's declared retry policy sets this
+        // window's thresholds. Standard reproduces ADR-135
+        // exactly; abort_on_failure stops at the first gate
+        // failure, before any repair round is earned.
+        let retry_policy = planner.slice_retry_policy();
+        if verification_failure && retry_policy == RetryPolicy::AbortOnFailure {
+            self.stats.stagnation_events += 1;
+            return Err(EngineError::StagnationDetected {
+                signature: key,
+                attempts: gate_pressure,
+                escalate_tournament: self.stagnation_policy
+                    == StagnationPolicy::EscalateTournament,
+                verification_failure,
+                identical: false,
+                diagnosis: format!(
+                    "slice spec retry policy abort_on_failure: gate `{}` failed and the declared policy stops this slice at the first failure with no repair round; failure core: {}; re-slice or resume with a different approach",
+                    failure.command,
+                    crate::experience::failure_core(&failure.detail)
+                ),
+            });
+        }
         // ADR-125: write pressure is per target (file + block),
         // not only per shape. The same shape repeated is the
         // clearest stagnation, but a coder cycling through
@@ -3068,7 +3112,7 @@ impl Engine {
         // the cycled cores named, instead of burning rounds
         // until the step cap. Resume/Boss re-slice is the
         // caller's move, exactly as for identical stagnation.
-        if verification_failure && gate_pressure >= GATE_PRESSURE_CAP {
+        if verification_failure && gate_pressure >= retry_policy.cap() {
             self.stats.stagnation_events += 1;
             return Err(EngineError::StagnationDetected {
                 signature: key,
@@ -3081,6 +3125,7 @@ impl Engine {
                     &self.gate_failure_cores,
                     self.gate_pressure_escalation_offered,
                     self.gate_pressure_escalation_accepted,
+                    retry_policy,
                 ),
             });
         }
@@ -3092,7 +3137,7 @@ impl Engine {
         // are progress-shaped, so the cap above, not this
         // threshold, is the stop.
         if verification_failure
-            && gate_pressure >= GATE_PRESSURE_ESCALATION_AT
+            && gate_pressure >= retry_policy.escalation_at()
             && !self.gate_pressure_escalation_offered
         {
             self.gate_pressure_escalation_offered = true;
@@ -3333,6 +3378,7 @@ fn consecutive_gate_diagnosis(
     cores: &[String],
     escalation_offered: bool,
     escalation_accepted: bool,
+    retry_policy: RetryPolicy,
 ) -> String {
     let escalation = if escalation_accepted {
         "model-escalation round spent"
@@ -3342,7 +3388,9 @@ fn consecutive_gate_diagnosis(
         "model escalation never earned"
     };
     format!(
-        "gate failed {pressure} time(s) in a row with no terminal gate pass between them (repair-round cap {GATE_PRESSURE_CAP}); failure cores in order: {}; tried: debug rounds, {escalation}; re-slice or resume with a different approach instead of another repair round",
+        "gate failed {pressure} time(s) in a row with no terminal gate pass between them (repair-round cap {}, slice retry policy {}); failure cores in order: {}; tried: debug rounds, {escalation}; re-slice or resume with a different approach instead of another repair round",
+        retry_policy.cap(),
+        retry_policy.as_str(),
         cores.join(" | ")
     )
 }
@@ -4287,6 +4335,7 @@ mod tests {
         index: usize,
         rounds: Vec<&'static str>,
         accept_pressure_escalation: bool,
+        retry_policy: RetryPolicy,
     }
 
     impl Planner for PressurePlanner {
@@ -4328,11 +4377,16 @@ mod tests {
             _session: &Session,
         ) -> bool {
             assert_eq!(
-                consecutive, 3,
-                "gate-pressure escalation fires on the third consecutive failure"
+                consecutive,
+                self.retry_policy.escalation_at(),
+                "gate-pressure escalation fires at the slice policy's threshold"
             );
             self.rounds.push("gate_pressure_escalation");
             self.accept_pressure_escalation
+        }
+
+        fn slice_retry_policy(&self) -> RetryPolicy {
+            self.retry_policy
         }
     }
 
@@ -4368,6 +4422,7 @@ mod tests {
             index: 0,
             rounds: Vec::new(),
             accept_pressure_escalation: true,
+            retry_policy: RetryPolicy::Standard,
         };
         let mut engine = Engine::new(&repo).with_max_steps(20);
         let mut session = Session::new();
@@ -4427,6 +4482,7 @@ mod tests {
             index: 0,
             rounds: Vec::new(),
             accept_pressure_escalation: false,
+            retry_policy: RetryPolicy::Standard,
         };
         let mut engine = Engine::new(&repo).with_max_steps(20);
         let mut session = Session::new();
@@ -4457,6 +4513,84 @@ mod tests {
             ]
         );
         assert_eq!(engine.stats().gate_pressure_escalations, 0);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn declared_retry_policy_moves_escalation_and_cap() {
+        // ADR-147: escalate_early escalates at the second
+        // distinct gate failure and caps at the fourth — the
+        // Boss-declared policy, not the standing ADR-135
+        // thresholds, governs this slice's window.
+        let repo = temp_repo("gate-pressure-escalate-early");
+        let mut planner = PressurePlanner {
+            script: vec![
+                distinct_failure("alpha"),
+                distinct_failure("beta"),
+                distinct_failure("gamma"),
+                distinct_failure("delta"),
+                distinct_failure("epsilon"),
+            ],
+            index: 0,
+            rounds: Vec::new(),
+            accept_pressure_escalation: true,
+            retry_policy: RetryPolicy::EscalateEarly,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected {
+                attempts,
+                diagnosis,
+                ..
+            }) => {
+                assert_eq!(attempts, 4, "escalate_early caps at the fourth");
+                assert!(
+                    diagnosis.contains("slice retry policy escalate_early"),
+                    "diagnosis: {diagnosis}"
+                );
+            }
+            other => panic!("expected fourth-failure stop, got {other:?}"),
+        }
+        assert_eq!(
+            planner.rounds,
+            vec!["debug", "gate_pressure_escalation", "debug"]
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn abort_on_failure_policy_stops_at_first_gate_failure() {
+        // ADR-147: a probe slice declared abort_on_failure
+        // earns no repair round — the first gate failure stops
+        // structured naming the policy.
+        let repo = temp_repo("gate-pressure-abort-on-failure");
+        let mut planner = PressurePlanner {
+            script: vec![distinct_failure("alpha"), distinct_failure("beta")],
+            index: 0,
+            rounds: Vec::new(),
+            accept_pressure_escalation: true,
+            retry_policy: RetryPolicy::AbortOnFailure,
+        };
+        let mut engine = Engine::new(&repo).with_max_steps(20);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::StagnationDetected {
+                attempts,
+                identical,
+                diagnosis,
+                ..
+            }) => {
+                assert_eq!(attempts, 1);
+                assert!(!identical);
+                assert!(
+                    diagnosis.contains("abort_on_failure"),
+                    "diagnosis: {diagnosis}"
+                );
+            }
+            other => panic!("expected first-failure stop, got {other:?}"),
+        }
+        assert!(planner.rounds.is_empty(), "no repair round earned");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -4496,6 +4630,7 @@ mod tests {
             index: 0,
             rounds: Vec::new(),
             accept_pressure_escalation: true,
+            retry_policy: RetryPolicy::Standard,
         };
         let mut engine = Engine::new(&repo).with_max_steps(20);
         let mut session = Session::new();
@@ -4529,6 +4664,7 @@ mod tests {
             index: 0,
             rounds: Vec::new(),
             accept_pressure_escalation: true,
+            retry_policy: RetryPolicy::Standard,
         };
         let mut engine = Engine::new(&repo).with_max_steps(20);
         let mut session = Session::new();
@@ -4563,6 +4699,7 @@ mod tests {
             index: 0,
             rounds: Vec::new(),
             accept_pressure_escalation: true,
+            retry_policy: RetryPolicy::Standard,
         };
         let mut engine = Engine::new(&repo).with_max_steps(20);
         let mut session = Session::new();
@@ -4611,6 +4748,7 @@ mod tests {
             index: 0,
             rounds: Vec::new(),
             accept_pressure_escalation: true,
+            retry_policy: RetryPolicy::Standard,
         };
         let mut engine = Engine::new(&repo).with_max_steps(20);
         let mut session = Session::new();

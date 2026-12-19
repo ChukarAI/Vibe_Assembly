@@ -47,6 +47,7 @@ pub mod review;
 pub mod rules;
 pub mod sandbox;
 pub mod session;
+pub mod slice_spec;
 pub mod sync_bundle;
 pub mod tournament;
 
