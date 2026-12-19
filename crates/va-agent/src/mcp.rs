@@ -1663,6 +1663,12 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                         "status": record.effective_status(now).as_str(),
                         "steps": record.steps,
                         "cost_micros": record.cost_micros,
+                        // ADR-143: cost_micros is a measured
+                        // floor at best; state says how much
+                        // is known (unknown is never $0).
+                        "cost_state": record.cost_state.as_str(),
+                        "measured_cost_micros": record.measured_cost_micros,
+                        "unknown_cost_calls": record.unknown_cost_calls,
                         "created_at_ms": record.created_at_ms,
                         "resumes": record.resumes,
                     }));

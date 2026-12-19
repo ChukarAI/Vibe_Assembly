@@ -1820,6 +1820,8 @@ impl Engine {
                                     action: label.clone(),
                                     verified: false,
                                     judge: Some(feedback.clone()),
+                                    gate_command: None,
+                                    gate_tree: None,
                                 },
                                 self.stats.steps,
                                 session,
@@ -1874,6 +1876,8 @@ impl Engine {
                                             action: label.clone(),
                                             verified: false,
                                             judge: Some(feedback.clone()),
+                                            gate_command: None,
+                                            gate_tree: None,
                                         },
                                         self.stats.steps,
                                         session,
@@ -2009,6 +2013,10 @@ impl Engine {
                             action: describe(&Action::Done),
                             verified: true,
                             judge: None,
+                            // ADR-143: the receipt binds Done to
+                            // the evidence it certified.
+                            gate_command: self.gate_evidence.as_ref().map(|e| e.command.clone()),
+                            gate_tree: certified_tree.clone(),
                         },
                         self.stats.steps,
                         session,
@@ -2028,6 +2036,8 @@ impl Engine {
                             action: format!("abort: {reason}"),
                             verified: false,
                             judge: None,
+                            gate_command: None,
+                            gate_tree: None,
                         },
                         self.stats.steps,
                         session,
@@ -2263,6 +2273,20 @@ impl Engine {
                     session.push(NodeKind::Verification { passed, detail });
                     session.commit()?;
 
+                    // ADR-142/143: a terminal gate pass binds to
+                    // the tree it passed on, snapshotted after
+                    // the gate ran (files the gate itself
+                    // rewrote are part of the certified tree).
+                    // Computed before StepFinished so the slice
+                    // receipt carries the evidence; reused below
+                    // as the stored gate evidence, never
+                    // rehashed into a possibly different tree.
+                    let gate_tree = if passed && self.is_terminal_gate_command(&command) {
+                        self.reviewer.worktree_tree_hash()
+                    } else {
+                        None
+                    };
+
                     records.push(StepRecord {
                         action: label.clone(),
                         verified: passed,
@@ -2282,6 +2306,8 @@ impl Engine {
                             action: label,
                             verified: passed,
                             judge: None,
+                            gate_command: gate_tree.as_ref().map(|_| command.clone()),
+                            gate_tree: gate_tree.clone(),
                         },
                         self.stats.steps,
                         session,
@@ -2323,13 +2349,10 @@ impl Engine {
                     // before a failing test is the same gate
                     // round failing, so it must not reset.
                     if self.is_terminal_gate_command(&command) {
-                        // ADR-142: bind this pass to the tree it
-                        // passed on. Snapshotted after the gate
-                        // ran, so files the gate itself rewrote
-                        // (a refreshed lockfile) are part of the
-                        // certified tree; any later coder write
-                        // rehashes and stales the evidence.
-                        if let Some(tree) = self.reviewer.worktree_tree_hash() {
+                        // ADR-142: the evidence tree snapshotted
+                        // above, before StepFinished; any later
+                        // coder write rehashes and stales it.
+                        if let Some(tree) = gate_tree {
                             self.gate_evidence = Some(GateEvidence {
                                 tree,
                                 command: command.clone(),
@@ -2512,6 +2535,8 @@ impl Engine {
                 action: label.to_string(),
                 verified: false,
                 judge: None,
+                gate_command: None,
+                gate_tree: None,
             },
             self.stats.steps,
             session,
@@ -2717,6 +2742,8 @@ impl Engine {
                         action: label.to_string(),
                         verified: true,
                         judge: None,
+                        gate_command: None,
+                        gate_tree: None,
                     },
                     self.stats.steps,
                     session,
@@ -2736,6 +2763,8 @@ impl Engine {
                         action: label.to_string(),
                         verified: false,
                         judge: Some(feedback.clone()),
+                        gate_command: None,
+                        gate_tree: None,
                     },
                     self.stats.steps,
                     session,
@@ -3763,6 +3792,58 @@ mod tests {
         engine.run(&mut session, &mut planner).unwrap();
         assert_eq!(engine.stats().stale_gate_reruns, 0);
         assert_eq!(engine.stats().verifications_run, 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn step_finished_carries_gate_evidence_for_the_receipt() {
+        // ADR-143: the terminal verify step and the accepted
+        // Done both carry the evidence command + tree, so the
+        // slice receipt binds to the certified tree.
+        let repo = git_crate("receipt-evidence", LIB_WITH_TEST);
+        let after = LIB_WITH_TEST.replace("    3\n", "    1 + 2\n");
+        let captured: std::rc::Rc<std::cell::RefCell<Vec<AgentEvent>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink_capture = captured.clone();
+        let sink: EventSink = Box::new(move |event, _session| {
+            sink_capture.borrow_mut().push(event.clone());
+        });
+        let mut engine = Engine::new(&repo)
+            .with_gate_baseline(GateBaselineSetting::Off)
+            .with_event_sink(sink);
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![
+                rewrite_lib(LIB_WITH_TEST, &after),
+                Action::Verify {
+                    command: "cargo test".to_string(),
+                },
+                Action::Done,
+            ],
+            index: 0,
+        };
+        engine.run(&mut session, &mut planner).unwrap();
+        let finished: Vec<_> = captured
+            .borrow()
+            .iter()
+            .filter_map(|e| match &e.kind {
+                AgentEventKind::StepFinished {
+                    action,
+                    gate_command,
+                    gate_tree,
+                    ..
+                } => Some((action.clone(), gate_command.clone(), gate_tree.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished.len(), 3);
+        assert_eq!(finished[0].1, None, "patch step ends on no gate pass");
+        assert_eq!(finished[0].2, None);
+        assert_eq!(finished[1].1.as_deref(), Some("cargo test"));
+        let tree = finished[1].2.clone().expect("verify step certifies a tree");
+        assert_eq!(finished[2].0, "done");
+        assert_eq!(finished[2].1.as_deref(), Some("cargo test"));
+        assert_eq!(finished[2].2.as_deref(), Some(tree.as_str()));
         let _ = std::fs::remove_dir_all(&repo);
     }
 

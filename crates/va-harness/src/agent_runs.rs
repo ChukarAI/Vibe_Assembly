@@ -33,6 +33,7 @@ use crate::agent_events::{AgentEvent, AgentEventKind};
 use crate::baseline::GateBaseline;
 use crate::engine::{BudgetKind, NextAction, StopReason};
 use crate::live_planner::RolePromptUsage;
+use crate::receipt::{CostState, QuotaSignal, ReceiptAggregate, SliceAccumulator, SliceReceipt};
 use crate::session::Session;
 
 /// Directory (inside `.ai/`) holding run records.
@@ -112,7 +113,22 @@ pub struct RunRecord {
     pub patches: u32,
     pub verifications: u32,
     pub judge_rejections: u32,
+    /// Measured spend sum (priced attempts only). Read with
+    /// `cost_state`: when that is partial/unknown this is a
+    /// floor or meaningless, never the total (ADR-143).
     pub cost_micros: u64,
+    /// How much of the run's cost is known (ADR-143).
+    /// `unknown` in records written before receipts existed —
+    /// their `cost_micros: 0` was never proof of free work.
+    #[serde(default)]
+    pub cost_state: CostState,
+    /// Priced-attempt sum; `None` when nothing was priced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_cost_micros: Option<u64>,
+    /// Wire attempts sent with no cost reported; `None` when
+    /// the count itself was never recorded (pre-ADR-143).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_cost_calls: Option<u64>,
     /// Spend by role, for per-role caps on resume.
     #[serde(default)]
     pub cost_by_role: BTreeMap<String, u64>,
@@ -208,6 +224,11 @@ impl RunRecord {
             verifications: 0,
             judge_rejections: 0,
             cost_micros: 0,
+            // A fresh record has sent nothing: measured zero
+            // until the first unpriced attempt says otherwise.
+            cost_state: CostState::Measured,
+            measured_cost_micros: Some(0),
+            unknown_cost_calls: Some(0),
             cost_by_role: BTreeMap::new(),
             duration_ms: 0,
             models_used: BTreeMap::new(),
@@ -1512,6 +1533,35 @@ pub struct RunSummary {
     /// zero wire attempts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_by_role: Option<BTreeMap<String, RolePromptUsage>>,
+    /// Per-slice receipts (ADR-143), in step order, from the
+    /// event log. Empty for runs recorded before receipts
+    /// existed — cost honesty then derives from the
+    /// ModelCall/Completion events, stated in `lines`.
+    #[serde(default, skip_serializing_if = "is_empty_vec")]
+    pub slice_receipts: Vec<SliceReceipt>,
+    /// How much of the run's cost is known (ADR-143).
+    /// `unknown` is never rendered as $0.
+    #[serde(default)]
+    pub cost_state: CostState,
+    /// Priced-attempt sum; `None` when nothing was priced.
+    /// With `cost_state: partial` this is a floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_cost_micros: Option<u64>,
+    /// Wire attempts sent with no cost reported; `None` when
+    /// the count itself is unrecorded (pre-ADR-111 log).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_cost_calls: Option<u64>,
+    /// Quota/rate-limit signals stated during the run
+    /// (ADR-143), deduplicated per model+kind. Rotation is
+    /// the Router's job; this is Assembly surfacing the
+    /// signal honestly.
+    #[serde(default, skip_serializing_if = "is_empty_vec")]
+    pub quota_signals: Vec<QuotaSignal>,
+    /// Wire attempts after the last receipt (ADR-143): a
+    /// segment that died before its slice could receipt.
+    /// Stated, never silently folded into the receipts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreceipted_calls: u64,
 }
 
 /// `skip_serializing_if` for the new summary counters: a zero count
@@ -1573,8 +1623,18 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     // before its terminal record write; the record is the
     // fallback when the log is missing/older.
     let mut event_usage: BTreeMap<String, RolePromptUsage> = BTreeMap::new();
+    // ADR-143: slice receipts from the log, plus a whole-log
+    // accumulator as the cost-honesty fallback for runs recorded
+    // before receipts existed (and for a tail that died before
+    // its slice could receipt).
+    let mut slice_receipts: Vec<SliceReceipt> = Vec::new();
+    let mut log_accumulator = SliceAccumulator::new();
     for event in &events {
+        log_accumulator.observe(&event.kind);
         match &event.kind {
+            AgentEventKind::SliceReceipt { receipt } => {
+                slice_receipts.push(receipt.clone());
+            }
             AgentEventKind::FallbackUsed {
                 role,
                 failed_model,
@@ -1665,6 +1725,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     // any exist (most complete), else the record's recorded
     // usage, else unknown (`None`) — a pre-ADR-111 run states
     // unknown, never zero calls.
+    let log_calls: u64 = event_usage.values().map(|u| u.calls).sum();
     let usage_by_role: Option<BTreeMap<String, RolePromptUsage>> = if !event_usage.is_empty() {
         Some(event_usage)
     } else {
@@ -1677,6 +1738,94 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         }
         total
     });
+    // ADR-143 cost honesty, in derivation order:
+    // 1. The whole event log through the receipt accumulator —
+    //    exact priced/unpriced counts whenever ModelCall events
+    //    exist, receipts or not (a pre-receipt run's unpriced
+    //    calls read unknown, never the record's fake $0).
+    // 2. Receipts alone (a run of no-call slices).
+    // 3. The record's persisted cost fields (log missing).
+    // 4. Recorded-empty usage = provably no wire attempt.
+    // 5. Unknown.
+    let receipt_agg = ReceiptAggregate::from_receipts(&slice_receipts);
+    let unreceipted_calls = if slice_receipts.is_empty() {
+        0
+    } else {
+        log_calls.saturating_sub(receipt_agg.calls)
+    };
+    let (cost_state, measured_cost_micros, unknown_cost_calls, quota_signals) = if log_calls > 0 {
+        let pseudo = log_accumulator.finish(
+            0,
+            "run".to_string(),
+            "aggregate".to_string(),
+            None,
+            None,
+            String::new(),
+        );
+        // Quota signals union: receipts carry terminal-error
+        // signals the whole-log accumulator cannot see, and
+        // the accumulator carries fallback signals from
+        // pre-receipt logs.
+        let mut quota = receipt_agg.quota_signals.clone();
+        for signal in pseudo.quota_signals {
+            if !quota
+                .iter()
+                .any(|s| s.model == signal.model && s.kind == signal.kind)
+            {
+                quota.push(signal);
+            }
+        }
+        (
+            pseudo.cost_state,
+            pseudo.measured_cost_micros,
+            Some(pseudo.unknown_cost_calls),
+            quota,
+        )
+    } else if !slice_receipts.is_empty() {
+        (
+            receipt_agg.cost_state,
+            receipt_agg.measured_cost_micros,
+            Some(receipt_agg.unknown_cost_calls),
+            receipt_agg.quota_signals.clone(),
+        )
+    } else if record.measured_cost_micros.is_some() || record.unknown_cost_calls.is_some() {
+        if record.cost_micros > record.measured_cost_micros.unwrap_or(0) {
+            // Recorded priced spend above the measured field:
+            // completeness is unproven, so a partial floor.
+            (
+                CostState::Partial,
+                Some(record.cost_micros),
+                record.unknown_cost_calls,
+                Vec::new(),
+            )
+        } else {
+            (
+                record.cost_state,
+                record.measured_cost_micros,
+                record.unknown_cost_calls,
+                Vec::new(),
+            )
+        }
+    } else if matches!(&record.usage_by_role, Some(by_role) if by_role.is_empty()) {
+        (CostState::Measured, Some(0), Some(0), Vec::new())
+    } else if record.cost_micros > 0 {
+        // Priced spend recorded but completeness unrecorded:
+        // a floor, stated partial.
+        (
+            CostState::Partial,
+            Some(record.cost_micros),
+            None,
+            Vec::new(),
+        )
+    } else {
+        (CostState::Unknown, None, None, Vec::new())
+    };
+    let run_cost_label = crate::receipt::cost_label(
+        cost_state,
+        measured_cost_micros,
+        unknown_cost_calls,
+        usage_total.as_ref().map(|t| t.calls).unwrap_or(0),
+    );
     // Honest resumable (ADR-040): the status alone is not enough — a
     // run that died before its first checkpoint has a resumable
     // status but nothing to resume from, and `resume` refuses on the
@@ -1757,13 +1906,20 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         finished,
         &record.run_id,
     );
+    // ADR-143: the headline carries the honest cost state —
+    // a partial floor or an explicit unknown, never a fake $0.
+    let headline_cost = match cost_state {
+        CostState::Measured => format!("{} µ$", measured_cost_micros.unwrap_or(0)),
+        CostState::Partial => format!("≥{} µ$ + unpriced", measured_cost_micros.unwrap_or(0)),
+        CostState::Unknown => "cost unknown".to_string(),
+    };
     let headline = format!(
-        "run {} — {} ({}, {} steps, {} µ$, {} ms)",
+        "run {} — {} ({}, {} steps, {}, {} ms)",
         record.run_id,
         status.as_str(),
         record.mode,
         record.steps,
-        record.cost_micros,
+        headline_cost,
         record.duration_ms
     );
     let mut lines: Vec<String> = vec![headline.clone()];
@@ -1772,7 +1928,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         None => format!("stop reason: {stop_reason}"),
     });
     lines.push(format!("next action: {next_action} — {next_action_detail}"));
-    lines.push(format!("cost: {} µ$ total", record.cost_micros));
+    lines.push(format!("cost: {run_cost_label}"));
     if !record.cost_by_role.is_empty() {
         let parts: Vec<String> = record
             .cost_by_role
@@ -1810,6 +1966,42 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             }
         }
         _ => lines.push("model calls: unknown (usage not recorded for this run)".to_string()),
+    }
+    // ADR-143: the receipts aggregate — one line, outcomes and
+    // the newest certified gate tree; per-slice detail rides in
+    // `slice_receipts` and `runs show`.
+    if !slice_receipts.is_empty() {
+        let outcomes = receipt_agg
+            .outcomes
+            .iter()
+            .map(|(name, count)| format!("{name} {count}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let tree = match &receipt_agg.last_gate_tree {
+            Some(tree) => format!(" · last gate tree {}", &tree[..tree.len().min(12)]),
+            None => " · no gate-evidence tree".to_string(),
+        };
+        lines.push(format!(
+            "slice receipts: {} ({}) · {} calls · {} B prompt · {} ms latency{}",
+            receipt_agg.receipts,
+            outcomes,
+            receipt_agg.calls,
+            receipt_agg.prompt_bytes,
+            receipt_agg.latency_ms_total,
+            tree
+        ));
+    }
+    if unreceipted_calls > 0 {
+        lines.push(format!(
+            "unreceipted calls: {unreceipted_calls} (segment died before its slice receipted)"
+        ));
+    }
+    if !quota_signals.is_empty() {
+        let parts: Vec<String> = quota_signals
+            .iter()
+            .map(|s| format!("{} {}", s.model, s.kind))
+            .collect();
+        lines.push(format!("quota signals: {}", parts.join("; ")));
     }
     if record.models_used.is_empty() {
         lines.push("models: none resolved".to_string());
@@ -2012,6 +2204,12 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         prompt_bytes: usage_total.as_ref().map(|t| t.prompt_bytes()),
         completion_bytes: usage_total.as_ref().map(|t| t.completion_bytes),
         usage_by_role,
+        slice_receipts,
+        cost_state,
+        measured_cost_micros,
+        unknown_cost_calls,
+        quota_signals,
+        unreceipted_calls,
     })
 }
 
@@ -2618,6 +2816,184 @@ mod tests {
         let rec_summary = summarize_run(&root, "run-rec-usage").unwrap();
         assert_eq!(rec_summary.model_calls, Some(0));
         assert_eq!(rec_summary.prompt_bytes, Some(0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_aggregates_slice_receipts_and_never_fakes_zero_cost() {
+        // ADR-143: receipts aggregate into the summary with
+        // honest cost; a pre-receipt log with unpriced calls
+        // reads unknown, not the record's $0.
+        let root = temp_root("summary-receipts");
+        let mut record = RunRecord::new("run-receipts", "do a thing", "code");
+        record.status = RunStatus::Ok;
+        save_record(&root, &record).unwrap();
+        let receipt =
+            |step: u32, outcome: &str, priced: u64, unknown: u64, measured: Option<u64>| {
+                AgentEventKind::SliceReceipt {
+                    receipt: SliceReceipt {
+                        step,
+                        action: "patch a.rs".to_string(),
+                        outcome: outcome.to_string(),
+                        models: vec!["coder:free".to_string()],
+                        calls: priced + unknown,
+                        failed_calls: 0,
+                        prompt_bytes: 1_000,
+                        completion_bytes: 50,
+                        latency_ms_total: 900,
+                        latency_ms_max: 900,
+                        patches: 1,
+                        gate_command: None,
+                        gate_passed: None,
+                        gate_tree: (step == 2).then(|| "treeabc123".to_string()),
+                        cost_state: if unknown == 0 {
+                            CostState::Measured
+                        } else if priced > 0 {
+                            CostState::Partial
+                        } else {
+                            CostState::Unknown
+                        },
+                        measured_cost_micros: measured,
+                        priced_calls: priced,
+                        unknown_cost_calls: unknown,
+                        quota_signals: Vec::new(),
+                        detail: String::new(),
+                    },
+                }
+            };
+        // Wire events the receipts account for: one priced, one not.
+        append_event(
+            &root,
+            "run-receipts",
+            &AgentEvent::new(
+                "run-receipts",
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: "boss".into(),
+                    model: "boss".into(),
+                    system_bytes: 100,
+                    user_bytes: 900,
+                    completion_bytes: 50,
+                    latency_ms: 900,
+                    succeeded: true,
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-receipts",
+            &AgentEvent::new(
+                "run-receipts",
+                1,
+                11,
+                AgentEventKind::Completion {
+                    role: "boss".into(),
+                    model: "boss".into(),
+                    cost_micros: 420,
+                    total_cost_micros: 420,
+                    role_total_cost_micros: 420,
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-receipts",
+            &AgentEvent::new(
+                "run-receipts",
+                1,
+                12,
+                receipt(1, "unverified", 1, 0, Some(420)),
+            ),
+        );
+        append_event(
+            &root,
+            "run-receipts",
+            &AgentEvent::new(
+                "run-receipts",
+                2,
+                20,
+                AgentEventKind::ModelCall {
+                    role: "code".into(),
+                    model: "coder:free".into(),
+                    system_bytes: 100,
+                    user_bytes: 900,
+                    completion_bytes: 50,
+                    latency_ms: 900,
+                    succeeded: true,
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-receipts",
+            &AgentEvent::new(
+                "run-receipts",
+                2,
+                21,
+                receipt(2, "done_verified", 0, 1, None),
+            ),
+        );
+        let summary = summarize_run(&root, "run-receipts").unwrap();
+        assert_eq!(summary.slice_receipts.len(), 2);
+        assert_eq!(summary.cost_state, CostState::Partial);
+        assert_eq!(summary.measured_cost_micros, Some(420));
+        assert_eq!(summary.unknown_cost_calls, Some(1));
+        assert_eq!(summary.unreceipted_calls, 0);
+        assert!(
+            summary.headline.contains("≥420 µ$ + unpriced"),
+            "{}",
+            summary.headline
+        );
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.starts_with("slice receipts: 2") && l.contains("treeabc123")));
+        assert!(summary
+            .lines
+            .iter()
+            .any(|l| l.starts_with("cost: ≥420 µ$ measured")));
+
+        // Pre-receipt log: unpriced ModelCalls, record cost 0.
+        // The summary must state unknown — not $0.
+        let mut old = RunRecord::new("run-pre-receipt", "old", "code");
+        old.status = RunStatus::Ok;
+        old.cost_state = CostState::Unknown;
+        old.measured_cost_micros = None;
+        old.unknown_cost_calls = None;
+        save_record(&root, &old).unwrap();
+        append_event(
+            &root,
+            "run-pre-receipt",
+            &AgentEvent::new(
+                "run-pre-receipt",
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: "code".into(),
+                    model: "coder:free".into(),
+                    system_bytes: 100,
+                    user_bytes: 900,
+                    completion_bytes: 50,
+                    latency_ms: 900,
+                    succeeded: true,
+                },
+            ),
+        );
+        let old_summary = summarize_run(&root, "run-pre-receipt").unwrap();
+        assert!(old_summary.slice_receipts.is_empty());
+        assert_eq!(old_summary.cost_state, CostState::Unknown);
+        assert_eq!(old_summary.measured_cost_micros, None);
+        assert_eq!(old_summary.unknown_cost_calls, Some(1));
+        assert!(
+            old_summary.headline.contains("cost unknown"),
+            "{}",
+            old_summary.headline
+        );
+        assert!(old_summary
+            .lines
+            .iter()
+            .any(|l| l.contains("unknown (1 call(s) unpriced — not $0)")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

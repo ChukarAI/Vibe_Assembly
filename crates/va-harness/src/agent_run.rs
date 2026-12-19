@@ -63,6 +63,7 @@ use crate::engine::{
     BudgetKind, Engine, EngineError, NextAction, SnapshotSink, StagnationPolicy, StopReason,
 };
 use crate::live_planner::{LivePlannerConfig, LiveRouterPlanner, RolePromptUsage};
+use crate::receipt::{outcome_for_step, CostState, SliceAccumulator};
 use crate::session::{ContextWindowConfig, NodeKind, Session};
 
 /// What an agent asks Assembly to do.
@@ -232,6 +233,17 @@ pub struct AgentRunResult {
     /// rule as `model_calls`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_by_role: Option<BTreeMap<String, RolePromptUsage>>,
+    /// How much of the run's cost is known (ADR-143), from the
+    /// slice receipts. `unknown`/`partial` mean `cost_micros`
+    /// is not the total — unknown cost is never $0.
+    #[serde(default)]
+    pub cost_state: CostState,
+    /// Priced-attempt sum; `None` when nothing was priced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_cost_micros: Option<u64>,
+    /// Wire attempts sent with no cost reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_cost_calls: Option<u64>,
 }
 
 /// `skip_serializing_if` for [`AgentRunResult::auto_resume_attempts`].
@@ -348,6 +360,9 @@ pub fn result_from_record(record: &RunRecord) -> AgentRunResult {
             .as_ref()
             .map(|by_role| by_role.values().map(|u| u.prompt_bytes()).sum()),
         usage_by_role: record.usage_by_role.clone(),
+        cost_state: record.cost_state,
+        measured_cost_micros: record.measured_cost_micros,
+        unknown_cost_calls: record.unknown_cost_calls,
     }
 }
 
@@ -377,6 +392,9 @@ impl AgentRunResult {
             model_calls: None,
             prompt_bytes: None,
             usage_by_role: None,
+            cost_state: CostState::Unknown,
+            measured_cost_micros: None,
+            unknown_cost_calls: None,
         }
     }
 
@@ -986,6 +1004,110 @@ struct SinkState {
     /// read-only segment never touches the store. The store
     /// itself enforces first-touch across segments.
     snapshots: Option<SnapshotStore>,
+    /// The open slice's receipt accumulator (ADR-143): fed
+    /// every event, minted into a `SliceReceipt` at each
+    /// `StepFinished` and flushed before the terminal event
+    /// for a slice the run died inside.
+    receipt_acc: SliceAccumulator,
+    /// Cost aggregate carried in from previous segments
+    /// (ADR-143), captured from the record at segment start.
+    base_cost_state: CostState,
+    base_measured_cost_micros: Option<u64>,
+    base_unknown_cost_calls: Option<u64>,
+    /// This segment's receipted cost totals (ADR-143).
+    seg_priced_calls: u64,
+    seg_unknown_cost_calls: u64,
+    seg_measured_cost_micros: u64,
+    /// Logical step of the slice currently open (ADR-143),
+    /// set at `StepStarted`; `None` between slices, when the
+    /// next slice's planner calls are already accumulating.
+    open_slice_step: Option<u32>,
+}
+
+impl SinkState {
+    /// Combined run cost honesty (ADR-143): previous segments'
+    /// recorded state plus this segment's receipted totals.
+    fn combined_cost(&self) -> (CostState, Option<u64>, Option<u64>) {
+        let unknown_positive = self.seg_unknown_cost_calls > 0
+            || match self.base_unknown_cost_calls {
+                Some(n) => n > 0,
+                None => self.base_cost_state != CostState::Measured,
+            };
+        let priced_positive = self.seg_priced_calls > 0
+            || self.base_measured_cost_micros.is_some_and(|m| m > 0)
+            || self.base_cost_state == CostState::Partial;
+        let unknown_calls = self
+            .base_unknown_cost_calls
+            .map(|n| n.saturating_add(self.seg_unknown_cost_calls));
+        if !unknown_positive {
+            (
+                CostState::Measured,
+                self.base_measured_cost_micros
+                    .map(|m| m.saturating_add(self.seg_measured_cost_micros)),
+                unknown_calls,
+            )
+        } else if priced_positive {
+            (
+                CostState::Partial,
+                Some(
+                    self.base_measured_cost_micros
+                        .unwrap_or(0)
+                        .saturating_add(self.seg_measured_cost_micros),
+                ),
+                unknown_calls,
+            )
+        } else {
+            (CostState::Unknown, None, unknown_calls)
+        }
+    }
+
+    /// Mint the open slice's receipt (ADR-143), fold it into
+    /// the segment totals, and stamp the record's cost fields
+    /// so `runs list`/`status` mid-run read honestly too.
+    #[allow(clippy::too_many_arguments)]
+    fn mint_receipt(
+        &mut self,
+        step: u32,
+        action: String,
+        outcome: String,
+        gate_command: Option<String>,
+        gate_tree: Option<String>,
+        detail: String,
+        at_ms: u64,
+    ) -> AgentEvent {
+        let receipt =
+            self.receipt_acc
+                .finish(step, action, outcome, gate_command, gate_tree, detail);
+        self.seg_priced_calls = self.seg_priced_calls.saturating_add(receipt.priced_calls);
+        self.seg_unknown_cost_calls = self
+            .seg_unknown_cost_calls
+            .saturating_add(receipt.unknown_cost_calls);
+        self.seg_measured_cost_micros = self
+            .seg_measured_cost_micros
+            .saturating_add(receipt.measured_cost_micros.unwrap_or(0));
+        self.open_slice_step = None;
+        let (state, measured, unknown) = self.combined_cost();
+        self.record.cost_state = state;
+        self.record.measured_cost_micros = measured;
+        self.record.unknown_cost_calls = unknown;
+        AgentEvent::new(
+            self.record.run_id.clone(),
+            step,
+            at_ms,
+            AgentEventKind::SliceReceipt { receipt },
+        )
+    }
+
+    /// Append a minted receipt to the log, forward it to the
+    /// caller, and persist the record's updated cost fields.
+    fn emit_receipt(&mut self, receipt_event: &AgentEvent, session: &Session) {
+        append_event(&self.root, &self.record.run_id, receipt_event);
+        if let Some(caller) = self.caller_sink.as_mut() {
+            caller(receipt_event, session);
+        }
+        let record = self.record.clone();
+        let _ = save_record(&self.root, &record);
+    }
 }
 
 /// The single funnel for a run's events: normalizes the step number
@@ -1000,6 +1122,31 @@ fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &S
     let mut event = event.clone();
     {
         let mut s = state.borrow_mut();
+        // ADR-143: every event feeds the open slice's receipt
+        // accumulator; a terminal event first flushes a slice
+        // the run died inside, so its receipt precedes the
+        // terminal event in the log (finalize_run flushes
+        // earlier still, so the embedded summary includes it;
+        // this is the backstop for any other terminal path).
+        s.receipt_acc.observe(&event.kind);
+        if let AgentEventKind::StepStarted { .. } = &event.kind {
+            s.open_slice_step = Some(s.step_offset + event.step);
+        }
+        let terminal_flush = match &event.kind {
+            AgentEventKind::RunFinished { status, error, .. } => Some((
+                if status == "ok" {
+                    "completed"
+                } else {
+                    "failed"
+                },
+                error.clone().unwrap_or_default(),
+            )),
+            AgentEventKind::RunCancelled { .. } => Some(("cancelled", String::new())),
+            _ => None,
+        };
+        if let Some((outcome, detail)) = terminal_flush {
+            flush_pending_receipt(&mut s, session, event.at_ms, outcome, &detail);
+        }
         match &event.kind {
             AgentEventKind::StepStarted { .. } | AgentEventKind::StepFinished { .. } => {
                 s.last_engine_step = event.step;
@@ -1152,7 +1299,77 @@ fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &S
         if let Some(caller) = s.caller_sink.as_mut() {
             caller(&event, session);
         }
+        // ADR-143: a finished step receipts immediately after
+        // its StepFinished, binding the slice's calls, cost
+        // state, quota signals, and gate evidence tree.
+        if let AgentEventKind::StepFinished {
+            action,
+            verified,
+            judge,
+            gate_command,
+            gate_tree,
+        } = &event.kind
+        {
+            let step = s.step_offset + event.step;
+            let outcome =
+                outcome_for_step(action, *verified, judge.as_deref(), s.receipt_acc.patches());
+            let receipt_event = s.mint_receipt(
+                step,
+                action.clone(),
+                outcome,
+                gate_command.clone(),
+                gate_tree.clone(),
+                String::new(),
+                event.at_ms,
+            );
+            s.emit_receipt(&receipt_event, session);
+        }
     }
+}
+
+/// Flush the open slice's receipt at run end (ADR-143): a
+/// slice the run died inside (transport exhaustion, abort
+/// before an action, chat completion) still receipts, with
+/// the terminal outcome and any quota signal the terminal
+/// error states. No pending slice, no receipt.
+fn flush_pending_receipt(
+    s: &mut SinkState,
+    session: &Session,
+    at_ms: u64,
+    outcome: &str,
+    detail: &str,
+) {
+    if !s.receipt_acc.pending() {
+        return;
+    }
+    if !detail.is_empty() {
+        let model = s.receipt_acc.last_model().unwrap_or("unknown").to_string();
+        s.receipt_acc.note_quota_signal(&model, detail);
+    }
+    let step = s
+        .open_slice_step
+        .unwrap_or_else(|| s.step_offset + s.last_engine_step + 1);
+    let action = s
+        .receipt_acc
+        .started_action()
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if outcome == "completed" {
+                "chat".to_string()
+            } else {
+                "unfinished".to_string()
+            }
+        });
+    let receipt_event = s.mint_receipt(
+        step,
+        action,
+        outcome.to_string(),
+        None,
+        None,
+        detail.to_string(),
+        at_ms,
+    );
+    s.emit_receipt(&receipt_event, session);
 }
 
 fn make_sink(state: Rc<RefCell<SinkState>>) -> EventSink {
@@ -1997,6 +2214,9 @@ fn execute_run(
     let lock_path = lock_guard.as_ref().map(|g| g.path().to_path_buf());
     let state = Rc::new(RefCell::new(SinkState {
         root: root.to_path_buf(),
+        base_cost_state: record.cost_state,
+        base_measured_cost_micros: record.measured_cost_micros,
+        base_unknown_cost_calls: record.unknown_cost_calls,
         record,
         step_offset: base.steps,
         last_engine_step: base.steps,
@@ -2005,6 +2225,11 @@ fn execute_run(
         caller_sink,
         lock_path,
         snapshots: None,
+        receipt_acc: SliceAccumulator::new(),
+        seg_priced_calls: 0,
+        seg_unknown_cost_calls: 0,
+        seg_measured_cost_micros: 0,
+        open_slice_step: None,
     }));
     let emit_state = state.clone();
     let emit = |kind: AgentEventKind, session: &Session| {
@@ -2106,6 +2331,9 @@ fn execute_run(
                         .as_ref()
                         .map(|by_role| by_role.values().map(|u| u.prompt_bytes()).sum()),
                     usage_by_role: base.usage_by_role.clone(),
+                    cost_state: CostState::Unknown,
+                    measured_cost_micros: None,
+                    unknown_cost_calls: None,
                 };
                 return finalize_run(&state, &session, started, result);
             }
@@ -2144,6 +2372,9 @@ fn execute_run(
                         .as_ref()
                         .map(|by_role| by_role.values().map(|u| u.prompt_bytes()).sum()),
                     usage_by_role: base.usage_by_role.clone(),
+                    cost_state: CostState::Unknown,
+                    measured_cost_micros: None,
+                    unknown_cost_calls: None,
                 };
                 return finalize_run(&state, &session, started, result);
             }
@@ -2215,6 +2446,9 @@ fn execute_run(
                             .as_ref()
                             .map(|b| b.values().map(|u| u.prompt_bytes()).sum()),
                         usage_by_role: base.usage_by_role.clone(),
+                        cost_state: CostState::Unknown,
+                        measured_cost_micros: None,
+                        unknown_cost_calls: None,
                     };
                     return finalize_run(&state, &session, started, result);
                 }
@@ -2252,6 +2486,9 @@ fn execute_run(
                         .as_ref()
                         .map(|by_role| by_role.values().map(|u| u.prompt_bytes()).sum()),
                     usage_by_role: base.usage_by_role.clone(),
+                    cost_state: CostState::Unknown,
+                    measured_cost_micros: None,
+                    unknown_cost_calls: None,
                 };
                 return finalize_run(&state, &session, started, result);
             }
@@ -2300,6 +2537,9 @@ fn execute_run(
                 .as_ref()
                 .map(|b| b.values().map(|u| u.prompt_bytes()).sum()),
             usage_by_role: base.usage_by_role.clone(),
+            cost_state: CostState::Unknown,
+            measured_cost_micros: None,
+            unknown_cost_calls: None,
         };
         return finalize_run(&state, &session, started, result);
     }
@@ -2775,6 +3015,9 @@ fn empty_result(
         model_calls: None,
         prompt_bytes: None,
         usage_by_role: None,
+        cost_state: CostState::Unknown,
+        measured_cost_micros: None,
+        unknown_cost_calls: None,
     }
 }
 
@@ -2795,10 +3038,26 @@ fn finalize_run(
     state: &Rc<RefCell<SinkState>>,
     session: &Session,
     started: Instant,
-    result: AgentRunResult,
+    mut result: AgentRunResult,
 ) -> AgentRunResult {
     {
         let mut s = state.borrow_mut();
+        // ADR-143: flush a slice the run died inside before
+        // the terminal record/summary, so the embedded digest
+        // and the result carry its receipt and cost state.
+        let outcome = match result.status.as_str() {
+            "ok" => "completed",
+            "cancelled" => "cancelled",
+            _ => "failed",
+        };
+        let detail = result.error.clone().unwrap_or_default();
+        flush_pending_receipt(
+            &mut s,
+            session,
+            started.elapsed().as_millis() as u64,
+            outcome,
+            &detail,
+        );
         s.record.status = match result.status.as_str() {
             "ok" => RunStatus::Ok,
             "stagnation" => RunStatus::Stagnation,
@@ -2846,6 +3105,28 @@ fn finalize_run(
         };
         summarize_run(&root, &run_id).ok().map(Box::new)
     };
+    // ADR-143: the result and record carry the summary's
+    // receipt-derived cost honesty — one derivation, every
+    // surface. Without a summary, the sink's combined state.
+    {
+        let mut s = state.borrow_mut();
+        let (cost_state, measured, unknown) = match &summary {
+            Some(summary) => (
+                summary.cost_state,
+                summary.measured_cost_micros,
+                summary.unknown_cost_calls,
+            ),
+            None => s.combined_cost(),
+        };
+        result.cost_state = cost_state;
+        result.measured_cost_micros = measured;
+        result.unknown_cost_calls = unknown;
+        s.record.cost_state = cost_state;
+        s.record.measured_cost_micros = measured;
+        s.record.unknown_cost_calls = unknown;
+        let record = s.record.clone();
+        let _ = save_record(&s.root, &record);
+    }
     // ADR-072: the terminal event carries the same next action as
     // the embedded summary — taken from it when it was built, so
     // the two surfaces cannot disagree. When the digest failed,
@@ -3088,6 +3369,122 @@ mod tests {
             Some("mapped-code-model")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_slice_receipts_and_failed_slice_flushes_with_quota_signal() {
+        // ADR-143: an offline run receipts each finished step
+        // with measured-zero cost (no wire calls); a slice the
+        // run dies inside receipts at finalize with the quota
+        // signal and unknown cost.
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("receipts");
+        let result = run_agent_task(
+            &root,
+            AgentRunRequest {
+                task: "add nothing".to_string(),
+                mode: ExecutionMode::Code,
+                offline_mock: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.status, "ok", "error: {:?}", result.error);
+        assert_eq!(result.cost_state, CostState::Measured);
+        assert_eq!(result.measured_cost_micros, Some(0));
+        assert_eq!(result.unknown_cost_calls, Some(0));
+        let (events, skipped) = crate::agent_runs::read_events(&root, &result.run_id).unwrap();
+        assert_eq!(skipped, 0);
+        let receipts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                AgentEventKind::SliceReceipt { receipt } => Some(receipt.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!receipts.is_empty(), "every finished step receipts");
+        assert!(receipts.iter().all(|r| r.calls == 0
+            && r.cost_state == CostState::Measured
+            && r.measured_cost_micros == Some(0)));
+        assert_eq!(receipts.last().unwrap().outcome, "done_verified");
+        let summary = summarize_run(&root, &result.run_id).unwrap();
+        assert_eq!(summary.slice_receipts.len(), receipts.len());
+        assert_eq!(summary.cost_state, CostState::Measured);
+
+        // Failed slice: unpriced 429 attempt, chain exhausted.
+        let root2 = temp_root("receipts-failed");
+        let record = RunRecord::new("run-failed-slice", "do a thing", "code");
+        save_record(&root2, &record).unwrap();
+        let state = Rc::new(RefCell::new(SinkState {
+            root: root2.clone(),
+            base_cost_state: CostState::Measured,
+            base_measured_cost_micros: Some(0),
+            base_unknown_cost_calls: Some(0),
+            record,
+            step_offset: 0,
+            last_engine_step: 0,
+            last_cost_micros: 0,
+            last_cost_by_role: BTreeMap::new(),
+            caller_sink: None,
+            lock_path: None,
+            snapshots: None,
+            receipt_acc: SliceAccumulator::new(),
+            seg_priced_calls: 0,
+            seg_unknown_cost_calls: 0,
+            seg_measured_cost_micros: 0,
+            open_slice_step: None,
+        }));
+        let session = Session::new();
+        forward_event(
+            &state,
+            &AgentEvent::new(
+                "run-failed-slice",
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: "code".into(),
+                    model: "coder:free".into(),
+                    system_bytes: 100,
+                    user_bytes: 900,
+                    completion_bytes: 0,
+                    latency_ms: 300,
+                    succeeded: false,
+                },
+            ),
+            &session,
+        );
+        let mut result = empty_result("code", "run-failed-slice", None, None);
+        result.status = "error".to_string();
+        result.error = Some(
+            "Vibe Router chat completion failed (tried coder:free): HTTP 429: rate limited"
+                .to_string(),
+        );
+        result.error_kind = Some("error".to_string());
+        result.stop_reason = StopReason::UpstreamUnavailable;
+        let result = finalize_run(&state, &session, Instant::now(), result);
+        assert_eq!(result.cost_state, CostState::Unknown);
+        assert_eq!(result.measured_cost_micros, None);
+        assert_eq!(result.unknown_cost_calls, Some(1));
+        let (events, _) = crate::agent_runs::read_events(&root2, "run-failed-slice").unwrap();
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|e| match &e.kind {
+                AgentEventKind::SliceReceipt { .. } => "slice_receipt",
+                AgentEventKind::RunFinished { .. } => "run_finished",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["other", "slice_receipt", "run_finished"]);
+        let summary = summarize_run(&root2, "run-failed-slice").unwrap();
+        assert_eq!(summary.slice_receipts.len(), 1);
+        let receipt = &summary.slice_receipts[0];
+        assert_eq!(receipt.outcome, "failed");
+        assert_eq!(receipt.cost_state, CostState::Unknown);
+        assert_eq!(receipt.quota_signals.len(), 1);
+        assert_eq!(receipt.quota_signals[0].kind, "rate_limited");
+        assert_eq!(receipt.quota_signals[0].model, "coder:free");
+        assert_eq!(summary.quota_signals.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 
     /// A one-model Vibe Local stand-in: answers `GET /v1/models`
@@ -4326,6 +4723,14 @@ mod tests {
                 caller_sink: None,
                 lock_path: None,
                 snapshots: None,
+                receipt_acc: SliceAccumulator::new(),
+                base_cost_state: CostState::Measured,
+                base_measured_cost_micros: Some(0),
+                base_unknown_cost_calls: Some(0),
+                seg_priced_calls: 0,
+                seg_unknown_cost_calls: 0,
+                seg_measured_cost_micros: 0,
+                open_slice_step: None,
             }));
             let session = Session::new();
             let mut result = empty_result("code", &run_id, Some(0), None);

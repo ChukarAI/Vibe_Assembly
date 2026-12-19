@@ -38,6 +38,7 @@ pub mod experience;
 pub mod judge;
 pub mod live_planner;
 pub mod patcher;
+pub mod receipt;
 pub mod recipes;
 pub mod recursive;
 pub mod repomap;

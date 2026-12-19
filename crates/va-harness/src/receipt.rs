@@ -1,0 +1,750 @@
+//! Structured per-slice receipts (ADR-143).
+//!
+//! Every completed or failed slice (one engine step: the bounded
+//! unit the Boss dispatched to a coder/debug model) leaves one
+//! receipt in the run's event log: which models were called, how
+//! many wire attempts it took, prompt/completion bytes, measured
+//! latency, the gate evidence it ended on (command + tree hash,
+//! ADR-142), its outcome, any quota/rate-limit signal the upstream
+//! stated, and what it cost — stated as measured, partial, or
+//! unknown. Unknown cost is never rendered as $0: a completion
+//! whose provider reported no cost telemetry is unpriced, and the
+//! receipt says so instead of inventing a zero. The only known
+//! zeros are a slice that sent no wire attempt at all and a
+//! `local:` target (the operator's own endpoint, priced $0 by
+//! construction, ADR-113). A model name ending in `:free` is not
+//! proof of zero billing — quota is still consumed — so it stays
+//! unknown until telemetry prices it.
+//!
+//! Quota-aware rotation itself belongs to Vibe Router; Assembly's
+//! side is only to surface the signal honestly in the receipt so
+//! an operator (or the Router, reading the log) can see which
+//! model was rate-limited or quota-exhausted, on which slice.
+//! No rotation is built here.
+
+use serde::{Deserialize, Serialize};
+
+use crate::agent_events::AgentEventKind;
+
+/// How much of a slice's (or run's) cost is actually known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CostState {
+    /// Every wire attempt is priced (telemetry, local zero, or
+    /// no attempt at all): the measured sum is the whole cost.
+    Measured,
+    /// Some attempts are priced and some are not: the measured
+    /// sum is a floor, never the total.
+    Partial,
+    /// No attempt is priced (or pricing was never recorded):
+    /// the cost is unknown — not zero.
+    #[default]
+    Unknown,
+}
+
+impl CostState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CostState::Measured => "measured",
+            CostState::Partial => "partial",
+            CostState::Unknown => "unknown",
+        }
+    }
+}
+
+impl std::fmt::Display for CostState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One quota/rate-limit signal an upstream stated during a slice.
+/// `kind` is `rate_limited` (HTTP 429 / too-many-requests class)
+/// or `quota_exhausted` (quota/credit class); `detail` carries
+/// the upstream's own words, truncated — the classification never
+/// replaces the evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaSignal {
+    pub model: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// Classify an upstream failure text as a quota/rate-limit
+/// signal, when it is one. Deterministic phrase scan over the
+/// transport error the planner already classified as
+/// fallback-eligible; anything else is not a quota signal and
+/// returns `None` (a 502 is an outage, not a quota statement).
+pub fn classify_quota_signal(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    const QUOTA: &[&str] = &[
+        "insufficient_quota",
+        "quota exceeded",
+        "quota_exceeded",
+        "quota exhausted",
+        "out of quota",
+        "out of credits",
+        "insufficient credits",
+        "credit balance",
+        "billing hard limit",
+    ];
+    if QUOTA.iter().any(|phrase| lower.contains(phrase)) {
+        return Some("quota_exhausted");
+    }
+    const RATE: &[&str] = &[
+        "http 429",
+        "status 429",
+        "429 too many",
+        "rate limit",
+        "rate_limit",
+        "rate-limited",
+        "rate limited",
+        "too many requests",
+    ];
+    if RATE.iter().any(|phrase| lower.contains(phrase)) {
+        return Some("rate_limited");
+    }
+    None
+}
+
+/// One slice's structured receipt (ADR-143). Serialized inside
+/// the `slice_receipt` event and aggregated into the run summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SliceReceipt {
+    /// Logical engine step within the run (resume segments keep
+    /// counting, so receipts never collide across segments).
+    pub step: u32,
+    /// The step's action label (`patch src/lib.rs`,
+    /// ``verify `cargo test` ``, `done`, …), or `unfinished`
+    /// for a slice the run died inside before an action landed.
+    pub action: String,
+    /// `done_verified` | `verified` (gate pass) | `applied`
+    /// (patch landed, judge passed, gate not yet run) |
+    /// `unverified` | `judge_rejected` | `gate_failed` |
+    /// `write_failed` |
+    /// `aborted` | `completed` (chat) | `failed` | `cancelled`.
+    pub outcome: String,
+    /// Distinct models called during the slice, in call order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Wire attempts sent (first tries, retries, fallbacks).
+    pub calls: u64,
+    /// Attempts that failed on the wire.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed_calls: u64,
+    pub prompt_bytes: u64,
+    pub completion_bytes: u64,
+    /// Sum of measured per-attempt wall latency.
+    pub latency_ms_total: u64,
+    pub latency_ms_max: u64,
+    /// Patches/rewrites that landed during the slice.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub patches: u32,
+    /// The last verification command run in the slice, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_command: Option<String>,
+    /// Whether that verification passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_passed: Option<bool>,
+    /// Tree hash the gate evidence certifies (ADR-142), when
+    /// this slice ended on a terminal gate pass or an accepted
+    /// `Done`. `None` = no tree-bound evidence for this slice,
+    /// stated rather than implied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_tree: Option<String>,
+    pub cost_state: CostState,
+    /// Sum of priced attempts in micro-dollars. `None` when
+    /// nothing was priced — unknown, never a fake zero. With
+    /// `cost_state: partial` this is a floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_cost_micros: Option<u64>,
+    /// Attempts whose cost is known (telemetry or local zero).
+    pub priced_calls: u64,
+    /// Attempts sent with no cost reported. These are the
+    /// reason a cost reads partial/unknown instead of a number.
+    pub unknown_cost_calls: u64,
+    /// Quota/rate-limit signals stated during the slice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_signals: Vec<QuotaSignal>,
+    /// Terminal detail for a failed/cancelled slice (the run's
+    /// error, truncated); empty on an ordinary step receipt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
+    *n == T::default()
+}
+
+impl SliceReceipt {
+    /// The honest one-line cost label for this receipt.
+    pub fn cost_label(&self) -> String {
+        cost_label(
+            self.cost_state,
+            self.measured_cost_micros,
+            Some(self.unknown_cost_calls),
+            self.calls,
+        )
+    }
+}
+
+/// The honest cost label shared by receipts, run summaries, and
+/// `runs show`: a measured sum, a floor with the unpriced count,
+/// or an explicit unknown. Never a bare `0 µ$` for unpriced work.
+pub fn cost_label(
+    state: CostState,
+    measured_cost_micros: Option<u64>,
+    unknown_cost_calls: Option<u64>,
+    calls: u64,
+) -> String {
+    match state {
+        CostState::Measured => match measured_cost_micros {
+            Some(0) if calls == 0 => "0 µ$ (measured: no wire calls)".to_string(),
+            Some(0) => "0 µ$ (measured)".to_string(),
+            Some(micros) => format!("{micros} µ$ (measured)"),
+            // Measured with no sum recorded is a contradiction;
+            // state the unknown rather than inventing the zero.
+            None => "unknown (cost not recorded — not $0)".to_string(),
+        },
+        CostState::Partial => {
+            let floor = measured_cost_micros.unwrap_or(0);
+            match unknown_cost_calls {
+                Some(n) => {
+                    format!("≥{floor} µ$ measured · {n} call(s) unpriced (their cost is unknown)")
+                }
+                None => format!("≥{floor} µ$ measured · some calls unpriced (cost unknown)"),
+            }
+        }
+        CostState::Unknown => match unknown_cost_calls {
+            Some(n) if n > 0 => {
+                format!("unknown ({n} call(s) unpriced — not $0)")
+            }
+            _ => "unknown (cost not recorded — not $0)".to_string(),
+        },
+    }
+}
+
+/// Accumulates one slice's events until the slice ends. Fed by
+/// the run layer's event sink, which sees planner and engine
+/// events in wire order; `finish` mints the receipt and resets.
+#[derive(Debug, Default)]
+pub struct SliceAccumulator {
+    models: Vec<String>,
+    calls: u64,
+    failed_calls: u64,
+    prompt_bytes: u64,
+    completion_bytes: u64,
+    latency_ms_total: u64,
+    latency_ms_max: u64,
+    patches: u32,
+    gate_command: Option<String>,
+    gate_passed: Option<bool>,
+    priced_calls: u64,
+    measured_cost_micros: u64,
+    /// The last wire attempt targeted a `local:` endpoint, so a
+    /// `Completion` arriving next prices that same attempt and
+    /// must not double-count it (local zero already counted).
+    last_call_local: bool,
+    quota_signals: Vec<QuotaSignal>,
+    started: bool,
+    started_action: Option<String>,
+}
+
+impl SliceAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether anything worth receipting has happened since the
+    /// last receipt: a step started, a call was sent, a patch
+    /// landed, or a quota signal arrived. A run that dies before
+    /// any of that has no slice to receipt.
+    pub fn pending(&self) -> bool {
+        self.started || self.calls > 0 || self.patches > 0 || !self.quota_signals.is_empty()
+    }
+
+    /// Fold one event into the open slice. Events that carry no
+    /// receipt facts are ignored.
+    pub fn observe(&mut self, kind: &AgentEventKind) {
+        match kind {
+            AgentEventKind::StepStarted { action, .. } => {
+                self.started = true;
+                self.started_action = Some(action.clone());
+            }
+            AgentEventKind::ModelCall {
+                model,
+                system_bytes,
+                user_bytes,
+                completion_bytes,
+                latency_ms,
+                succeeded,
+                ..
+            } => {
+                self.calls = self.calls.saturating_add(1);
+                if !succeeded {
+                    self.failed_calls = self.failed_calls.saturating_add(1);
+                }
+                self.prompt_bytes = self
+                    .prompt_bytes
+                    .saturating_add(system_bytes.saturating_add(*user_bytes));
+                self.completion_bytes = self.completion_bytes.saturating_add(*completion_bytes);
+                self.latency_ms_total = self.latency_ms_total.saturating_add(*latency_ms);
+                self.latency_ms_max = self.latency_ms_max.max(*latency_ms);
+                if !self.models.contains(model) {
+                    self.models.push(model.clone());
+                }
+                // ADR-113: a local target is the operator's own
+                // endpoint, priced $0 by construction — a known
+                // zero, success or failure. Every other attempt
+                // is unpriced until a Completion prices it.
+                self.last_call_local = model.starts_with("local:");
+                if self.last_call_local {
+                    self.priced_calls = self.priced_calls.saturating_add(1);
+                }
+            }
+            AgentEventKind::Completion { cost_micros, .. } => {
+                // Emitted immediately after the ModelCall it
+                // prices, only when telemetry reported a cost.
+                self.measured_cost_micros = self.measured_cost_micros.saturating_add(*cost_micros);
+                if self.last_call_local {
+                    self.last_call_local = false;
+                } else {
+                    self.priced_calls = self.priced_calls.saturating_add(1);
+                }
+            }
+            AgentEventKind::FallbackUsed {
+                failed_model,
+                reason,
+                ..
+            } => {
+                self.note_quota_signal(failed_model, reason);
+            }
+            AgentEventKind::PatchApplied { .. } => {
+                self.patches = self.patches.saturating_add(1);
+            }
+            AgentEventKind::Verification {
+                command, passed, ..
+            } => {
+                self.gate_command = Some(command.clone());
+                self.gate_passed = Some(*passed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Record a quota/rate-limit signal from an upstream failure
+    /// text, when it classifies as one. Deduplicated per
+    /// (model, kind) within the slice: a retry storm is one
+    /// signal, stated once.
+    pub fn note_quota_signal(&mut self, model: &str, text: &str) {
+        let Some(kind) = classify_quota_signal(text) else {
+            return;
+        };
+        if self
+            .quota_signals
+            .iter()
+            .any(|s| s.model == model && s.kind == kind)
+        {
+            return;
+        }
+        self.quota_signals.push(QuotaSignal {
+            model: model.to_string(),
+            kind: kind.to_string(),
+            detail: text.chars().take(200).collect(),
+        });
+    }
+
+    /// Patches landed in the open slice so far.
+    pub fn patches(&self) -> u32 {
+        self.patches
+    }
+
+    /// The action label the open slice started with, when a
+    /// `StepStarted` was seen.
+    pub fn started_action(&self) -> Option<&str> {
+        self.started_action.as_deref()
+    }
+
+    /// The last model called in the open slice, for attributing
+    /// a terminal quota signal when the chain exhausted.
+    pub fn last_model(&self) -> Option<&str> {
+        self.models.last().map(String::as_str)
+    }
+
+    /// Mint the receipt for the open slice and reset. `gate_tree`
+    /// is the tree-bound evidence the slice ended on (ADR-142);
+    /// `gate_command` overrides the observed verification command
+    /// when the engine knows the evidence command directly (an
+    /// accepted `Done` whose gate ran in an earlier slice).
+    pub fn finish(
+        &mut self,
+        step: u32,
+        action: String,
+        outcome: String,
+        gate_command: Option<String>,
+        gate_tree: Option<String>,
+        detail: String,
+    ) -> SliceReceipt {
+        let acc = std::mem::take(self);
+        let unknown_cost_calls = acc.calls.saturating_sub(acc.priced_calls);
+        let (cost_state, measured_cost_micros) = if unknown_cost_calls == 0 {
+            // Includes the no-wire-call slice: nothing sent,
+            // nothing spent — a measured zero.
+            (CostState::Measured, Some(acc.measured_cost_micros))
+        } else if acc.priced_calls > 0 {
+            (CostState::Partial, Some(acc.measured_cost_micros))
+        } else {
+            (CostState::Unknown, None)
+        };
+        SliceReceipt {
+            step,
+            action,
+            outcome,
+            models: acc.models,
+            calls: acc.calls,
+            failed_calls: acc.failed_calls,
+            prompt_bytes: acc.prompt_bytes,
+            completion_bytes: acc.completion_bytes,
+            latency_ms_total: acc.latency_ms_total,
+            latency_ms_max: acc.latency_ms_max,
+            patches: acc.patches,
+            gate_command: gate_command.or(acc.gate_command),
+            gate_passed: acc.gate_passed,
+            gate_tree,
+            cost_state,
+            measured_cost_micros,
+            priced_calls: acc.priced_calls,
+            unknown_cost_calls,
+            quota_signals: acc.quota_signals,
+            detail: detail.chars().take(300).collect(),
+        }
+    }
+}
+
+/// The outcome a finished step receipts as, from its
+/// `StepFinished` facts and whether a patch actually landed.
+/// A patch step with no landed patch is a write failure, not an
+/// unverified success — the two must not read alike.
+pub fn outcome_for_step(action: &str, verified: bool, judge: Option<&str>, patches: u32) -> String {
+    if action == "done" && verified {
+        "done_verified".to_string()
+    } else if (action.starts_with("patch ") || action.starts_with("rewrite ")) && patches > 0 {
+        // A landed patch's StepFinished `verified` is the
+        // judge's pass, not a gate pass — calling it verified
+        // would claim evidence that does not exist yet.
+        "applied".to_string()
+    } else if verified {
+        "verified".to_string()
+    } else if judge.is_some() {
+        "judge_rejected".to_string()
+    } else if action.starts_with("verify ") {
+        "gate_failed".to_string()
+    } else if action.starts_with("abort") {
+        "aborted".to_string()
+    } else if (action.starts_with("patch ") || action.starts_with("rewrite ")) && patches == 0 {
+        "write_failed".to_string()
+    } else {
+        "unverified".to_string()
+    }
+}
+
+/// Run-level aggregation of slice receipts: the summary's view.
+/// Cost combines honestly — any unknown slice makes the run at
+/// best partial, and a run with no priced slice at all (and
+/// calls sent) reads unknown, never $0.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReceiptAggregate {
+    pub receipts: usize,
+    pub calls: u64,
+    pub failed_calls: u64,
+    pub prompt_bytes: u64,
+    pub completion_bytes: u64,
+    pub latency_ms_total: u64,
+    pub cost_state: CostState,
+    pub measured_cost_micros: Option<u64>,
+    pub priced_calls: u64,
+    pub unknown_cost_calls: u64,
+    pub quota_signals: Vec<QuotaSignal>,
+    /// The newest gate-evidence tree any receipt certified.
+    pub last_gate_tree: Option<String>,
+    /// Outcome counts, in first-seen order.
+    pub outcomes: Vec<(String, u32)>,
+}
+
+impl ReceiptAggregate {
+    pub fn from_receipts(receipts: &[SliceReceipt]) -> Self {
+        let mut agg = ReceiptAggregate {
+            receipts: receipts.len(),
+            ..Default::default()
+        };
+        let mut measured_sum: u64 = 0;
+        let mut any_measured = false;
+        for receipt in receipts {
+            agg.calls = agg.calls.saturating_add(receipt.calls);
+            agg.failed_calls = agg.failed_calls.saturating_add(receipt.failed_calls);
+            agg.prompt_bytes = agg.prompt_bytes.saturating_add(receipt.prompt_bytes);
+            agg.completion_bytes = agg
+                .completion_bytes
+                .saturating_add(receipt.completion_bytes);
+            agg.latency_ms_total = agg
+                .latency_ms_total
+                .saturating_add(receipt.latency_ms_total);
+            agg.priced_calls = agg.priced_calls.saturating_add(receipt.priced_calls);
+            agg.unknown_cost_calls = agg
+                .unknown_cost_calls
+                .saturating_add(receipt.unknown_cost_calls);
+            if let Some(micros) = receipt.measured_cost_micros {
+                measured_sum = measured_sum.saturating_add(micros);
+                any_measured = true;
+            }
+            for signal in &receipt.quota_signals {
+                if !agg
+                    .quota_signals
+                    .iter()
+                    .any(|s| s.model == signal.model && s.kind == signal.kind)
+                {
+                    agg.quota_signals.push(signal.clone());
+                }
+            }
+            if receipt.gate_tree.is_some() {
+                agg.last_gate_tree = receipt.gate_tree.clone();
+            }
+            match agg
+                .outcomes
+                .iter_mut()
+                .find(|(name, _)| name == &receipt.outcome)
+            {
+                Some((_, count)) => *count += 1,
+                None => agg.outcomes.push((receipt.outcome.clone(), 1)),
+            }
+        }
+        agg.cost_state = if agg.unknown_cost_calls == 0 && (any_measured || agg.calls == 0) {
+            CostState::Measured
+        } else if agg.priced_calls > 0 || any_measured {
+            CostState::Partial
+        } else {
+            CostState::Unknown
+        };
+        agg.measured_cost_micros = match agg.cost_state {
+            CostState::Unknown => None,
+            _ => Some(measured_sum),
+        };
+        agg
+    }
+
+    pub fn cost_label(&self) -> String {
+        cost_label(
+            self.cost_state,
+            self.measured_cost_micros,
+            Some(self.unknown_cost_calls),
+            self.calls,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_call(model: &str, succeeded: bool) -> AgentEventKind {
+        AgentEventKind::ModelCall {
+            role: "code".to_string(),
+            model: model.to_string(),
+            system_bytes: 100,
+            user_bytes: 900,
+            completion_bytes: if succeeded { 50 } else { 0 },
+            latency_ms: 1_200,
+            succeeded,
+        }
+    }
+
+    fn completion(cost_micros: u64) -> AgentEventKind {
+        AgentEventKind::Completion {
+            role: "code".to_string(),
+            model: "m".to_string(),
+            cost_micros,
+            total_cost_micros: cost_micros,
+            role_total_cost_micros: cost_micros,
+        }
+    }
+
+    #[test]
+    fn unpriced_calls_read_unknown_never_zero() {
+        let mut acc = SliceAccumulator::new();
+        acc.observe(&model_call("qwen4:free", true));
+        let receipt = acc.finish(
+            1,
+            "patch a.rs".into(),
+            "unverified".into(),
+            None,
+            None,
+            String::new(),
+        );
+        assert_eq!(receipt.cost_state, CostState::Unknown);
+        assert_eq!(receipt.measured_cost_micros, None);
+        assert_eq!(receipt.unknown_cost_calls, 1);
+        assert!(receipt.cost_label().contains("unknown"));
+        assert!(receipt.cost_label().contains("not $0"));
+    }
+
+    #[test]
+    fn priced_plus_unpriced_reads_partial_floor() {
+        let mut acc = SliceAccumulator::new();
+        acc.observe(&model_call("boss-model", true));
+        acc.observe(&completion(420));
+        acc.observe(&model_call("coder:free", true));
+        let receipt = acc.finish(
+            2,
+            "patch a.rs".into(),
+            "unverified".into(),
+            None,
+            None,
+            String::new(),
+        );
+        assert_eq!(receipt.cost_state, CostState::Partial);
+        assert_eq!(receipt.measured_cost_micros, Some(420));
+        assert_eq!(receipt.priced_calls, 1);
+        assert_eq!(receipt.unknown_cost_calls, 1);
+        assert!(receipt.cost_label().starts_with("≥420 µ$"));
+    }
+
+    #[test]
+    fn local_and_no_call_slices_are_measured_zero() {
+        let mut acc = SliceAccumulator::new();
+        acc.observe(&model_call("local:qwen3-1.7b", true));
+        let receipt = acc.finish(
+            1,
+            "patch a.rs".into(),
+            "unverified".into(),
+            None,
+            None,
+            String::new(),
+        );
+        assert_eq!(receipt.cost_state, CostState::Measured);
+        assert_eq!(receipt.measured_cost_micros, Some(0));
+
+        let mut acc = SliceAccumulator::new();
+        acc.observe(&AgentEventKind::StepStarted {
+            action: "verify `cargo test`".into(),
+            role: None,
+        });
+        let receipt = acc.finish(
+            2,
+            "verify `cargo test`".into(),
+            "verified".into(),
+            None,
+            Some("treeabc".into()),
+            String::new(),
+        );
+        assert_eq!(receipt.calls, 0);
+        assert_eq!(receipt.cost_state, CostState::Measured);
+        assert_eq!(receipt.measured_cost_micros, Some(0));
+        assert_eq!(receipt.gate_tree.as_deref(), Some("treeabc"));
+        assert!(receipt.cost_label().contains("no wire calls"));
+    }
+
+    #[test]
+    fn failed_remote_attempt_is_unpriced_not_free() {
+        let mut acc = SliceAccumulator::new();
+        acc.observe(&model_call("coder", false));
+        let receipt = acc.finish(
+            1,
+            "unfinished".into(),
+            "failed".into(),
+            None,
+            None,
+            "502".into(),
+        );
+        assert_eq!(receipt.failed_calls, 1);
+        assert_eq!(receipt.cost_state, CostState::Unknown);
+        assert_eq!(receipt.measured_cost_micros, None);
+    }
+
+    #[test]
+    fn quota_signals_classify_and_deduplicate() {
+        assert_eq!(
+            classify_quota_signal("chat completion failed with HTTP 429: rate limited"),
+            Some("rate_limited")
+        );
+        assert_eq!(
+            classify_quota_signal("insufficient_quota: you exceeded your current quota"),
+            Some("quota_exhausted")
+        );
+        assert_eq!(classify_quota_signal("HTTP 502 bad gateway"), None);
+        assert_eq!(classify_quota_signal("read timeout"), None);
+
+        let mut acc = SliceAccumulator::new();
+        acc.observe(&model_call("coder", false));
+        acc.observe(&AgentEventKind::FallbackUsed {
+            role: "code".into(),
+            failed_model: "coder".into(),
+            reason: "HTTP 429: rate limited".into(),
+            next_model: "fallback".into(),
+        });
+        acc.note_quota_signal("coder", "HTTP 429 again");
+        let receipt = acc.finish(
+            1,
+            "patch a.rs".into(),
+            "unverified".into(),
+            None,
+            None,
+            String::new(),
+        );
+        assert_eq!(receipt.quota_signals.len(), 1);
+        assert_eq!(receipt.quota_signals[0].kind, "rate_limited");
+        assert_eq!(receipt.quota_signals[0].model, "coder");
+    }
+
+    #[test]
+    fn aggregate_combines_cost_honestly() {
+        let mut acc = SliceAccumulator::new();
+        acc.observe(&model_call("boss", true));
+        acc.observe(&completion(100));
+        let priced = acc.finish(
+            1,
+            "patch a.rs".into(),
+            "unverified".into(),
+            None,
+            None,
+            String::new(),
+        );
+        acc.observe(&model_call("coder:free", true));
+        let unpriced = acc.finish(
+            2,
+            "done".into(),
+            "done_verified".into(),
+            None,
+            Some("tree1".into()),
+            String::new(),
+        );
+        let agg = ReceiptAggregate::from_receipts(&[priced, unpriced]);
+        assert_eq!(agg.cost_state, CostState::Partial);
+        assert_eq!(agg.measured_cost_micros, Some(100));
+        assert_eq!(agg.unknown_cost_calls, 1);
+        assert_eq!(agg.last_gate_tree.as_deref(), Some("tree1"));
+        assert_eq!(agg.outcomes.len(), 2);
+    }
+
+    #[test]
+    fn outcome_names_distinguish_write_failure() {
+        assert_eq!(
+            outcome_for_step("patch a.rs", false, None, 0),
+            "write_failed"
+        );
+        assert_eq!(outcome_for_step("patch a.rs", false, None, 1), "applied");
+        assert_eq!(outcome_for_step("patch a.rs", true, None, 1), "applied");
+        assert_eq!(
+            outcome_for_step("verify `cargo test`", true, None, 0),
+            "verified"
+        );
+        assert_eq!(
+            outcome_for_step("verify `cargo test`", false, None, 0),
+            "gate_failed"
+        );
+        assert_eq!(outcome_for_step("done", true, None, 0), "done_verified");
+        assert_eq!(
+            outcome_for_step("done", false, Some("slop"), 0),
+            "judge_rejected"
+        );
+    }
+}

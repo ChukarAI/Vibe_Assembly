@@ -43,6 +43,7 @@ use va_harness::agent_runs::{
     summarize_run, CancelOutcome, RunRecord, RunSummary,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
+use va_harness::receipt::cost_label;
 
 use crate::doctor::{
     apply_local_offer_action, run_doctor_checks, run_doctor_probe, LocalOfferAction,
@@ -498,13 +499,18 @@ fn print_run_summary(result: &AgentRunResult, mode: ExecutionMode, style: &Style
     println!();
     match result.status.as_str() {
         "ok" => println!(
-            " {}✓ {} run complete: {} step(s) · {} patch(es) · {} verification(s) · {} µ$ · {} ms{}",
+            " {}✓ {} run complete: {} step(s) · {} patch(es) · {} verification(s) · cost {} · {} ms{}",
             style.green,
             mode.label(),
             result.steps,
             result.patches,
             result.verifications,
-            result.cost_micros,
+            cost_label(
+                result.cost_state,
+                result.measured_cost_micros,
+                result.unknown_cost_calls,
+                result.model_calls.unwrap_or(0),
+            ),
             result.duration_ms,
             style.reset
         ),
@@ -555,7 +561,16 @@ fn format_run_story(record: &RunRecord, summary: &RunSummary) -> String {
         "  {} steps · {} patches · {} verifications · {} judge rejections",
         summary.steps, summary.patches, summary.verifications, summary.judge_rejections
     ));
-    lines.push(format!("  cost: {} µ$", summary.cost_micros));
+    // ADR-143: measured/partial/unknown — never a fake $0.
+    lines.push(format!(
+        "  cost: {}",
+        cost_label(
+            summary.cost_state,
+            summary.measured_cost_micros,
+            summary.unknown_cost_calls,
+            summary.model_calls.unwrap_or(0),
+        )
+    ));
     if !summary.cost_by_role.is_empty() {
         let parts: Vec<String> = summary
             .cost_by_role
@@ -695,6 +710,76 @@ fn format_run_story(record: &RunRecord, summary: &RunSummary) -> String {
                 None => String::new(),
             }
         ));
+    }
+    // ADR-143: per-slice receipts — model, calls, prompt
+    // bytes, latency, gate evidence, outcome, honest cost,
+    // and any quota/rate-limit signal the upstream stated.
+    if !summary.slice_receipts.is_empty() {
+        lines.push(format!(
+            "  slice receipts ({}):",
+            summary.slice_receipts.len()
+        ));
+        for receipt in summary.slice_receipts.iter().take(20) {
+            let models = if receipt.models.is_empty() {
+                "no model calls".to_string()
+            } else {
+                receipt.models.join(", ")
+            };
+            let gate = match (&receipt.gate_command, &receipt.gate_tree) {
+                (Some(command), Some(tree)) => {
+                    format!(" · gate `{command}` tree {}", &tree[..tree.len().min(12)])
+                }
+                (None, Some(tree)) => {
+                    format!(" · gate tree {}", &tree[..tree.len().min(12)])
+                }
+                (Some(command), None) => format!(
+                    " · gate `{command}` {}",
+                    match receipt.gate_passed {
+                        Some(true) => "passed (no tree evidence)",
+                        Some(false) => "failed",
+                        None => "ran",
+                    }
+                ),
+                (None, None) => String::new(),
+            };
+            lines.push(format!(
+                "    slice {}: {} · {} · {} call(s) · {} B prompt · {} ms · cost {}{}",
+                receipt.step,
+                receipt.outcome,
+                models,
+                receipt.calls,
+                receipt.prompt_bytes,
+                receipt.latency_ms_total,
+                receipt.cost_label(),
+                gate
+            ));
+            for signal in &receipt.quota_signals {
+                lines.push(format!(
+                    "      quota signal: {} {} — {}",
+                    signal.model, signal.kind, signal.detail
+                ));
+            }
+        }
+        if summary.slice_receipts.len() > 20 {
+            lines.push(format!(
+                "    …and {} more (full receipts in --json)",
+                summary.slice_receipts.len() - 20
+            ));
+        }
+    }
+    if summary.unreceipted_calls > 0 {
+        lines.push(format!(
+            "  unreceipted calls: {} (segment died before its slice receipted)",
+            summary.unreceipted_calls
+        ));
+    }
+    if !summary.quota_signals.is_empty() && summary.slice_receipts.is_empty() {
+        for signal in &summary.quota_signals {
+            lines.push(format!(
+                "  quota signal: {} {} — {}",
+                signal.model, signal.kind, signal.detail
+            ));
+        }
     }
     // A resumable status with no usable checkpoint: say why, not
     // just "no" — the operator needs to know resume would refuse.
@@ -2329,6 +2414,22 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     "status": record.effective_status(now).as_str(),
                     "steps": record.steps,
                     "cost_micros": record.cost_micros,
+                    // ADR-143: cost_micros alone is a measured
+                    // floor at best; the state says how much
+                    // is actually known.
+                    "cost_state": record.cost_state.as_str(),
+                    "measured_cost_micros": record.measured_cost_micros,
+                    "unknown_cost_calls": record.unknown_cost_calls,
+                    "cost_label": cost_label(
+                        record.cost_state,
+                        record.measured_cost_micros,
+                        record.unknown_cost_calls,
+                        record
+                            .usage_by_role
+                            .as_ref()
+                            .map(|by_role| by_role.values().map(|u| u.calls).sum())
+                            .unwrap_or(0),
+                    ),
                     "created_at_ms": record.created_at_ms,
                     "resumes": record.resumes,
                 }));
@@ -2351,12 +2452,12 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 println!();
                 for row in &rows {
                     println!(
-                        " {} {:<22} {:<11} {} step(s) · {} µ$",
+                        " {} {:<22} {:<11} {} step(s) · cost {}",
                         row["run_id"].as_str().unwrap_or("?"),
                         row["mode"].as_str().unwrap_or("?"),
                         row["status"].as_str().unwrap_or("?"),
                         row["steps"].as_u64().unwrap_or(0),
-                        row["cost_micros"].as_u64().unwrap_or(0)
+                        row["cost_label"].as_str().unwrap_or("unknown")
                     );
                 }
                 if let Some(holder) = &locked_by {
@@ -2394,11 +2495,20 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 );
                 println!("   task: {}", record.task);
                 println!(
-                    "   step {} · {} patch(es) · {} verification(s) · {} µ$ · {} ms",
+                    "   step {} · {} patch(es) · {} verification(s) · cost {} · {} ms",
                     record.current_step,
                     record.patches,
                     record.verifications,
-                    record.cost_micros,
+                    cost_label(
+                        record.cost_state,
+                        record.measured_cost_micros,
+                        record.unknown_cost_calls,
+                        record
+                            .usage_by_role
+                            .as_ref()
+                            .map(|by_role| by_role.values().map(|u| u.calls).sum())
+                            .unwrap_or(0),
+                    ),
                     elapsed
                 );
                 if let Some(action) = &record.current_action {
@@ -3123,6 +3233,9 @@ mod tests {
             model_calls: None,
             prompt_bytes: None,
             usage_by_role: None,
+            cost_state: va_harness::receipt::CostState::Unknown,
+            measured_cost_micros: None,
+            unknown_cost_calls: None,
         }
     }
 
@@ -3561,6 +3674,88 @@ mod tests {
             "{story}"
         );
         assert!(story.contains("resumable: yes"), "{story}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runs_show_story_surfaces_slice_receipts_and_unknown_cost() {
+        // ADR-143: runs show prints per-slice receipts and
+        // states unknown cost instead of a fake $0.
+        use va_harness::receipt::{CostState, QuotaSignal, SliceReceipt};
+        let root = temp_root("show-receipts");
+        let mut record = RunRecord::new("run-show-receipts", "do a thing", "code");
+        record.status = RunStatus::Error;
+        save_record(&root, &record).unwrap();
+        append_event(
+            &root,
+            "run-show-receipts",
+            &AgentEvent::new(
+                "run-show-receipts",
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: "code".into(),
+                    model: "coder:free".into(),
+                    system_bytes: 100,
+                    user_bytes: 900,
+                    completion_bytes: 0,
+                    latency_ms: 300,
+                    succeeded: false,
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-show-receipts",
+            &AgentEvent::new(
+                "run-show-receipts",
+                1,
+                11,
+                AgentEventKind::SliceReceipt {
+                    receipt: SliceReceipt {
+                        step: 1,
+                        action: "unfinished".into(),
+                        outcome: "failed".into(),
+                        models: vec!["coder:free".into()],
+                        calls: 1,
+                        failed_calls: 1,
+                        prompt_bytes: 1_000,
+                        completion_bytes: 0,
+                        latency_ms_total: 300,
+                        latency_ms_max: 300,
+                        patches: 0,
+                        gate_command: None,
+                        gate_passed: None,
+                        gate_tree: None,
+                        cost_state: CostState::Unknown,
+                        measured_cost_micros: None,
+                        priced_calls: 0,
+                        unknown_cost_calls: 1,
+                        quota_signals: vec![QuotaSignal {
+                            model: "coder:free".into(),
+                            kind: "rate_limited".into(),
+                            detail: "HTTP 429: rate limited".into(),
+                        }],
+                        detail: "HTTP 429".into(),
+                    },
+                },
+            ),
+        );
+        let summary = summarize_run(&root, "run-show-receipts").unwrap();
+        let story = format_run_story(&record, &summary);
+        assert!(
+            story.contains("cost: unknown (1 call(s) unpriced — not $0)"),
+            "{story}"
+        );
+        assert!(story.contains("slice receipts (1):"), "{story}");
+        assert!(
+            story.contains("slice 1: failed · coder:free · 1 call(s) · 1000 B prompt"),
+            "{story}"
+        );
+        assert!(
+            story.contains("quota signal: coder:free rate_limited"),
+            "{story}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

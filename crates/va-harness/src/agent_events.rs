@@ -86,6 +86,29 @@ pub enum AgentEventKind {
         action: String,
         verified: bool,
         judge: Option<String>,
+        /// The gate command whose pass this step ended on
+        /// (ADR-143): a terminal verify step, or the evidence
+        /// command an accepted `Done` certified. Absent when
+        /// the step ended on no gate pass, and in old logs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_command: Option<String>,
+        /// The tree hash that gate pass certifies (ADR-142),
+        /// carried here so the slice receipt (ADR-143) binds
+        /// the step to its evidence. Absent as above.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_tree: Option<String>,
+    },
+    /// One slice's structured receipt (ADR-143), emitted by
+    /// the run layer immediately after the step it receipts —
+    /// or, for a slice the run died inside, immediately before
+    /// the terminal event. Models, calls, prompt bytes,
+    /// latency, gate evidence tree, outcome, quota/rate-limit
+    /// signals, and cost stated measured/partial/unknown
+    /// (unknown is never $0). Logs written before ADR-143 have
+    /// no receipts; summaries derive cost honesty from the
+    /// ModelCall/Completion events instead and say so.
+    SliceReceipt {
+        receipt: crate::receipt::SliceReceipt,
     },
     PatchApplied {
         path: String,
@@ -738,6 +761,8 @@ mod tests {
                 action: "patch lib.rs".to_string(),
                 verified: true,
                 judge: None,
+                gate_command: None,
+                gate_tree: None,
             },
         );
         let line = event.to_json_line();
