@@ -136,6 +136,49 @@ and the MCP-first agent binary.
 - **Gate errors as fixes (ADR-133)** — every pinned diagnostic carries
   a deterministic `fix:` remediation line for its error shape; patch
   errors state the corrective action.
+- **Completion and gate honesty (ADR-134, ADR-135, ADR-142)** — an
+  applied-flag completion criterion, consecutive gate-failure
+  escalation with a repair-round cap, and an anti-test-weakening gate
+  whose evidence is bound to the exact tree it certified.
+- **Slice discipline (ADR-136, ADR-137, ADR-139, ADR-147)** — a slice
+  file allowlist with capped summary return and glob-scoped rules,
+  recency re-injection on repair rounds, per-slice checkpoints that
+  restore files and transcript together, and a recipe-style slice spec:
+  the Boss declares one success check (`spec.success`) and a retry
+  policy, the harness stamps the wire/termination contract refs.
+- **Context and termination contracts (ADR-138, ADR-140, ADR-141)** — a
+  hard per-call context-budget assertion with served-window
+  verification, empty/reasoning-only replies treated as protocol
+  errors with bounded re-prompts (never as results), and a per-model
+  wire/sampling registry verified by a shape-checking pre-run probe.
+- **Receipts and eval breadth (ADR-143, ADR-144)** — a structured
+  per-slice receipt, unknown cost reported as unknown (never $0),
+  quota signals surfaced, and eight failure-shape eval fixtures
+  (16 → 24, old fixtures byte-identical).
+- **Edit formats, finder, ranking, compression (ADR-145, ADR-146,
+  ADR-148, ADR-149, ADR-150)** — hashline edits opt-in via the
+  measured registry (not defaulted), a bounded search-only finder role
+  returning verified locations only, a run meter for Boss/escalation
+  decisions, personalized-PageRank repomap ranking measured before
+  shipping, and deterministic reversible tool-output compression.
+- **Transport and first run (ADR-151, ADR-152)** — a fair-share retry
+  budget so one hung fallback cannot starve the chain, `next_action`
+  on every surface, and a fresh-checkout rehearsal with no guesses and
+  no dead ends (per-platform install, exact next commands, honest
+  doctor/up).
+- **Envelope denials teach the correction (ADR-153, ADR-155)** — the
+  Boss schema defaults every optional declaration to null (including
+  the legacy `verify`, deprecated in presentation; `spec.success` is
+  the only success-check field), every denial shows the exact
+  corrected reply derived from the model's own envelope (a
+  spec/verify disagreement drops `verify` and keeps `spec.success`),
+  and denial is per distinct field. Shown, never executed: the model
+  must re-emit it.
+- **Gate package scope (ADR-154)** — cold baseline/gate skips untouched
+  heavy workspace members (workspace `default-members` plus operator
+  `gate_exclude_packages`); touching an excluded member, any manifest,
+  or build config expands the terminal gate to the full workspace, and
+  a scoped pass cannot certify an excluded touch.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
@@ -152,7 +195,10 @@ and the MCP-first agent binary.
   B/pass, 15 fixtures; v2.9.0-era 10/12 at 31,454 B/pass) used
   different fixture sets/pairs — new baselines, not harness-only
   claims. Waves 45–48 each held target fixtures 9/9 at repeat 3;
-  full repeat-1 ranged 15/16–16/16. Small-n variance applies
+  full repeat-1 ranged 15/16–16/16. Waves 65–70 target fixtures
+  (add-greet-feature, fix-off-by-one, refactor-rename-calc) at
+  repeat 3 ranged 6/9–9/9 as envelope/gate losses were closed;
+  wave 70: 9/9 at 25,754 B/pass. Small-n variance applies
   throughout.
 
 ## Known limits (honest labels)

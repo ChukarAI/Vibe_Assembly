@@ -24,7 +24,11 @@
 //! control-bearing success check, an unknown retry policy, or
 //! a `spec.success` that disagrees with the legacy `verify`
 //! field are denials with the sanctioned shape named, never
-//! silently ignored. No declaration resolves to the standing
+//! silently ignored. `verify` is legacy: still accepted alone
+//! (back-compat), deprecated in every presentation surface
+//! (ADR-155 — the Boss schema defaults it to null and the
+//! disagreement denial shows the corrected plan with it
+//! nulled). No declaration resolves to the standing
 //! defaults (inherited/canonical success check, standard
 //! retry), so existing plans keep their behaviour; the spec
 //! is still stamped and logged explicitly.
@@ -266,7 +270,7 @@ pub fn resolve_slice_spec(
     if let (Some(success), Some(verify)) = (&declared_success, &legacy_verify) {
         if success != verify {
             return Err(format!(
-                "spec.success `{success}` disagrees with verify `{verify}`; declare the success check once, in spec.success; {shape}"
+                "spec.success `{success}` disagrees with legacy verify `{verify}`; reply with \"verify\":null and keep spec.success exactly as declared — never declare both; {shape}"
             ));
         }
     }
@@ -381,7 +385,7 @@ mod tests {
             (json!({"spec":"fast"}), "spec must be an object"),
             (
                 json!({"verify":"cargo test","spec":{"success":"cargo check"}}),
-                "disagrees with verify",
+                "disagrees with legacy verify",
             ),
             (json!({"verify":""}), "verify must be a non-empty"),
             (

@@ -85,6 +85,19 @@ sync stays labelled beta and the bundle moves as a file.
   evaluated and deferred on local evidence), gate errors phrased as
   fixes. Each wave target fixtures 9/9 repeat 3, full repeat 1
   15/16–16/16. Release notes and this plan current to ADR-133.
+- **Waves 49–56 — DONE (ADR-134…141):** applied-flag completion,
+  gate-failure escalation cap, slice allowlist, recency re-injection,
+  context-budget assertion, per-slice checkpoint, termination
+  contract, wire/sampling registry + probe.
+- **Waves 57–64 — DONE (ADR-142…149):** anti-test-weakening gate with
+  tree-bound evidence, per-slice receipt + honest unknown cost,
+  failure-shape fixtures (24), hashline opt-in, finder role, slice
+  spec, run meter, PageRank repomap.
+- **Waves 65–70 — DONE (ADR-150…155):** reversible output compression,
+  fair-share transport retry + next_action, fresh-checkout first run,
+  envelope denial teaches the exact corrected shape (legacy `verify`
+  deprecated in presentation, ADR-155), gate package scope. Release
+  notes and this plan current to ADR-155.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.

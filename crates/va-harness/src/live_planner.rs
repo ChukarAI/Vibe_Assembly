@@ -4265,7 +4265,7 @@ impl LiveRouterPlanner {
              - Finder (search-only, last resort): when the graph cannot answer where something lives — a string literal, config key, error message, comment, or which same-named definition the task means — reply {{\"finder\":{{\"question\":\"one narrow location question\",\"terms\":[\"literal search term\"]}}}} with no targets. A deterministic sweep finds candidates, a cheap finder model ranks them, and only workspace-verified file:line locations come back. At most one dispatch per planning round, {MAX_FINDER_CALLS_PER_RUN} dispatches per run; never dispatch for a symbol the graph can resolve.\n\
              - Atomic change: if the TASK changes a function signature, an enum variant, or renames a symbol used in other files (definition + sites must compile together; a split rename leaves stale imports), declare \"atomic\":{{\"symbol\":\"<defined function/type name>\",\"files\":[definition file + EVERY caller/match-site file]}} and target every atomic file in this one plan; caps raise for this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Every atomic file must be linked to the symbol (graph edge or reference); an unrelated or over-cap atomic declaration is rejected. Otherwise reply \"atomic\":null. Graph_query first only if you do not know the sites. A partial signature/variant change does not compile, so never plan only some of the sites.\n\
              - Parallel independent step: when this step's targets sit in different files that do not depend on each other (no shared symbols, neither file uses the other), reply \"parallel\":true and the coder calls run concurrently, one per file; the graph verifies independence and an unproven mark simply stays serial. Otherwise reply \"parallel\":false. Never mark an atomic step parallel.\n\
-             - Slice spec: declare this step's terms as \"spec\":{{\"success\":\"<one command that must pass for this slice, or null>\",\"retry\":\"standard|escalate_early|persist|abort_on_failure\"}} or \"spec\":null for the standing terms (canonical gate, standard retry: escalate at 3 consecutive gate failures, stop at 5). escalate_early escalates at 2 and stops at 4 (risky slice); persist escalates at 4 and stops at 7 (slow-converging mechanical change); abort_on_failure stops at the first gate failure with no repair round (probe slice). The harness stamps the wire/termination contract refs itself; never invent them.\n\
+             - Slice spec: declare this step's terms as \"spec\":{{\"success\":\"<one command that must pass for this slice, or null>\",\"retry\":\"standard|escalate_early|persist|abort_on_failure\"}} or \"spec\":null for the standing terms (canonical gate, standard retry: escalate at 3 consecutive gate failures, stop at 5). escalate_early escalates at 2 and stops at 4 (risky slice); persist escalates at 4 and stops at 7 (slow-converging mechanical change); abort_on_failure stops at the first gate failure with no repair round (probe slice). The harness stamps the wire/termination contract refs itself; never invent them. Leave the legacy \"verify\" null always — spec.success is the only success-check field; never declare both.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
              - If the ticket requires no code change, reply {{\"done\":true}}.\n",
             self.task_text(),
@@ -4721,31 +4721,7 @@ impl LiveRouterPlanner {
                         .map_err(|detail| ("atomic", detail))
                 })
                 .and_then(|(recipe, atomic)| {
-                    resolve_slice_spec(&value, &inherited_success, &code_model)
-                        .and_then(|spec| {
-                            // ADR-154: a declared success check
-                            // must not re-expand the scoped gate
-                            // to the full workspace; the denial
-                            // names the exact scoped command.
-                            if spec.success_declared {
-                                let scope = resolve_gate_scope(
-                                    &self.config.repo_root,
-                                    &self.config.gate_exclude_packages,
-                                );
-                                let check =
-                                    self.language().verification_command(&self.config.repo_root);
-                                let test = self.language().test_command(&self.config.repo_root);
-                                if let Some(detail) = scope.declared_success_denial(
-                                    &spec.success_check,
-                                    &check,
-                                    test.as_deref(),
-                                    &self.gate_touched_paths(&scope),
-                                ) {
-                                    return Err(detail);
-                                }
-                            }
-                            Ok(spec)
-                        })
+                    self.validate_slice_spec(&value, &inherited_success, &code_model)
                         .map(|spec| (recipe, atomic, spec))
                         .map_err(|detail| ("spec", detail))
                 });
@@ -4816,11 +4792,26 @@ impl LiveRouterPlanner {
                     // sanctioned ordinary step is copyable, not
                     // re-derived from a schema that (before
                     // ADR-153) re-taught the populated shape
-                    // that was just rejected.
-                    let example = corrected_boss_plan_example(&value)
-                        .map(|exact| {
+                    // that was just rejected. ADR-155: a
+                    // spec.success/verify disagreement corrects
+                    // the other way — legacy `verify` nulled,
+                    // `spec` kept — because the denial text
+                    // says declare it once in spec.success;
+                    // nulling spec while keeping verify (the
+                    // old example) contradicted the text and
+                    // the Boss repeated both, differing.
+                    let example = corrected_boss_plan_example(&value, |candidate| {
+                        self.validate_slice_spec(candidate, &inherited_success, &code_model)
+                            .is_ok()
+                    })
+                        .map(|(exact, kept_spec)| {
+                            let note = if kept_spec {
+                                "your plan with legacy verify nulled and spec.success kept exactly"
+                            } else {
+                                "your targets, optional declarations nulled"
+                            };
                             format!(
-                                " Reply with exactly this corrected JSON (your targets, optional declarations nulled), changing nothing else unless a target is wrong:\n{exact}"
+                                " Reply with exactly this corrected JSON ({note}), changing nothing else unless a target is wrong:\n{exact}"
                             )
                         })
                         .unwrap_or_default();
@@ -5068,6 +5059,37 @@ impl LiveRouterPlanner {
             },
             session,
         );
+    }
+
+    /// Resolve + gate-check one plan's slice spec (ADR-147 +
+    /// ADR-154): the resolver's fail-closed denials, plus the
+    /// scoped-gate denial for a declared success check that
+    /// re-expands to the full workspace while untouched.
+    /// Shared by plan acceptance and by the ADR-155 corrected-
+    /// example check, so an example shown in a denial is one
+    /// this same validation accepts.
+    fn validate_slice_spec(
+        &self,
+        value: &Value,
+        inherited_success: &str,
+        code_model: &str,
+    ) -> Result<SliceSpec, String> {
+        let spec = resolve_slice_spec(value, inherited_success, code_model)?;
+        if spec.success_declared {
+            let scope =
+                resolve_gate_scope(&self.config.repo_root, &self.config.gate_exclude_packages);
+            let check = self.language().verification_command(&self.config.repo_root);
+            let test = self.language().test_command(&self.config.repo_root);
+            if let Some(detail) = scope.declared_success_denial(
+                &spec.success_check,
+                &check,
+                test.as_deref(),
+                &self.gate_touched_paths(&scope),
+            ) {
+                return Err(detail);
+            }
+        }
+        Ok(spec)
     }
 
     /// Validate a Boss atomic declaration (ADR-098). `Ok(None)`
@@ -11012,10 +11034,15 @@ const MAX_CONSECUTIVE_FORMAT_FAILURES: u32 = 3;
 
 /// The Boss plan reply schema, shared by the plan prompt and its
 /// JSON-repair re-prompt (ADR-058) like the patch schema, so a
-/// repair asks for the same shape the first call asked for. The
-/// text is the schema the plan prompt always carried inline,
-/// extracted unchanged.
-const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":null,\"graph_query\":null,\"atomic\":null,\"parallel\":false,\"finder\":null,\"spec\":null}";
+/// repair asks for the same shape the first call asked for.
+/// Optional declarations default to null (ADR-153), including
+/// the legacy `verify` (ADR-155): it was the one populated
+/// optional left, so a Boss declaring `spec.success` also
+/// filled `verify` with a different command and the
+/// disagreement denial repeated. The parser still accepts a
+/// legacy `verify` alone; the presentation no longer teaches
+/// it.
+const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":null,\"done\":false,\"recipe\":null,\"graph_query\":null,\"atomic\":null,\"parallel\":false,\"finder\":null,\"spec\":null}";
 
 /// The Boss completion-review reply schema (ADR-050), shared by the
 /// review prompt and its JSON-repair re-prompt like the patch schema.
@@ -13180,18 +13207,79 @@ fn corrected_envelope_example(value: &Value, field: &str) -> Option<String> {
 }
 
 /// ADR-153: the exact corrected Boss plan a denial shows —
-/// the model's own targets/files/verify with every optional
+/// the model's own targets/files with every optional
 /// mutually-exclusive declaration nulled (the ordinary step).
-/// Same fail-closed rule as above: shown, never executed
-/// until the model re-emits it.
-fn corrected_boss_plan_example(value: &Value) -> Option<String> {
+/// ADR-155: the one correction that keeps a declaration is a
+/// `spec.success`/`verify` disagreement — both present,
+/// non-empty, and different after trimming (the resolver's
+/// exact condition): legacy `verify` is nulled and `spec` is
+/// kept verbatim, so the example drops exactly the field the
+/// denial text names. The returned flag says which shape was
+/// shown so the denial wording matches it. Legacy `verify`
+/// is nulled in every corrected example (deprecated in
+/// presentation, still accepted alone by the parser). Same
+/// fail-closed rule as above: shown, never executed until
+/// the model re-emits it.
+fn corrected_boss_plan_example(
+    value: &Value,
+    spec_ok: impl Fn(&Value) -> bool,
+) -> Option<(String, bool)> {
+    let disagrees = match (
+        value.get("verify").and_then(Value::as_str),
+        value
+            .get("spec")
+            .and_then(|spec| spec.get("success"))
+            .and_then(Value::as_str),
+    ) {
+        (Some(verify), Some(success)) => {
+            let (verify, success) = (verify.trim(), success.trim());
+            !verify.is_empty() && !success.is_empty() && verify != success
+        }
+        _ => false,
+    };
     let mut corrected = value.clone();
-    let map = corrected.as_object_mut()?;
-    for key in ["recipe", "graph_query", "atomic", "finder", "spec"] {
-        map.insert(key.to_string(), Value::Null);
+    {
+        let map = corrected.as_object_mut()?;
+        for key in ["recipe", "graph_query", "atomic", "finder", "verify"] {
+            map.insert(key.to_string(), Value::Null);
+        }
+        if disagrees {
+            // Keep only the success check (and a valid retry):
+            // wire/termination echoes are harness-stamped, and
+            // an invalid retry must not ride the example into
+            // a second spec denial.
+            let retry = value
+                .get("spec")
+                .and_then(|spec| spec.get("retry"))
+                .and_then(Value::as_str)
+                .filter(|name| RetryPolicy::parse(name).is_some())
+                .map(|name| Value::String(name.to_string()))
+                .unwrap_or(Value::Null);
+            let success = value
+                .get("spec")
+                .and_then(|spec| spec.get("success"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut spec = serde_json::Map::new();
+            spec.insert("success".to_string(), success);
+            spec.insert("retry".to_string(), retry);
+            map.insert("spec".to_string(), Value::Object(spec));
+        } else {
+            map.insert("spec".to_string(), Value::Null);
+        }
+    }
+    // The kept-spec example must itself pass spec validation
+    // (e.g. its success check must not re-expand the scoped
+    // gate, ADR-154); otherwise fall back to the ordinary
+    // nulled plan, which always resolves.
+    let kept_spec = disagrees && spec_ok(&corrected);
+    if disagrees && !kept_spec {
+        corrected
+            .as_object_mut()?
+            .insert("spec".to_string(), Value::Null);
     }
     let text = corrected.to_string();
-    (text.len() <= 4096).then_some(text)
+    (text.len() <= 4096).then_some((text, kept_spec))
 }
 
 /// The API-shaped tokens of a patch replacement (ADR-117): the
@@ -17878,6 +17966,95 @@ mod tests {
         assert!(denial.contains("abort_on_failure"), "{denial}");
         let code_prompt = user_prompt_of(&bodies[2]);
         assert!(!code_prompt.contains("SLICE SPEC"), "{code_prompt}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spec_verify_disagreement_denial_keeps_spec_and_nulls_verify() {
+        // ADR-155 (wave-69 eval sole failure): the Boss filled
+        // legacy `verify` (the schema's one populated optional)
+        // and `spec.success` with different commands; the
+        // denial text said declare once in spec.success while
+        // the corrected example nulled spec and kept verify,
+        // so the Boss repeated both and died. Now the schema
+        // defaults verify to null, the rule says never both,
+        // and the corrected example drops exactly verify.
+        assert!(
+            BOSS_PLAN_SCHEMA.contains("\"verify\":null"),
+            "schema defaults legacy verify to null: {BOSS_PLAN_SCHEMA}"
+        );
+        let (root, short, valid_patch) = patch_lib_root("spec-verify-disagree");
+        let boss_bad = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"cargo check --all-targets\",\"done\":false,\"spec\":{{\"success\":\"cargo test greet\",\"retry\":\"forever\"}}}}"
+        );
+        // The exact corrected plan the denial must show: own
+        // targets, verify nulled, spec.success kept, the
+        // invalid retry sanitised to null.
+        let boss_good = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":null,\"done\":false,\"recipe\":null,\"graph_query\":null,\"atomic\":null,\"finder\":null,\"spec\":{{\"success\":\"cargo test greet\",\"retry\":null}}}}"
+        );
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(&boss_bad)),
+            (200, chat_body(&boss_good)),
+            (200, chat_body(&valid_patch)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        let session = Session::new();
+        planner
+            .boss_plan(&session)
+            .expect("corrected re-emit plans");
+        let spec = planner.plan_spec.clone().expect("spec resolved");
+        assert_eq!(spec.success_check, "cargo test greet");
+        assert!(spec.success_declared && spec.declared);
+        assert_eq!(spec.retry, RetryPolicy::Standard);
+        assert_eq!(
+            events
+                .borrow()
+                .iter()
+                .filter(|k| matches!(
+                    k,
+                    AgentEventKind::EnvelopeRejected { field, .. } if field == "spec"
+                ))
+                .count(),
+            1,
+            "one spec denial, then the corrected plan lands"
+        );
+        planner.code_action(&session).expect("code patch parses");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 3);
+        let boss_prompt = user_prompt_of(&bodies[0]);
+        assert!(
+            boss_prompt.contains("never declare both"),
+            "plan rule names the one-field rule: {boss_prompt}"
+        );
+        let denial = user_prompt_of(&bodies[1]);
+        assert!(denial.contains("disagrees with legacy verify"), "{denial}");
+        assert!(
+            denial.contains("legacy verify nulled and spec.success kept exactly"),
+            "denial wording matches the example shape: {denial}"
+        );
+        // The corrected example itself (after the marker) is
+        // the exact plan above, key order aside: verify null,
+        // spec.success kept, invalid retry gone.
+        let example = denial
+            .split("exactly this corrected JSON")
+            .nth(1)
+            .expect("corrected example rides the denial");
+        assert!(example.contains("\"verify\":null"), "{example}");
+        assert!(
+            example.contains("\"success\":\"cargo test greet\""),
+            "{example}"
+        );
+        assert!(!example.contains("forever"), "{example}");
+        assert!(
+            !example.contains("cargo check --all-targets"),
+            "the dropped verify command is gone from the example: {example}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -25567,6 +25744,7 @@ mod tests {
             BOSS_PLAN_SCHEMA.contains("\"atomic\":null")
                 && BOSS_PLAN_SCHEMA.contains("\"graph_query\":null")
                 && BOSS_PLAN_SCHEMA.contains("\"spec\":null")
+                && BOSS_PLAN_SCHEMA.contains("\"verify\":null")
                 && BOSS_PLAN_SCHEMA.contains("\"recipe\":null"),
             "schema defaults optional declarations to null: {BOSS_PLAN_SCHEMA}"
         );

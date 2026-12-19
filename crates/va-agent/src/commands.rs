@@ -1483,6 +1483,21 @@ pub enum AgentCommand {
     },
 }
 
+/// Fixtures dir resolution for `agent eval`: as given when it
+/// exists (cwd-relative or absolute), else under the workspace
+/// root when that exists, else as given so the error names the
+/// path the operator actually asked for.
+fn resolve_fixtures_dir(root: &Path, fixtures_dir: &Path) -> PathBuf {
+    if fixtures_dir.exists() {
+        return fixtures_dir.to_path_buf();
+    }
+    let under_root = root.join(fixtures_dir);
+    if under_root.exists() {
+        return under_root;
+    }
+    fixtures_dir.to_path_buf()
+}
+
 /// `agent eval` (ADR-075): load fixtures, resolve the role map,
 /// run the eval, print the human summary or the JSON report, and
 /// exit nonzero when any attempt failed its deterministic check —
@@ -1499,9 +1514,23 @@ fn run_eval_command(
     out: Option<&Path>,
     json: bool,
 ) -> ExitCode {
-    let mut fixtures = match load_fixtures(fixtures_dir) {
+    // Cold-drive (wave 70): `eval` from outside the repo root
+    // died with a bare "cannot read fixtures dir eval/fixtures"
+    // — no fix, and the relative default ignored `--root`. A
+    // fixtures path that does not exist relative to the cwd
+    // but does under the workspace root resolves there; when
+    // neither exists the error names the exact fix.
+    let fixtures_dir = resolve_fixtures_dir(root, fixtures_dir);
+    let mut fixtures = match load_fixtures(&fixtures_dir) {
         Ok(fixtures) => fixtures,
-        Err(e) => return agent_error(&e, json),
+        Err(e) => {
+            return agent_error(
+                &format!(
+                    "{e}; fix: run from the repository root (where eval/fixtures lives) or pass --fixtures <path-to-fixtures-dir>"
+                ),
+                json,
+            )
+        }
     };
     if let Some(only) = only {
         let wanted: Vec<&str> = only
@@ -4001,6 +4030,27 @@ mod tests {
         // No event log was recorded either: the story says the
         // log-derived counts may undercount instead of reading as zero.
         assert!(story.contains("no event log was recorded"), "{story}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn eval_fixtures_dir_resolves_under_workspace_root() {
+        // Wave-70 cold-drive: eval outside the repo root must
+        // not guess — a relative fixtures dir resolves under
+        // --root when it exists there, and stays as given (for
+        // an honest error) when it exists nowhere.
+        let root = std::env::temp_dir().join(format!("va-eval-fixtures-{}", std::process::id()));
+        let fixtures = root.join("eval").join("fixtures");
+        std::fs::create_dir_all(&fixtures).expect("fixtures dir");
+        assert_eq!(
+            resolve_fixtures_dir(&root, Path::new("eval/fixtures")),
+            fixtures
+        );
+        assert_eq!(
+            resolve_fixtures_dir(&root, Path::new("nope/fixtures")),
+            PathBuf::from("nope/fixtures")
+        );
+        assert_eq!(resolve_fixtures_dir(&root, &fixtures), fixtures);
         let _ = std::fs::remove_dir_all(&root);
     }
 
