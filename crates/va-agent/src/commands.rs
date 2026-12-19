@@ -907,11 +907,21 @@ fn strip_auto_resume_flag(args: impl IntoIterator<Item = String>) -> Vec<String>
 
 /// Create a new Vibe Assembly workspace for agent use: the same
 /// `init_workspace` the human CLI uses, plus the model-combo seed.
+/// The exact next command after `init`, as one copy-pasteable line.
+/// Doctor discovers the workspace upward from the current directory,
+/// so running it in the parent (where `init` was invoked) fails the
+/// workspace check — the `cd` is part of the instruction, not a guess
+/// left to a first-time user (ADR-152).
+pub fn init_next_command(name: &str, doctor_command: &str) -> String {
+    format!("cd {name} && {doctor_command}")
+}
+
 pub fn run_init(
     target: &Path,
     name: &str,
     template: Option<&str>,
     templates_dir: Option<&Path>,
+    doctor_command: &str,
 ) -> ExitCode {
     let tdir = templates_dir
         .map(|p| p.to_path_buf())
@@ -920,7 +930,10 @@ pub fn run_init(
         Ok(()) => {
             seed_model_combo(target);
             println!("✅ Created Vibe Assembly workspace at {}", target.display());
-            println!("   Next: `vibe-assembly-agent doctor` to pre-flight it.");
+            println!(
+                "   Next: `{}` to pre-flight it.",
+                init_next_command(name, doctor_command)
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -2040,13 +2053,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             let advertised = match fetch_v1_models_detailed_default(models_timeout_ms) {
                 Ok(m) => m,
                 Err(e) => {
-                    return agent_error(
-                        &format!(
-                            "Vibe Router did not answer GET {}: {e}",
-                            endpoint.models_path
-                        ),
-                        *json,
-                    )
+                    return agent_error_structured(&router_unreachable_error(&e.to_string()), *json)
                 }
             };
             let (host, port) = (endpoint.host.clone(), endpoint.port);
@@ -2924,6 +2931,29 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
     }
 }
 
+/// What `up` tells a first-time caller to do next (ADR-152).
+/// `ready: true` alone read as "live runs will work" even with no
+/// Router and no local node; the honest split is `live_ready`
+/// (a model endpoint actually answered) plus a named next action.
+pub fn up_next_action(router_live: bool, local_live: bool) -> (&'static str, &'static str) {
+    if router_live {
+        (
+            "none_live",
+            "Router is live — run `vibe-assembly-agent doctor --json`, then a first task",
+        )
+    } else if local_live {
+        (
+            "accept_local_or_start_router",
+            "no Router, but Vibe Local answered — accept it with `vibe-assembly-agent doctor --accept-local`, or start your Router / point VIBE_ROUTER_URL at one",
+        )
+    } else {
+        (
+            "start_router_or_offline_mock",
+            "no model endpoint answered: start your Vibe Router or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a sibling `vibe-router` binary when present, it cannot start a Router you do not have); `run --offline-mock` works now with no endpoint",
+        )
+    }
+}
+
 pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> ExitCode {
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
@@ -3011,6 +3041,9 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             "spawned_router": started,
             "has_auth": !auth.is_empty(),
             "ready": true,
+            "live_ready": final_alive || local_node.is_some(),
+            "next_action": up_next_action(final_alive, local_node.is_some()).0,
+            "next_action_detail": up_next_action(final_alive, local_node.is_some()).1,
             "mode": if final_alive { "vibe-link" } else { "standalone-offline" },
             "vibe_local": local_node.as_ref().map(|node| serde_json::json!({
                 "status": "live",
@@ -3112,6 +3145,16 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             style.green,
             lan_workers.len(),
             listed,
+            style.reset
+        );
+    }
+    if !final_alive {
+        println!(
+            "   {}Next:{}       {}{}{}",
+            style.dim,
+            style.reset,
+            style.yellow,
+            up_next_action(false, local_node.is_some()).1,
             style.reset
         );
     }
@@ -3931,5 +3974,25 @@ mod tests {
         // log-derived counts may undercount instead of reading as zero.
         assert!(story.contains("no event log was recorded"), "{story}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_run_next_steps_are_exact_commands() {
+        // ADR-152: init's next step includes the cd (doctor in the
+        // parent fails the workspace check), and `up` names a next
+        // action for every endpoint combination.
+        assert_eq!(
+            init_next_command("demo", "vibe-assembly-agent doctor --json"),
+            "cd demo && vibe-assembly-agent doctor --json"
+        );
+        assert_eq!(up_next_action(true, false).0, "none_live");
+        assert_eq!(
+            up_next_action(false, true).0,
+            "accept_local_or_start_router"
+        );
+        let (action, detail) = up_next_action(false, false);
+        assert_eq!(action, "start_router_or_offline_mock");
+        assert!(detail.contains("--offline-mock"), "{detail}");
+        assert!(detail.contains("only probes"), "{detail}");
     }
 }

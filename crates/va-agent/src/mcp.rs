@@ -263,7 +263,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_router_models",
-                    "description": "List the models the configured Vibe Router advertises right now (GET /v1/models) with effort_levels, combo members, and free flags (a model is free when its id ends in :free or it is a member of the daily-free/free combo). Use this to choose per-role models before writing the role map.",
+                    "description": "List the models the configured Vibe Router advertises right now (GET /v1/models) with effort_levels, combo members, and free flags (a model is free when its id ends in :free or it is a member of the daily-free/free combo). Use this to choose per-role models before writing the role map. When the Router is unreachable the error is structured (code router_unreachable, with a fix in data) — follow the fix instead of guessing an endpoint.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1527,7 +1527,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             })?;
             let models_timeout_ms = resolved_models_timeout_ms(models_timeout_arg(args)?)?;
             let advertised = fetch_v1_models_detailed_default(models_timeout_ms).map_err(|e| {
-                json!({"code": -32000, "message": format!("Vibe Router did not answer GET {}: {e}", endpoint.models_path)})
+                agent_error_json(&va_core::agent_errors::router_unreachable(&e.to_string()))
             })?;
             let (host, port) = (endpoint.host.clone(), endpoint.port);
             let mut entries: Vec<Value> = Vec::new();
@@ -2053,7 +2053,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             })?;
             let models_timeout_ms = resolved_models_timeout_ms(None)?;
             let advertised = fetch_v1_models_detailed_default(models_timeout_ms).map_err(|e| {
-                json!({"code": -32000, "message": format!("Vibe Router did not answer GET /v1/models: {e}")})
+                agent_error_json(&va_core::agent_errors::router_unreachable(&e.to_string()))
             })?;
             let top_n = args.get("top_n").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
             let recs = recommend(&role, &advertised, top_n);
@@ -3235,11 +3235,17 @@ mod tests {
             "vibe_assembly_router_models",
             json!({"free_only": true}),
         );
-        assert_eq!(resp["error"]["code"], -32000);
+        // ADR-152: structured, with the fix riding in `data` — a
+        // cold agent must not guess the endpoint from prose.
+        assert_eq!(resp["error"]["data"]["code"], "router_unreachable");
         assert!(resp["error"]["message"]
             .as_str()
             .unwrap()
             .contains("/v1/models"));
+        assert!(resp["error"]["data"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("--offline-mock"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

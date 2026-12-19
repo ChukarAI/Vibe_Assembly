@@ -259,7 +259,7 @@ fn run_doctor_checks_with(
         Ok(None) => {
             checks.push(DoctorCheck::pass(
                 "role_map_valid",
-                "no .ai/agent_roles.json — defaults apply",
+                "no .ai/agent_roles.json — no per-role overrides; each role model resolves at run time (Router assignment, then .ai/model_combo.txt); pin one with `vibe-assembly-agent roles-set --role boss --model <id>`",
             ));
             AgentRoles::default()
         }
@@ -365,7 +365,7 @@ fn run_doctor_checks_with(
             checks.push(DoctorCheck::fail(
                 "router_reachable",
                 format!("GET /v1/models failed: {e}"),
-                "start the Router (`vibe-assembly-agent up`) or set VIBE_ROUTER_URL or VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; for a slow or non-local Router raise the models-fetch timeout (--models-timeout-ms or VIBE_ROUTER_MODELS_TIMEOUT_MS, 100..=30000, default 900); use --offline-mock for runs that must not touch the Router",
+                "start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a sibling `vibe-router` binary when one is present, it cannot start a Router you do not have); use --offline-mock for a run that must not touch the Router; for a slow or non-local Router raise the models-fetch timeout (--models-timeout-ms or VIBE_ROUTER_MODELS_TIMEOUT_MS, 100..=30000, default 900)",
             ));
             checks.push(DoctorCheck::warn(
                 "models_resolvable",

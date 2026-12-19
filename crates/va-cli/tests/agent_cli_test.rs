@@ -193,6 +193,11 @@ fn agent_models_offline_is_json_error() {
     let (ok, out, _) = run_cli(&root, &["agent", "models", "--json"]);
     assert!(!ok, "agent models must fail with the Router offline");
     let doc = json_of(&out);
-    assert_eq!(doc["status"], "error");
+    // ADR-152: structured error with a fix, not a bare status string.
+    assert_eq!(doc["error"]["code"], "router_unreachable");
+    assert!(doc["error"]["fix"]
+        .as_str()
+        .unwrap()
+        .contains("--offline-mock"));
     let _ = std::fs::remove_dir_all(&base);
 }

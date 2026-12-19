@@ -43,8 +43,13 @@ fn fresh_init_passes_doctor() {
         "doctor output: {stdout}"
     );
     assert!(!stdout.contains('✘'), "doctor output: {stdout}");
+    // ADR-152: with a live Router this is "All checks passed";
+    // without one, doctor must say files are healthy but live runs
+    // are not ready, with the next step — never a bare "healthy".
     assert!(
-        stdout.contains("All checks passed"),
+        stdout.contains("All checks passed")
+            || (stdout.contains("Workspace files are healthy")
+                && stdout.contains("--offline-mock")),
         "doctor output: {stdout}"
     );
 

@@ -146,7 +146,7 @@ pub fn router_unreachable(detail: &str) -> AgentError {
     AgentError::new(
         "router_unreachable",
         format!("Vibe Router did not answer GET /v1/models: {detail}"),
-        "start the Router (va-agent up / vibe-assembly up) or check VIBE_ROUTER_URL / VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; run with --offline-mock for a dry run without the Router",
+        "start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a sibling `vibe-router` binary when one is present, it cannot start a Router you do not have); use --offline-mock for a run that must not touch the Router",
     )
 }
 
@@ -197,6 +197,17 @@ pub fn unknown_run(run_id: &str, known_ids: &[String]) -> AgentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn router_unreachable_fix_does_not_promise_up_starts_a_router() {
+        // ADR-152: `up` only probes (spawning a sibling binary when
+        // present); the fix must say so and name the offline path.
+        let err = router_unreachable("connect: Connection refused");
+        assert_eq!(err.code, "router_unreachable");
+        assert!(err.fix.contains("only probes"), "{}", err.fix);
+        assert!(err.fix.contains("--offline-mock"), "{}", err.fix);
+        assert!(err.fix.contains("VIBE_ROUTER_URL"), "{}", err.fix);
+    }
 
     #[test]
     fn levenshtein_counts_edits() {

@@ -95,7 +95,13 @@ fn real_main() -> ExitCode {
             templates_dir,
         }) => {
             let target = start.join(name);
-            run_init(&target, name, template.as_deref(), templates_dir.as_deref())
+            run_init(
+                &target,
+                name,
+                template.as_deref(),
+                templates_dir.as_deref(),
+                "vibe-assembly-agent doctor --json",
+            )
         }
         Some(Command::Up { profile, json }) => {
             let root = Workspace::discover(&start).unwrap_or(start);

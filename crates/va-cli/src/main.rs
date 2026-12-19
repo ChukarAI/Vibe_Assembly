@@ -529,7 +529,13 @@ fn real_main() -> ExitCode {
         let tdir = templates_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from("templates"));
-        return va_agent::commands::run_init(&target, name, template.as_deref(), Some(&tdir));
+        return va_agent::commands::run_init(
+            &target,
+            name,
+            template.as_deref(),
+            Some(&tdir),
+            "vibe-assembly doctor",
+        );
     }
 
     // Commands that don't strictly require an existing .ai/ directory
@@ -627,8 +633,7 @@ fn real_main() -> ExitCode {
             let root = match Workspace::discover(&start) {
                 Some(r) => r,
                 None => {
-                    eprintln!("❌ No .ai/ directory found at or above {}", start.display());
-                    return ExitCode::from(1);
+                    return no_workspace_error(&start);
                 }
             };
             return run_session(&root, action);
@@ -652,8 +657,7 @@ fn real_main() -> ExitCode {
             let root = match Workspace::discover(&start) {
                 Some(r) => r,
                 None => {
-                    eprintln!("❌ No .ai/ directory found at or above {}", start.display());
-                    return ExitCode::from(1);
+                    return no_workspace_error(&start);
                 }
             };
             let mode = match mode.parse::<ExecutionMode>() {
@@ -716,8 +720,7 @@ fn real_main() -> ExitCode {
             let root = match Workspace::discover(&start) {
                 Some(r) => r,
                 None => {
-                    eprintln!("❌ No .ai/ directory found at or above {}", start.display());
-                    return ExitCode::from(1);
+                    return no_workspace_error(&start);
                 }
             };
             let mode = match mode.parse::<ExecutionMode>() {
@@ -764,8 +767,7 @@ fn real_main() -> ExitCode {
             let root = match Workspace::discover(&start) {
                 Some(r) => r,
                 None => {
-                    eprintln!("❌ No .ai/ directory found at or above {}", start.display());
-                    return ExitCode::from(1);
+                    return no_workspace_error(&start);
                 }
             };
             let language = match lang.parse::<LanguageLens>() {
@@ -792,11 +794,7 @@ fn real_main() -> ExitCode {
     let root = match Workspace::discover(&start) {
         Some(r) => r,
         None => {
-            eprintln!(
-                "❌ No .ai/ directory found at or above {}. Not a Vibe Assembly workspace?",
-                start.display()
-            );
-            return ExitCode::from(1);
+            return no_workspace_error(&start);
         }
     };
 
@@ -988,6 +986,31 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
     }
     println!();
     ExitCode::SUCCESS
+}
+
+/// The non-workspace refusal, with the fix in the same breath
+/// (ADR-152): a first-time user who runs `status`/`doctor` in an
+/// empty directory must not have to guess that `init` exists.
+fn no_workspace_error(start: &Path) -> ExitCode {
+    eprintln!(
+        "❌ No .ai/ directory found at or above {}. Not a Vibe Assembly workspace?",
+        start.display()
+    );
+    eprintln!(
+        "   Fix: `vibe-assembly init <name>` here, then `cd <name>` — or cd into an existing workspace."
+    );
+    ExitCode::from(1)
+}
+
+/// The next step after a live execution dies on Router transport
+/// (ADR-152), or `None` when the error is not transport-shaped.
+fn router_transport_fix(error: &str) -> Option<&'static str> {
+    let transport = error.contains("Connection refused")
+        || error.contains("Vibe Router chat completion failed")
+        || error.contains("router_unreachable");
+    transport.then_some(
+        "Fix: start your Vibe Router or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`vibe-assembly up` only probes); `vibe-assembly run --offline-mock` works with no Router.",
+    )
 }
 
 fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
@@ -1271,6 +1294,7 @@ fn run_doctor(
     // Router connectivity (informational when merely offline; a
     // malformed endpoint override is a configuration failure,
     // ADR-057, and no probe is made to the default Router).
+    let mut router_live = false;
     match resolve_router_endpoint() {
         Ok(endpoint) => {
             let router_ok = fetch_live_assignment(
@@ -1280,13 +1304,14 @@ fn run_doctor(
                 std::time::Duration::from_millis(200),
             )
             .is_some();
+            router_live = router_ok;
             checks.push((
                 true,
                 "Vibe Router connectivity".to_string(),
                 if router_ok {
                     format!("live ({})", endpoint.authority())
                 } else {
-                    "offline fallback ready (.ai/model_knowledge.json)".to_string()
+                    "offline — live runs will refuse until a Router answers; start yours or set VIBE_ROUTER_URL (offline fallback: .ai/model_knowledge.json, `run --offline-mock`)".to_string()
                 },
             ));
         }
@@ -1411,10 +1436,22 @@ fn run_doctor(
     }
 
     println!();
-    if failures == 0 {
+    if failures == 0 && router_live {
         println!(
             " {}All checks passed. Workspace is healthy.{}",
             p.green, p.reset
+        );
+    } else if failures == 0 {
+        // ADR-152: "healthy" with no Router sent first-time users
+        // straight into a live-run refusal. Files are fine; live
+        // runs are not ready yet, and the next step is named.
+        println!(
+            " {}Workspace files are healthy, but no Router answered — live runs are not ready yet.{}",
+            p.yellow, p.reset
+        );
+        println!(
+            " {}Next: start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly doctor`; `vibe-assembly run --offline-mock` works now.{}",
+            p.dim, p.reset
         );
     } else {
         println!(
@@ -1847,6 +1884,9 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
             }
             Err(e) => {
                 eprintln!(" {}ERR Execution error: {}{}", p.red, e, p.reset);
+                if let Some(fix) = router_transport_fix(&e.to_string()) {
+                    eprintln!(" {}{}{}", p.dim, fix, p.reset);
+                }
                 return ExitCode::from(1);
             }
         }
@@ -2156,10 +2196,14 @@ fn run_prompt(
                         "mode": mode.as_str(),
                         "status": "error",
                         "error": e.to_string(),
+                        "fix": router_transport_fix(&e.to_string()),
                     })
                 );
             } else {
                 eprintln!(" {}✗ Execution error: {}{}", p.red, e, p.reset);
+                if let Some(fix) = router_transport_fix(&e.to_string()) {
+                    eprintln!(" {}{}{}", p.dim, fix, p.reset);
+                }
             }
             ExitCode::from(1)
         }

@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 986 tests in the workspace (984 passing locally; the 2
+**Current status:** 1109 tests in the workspace (1107 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -83,12 +83,20 @@ Observe -> Think (Boss) -> Patch (Code) -> Verify
 git clone https://github.com/ChukarAI/Vibe_Assembly.git
 cd Vibe_Assembly
 
-# Build both binaries
-cargo build --release
+# Linux (headless CLI + agent; the GPUI desktop is Windows-only today)
+cargo build --release -p va-cli -p va-agent
 
-# Optional: put `vibe-assembly` on PATH
+# Windows (desktop GUI + CLI + agent)
+cargo build --release -p va-desktop -p va-cli -p va-agent
+
+# Optional: put both CLIs on PATH
 cargo install --path crates/va-cli
+cargo install --path crates/va-agent
 ```
+
+A bare `cargo build --release` builds the whole workspace including
+the Windows desktop crate — on Linux use the `-p va-cli -p va-agent`
+form above (that is what CI builds headlessly).
 
 Release assets per platform (one shared version; download from the
 [releases page](https://github.com/ChukarAI/Vibe_Assembly/releases) or
@@ -117,14 +125,15 @@ all launch and design-preview flags in its help output.
 ## Quick start
 
 ```bash
-# From the repository root, so templates/ is discoverable
+# From the repository root, so templates/ is discoverable.
+# (With the binaries on PATH, plain `vibe-assembly` works anywhere.)
 ./target/release/vibe-assembly init my-project
 cd my-project
 
 # Inspect the workspace
 vibe-assembly status          # ticket queue + resume point
-vibe-assembly models          # model allocation for the seven roles
-vibe-assembly doctor          # workspace health check
+vibe-assembly models          # model allocation for the five model roles
+vibe-assembly doctor          # workspace health check (says plainly when no Router answered)
 vibe-assembly profile         # hardware specs and adaptive storage mode
 vibe-assembly tui             # terminal dashboard with selectors (alias: top)
 
@@ -139,10 +148,13 @@ vibe-assembly prompt "How is the session DAG persisted?" \
 # Interactive read-only architect session
 vibe-assembly chat --lang rust
 
-# Full live loop with router auto-combo
+# Full live loop with router auto-combo (needs a running Router:
+# start yours, or point VIBE_ROUTER_URL at one — `vibe-assembly up`
+# only probes, it cannot start a Router you do not have)
 vibe-assembly run --live --auto-combo --tournament
 
-# Deterministic offline smoke run (never calls the router)
+# Deterministic offline smoke run (never calls the router) —
+# the first success that needs no Router at all
 vibe-assembly run --offline-mock
 
 # Default Liquid Glass desktop
@@ -362,7 +374,7 @@ Chat / Architect remains a hard read-only boundary.
 | Command | Purpose |
 |---|---|
 | `status` | Show the ticket queue and resume point (default command) |
-| `models` | Resolve model allocations for the seven roles |
+| `models` | Resolve model allocations for the five model roles (judge is deterministic; finder is agent-surface only) |
 | `doctor` | Run a workspace health check |
 | `init <name>` | Create a workspace, optionally with `--template <name>` |
 | `reset` | Reset volatile `.ai/` state to pristine template defaults |
@@ -603,10 +615,21 @@ workspace is `init` (which seeds `.ai/model_knowledge.json`, so `models`
 works offline) followed by `doctor`:
 
 ```bash
-vibe-assembly-agent up --json
+vibe-assembly-agent up --json        # live_ready + next_action say what is missing
 vibe-assembly-agent init demo
+cd demo                              # doctor discovers the workspace upward
 vibe-assembly-agent doctor --json
+vibe-assembly-agent run --task "hello" --mode chat --offline-mock --json
 ```
+
+With no Router and no local node, `up --json` reports
+`live_ready: false` and `next_action: start_router_or_offline_mock`
+(`ready: true` only means standalone/offline operation); doctor's
+`router_reachable` check fails with the exact fix, and the
+offline-mock run above is the first success that needs no endpoint.
+Live runs need a running Router (or an accepted Vibe Local node):
+start yours or point `VIBE_ROUTER_URL` / `VIBE_ROUTER_HOST`+`VIBE_ROUTER_PORT`
+at one.
 
 **Configure the roles.** The per-role model map is `.ai/agent_roles.json`
 (version 3; v1/v2 files still load, the writer writes v3): each of the seven
@@ -910,7 +933,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **986 tests (984 passing locally; 2 pre-existing sandbox
+Current workspace: **1109 tests (1107 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
