@@ -45,7 +45,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::is_secret_path;
+use crate::{display_rel_path, is_secret_path};
 
 /// Finder dispatches per run, across every planning round
 /// (counted whether or not a model call was placed). A
@@ -320,7 +320,7 @@ pub fn finder_prompt(request: &FinderRequest, sweep: &FinderSweep) -> String {
     for candidate in &sweep.candidates {
         out.push_str(&format!(
             "{}:{}: {}\n",
-            candidate.file.display(),
+            display_rel_path(&candidate.file),
             candidate.line,
             candidate.snippet
         ));
@@ -514,7 +514,7 @@ pub fn render_finder_section(
     for location in verified {
         out.push_str(&format!(
             "- {}:{}: {}  [finder: {}]\n",
-            location.file.display(),
+            display_rel_path(&location.file),
             location.line,
             location.snippet,
             location.why
