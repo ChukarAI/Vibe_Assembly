@@ -163,7 +163,7 @@ enum SyncAction {
 enum Command {
     /// Show the ticket queue and resume point (default)
     Status,
-    /// Resolve model allocations for the six roles
+    /// Resolve model allocations for the seven roles
     Models {
         /// Emit machine-readable JSON
         #[arg(long)]

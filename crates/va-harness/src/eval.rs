@@ -232,6 +232,16 @@ pub struct EvalRunReport {
     /// a budget charge (ADR-102).
     #[serde(default)]
     pub duplicate_orientation: u32,
+    /// Finder dispatches (ADR-146): model calls placed,
+    /// locations verified against the workspace, claims dropped
+    /// by verification. Zero when the Boss never needed search
+    /// beyond the graph — the common case, and the point.
+    #[serde(default)]
+    pub finder_calls: u32,
+    #[serde(default)]
+    pub finder_verified: u32,
+    #[serde(default)]
+    pub finder_dropped: u32,
     /// Atomic steps declared (ADR-098): whether the Boss used
     /// the definition+sites mechanism at all.
     #[serde(default)]
@@ -671,6 +681,9 @@ fn run_attempt_in(
         graph_queries: planner.orientation_counts().0,
         code_reads: planner.orientation_counts().1,
         duplicate_orientation: planner.duplicate_orientation_count(),
+        finder_calls: planner.finder_counts().0,
+        finder_verified: planner.finder_counts().1,
+        finder_dropped: planner.finder_counts().2,
         atomic_steps: planner.atomic_step_count(),
         parallel_steps: planner.parallel_step_count(),
         test_selected: planner.last_test_selection().map(|d| d.0).unwrap_or(0),
@@ -1101,6 +1114,32 @@ pub fn render_human(report: &EvalReport) -> String {
             if formats.is_empty() { "unknown".to_string() } else { formats.join("+") },
             rewrites,
             hashline
+        ));
+    }
+    // ADR-146: finder usage beside the other orientation
+    // numbers, so a run where the Boss searched is visible and
+    // a dropped-claim rate is never inferred from pass rates.
+    let finder_calls: u64 = report
+        .fixtures
+        .iter()
+        .flat_map(|f| &f.runs)
+        .map(|r| r.finder_calls as u64)
+        .sum();
+    if finder_calls > 0 {
+        let finder_verified: u64 = report
+            .fixtures
+            .iter()
+            .flat_map(|f| &f.runs)
+            .map(|r| r.finder_verified as u64)
+            .sum();
+        let finder_dropped: u64 = report
+            .fixtures
+            .iter()
+            .flat_map(|f| &f.runs)
+            .map(|r| r.finder_dropped as u64)
+            .sum();
+        out.push_str(&format!(
+            "  finder: {finder_calls} search call(s), {finder_verified} location(s) verified, {finder_dropped} claim(s) dropped by verification\n"
         ));
     }
     out.push_str(&format!(

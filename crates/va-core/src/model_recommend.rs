@@ -165,7 +165,7 @@ pub fn recommend(
             )
         })
         .collect();
-    let free_first = matches!(role, Role::Debug | Role::Judge | Role::Chat);
+    let free_first = matches!(role, Role::Debug | Role::Judge | Role::Chat | Role::Finder);
     scored.sort_by(|a, b| {
         let ord = if free_first {
             b.1.cmp(&a.1)

@@ -208,6 +208,17 @@ const BOSS_PLAN_FIELDS: &[FieldSpec] = &[
     // Parallel independent step (ADR-119): Boss marks targets
     // independent; the graph verifies or the step stays serial.
     optional_field("parallel", FieldKind::Bool),
+    // Finder dispatch (ADR-146): a search-only location question
+    // instead of a plan, when the graph cannot answer. Shape is
+    // strict-decoded here; bounds are validated in the planner.
+    optional_nested("finder", FieldKind::Object, FINDER_FIELDS),
+];
+
+/// Finder request (ADR-146): one narrow location question plus
+/// the search terms the deterministic sweep runs first.
+const FINDER_FIELDS: &[FieldSpec] = &[
+    field("question", FieldKind::Text),
+    field("terms", FieldKind::Array),
 ];
 
 /// Code patch fields, including the legacy aliases (`path`,
@@ -874,6 +885,27 @@ mod tests {
         let mut empty: Value = serde_json::from_str(r#"{"graph_query":{},"done":false}"#).unwrap();
         repair_envelope(EnvelopeKind::CodePatch, &mut empty);
         assert!(empty.get("graph_query").is_none());
+    }
+
+    #[test]
+    fn finder_envelope_strict_on_boss_only() {
+        // ADR-146: finder is a known nested field on the boss
+        // envelope only; unknown nested keys reject by name, and
+        // the code envelope does not sanction it (the coder
+        // orients via graph_query/read, never dispatches search).
+        let value: Value = serde_json::from_str(
+            r#"{"finder":{"question":"where?","terms":["retry_budget"]},"done":false}"#,
+        )
+        .unwrap();
+        assert!(check_envelope(EnvelopeKind::BossPlan, &value).is_ok());
+        let rejection = check_envelope(EnvelopeKind::CodePatch, &value).unwrap_err();
+        assert_eq!(rejection.field, "finder");
+        let bad: Value = serde_json::from_str(
+            r#"{"finder":{"question":"where?","terms":["ab"],"radius":3},"done":false}"#,
+        )
+        .unwrap();
+        let rejection = check_envelope(EnvelopeKind::BossPlan, &bad).unwrap_err();
+        assert_eq!(rejection.field, "finder.radius");
     }
 
     #[test]

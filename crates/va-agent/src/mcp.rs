@@ -250,7 +250,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_roles",
-                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error, a role may declare an optional \"max_tokens\" output cap (1..=131072) that wins over the 16384 default for that role, and a role may declare an optional \"call_timeout_ms\" per-call completion timeout (10000..=600000) that wins over the 180000 default for that role. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
+                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat, finder) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error, a role may declare an optional \"max_tokens\" output cap (1..=131072) that wins over the 16384 default for that role, and a role may declare an optional \"call_timeout_ms\" per-call completion timeout (10000..=600000) that wins over the 180000 default for that role. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -365,11 +365,11 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_recommend_models",
-                    "description": "Recommend models for one planner role from the live Router pool, best first, with the reason stated for each pick. Ranking is ordinal and transparent (capability, then free, then context for boss/code/agent; free first for debug/judge/chat). No prices are invented: the Router publishes none, so price is always reported unknown.",
+                    "description": "Recommend models for one planner role from the live Router pool, best first, with the reason stated for each pick. Ranking is ordinal and transparent (capability, then free, then context for boss/code/agent; free first for debug/judge/chat/finder). No prices are invented: the Router publishes none, so price is always reported unknown.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "role": { "type": "string", "enum": ["boss", "code", "debug", "judge", "agent", "chat"], "description": "Planner role to recommend for" },
+                            "role": { "type": "string", "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"], "description": "Planner role to recommend for" },
                             "top_n": { "type": "integer", "description": "How many recommendations (default 5)" }
                         },
                         "required": ["role"]
@@ -1351,7 +1351,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     if let Some(obj) = args.get("roles").and_then(|v| v.as_object()) {
                         for (key, entry) in obj {
                             let role = Role::parse(key).ok_or_else(|| {
-                                json!({"code": -32602, "message": format!("Unknown role `{key}` (expected boss|code|debug|judge|agent|chat)")})
+                                json!({"code": -32602, "message": format!("Unknown role `{key}` (expected boss|code|debug|judge|agent|chat|finder)")})
                             })?;
                             let entry_obj = entry.as_object().ok_or_else(|| {
                                 json!({"code": -32602, "message": format!("Role `{key}` must be an object with a `model` string")})

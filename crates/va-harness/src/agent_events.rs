@@ -559,6 +559,25 @@ pub enum AgentEventKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         duplicate: bool,
     },
+    /// ADR-146: the Boss dispatched the search-only Finder
+    /// instead of planning, because the graph could not answer a
+    /// textual/conceptual location question. `candidates` is the
+    /// deterministic sweep's yield (0 = no model call was made);
+    /// `verified`/`dropped` state how many claimed locations
+    /// survived deterministic verification against the workspace
+    /// and how many were dropped as invented, escaping, or
+    /// term-free. `detail` names the outcome when nothing was
+    /// verified (no candidates, external role, malformed reply,
+    /// transport failure). Absent in old logs.
+    FinderDispatch {
+        question: String,
+        terms: Vec<String>,
+        candidates: usize,
+        verified: usize,
+        dropped: usize,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
     /// The Boss completion review judged the run before `Done` was
     /// accepted (ADR-050): after the canonical check/test gate
     /// passed, the Boss was asked whether the TASK's stated

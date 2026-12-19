@@ -123,7 +123,7 @@ cd my-project
 
 # Inspect the workspace
 vibe-assembly status          # ticket queue + resume point
-vibe-assembly models          # model allocation for the six roles
+vibe-assembly models          # model allocation for the seven roles
 vibe-assembly doctor          # workspace health check
 vibe-assembly profile         # hardware specs and adaptive storage mode
 vibe-assembly tui             # terminal dashboard with selectors (alias: top)
@@ -362,7 +362,7 @@ Chat / Architect remains a hard read-only boundary.
 | Command | Purpose |
 |---|---|
 | `status` | Show the ticket queue and resume point (default command) |
-| `models` | Resolve model allocations for the six roles |
+| `models` | Resolve model allocations for the seven roles |
 | `doctor` | Run a workspace health check |
 | `init <name>` | Create a workspace, optionally with `--template <name>` |
 | `reset` | Reset volatile `.ai/` state to pristine template defaults |
@@ -609,8 +609,8 @@ vibe-assembly-agent doctor --json
 ```
 
 **Configure the roles.** The per-role model map is `.ai/agent_roles.json`
-(version 3; v1/v2 files still load, the writer writes v3): each of the six
-roles — `boss`, `code`, `debug`, `judge`, `agent`, `chat` — maps to a model
+(version 3; v1/v2 files still load, the writer writes v3): each of the seven
+roles — `boss`, `code`, `debug`, `judge`, `agent`, `chat`, `finder` — maps to a model
 id and a reasoning effort, plus run limits. Each role may also declare its
 own cost cap (`max_cost_micros`) and the tools it may use
 (`tools: {patch, verify}`); a missing key means the role default.
@@ -677,7 +677,11 @@ validation errors.
 Tool scopes (enforced in the engine, the thing that touches disk/shell):
 `patch` = writes, `verify` = shell. Defaults: boss read-only, code write /
 no shell, debug write + shell, judge read-only, agent write / no shell,
-chat read-only. A role that tries to exceed its scope fails closed with a
+chat read-only, finder read-only (search-only: the Boss may dispatch it —
+at most once per planning round, three dispatches per run — when the graph
+cannot answer where something lives; a deterministic sweep finds candidates,
+the finder model ranks them, and only workspace-verified `file:line`
+locations reach the Boss). A role that tries to exceed its scope fails closed with a
 `scope_denied` event.
 
 **Discover models.** The outer agent searches the internet and checks the

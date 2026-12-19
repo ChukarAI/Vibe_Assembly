@@ -27,6 +27,13 @@ pub enum Role {
     #[serde(alias = "Hermes")]
     Agent,
     Chat,
+    /// Search-only role (ADR-146): ranks deterministically found
+    /// `file:line` candidates for the Boss when the graph cannot
+    /// answer (textual/conceptual location, ambiguous symbol).
+    /// Read-only, hard-capped, output verified against the
+    /// workspace before use. Not a mode: `prompts::Role` (the
+    /// 5-mode registry) deliberately has no Finder.
+    Finder,
 }
 
 impl Role {
@@ -38,6 +45,7 @@ impl Role {
             Role::Judge,
             Role::Agent,
             Role::Chat,
+            Role::Finder,
         ]
     }
 
@@ -49,6 +57,7 @@ impl Role {
             Role::Judge => "judge",
             Role::Agent => "agent",
             Role::Chat => "chat",
+            Role::Finder => "finder",
         }
     }
 
@@ -62,6 +71,7 @@ impl Role {
             // Legacy alias: the role was called Hermes before the rename.
             "hermes" => Some(Role::Agent),
             "chat" => Some(Role::Chat),
+            "finder" => Some(Role::Finder),
             _ => None,
         }
     }
@@ -218,6 +228,9 @@ impl Fitness {
             Role::Judge => self.speed * 0.4 + self.reasoning * 0.4 + self.coding * 0.2,
             Role::Agent => self.speed * 0.6 + self.coding * 0.2 + self.reasoning * 0.2,
             Role::Chat => self.speed,
+            // Finder ranks short candidate lists: speed first,
+            // enough reasoning to tell a decoy from the site.
+            Role::Finder => self.speed * 0.7 + self.reasoning * 0.3,
         }
     }
 }
@@ -375,7 +388,7 @@ pub struct Assignment {
     pub score: f32,
 }
 
-/// Auto-assign `models` to the six roles by fitness, with no configuration.
+/// Auto-assign `models` to the seven roles by fitness, with no configuration.
 ///
 /// Each model is used at most once; a second pass reuses the best remaining
 /// model for any role left unfilled, so the result always covers every role.

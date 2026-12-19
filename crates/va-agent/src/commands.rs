@@ -971,7 +971,7 @@ pub enum AgentCommand {
     },
     /// Set one role's model (and optional effort) and/or run limits
     RolesSet {
-        /// Planner role: boss | code | debug | judge | agent | chat
+        /// Planner role: boss | code | debug | judge | agent | chat | finder
         #[arg(long)]
         role: Option<String>,
         /// Model id for the role
@@ -1442,7 +1442,7 @@ pub enum AgentCommand {
     },
     /// Recommend models for one role from the live Router pool
     Recommend {
-        /// Planner role: boss | code | debug | judge | agent | chat
+        /// Planner role: boss | code | debug | judge | agent | chat | finder
         role: String,
         /// How many recommendations to show (default 5)
         #[arg(long, default_value_t = 5)]

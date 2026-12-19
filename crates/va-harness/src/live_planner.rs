@@ -44,6 +44,10 @@ use crate::envelope::{
     check_envelope, parse_envelope_reply, repair_envelope, EnvelopeKind, ReplyParse,
 };
 use crate::experience::{ContrastiveRecovery, ExperienceStore, RecoveryCandidate, StepFailure};
+use crate::finder::{
+    finder_prompt, parse_finder_reply, parse_finder_request, render_finder_section,
+    sweep_candidates, verify_locations, FinderRequest, MAX_FINDER_CALLS_PER_RUN,
+};
 use crate::is_secret_path as is_secret_read_path;
 use crate::patcher::{
     hash_file, parse_line_anchor, render_hashline_lines, segment_blocks, Block, HashlineOp, PatchOp,
@@ -793,6 +797,17 @@ pub struct LiveRouterPlanner {
     /// Duplicate orientation requests served from cache without
     /// a budget charge (ADR-102), across every role.
     duplicate_orientation_count: u32,
+    /// Finder dispatches this planner's lifetime (ADR-146):
+    /// dispatches (the per-run cap counts these, so a no-candidate
+    /// sweep cannot loop across rounds for free), model calls
+    /// actually placed (a sweep with no candidates places none),
+    /// locations verified, claims dropped by deterministic
+    /// verification. Eval reports calls/verified/dropped so
+    /// finder value is measured.
+    finder_dispatch_count: u32,
+    finder_call_count: u32,
+    finder_verified_count: u32,
+    finder_dropped_count: u32,
     /// Atomic steps declared this planner's lifetime
     /// (ADR-098): eval reports it so an atomic-mechanism
     /// effect is measured, not assumed from pass rates.
@@ -1277,6 +1292,10 @@ impl LiveRouterPlanner {
             graph_query_count: 0,
             code_read_count: 0,
             duplicate_orientation_count: 0,
+            finder_dispatch_count: 0,
+            finder_call_count: 0,
+            finder_verified_count: 0,
+            finder_dropped_count: 0,
             atomic_step_count: 0,
             envelope_repair_count: 0,
             json_extraction_count: 0,
@@ -1624,6 +1643,16 @@ impl LiveRouterPlanner {
     /// no budget charge (ADR-102).
     pub fn duplicate_orientation_count(&self) -> u32 {
         self.duplicate_orientation_count
+    }
+
+    /// Finder counters (ADR-146): (model calls placed, locations
+    /// verified, claims dropped by verification).
+    pub fn finder_counts(&self) -> (u32, u32, u32) {
+        (
+            self.finder_call_count,
+            self.finder_verified_count,
+            self.finder_dropped_count,
+        )
     }
 
     /// Atomic steps declared so far (ADR-098).
@@ -1997,6 +2026,100 @@ impl LiveRouterPlanner {
         answer
     }
 
+    /// Run one Finder dispatch (ADR-146) and render the section
+    /// the Boss plans from. Deterministic sweep first: no
+    /// candidates, no model call. An external finder role is
+    /// stated, not called. A transport failure degrades to a
+    /// stated no-result — the finder is advisory, so its failure
+    /// must not kill a run the graph could still plan — but
+    /// deadline, cancellation, and cost-cap errors propagate:
+    /// those are run-level stops, not finder outcomes. Claimed
+    /// locations are verified against the workspace before any
+    /// of them reach the Boss; the event and counters state
+    /// candidates / verified / dropped either way.
+    fn finder_dispatch(
+        &mut self,
+        session: &Session,
+        request: &FinderRequest,
+    ) -> Result<String, EngineError> {
+        self.finder_dispatch_count += 1;
+        let sweep = sweep_candidates(&self.config.repo_root, &request.terms);
+        let emit = |planner: &mut Self, verified: usize, dropped: usize, detail: String| {
+            planner.emit(
+                AgentEventKind::FinderDispatch {
+                    question: request.question.clone(),
+                    terms: request.terms.clone(),
+                    candidates: sweep.candidates.len(),
+                    verified,
+                    dropped,
+                    detail,
+                },
+                session,
+            );
+        };
+        if sweep.candidates.is_empty() {
+            let note = format!(
+                "No textual candidates for those terms in {} scanned file(s){}; no finder model call was made. Plan from the graph and inventory, or dispatch different terms in a later round.",
+                sweep.files_scanned,
+                if sweep.capped { " (sweep capped)" } else { "" }
+            );
+            emit(self, 0, 0, "no candidates; no model call".to_string());
+            return Ok(render_finder_section(request, &[], 0, Some(&note)));
+        }
+        if self.config.role_models.get("finder").map(String::as_str)
+            == Some(va_core::agent_roles::EXTERNAL_MODEL)
+        {
+            let note = "Finder role is external: the calling agent owns search, so no finder model call was made. Plan from the graph and inventory.".to_string();
+            emit(
+                self,
+                0,
+                0,
+                "finder role external; no model call".to_string(),
+            );
+            return Ok(render_finder_section(request, &[], 0, Some(&note)));
+        }
+        self.finder_call_count += 1;
+        let prompt = finder_prompt(request, &sweep);
+        let reply = match self.complete("finder", &prompt, session) {
+            Ok(reply) => reply,
+            Err(
+                err @ (EngineError::DeadlineExceeded { .. }
+                | EngineError::DeadlineReserve { .. }
+                | EngineError::Cancelled { .. }
+                | EngineError::CostCapExceeded { .. }),
+            ) => return Err(err),
+            Err(err) => {
+                let detail = format!("finder call failed: {err}");
+                let note = format!(
+                    "Finder unavailable ({err}); no locations verified. Plan from the graph and inventory."
+                );
+                emit(self, 0, 0, detail);
+                return Ok(render_finder_section(request, &[], 0, Some(&note)));
+            }
+        };
+        let claimed = match parse_finder_reply(&reply) {
+            Ok(claimed) => claimed,
+            Err(detail) => {
+                let note = format!(
+                    "Finder reply rejected ({detail}); no locations verified and no repair call was made. Plan from the graph and inventory."
+                );
+                emit(self, 0, 0, format!("malformed finder reply: {detail}"));
+                return Ok(render_finder_section(request, &[], 0, Some(&note)));
+            }
+        };
+        let (verified, dropped) =
+            verify_locations(&self.config.repo_root, &request.terms, &claimed);
+        self.finder_verified_count += verified.len() as u32;
+        self.finder_dropped_count += dropped as u32;
+        let detail = if sweep.capped {
+            "sweep capped; coverage partial".to_string()
+        } else {
+            String::new()
+        };
+        emit(self, verified.len(), dropped, detail);
+        Ok(render_finder_section(request, &verified, dropped, None))
+    }
+
     /// Emit the structured duplicate note for a graph query
     /// served from the orientation cache (ADR-102): the event
     /// log says the repeat happened and was uncharged, and the
@@ -2122,6 +2245,16 @@ impl LiveRouterPlanner {
     }
 
     fn system_prompt(&self, role: &str) -> String {
+        // ADR-146: the Finder is the cheap role, so its system
+        // prompt is the contract and nothing else — no harness
+        // surfaces, no experience precondition, no language
+        // apparatus. Live dogfood measured the generic system
+        // prompt at 5,686 B against a 2,965 B candidate prompt:
+        // the tax was larger than the search. Every other role
+        // renders byte-identically to before.
+        if role == "finder" {
+            return "# Vibe Assembly\nSearch only: select the candidate file:line locations that answer the question, most relevant first. Never invent a location, never write code, never plan steps. Reply with JSON only.\n".to_string();
+        }
         let language = self.language();
         let mut out = String::new();
         out.push_str("# Vibe Assembly\n");
@@ -2143,6 +2276,12 @@ impl LiveRouterPlanner {
             "agent" => {
                 "Document what the evidence proves, clearly and durably. Never invent features                  and never change production code."
             }
+            // ADR-146: search-only. The finder ranks candidate
+            // lines it was shown; it never writes, plans, or
+            // recalls locations from memory.
+            "finder" => {
+                "Search only: select the candidate file:line locations that answer the question, most relevant first. Never invent a location, never write code, never plan steps."
+            }
             "code" if self.config.mode == ExecutionMode::Chat => ExecutionMode::Code.contract(),
             _ => self.config.mode.contract(),
         };
@@ -2155,7 +2294,8 @@ impl LiveRouterPlanner {
         ));
         // Patch guardrails and the judge note are writer/reviewer
         // apparatus; Boss, Chat, and Agent do not receive them.
-        if matches!(role, "code" | "debug" | "judge") || !matches!(role, "boss" | "chat" | "agent")
+        if matches!(role, "code" | "debug" | "judge")
+            || !matches!(role, "boss" | "chat" | "agent" | "finder")
         {
             out.push_str("Language guardrails (a patch that violates one will be rejected):\n");
             for (token, message) in language.guardrails() {
@@ -3936,6 +4076,7 @@ impl LiveRouterPlanner {
              - Step size: at most {max_targets} targets across at most {max_files} file(s) in one step (coder tier: {code_tier}). Plan finer steps than that when the work allows; targets past the cap are deferred to later steps, not executed now.\n\
              - When BLAST RADIUS is present, its must-consider files are the graph-decided scope: keep them in the same step when the cap allows, follow its ATOMIC SUGGESTION when present, and never guess an ambiguous target.\n\
              - Orient via graph first: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries); plan from the bounded answer. Ambiguous claims no target. For flow questions (how A reaches B) use {{\"kind\":\"path\",\"target\":\"A\",\"to\":\"B\",\"depth\":4}} (exact/resolved hops only).\n\
+             - Finder (search-only, last resort): when the graph cannot answer where something lives — a string literal, config key, error message, comment, or which same-named definition the task means — reply {{\"finder\":{{\"question\":\"one narrow location question\",\"terms\":[\"literal search term\"]}}}} with no targets. A deterministic sweep finds candidates, a cheap finder model ranks them, and only workspace-verified file:line locations come back. At most one dispatch per planning round, {MAX_FINDER_CALLS_PER_RUN} dispatches per run; never dispatch for a symbol the graph can resolve.\n\
              - Atomic change: if the TASK changes a function signature, an enum variant, or renames a symbol used in other files (definition + sites must compile together; a split rename leaves stale imports), declare \"atomic\":{{\"symbol\":\"<defined function/type name>\",\"files\":[definition file + EVERY caller/match-site file]}} and target every atomic file in this one plan; caps raise for this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Every atomic file must be linked to the symbol (graph edge or reference); an unrelated or over-cap atomic declaration is rejected. Otherwise reply \"atomic\":null. Graph_query first only if you do not know the sites. A partial signature/variant change does not compile, so never plan only some of the sites.\n\
              - Parallel independent step: when this step's targets sit in different files that do not depend on each other (no shared symbols, neither file uses the other), reply \"parallel\":true and the coder calls run concurrently, one per file; the graph verifies independence and an unproven mark simply stays serial. Otherwise reply \"parallel\":false. Never mark an atomic step parallel.\n\
              - If the task is already complete, reply {{\"done\":true}}.\n\
@@ -3988,6 +4129,9 @@ impl LiveRouterPlanner {
         let mut empty_plan_refused: Vec<String> = Vec::new();
         let mut graph_rounds = 0u32;
         let mut graph_answers: Vec<String> = Vec::new();
+        // ADR-146: at most one Finder dispatch per planning
+        // round; the per-run cap lives on the planner counter.
+        let mut finder_used_this_round = false;
         // ADR-102: repeats inside this planning round are
         // answered from cache, uncharged.
         let mut graph_cache = OrientationCache::default();
@@ -4207,6 +4351,67 @@ impl LiveRouterPlanner {
                     }
                 }
             }
+            // ADR-146: a finder dispatch with no targets is
+            // search, not a plan — the graph_query shape, one
+            // level out. The sweep + one cheap finder call +
+            // deterministic verification answer it, and the Boss
+            // re-plans from verified locations only. A reply
+            // carrying targets plans; the dispatch is ignored,
+            // like a graph query combined with targets.
+            if !has_targets && value.get("finder").is_some_and(|f| !f.is_null()) {
+                let rejection = match parse_finder_request(value.get("finder")) {
+                    Ok(Some(request))
+                        if !finder_used_this_round
+                            && self.finder_dispatch_count < MAX_FINDER_CALLS_PER_RUN =>
+                    {
+                        finder_used_this_round = true;
+                        let section = self.finder_dispatch(session, &request)?;
+                        // Ride the graph-answers channel so every
+                        // later hint in this round (graph, denial)
+                        // keeps the verified locations in view.
+                        if !graph_answers.contains(&section) {
+                            graph_answers.push(section);
+                        }
+                        denial_hint = Some(format!(
+                            "Orientation answers so far:\n{}\nPlan the next step from these answers now (finder budget for this round is spent; a graph_query is still allowed). Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
+                            graph_answers.join("\n")
+                        ));
+                        continue;
+                    }
+                    Ok(Some(_)) => Some(format!(
+                        "finder budget exhausted (one dispatch per planning round, {MAX_FINDER_CALLS_PER_RUN} dispatches per run; {} used); plan from the answers already given",
+                        self.finder_dispatch_count
+                    )),
+                    Ok(None) => None,
+                    Err(detail) => Some(detail),
+                };
+                if let Some(detail) = rejection {
+                    self.emit(
+                        AgentEventKind::EnvelopeRejected {
+                            role: "boss".to_string(),
+                            field: "finder".to_string(),
+                            detail: detail.clone(),
+                        },
+                        session,
+                    );
+                    self.note_format_failure(
+                        "boss",
+                        &format!("envelope rejected ({detail})"),
+                        session,
+                    )?;
+                    if denial_used {
+                        return Err(EngineError::EnvelopeRejected(format!(
+                            "boss envelope rejected after denial re-prompt: {detail}"
+                        )));
+                    }
+                    denial_used = true;
+                    denial_hint = Some(format!(
+                        "Your previous reply was rejected: {detail}. Orientation answers so far:\n{}\nDo NOT send finder again this round. Reply with a plan carrying non-empty targets now, using ONLY JSON with exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
+                        graph_answers.join("\n")
+                    ));
+                    continue;
+                }
+            }
             // ADR-140 termination contract, Boss shape: a plan
             // with no usable target entry, no legacy files, no
             // graph query (handled above), and done not true is
@@ -4253,7 +4458,7 @@ impl LiveRouterPlanner {
                     .is_err();
                 if !budget_fired && empty_plan_replies <= MAX_PROTOCOL_REPROMPTS_PER_MODEL {
                     denial_hint = Some(format!(
-                        "PROTOCOL ERROR: your previous reply was an empty plan                          (no targets and done was not true) — it carried no valid                          action/envelope, so it is not a result and does not end                          this step. fix: reply with ONLY JSON using exactly this                          schema:\n{BOSS_PLAN_SCHEMA}\nCarry non-empty targets for                          the next step, a graph_query to orient, or                          {{\"done\":true}} if the task is already complete. No                          prose, no markdown fences, no commentary."
+                        "PROTOCOL ERROR: your previous reply was an empty plan                          (no targets and done was not true) — it carried no valid                          action/envelope, so it is not a result and does not end                          this step. fix: reply with ONLY JSON using exactly this                          schema:\n{BOSS_PLAN_SCHEMA}\nCarry non-empty targets for                          the next step, a graph_query or finder dispatch to orient, or                          {{\"done\":true}} if the task is already complete. No                          prose, no markdown fences, no commentary."
                     ));
                     continue;
                 }
@@ -10445,7 +10650,7 @@ const MAX_CONSECUTIVE_FORMAT_FAILURES: u32 = 3;
 /// repair asks for the same shape the first call asked for. The
 /// text is the schema the plan prompt always carried inline,
 /// extracted unchanged.
-const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\",\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"atomic\":{\"symbol\":\"defined-name\",\"files\":[\"relative/path\"]},\"parallel\":false}";
+const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":\"command\",\"done\":false,\"recipe\":\"recipe-name-or-null\",\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"atomic\":{\"symbol\":\"defined-name\",\"files\":[\"relative/path\"]},\"parallel\":false,\"finder\":null}";
 
 /// The Boss completion-review reply schema (ADR-050), shared by the
 /// review prompt and its JSON-repair re-prompt like the patch schema.
@@ -13047,7 +13252,8 @@ fn resolve_hash(file: &Path, hash_text: &str, root: &Path) -> Option<u64> {
 pub(crate) fn role_default_max_tokens(role: &str) -> u32 {
     match role {
         "boss" | "code" | "debug" => 8_192,
-        "judge" => 2_048,
+        // Finder (ADR-146) returns at most 8 short locations.
+        "judge" | "finder" => 2_048,
         "chat" => 4_096,
         _ => va_core::router_client::DEFAULT_MAX_TOKENS,
     }
@@ -17041,6 +17247,105 @@ mod tests {
             k,
             AgentEventKind::GraphQuery { role, kind, .. } if role == "boss" && kind == "callers"
         )));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_finder_dispatch_verifies_locations_then_plan_lands() {
+        // ADR-146: Boss dispatches the search-only Finder for a
+        // textual location; the sweep finds candidates, one
+        // finder call ranks them, an invented location is
+        // dropped by deterministic verification, and the Boss
+        // plans from the verified file:line. A second dispatch
+        // in the same round is denied by the round cap.
+        let (root, short, _valid) = patch_lib_root("boss-finder");
+        let dispatch = r#"{"finder":{"question":"where is the it_works test?","terms":["it_works"]},"done":false}"#;
+        let finder_reply = r#"{"locations":[{"file":"src/lib.rs","line":10,"why":"the test itself"},{"file":"src/ghost.rs","line":1,"why":"invented"}]}"#;
+        let plan = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"true\",\"done\":false,\"recipe\":null}}"
+        );
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(dispatch)),
+            (200, chat_body(finder_reply)),
+            (200, chat_body(dispatch)),
+            (200, chat_body(&plan)),
+        ]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        planner
+            .config
+            .role_models
+            .insert("finder".to_string(), "finder-model".to_string());
+        let session = Session::new();
+        planner.boss_plan(&session).expect("finder then plan");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 4);
+        // ADR-146: lean finder system prompt — contract only,
+        // no harness surfaces tax on the cheap role.
+        let finder_system = system_prompt_of(&bodies[1]);
+        assert!(finder_system.contains("Search only"), "{finder_system}");
+        assert!(
+            !finder_system.contains("harness_surfaces"),
+            "{finder_system}"
+        );
+        assert!(finder_system.len() < 300, "{}", finder_system.len());
+        let finder_prompt = user_prompt_of(&bodies[1]);
+        assert!(finder_prompt.contains("CANDIDATES"), "{finder_prompt}");
+        assert!(finder_prompt.contains("src/lib.rs:10"), "{finder_prompt}");
+        let follow_up = user_prompt_of(&bodies[2]);
+        assert!(follow_up.contains("FINDER RESULTS"), "{follow_up}");
+        assert!(follow_up.contains("src/lib.rs:10"), "{follow_up}");
+        assert!(
+            follow_up.contains("1 claimed location(s) failed"),
+            "{follow_up}"
+        );
+        let denial = user_prompt_of(&bodies[3]);
+        assert!(denial.contains("finder budget exhausted"), "{denial}");
+        assert!(events.borrow().iter().any(|k| matches!(
+            k,
+            AgentEventKind::FinderDispatch { candidates, verified, dropped, .. }
+                if *candidates >= 1 && *verified == 1 && *dropped == 1
+        )));
+        assert_eq!(planner.finder_counts(), (1, 1, 1));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_finder_no_candidates_makes_no_model_call() {
+        // ADR-146 cheapness: a sweep with no candidates places
+        // no finder call at all; the Boss is told and plans.
+        let (root, short, _valid) = patch_lib_root("boss-finder-empty");
+        let dispatch = r#"{"finder":{"question":"where is the flux capacitor?","terms":["flux_capacitor_xyz"]},"done":false}"#;
+        let plan = format!(
+            "{{\"files\":[\"src/lib.rs\"],\"targets\":[{{\"file\":\"src/lib.rs\",\"block_hash\":\"{short}\"}}],\"verify\":\"true\",\"done\":false,\"recipe\":null}}"
+        );
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(dispatch)), (200, chat_body(&plan))]);
+        let (mut planner, events) = repair_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        let session = Session::new();
+        planner.boss_plan(&session).expect("empty finder then plan");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2);
+        let follow_up = user_prompt_of(&bodies[1]);
+        assert!(
+            follow_up.contains("no finder model call was made"),
+            "{follow_up}"
+        );
+        assert!(events.borrow().iter().any(|k| matches!(
+            k,
+            AgentEventKind::FinderDispatch { candidates, verified, .. }
+                if *candidates == 0 && *verified == 0
+        )));
+        assert_eq!(planner.finder_counts(), (0, 0, 0));
         let _ = std::fs::remove_dir_all(&root);
     }
 

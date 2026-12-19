@@ -676,7 +676,7 @@ impl ReasoningEffort {
             return configured;
         }
         match role {
-            "boss" | "code" | "debug" | "judge" => ReasoningEffort::Low,
+            "boss" | "code" | "debug" | "judge" | "finder" => ReasoningEffort::Low,
             _ => ReasoningEffort::Auto,
         }
     }

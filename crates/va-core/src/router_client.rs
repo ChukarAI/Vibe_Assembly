@@ -2090,7 +2090,7 @@ pub fn parse_v1_models(body: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Construct a live RouterAssignment covering all 6 roles from a model list using knowledge auto-combo.
+/// Construct a live RouterAssignment covering all 7 roles from a model list using knowledge auto-combo.
 pub fn assignment_from_models(models: &[String], source: &str) -> RouterAssignment {
     let assignments = crate::knowledge::auto_combo(models, 0.5);
     let mut roles = Vec::new();
@@ -3277,7 +3277,7 @@ mod tests {
         assert_eq!(models.len(), 4);
         let a = assignment_from_models(&models, "test gateway");
         assert!(a.is_live());
-        assert_eq!(a.roles.len(), 6, "all 6 roles must be assigned");
+        assert_eq!(a.roles.len(), 7, "all 7 roles must be assigned");
         let roles: Vec<&str> = a.roles.iter().map(|r| r.mode.as_str()).collect();
         assert!(roles.contains(&"boss"));
         assert!(roles.contains(&"code"));

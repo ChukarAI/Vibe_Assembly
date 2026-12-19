@@ -183,7 +183,8 @@ impl RoleScope {
     /// Boss plans but never touches the disk or a shell; Code writes but
     /// never runs a shell; Debug writes and runs verification commands
     /// (that is its job); Judge only ever reads; Agent writes release
-    /// notes but runs no shell; Chat only ever reads.
+    /// notes but runs no shell; Chat only ever reads; Finder only ever
+    /// ranks search candidates (ADR-146) — search-only by construction.
     pub fn default_for(role: &Role) -> Self {
         match role {
             Role::Boss => Self::read_only(),
@@ -192,6 +193,7 @@ impl RoleScope {
             Role::Judge => Self::read_only(),
             Role::Agent => Self::new(true, false),
             Role::Chat => Self::read_only(),
+            Role::Finder => Self::read_only(),
         }
     }
 }
@@ -278,6 +280,11 @@ impl RoleModel {
     /// The effective tool scope for this assignment: the explicit override
     /// when present, else the role's default.
     pub fn scope_for(&self, role: &Role) -> RoleScope {
+        // ADR-146: Finder is search-only by construction, not by
+        // configuration — a `tools` override cannot widen it.
+        if matches!(role, Role::Finder) {
+            return RoleScope::read_only();
+        }
         self.tools.unwrap_or_else(|| RoleScope::default_for(role))
     }
 }
@@ -1248,6 +1255,28 @@ mod tests {
         assert_eq!(parsed.limits.max_cost_micros, 500_000);
         assert_eq!(parsed.limits.run_timeout_ms, 600_000);
         assert_eq!(parsed.limits.max_depth, 2);
+    }
+
+    #[test]
+    fn finder_role_parses_with_read_only_default_scope() {
+        // ADR-146: finder is a first-class role in the map, and
+        // its default scope is search-only (no patch, no verify)
+        // even when the entry says nothing about tools.
+        let parsed = parse_agent_roles(
+            r#"{"version": 3, "roles": {"finder": {"model": "cheap-search-model"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.roles["finder"].model, "cheap-search-model");
+        let scope = parsed.role_scope("finder");
+        assert!(!scope.patch && !scope.verify);
+        // Even an explicit tools override cannot widen Finder.
+        let widened = parse_agent_roles(
+            r#"{"version": 3, "roles": {"finder": {"model": "m", "tools": {"patch": true, "verify": true}}}}"#,
+        )
+        .unwrap();
+        let scope = widened.role_scope("finder");
+        assert!(!scope.patch && !scope.verify);
+        assert_eq!(Role::parse("finder"), Some(Role::Finder));
     }
 
     #[test]

@@ -35,6 +35,7 @@ pub mod engine;
 pub mod envelope;
 pub mod eval;
 pub mod experience;
+pub mod finder;
 pub mod judge;
 pub mod live_planner;
 pub mod patcher;

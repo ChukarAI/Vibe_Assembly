@@ -1484,6 +1484,15 @@ pub struct RunSummary {
     /// a budget charge (ADR-102), counted from the event log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub duplicate_orientation: u32,
+    /// Finder dispatches (ADR-146), counted from the event log:
+    /// dispatches, locations verified against the workspace,
+    /// claims dropped by verification.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub finder_dispatches: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub finder_verified: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub finder_dropped: u32,
     /// Stale-running recoveries (ADR-103), counted from the log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stale_recoveries: u32,
@@ -1610,6 +1619,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut code_reads = 0u32;
     let mut graph_queries = 0u32;
     let mut duplicate_orientation = 0u32;
+    let mut finder_dispatches = 0u32;
+    let mut finder_verified = 0u32;
+    let mut finder_dropped = 0u32;
     let mut stale_recoveries = 0u32;
     let mut test_selection = String::new();
     let mut gate_baseline = String::new();
@@ -1684,6 +1696,13 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                 } else {
                     graph_queries += 1;
                 }
+            }
+            AgentEventKind::FinderDispatch {
+                verified, dropped, ..
+            } => {
+                finder_dispatches += 1;
+                finder_verified += *verified as u32;
+                finder_dropped += *dropped as u32;
             }
             AgentEventKind::StaleRunRecovered { .. } => stale_recoveries += 1,
             AgentEventKind::TestSelection {
@@ -2082,6 +2101,11 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     if graph_queries > 0 {
         lines.push(format!("graph queries: {graph_queries}"));
     }
+    if finder_dispatches > 0 {
+        lines.push(format!(
+            "finder dispatches: {finder_dispatches} ({finder_verified} location(s) verified, {finder_dropped} claim(s) dropped)"
+        ));
+    }
     if stale_recoveries > 0 {
         lines.push(format!("stale-run recoveries: {stale_recoveries}"));
     }
@@ -2192,6 +2216,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         code_reads,
         graph_queries,
         duplicate_orientation,
+        finder_dispatches,
+        finder_verified,
+        finder_dropped,
         stale_recoveries,
         test_selection,
         gate_baseline,
