@@ -392,6 +392,13 @@ and the MCP-first agent binary.
   release workflow refuses DRAFT-marked notes, compares each
   staged binary's `--version` to the workspace version, and
   a re-publish over an existing release ends published.
+- **Malformed patch shapes re-prompt (ADR-183):** a block patch
+  naming an unknown block hash (with no anchor) or a file that
+  cannot be read no longer aborts the whole run at parse time:
+  nothing from the reply is applied, the coder gets one
+  corrective re-prompt naming the hash/file and the fix, and
+  only a repeat aborts. An unknown hash is still never guessed
+  into a block, and an anchored patch still resolves by anchor.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

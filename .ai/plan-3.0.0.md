@@ -221,6 +221,13 @@ sync stays labelled beta and the bundle moves as a file.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md`
   (verify refuses it), dispatch the
+- **Wave 98, DONE (ADR-183):** malformed patch shapes (unknown
+  block hash, unreadable patch file) earn one corrective
+  re-prompt instead of aborting the run at parse time (ADR-180
+  limitation); repeat aborts, anchored unknown hashes still
+  resolve by anchor. Release notes and this plan current to
+  ADR-183.
+- **Launch day (owner):** version bump 2.9.0 → 3.0.0, dispatch the
   Release workflow once as a dry run and inspect the
   `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0
   (release workflow verify job requires tag == workspace version ==

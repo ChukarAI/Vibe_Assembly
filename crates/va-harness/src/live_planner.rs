@@ -1221,9 +1221,11 @@ enum CodeOutcome {
     /// aimed at a file outside this step's allowlist, or more
     /// patches than the return cap), the rewrite offer
     /// (ADR-177, a rewrite that was not offered, is over the cap,
-    /// is empty, or names an unreadable file), or the hashline
+    /// is empty, or names an unreadable file), the hashline
     /// anchor shape (ADR-180, a start/end anchor that is not
-    /// `line#4-hex-hash`). Nothing from the
+    /// `line#4-hex-hash`), or the block-patch shape (ADR-183, an
+    /// unknown block hash with no anchor, or a patch file that
+    /// cannot be read). Nothing from the
     /// reply is applied. One
     /// corrective re-prompt names the bound; a repeat becomes an
     /// abort carrying `abort_reason` — for a scope escape that
@@ -1234,6 +1236,17 @@ enum CodeOutcome {
         detail: String,
         abort_reason: String,
     },
+}
+
+/// A parse-time refusal of one edit shape (ADR-177/180/181) as
+/// a return violation: the detail states nothing was applied,
+/// the abort reason is the refusal itself, so a repeat after
+/// the one corrective re-prompt aborts naming the same fault.
+fn return_violation(detail: String) -> CodeOutcome {
+    CodeOutcome::ReturnViolation {
+        detail: format!("{detail}. Nothing from that reply was applied"),
+        abort_reason: detail,
+    }
 }
 
 /// Orientation budget per answering model in one code call
@@ -7632,10 +7645,11 @@ impl LiveRouterPlanner {
             if matches!(outcome, CodeOutcome::ReturnViolation { .. })
                 && !return_violation_reprompt_used
             {
-                // ADR-136/177/180: the reply broke a stated
+                // ADR-136/177/180/181: the reply broke a stated
                 // capability (patch outside the allowlist, over
-                // the return cap, a refused rewrite, or a
-                // malformed hashline anchor) and nothing from it
+                // the return cap, a refused rewrite, a malformed
+                // hashline anchor, or a malformed block patch)
+                // and nothing from it
                 // was applied. One
                 // corrective re-prompt names the bound — the coder
                 // re-issues inside scope, or aborts naming the
@@ -8483,10 +8497,26 @@ impl LiveRouterPlanner {
         let mut patches = Vec::new();
         self.response_files.clear();
         let had_patches_array = value.get("patches").and_then(Value::as_array).is_some();
+        // ADR-183: a malformed block-patch shape (an unknown
+        // block hash with no anchor to resolve by, or a patch
+        // file that cannot be read) is a reply breaking a stated
+        // shape, exactly like a malformed hashline anchor
+        // (ADR-180) or a refused rewrite (ADR-177): nothing from
+        // the reply is applied and the coder gets one corrective
+        // re-prompt naming the hash/file and the fix, instead of
+        // the whole run aborting on an invented hash or a typo'd
+        // path. A repeat aborts with the same reason through the
+        // ordinary arm. An unknown hash WITH an anchor is not
+        // malformed: the anchor resolves it (ADR-088), unchanged.
         if let Some(list) = value.get("patches").and_then(Value::as_array) {
             for item in list {
-                if let Some(action) = self.parse_patch(item)? {
-                    patches.push(action);
+                match self.parse_patch(item) {
+                    Ok(Some(action)) => patches.push(action),
+                    Ok(None) => {}
+                    Err(EngineError::Aborted(detail)) => {
+                        return Ok(return_violation(detail));
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -8513,18 +8543,22 @@ impl LiveRouterPlanner {
                     Ok(Some(action)) => patches.push(action),
                     Ok(None) => {}
                     Err(EngineError::Aborted(detail)) => {
-                        return Ok(CodeOutcome::ReturnViolation {
-                            detail: format!("{detail}. Nothing from that reply was applied"),
-                            abort_reason: detail,
-                        });
+                        return Ok(return_violation(detail));
                     }
                     Err(error) => return Err(error),
                 }
             }
         }
         if !had_patches_array && patches.is_empty() && value.get("target_hash").is_some() {
-            if let Some(action) = self.parse_patch(value)? {
-                patches.push(action);
+            // ADR-183: the single-patch shape takes the same
+            // corrective path as the patches array above.
+            match self.parse_patch(value) {
+                Ok(Some(action)) => patches.push(action),
+                Ok(None) => {}
+                Err(EngineError::Aborted(detail)) => {
+                    return Ok(return_violation(detail));
+                }
+                Err(error) => return Err(error),
             }
         }
         // A rewrite replaces its whole file, so patches for that same
@@ -8546,10 +8580,7 @@ impl LiveRouterPlanner {
             Some(item) => match self.parse_rewrite(item) {
                 Ok(rewrite) => rewrite,
                 Err(EngineError::Aborted(detail)) => {
-                    return Ok(CodeOutcome::ReturnViolation {
-                        detail: format!("{detail}. Nothing from that reply was applied"),
-                        abort_reason: detail,
-                    });
+                    return Ok(return_violation(detail));
                 }
                 Err(error) => return Err(error),
             },
@@ -9365,6 +9396,11 @@ impl LiveRouterPlanner {
         Ok(outcome)
     }
 
+    /// Parse one block patch. Fail-closed: an unreadable patch
+    /// file, or an unknown block hash with no anchor, is refused
+    /// naming the file/hash and the fix; the caller turns that
+    /// refusal into one corrective re-prompt (ADR-183), and only
+    /// a repeat aborts. A missing field simply means "no edit".
     fn parse_patch(&mut self, item: &Value) -> Result<Option<Action>, EngineError> {
         let file = item
             .get("file")
@@ -9405,7 +9441,10 @@ impl LiveRouterPlanner {
         }
         let full = self.config.repo_root.join(&file);
         let content = std::fs::read_to_string(&full).map_err(|e| {
-            EngineError::Aborted(format!("cannot read {}: {e}", display_rel_path(&file)))
+            EngineError::Aborted(format!(
+                "cannot read patch file {}: {e} - patch only a file this step shows, spelled exactly as shown",
+                display_rel_path(&file)
+            ))
         })?;
         let resolved = hash_text
             .as_deref()
@@ -9420,7 +9459,7 @@ impl LiveRouterPlanner {
                 Some(_) => (PatchOp::new(u64::MAX, replacement), None),
                 None => {
                     return Err(EngineError::Aborted(format!(
-                        "code referenced unknown block hash `{}` in {}",
+                        "code referenced unknown block hash `{}` in {} - copy a block hash exactly as shown for that file (never invent or adjust one), or read the file first",
                         hash_text.as_deref().unwrap_or_default(),
                         display_rel_path(&file)
                     )));
@@ -27084,6 +27123,258 @@ mod tests {
             std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
             BROKEN_LIB,
             "the refused hashline edit never lands"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unknown_block_hash_recovers_after_reprompt() {
+        // ADR-183: an invented block hash (no anchor) used to
+        // abort the whole run at parse time. Now the corrective
+        // re-prompt names the hash and the fix, and the same
+        // coder's patch against a shown hash proceeds.
+        let root = broken_lib_root("unknown-hash-recover");
+        let known: Vec<String> = segment_blocks(BROKEN_LIB)
+            .iter()
+            .map(|b| format!("{:04X}", (b.hash >> 48) as u16))
+            .collect();
+        let unknown = ["0000", "1111", "2222", "3333", "4444", "5555"]
+            .into_iter()
+            .find(|c| !known.iter().any(|k| k == c))
+            .expect("a hash no block carries");
+        let bad = serde_json::json!({
+            "patches": [{
+                "file": "src/lib.rs",
+                "target_hash": unknown,
+                "replacement": "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}"
+            }],
+            "done": false,
+            "abort": null
+        })
+        .to_string();
+        let good = serde_json::json!({
+            "patches": [{
+                "file": "src/lib.rs",
+                "target_hash": "F9AA",
+                "replacement": "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}"
+            }],
+            "done": false,
+            "abort": null
+        })
+        .to_string();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&bad)), (200, chat_body(&good))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the re-prompted block patch proceeds");
+        server.join().expect("fake Router thread");
+        assert!(
+            matches!(action, Action::Patch { .. }),
+            "expected the block patch, got {action:?}"
+        );
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "one refusal, one recovery");
+        let reprompt = user_prompt_of(&bodies[1]);
+        assert!(
+            reprompt.contains(unknown)
+                && reprompt.contains("unknown block hash")
+                && reprompt.contains("src/lib.rs")
+                && reprompt.contains("never invent or adjust one")
+                && reprompt.contains("Nothing from that reply was applied"),
+            "re-prompt names the hash, file and fix: {reprompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_patch_file_recovers_after_reprompt() {
+        // ADR-183: a patch aimed at a file that cannot be read
+        // (here: it does not exist) used to abort the whole run
+        // at parse time. Now the corrective re-prompt names the
+        // file, and the same coder's in-scope patch proceeds.
+        let root = broken_lib_root("unreadable-patch-recover");
+        let bad = serde_json::json!({
+            "patches": [{
+                "file": "src/missing.rs",
+                "anchor": "pub fn greet(name: &str) -> String {",
+                "replacement": "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}"
+            }],
+            "done": false,
+            "abort": null
+        })
+        .to_string();
+        let good = serde_json::json!({
+            "patches": [{
+                "file": "src/lib.rs",
+                "target_hash": "F9AA",
+                "replacement": "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}"
+            }],
+            "done": false,
+            "abort": null
+        })
+        .to_string();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&bad)), (200, chat_body(&good))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the re-prompted block patch proceeds");
+        server.join().expect("fake Router thread");
+        assert!(
+            matches!(action, Action::Patch { .. }),
+            "expected the block patch, got {action:?}"
+        );
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "one refusal, one recovery");
+        let reprompt = user_prompt_of(&bodies[1]);
+        assert!(
+            reprompt.contains("cannot read patch file src/missing.rs")
+                && reprompt.contains("patch only a file this step shows")
+                && reprompt.contains("Nothing from that reply was applied"),
+            "re-prompt names the file and fix: {reprompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_patch_shape_repeat_aborts_file_untouched() {
+        // ADR-183: the re-prompt is spent once, shared across
+        // shapes; a second malformed patch in the same code call
+        // aborts with the same reason and nothing is ever applied.
+        for (tag, bad, needle) in [
+            (
+                "unknown-hash-repeat",
+                serde_json::json!({
+                    "patches": [{
+                        "file": "src/lib.rs",
+                        "target_hash": "ZZZZ",
+                        "replacement": "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}"
+                    }],
+                    "done": false,
+                    "abort": null
+                })
+                .to_string(),
+                "unknown block hash `ZZZZ`",
+            ),
+            (
+                "unreadable-patch-repeat",
+                serde_json::json!({
+                    "patches": [{
+                        "file": "src/missing.rs",
+                        "anchor": "pub fn greet(name: &str) -> String {",
+                        "replacement": "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}"
+                    }],
+                    "done": false,
+                    "abort": null
+                })
+                .to_string(),
+                "cannot read patch file src/missing.rs",
+            ),
+        ] {
+            let root = broken_lib_root(tag);
+            let (port, server, bodies) =
+                run_fake_router_capturing(vec![(200, chat_body(&bad)), (200, chat_body(&bad))]);
+            let (mut planner, _events) = broken_lib_planner(&root, port);
+            let session = Session::new();
+            match planner.code_action(&session) {
+                Ok(Action::Abort { reason, .. }) => {
+                    assert!(reason.contains(needle), "reason: {reason}");
+                }
+                other => panic!("expected Abort({needle}), got {other:?}"),
+            }
+            server.join().expect("fake Router thread");
+            assert_eq!(
+                bodies.lock().unwrap().len(),
+                2,
+                "exactly one corrective re-prompt"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+                BROKEN_LIB,
+                "the refused patch never lands"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn malformed_patch_shapes_violate_not_abort() {
+        // ADR-183 at the interpret seam: unknown hash (array and
+        // single-patch shapes) and unreadable patch file are
+        // return violations naming the fault, never parse aborts;
+        // an unknown hash WITH an anchor still resolves by anchor
+        // (ADR-088), unchanged.
+        let root = broken_lib_root("patch-shape-violate");
+        let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/lib.rs"),
+            block_hash: None,
+        }];
+        let session = Session::new();
+        for (value, needle) in [
+            (
+                serde_json::json!({"patches": [{
+                    "file": "src/lib.rs",
+                    "target_hash": "ZZZZ",
+                    "replacement": "pub fn greet(name: &str) -> String { String::new() }"
+                }]}),
+                "unknown block hash `ZZZZ`",
+            ),
+            (
+                serde_json::json!({
+                    "file": "src/lib.rs",
+                    "target_hash": "ZZZZ",
+                    "replacement": "pub fn greet(name: &str) -> String { String::new() }"
+                }),
+                "unknown block hash `ZZZZ`",
+            ),
+            (
+                serde_json::json!({"patches": [{
+                    "file": "src/missing.rs",
+                    "anchor": "pub fn greet(name: &str) -> String {",
+                    "replacement": "pub fn greet(name: &str) -> String { String::new() }"
+                }]}),
+                "cannot read patch file src/missing.rs",
+            ),
+        ] {
+            match planner
+                .interpret_code_value(&value, &session)
+                .expect("interpret")
+            {
+                CodeOutcome::ReturnViolation {
+                    detail,
+                    abort_reason,
+                } => {
+                    assert!(
+                        detail.contains(needle)
+                            && detail.contains("Nothing from that reply was applied"),
+                        "violation names the fault: {detail}"
+                    );
+                    assert!(
+                        abort_reason.contains(needle),
+                        "repeat abort names the fault: {abort_reason}"
+                    );
+                }
+                _ => panic!("malformed patch shape must violate, not abort: {needle}"),
+            }
+        }
+        let anchored = serde_json::json!({"patches": [{
+            "file": "src/lib.rs",
+            "target_hash": "ZZZZ",
+            "anchor": "pub fn greet(name: &str) -> String {",
+            "replacement": "pub fn greet(name: &str) -> String {"
+        }]});
+        assert!(
+            matches!(
+                planner
+                    .interpret_code_value(&anchored, &session)
+                    .expect("interpret"),
+                CodeOutcome::Actions(_)
+            ),
+            "unknown hash with an anchor resolves by anchor"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
