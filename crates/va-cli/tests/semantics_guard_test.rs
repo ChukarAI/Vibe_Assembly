@@ -445,6 +445,7 @@ struct ArgSpec {
     ty: String,
     minimum: Option<u64>,
     maximum: Option<u64>,
+    max_items: Option<u64>,
     default: Option<String>,
     enum_raw: Option<String>,
     description: String,
@@ -604,6 +605,7 @@ fn catalog_args() -> Vec<ArgSpec> {
                 ty: unquote(&ty),
                 minimum: get("minimum").and_then(|v| v.parse().ok()),
                 maximum: get("maximum").and_then(|v| v.parse().ok()),
+                max_items: get("maxItems").and_then(|v| v.parse().ok()),
                 default: get("default").map(|v| unquote(&v)),
                 enum_raw: get("enum"),
                 description: get("description").map(|v| unquote(&v)).unwrap_or_default(),
@@ -735,9 +737,11 @@ fn default_claims(text: &str) -> BTreeSet<String> {
 #[test]
 fn catalog_schema_and_prose_state_the_same_ranges_and_defaults() {
     let specs = catalog_args();
-    // Arguments whose prose carries ranges/defaults for NESTED
-    // fields (role/limit objects) or a string length (run_id), so
-    // the schema itself has no single minimum/maximum/default.
+    // Arguments whose prose ALSO carries ranges/defaults for
+    // their nested fields (role/limit objects, machine-readable
+    // in the nested schema since ADR-192 and pinned below) or a
+    // string length (run_id), so the parent schema itself has no
+    // single minimum/maximum/default.
     type Nested = (
         &'static str,
         &'static str,
@@ -1101,6 +1105,113 @@ fn catalog_ranges_and_defaults_match_their_producers() {
             "agent_roles description must state {claim}"
         );
     }
+
+    // Nested roles/limits schema (ADR-192): the inner fields are
+    // catalog arguments in their own right now, pinned to the
+    // same producers as their top-level twins. `arg` finds the
+    // first spec of a key within the tool; the duplicated
+    // max_cost_micros (role + limits) states minimum 0 in both.
+    let roles_tool = "vibe_assembly_agent_roles";
+    expect_range(roles_tool, "max_steps", steps.0, steps.1);
+    expect_range(roles_tool, "run_timeout_ms", timeout.0, timeout.1);
+    expect_range(
+        roles_tool,
+        "max_depth",
+        1,
+        const_value(roles, "MAX_DEPTH_LIMIT"),
+    );
+    expect_range(
+        roles_tool,
+        "transport_retry_budget_ms",
+        transport_lo,
+        transport_hi,
+    );
+    expect_range(roles_tool, "max_tokens", 1, max_tokens_hi);
+    expect_range(roles_tool, "call_timeout_ms", call_lo, call_hi);
+    assert_eq!(
+        arg(&specs, roles_tool, "max_cost_micros").minimum,
+        Some(0),
+        "nested max_cost_micros floor is 0 (0 = no cap)"
+    );
+    // Omitted limits keep current values, so a nested schema
+    // default would lie about resetting an existing map; the
+    // fresh-map values live in the parent prose, pinned above.
+    for key in [
+        "max_steps",
+        "run_timeout_ms",
+        "max_depth",
+        "transport_retry_budget_ms",
+    ] {
+        assert_eq!(
+            arg(&specs, roles_tool, key).default,
+            None,
+            "nested limits.{key} omitted keeps the current value; no schema default"
+        );
+    }
+    // Effort: canonical values plus the aliases the producer
+    // parser accepts, defaulting to auto when omitted.
+    let effort = arg(&specs, roles_tool, "effort");
+    assert_eq!(effort.default.as_deref(), Some("auto"));
+    let modes = read("crates/va-core/src/modes.rs");
+    let effort_enum = effort.enum_raw.clone().expect("effort states its enum");
+    for value in [
+        "auto", "minimal", "low", "fast", "medium", "balanced", "high", "deep", "xhigh", "x-high",
+        "max",
+    ] {
+        assert!(
+            effort_enum.contains(&format!("\"{value}\"")),
+            "effort enum must carry producer value {value}: {effort_enum}"
+        );
+        assert!(
+            modes.contains(&format!("\"{value}\"")),
+            "modes.rs producer must accept effort {value}"
+        );
+    }
+    assert!(
+        mcp.contains("None => ReasoningEffort::Auto"),
+        "handler producer: omitted effort resets to auto"
+    );
+    // A given tools object replaces the scope whole from
+    // read-only, so patch/verify default false inside it.
+    for key in ["patch", "verify"] {
+        assert_eq!(
+            arg(&specs, roles_tool, key).default.as_deref(),
+            Some("false"),
+            "nested tools.{key} defaults false inside a given tools object"
+        );
+    }
+    assert!(
+        mcp.contains("let mut scope = RoleScope::read_only();"),
+        "handler producer: a given tools object starts read-only"
+    );
+    // Array caps from their producers.
+    assert_eq!(
+        arg(&specs, roles_tool, "fallbacks").max_items,
+        Some(const_value(roles, "MAX_FALLBACKS")),
+        "fallbacks maxItems must equal MAX_FALLBACKS"
+    );
+    let roles_src = read(roles);
+    assert!(
+        roles_src.contains("arr.len() > 64"),
+        "gate_exclude_packages producer cap must exist in agent_roles.rs"
+    );
+    assert_eq!(
+        arg(&specs, roles_tool, "gate_exclude_packages").max_items,
+        Some(64),
+        "gate_exclude_packages maxItems must equal the producer cap"
+    );
+    // Unknown nested keys refuse: role entry, its tools object,
+    // and limits each close their key set in the schema (the
+    // top level is closed programmatically for every tool).
+    assert_eq!(
+        mcp.matches("\"additionalProperties\": false").count(),
+        3,
+        "nested roles/tools/limits schemas must each state additionalProperties false"
+    );
+    assert!(
+        mcp.contains("\"required\": [\"model\"]"),
+        "a nested role entry must require model in the schema"
+    );
 }
 
 fn grouped(n: u64) -> String {

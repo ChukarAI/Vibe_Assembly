@@ -903,6 +903,19 @@ fn field_u64(value: &Value, key: &str, context: &str) -> Result<u64, SyncError> 
     })
 }
 
+/// A bundle count as `usize`, checked: on a 32-bit build a
+/// crafted count of 4294967297 truncated to 1 and could match a
+/// one-entry bundle it never described. Out of range is corrupt,
+/// exactly like a count that disagrees with the entries.
+fn field_usize(value: &Value, key: &str, context: &str) -> Result<usize, SyncError> {
+    let n = field_u64(value, key, context)?;
+    usize::try_from(n).map_err(|_| {
+        corrupt(format!(
+            "{context} field `{key}` count {n} exceeds this build's addressable entries"
+        ))
+    })
+}
+
 /// A manifest path is safe to state and (with contents +
 /// explicit flag) to write: relative, forward-slash, no
 /// empty/`.`/`..` component, never inside an excluded or
@@ -1158,8 +1171,8 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
         .as_bool()
         .ok_or_else(|| corrupt("bundle header field `includes_contents` is not a boolean"))?;
     let counts = field(&header, "counts", "bundle header")?.clone();
-    let expected_chats = field_u64(&counts, "chats", "bundle header counts")? as usize;
-    let expected_runs = field_u64(&counts, "runs", "bundle header counts")? as usize;
+    let expected_chats = field_usize(&counts, "chats", "bundle header counts")?;
+    let expected_runs = field_usize(&counts, "runs", "bundle header counts")?;
     let expected_manifest_raw = field_u64(&counts, "manifest_files", "bundle header counts")?;
     if expected_manifest_raw > MAX_MANIFEST_FILES as u64 {
         return Err(invalid(format!(
@@ -1167,7 +1180,11 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
              {MAX_MANIFEST_FILES}-file manifest cap an honest export enforces"
         )));
     }
-    let expected_manifest = expected_manifest_raw as usize;
+    let expected_manifest = usize::try_from(expected_manifest_raw).map_err(|_| {
+        corrupt(format!(
+            "bundle header counts {expected_manifest_raw} manifest files, beyond this build's addressable entries"
+        ))
+    })?;
 
     // Trailer last; everything before it is checksummed.
     let trailer = parse_line(lines[lines.len() - 1], lines.len())?;
@@ -1176,7 +1193,7 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
             "last line is not a sync_bundle_trailer; the bundle is truncated",
         ));
     }
-    let entry_count = field_u64(&trailer, "entry_count", "bundle trailer")? as usize;
+    let entry_count = field_usize(&trailer, "entry_count", "bundle trailer")?;
     let bundle_checksum = field_str(&trailer, "bundle_checksum", "bundle trailer")?.to_string();
     let entry_lines = &lines[1..lines.len() - 1];
     if entry_count != entry_lines.len() {
@@ -2210,5 +2227,22 @@ mod tests {
         assert!(!imported.changed);
         cleanup(&source);
         cleanup(&target);
+    }
+
+    #[test]
+    fn bundle_counts_are_checked_conversions() {
+        // ADR-192: a crafted count past usize truncated on
+        // 32-bit builds and could match a small bundle.
+        let counts = serde_json::json!({ "chats": 4294967297u64, "runs": 2 });
+        assert_eq!(
+            field_usize(&counts, "chats", "test counts").unwrap(),
+            usize::try_from(4294967297u64).unwrap_or(usize::MAX)
+        );
+        assert_eq!(field_usize(&counts, "runs", "test counts").unwrap(), 2);
+        let huge = serde_json::json!({ "chats": u64::MAX });
+        match field_usize(&huge, "chats", "test counts") {
+            Ok(n) => assert_eq!(n, usize::MAX, "64-bit usize holds u64::MAX exactly"),
+            Err(e) => assert_eq!(e.kind, "corrupt_bundle"),
+        }
     }
 }

@@ -315,6 +315,16 @@ sync stays labelled beta and the bundle moves as a file.
   u32 truncation (run/plan/resume/roles-set), top_n bounded
   1..=500 before any fetch, repomap zero budget refuses.
   Release notes and this plan current to ADR-191.
+- **Wave 107, DONE (ADR-192):** nested roles/limits argument
+  schema closing the ADR-191 limit: inner ranges, effort enum
+  with producer aliases, tools defaults, fallbacks/gate caps,
+  and closed key sets machine-readable in the slim tools/list;
+  validation recurses and refuses nested mistakes with the exact
+  dotted path, while top-level structured refusals stay
+  handler-owned. Checked-conversion audit: lock pid truncation
+  (pid 1 / kill(-1, 0)), sync-bundle counts, SCIP field/length,
+  WinHTTP body/status fail closed; diagnostic/SCIP lines
+  saturate. Release notes and this plan current to ADR-192.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

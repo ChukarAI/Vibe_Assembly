@@ -523,6 +523,18 @@ and the MCP-first agent binary.
   `max_steps` above u32::MAX no longer truncates to a valid 1;
   `top_n` is bounded 1..=500 and a zero repomap budget refuses,
   each with the range named instead of a silent empty result.
+- **Nested roles/limits schema + checked conversions
+  (ADR-192):** the role map's inner arguments state their ranges
+  machine-readably in the slim `tools/list` (limits bounds, role
+  `max_tokens`/`call_timeout_ms`, effort values including the
+  accepted aliases, fallback and gate-exclusion caps, closed key
+  sets), and a nested mistake refuses with its exact path
+  (`limits.max_steps`, `roles.code.max_tokens`) instead of a
+  guess inside the parent object. Omitted effort resetting to
+  `auto` and a given `tools` object replacing the scope whole
+  are now stated where the call is formed. A crafted lock pid,
+  sync-bundle count, SCIP field/length, or WinHTTP status can no
+  longer wrap into a plausible small value.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

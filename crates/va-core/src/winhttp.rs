@@ -229,14 +229,18 @@ mod imp {
             }
 
             let body_bytes = body.as_bytes();
+            // Checked: a body past u32::MAX truncated its stated
+            // length and WinHTTP sent a prefix as the whole body.
+            let body_len = u32::try_from(body_bytes.len())
+                .map_err(|_| "send request: body exceeds the WinHTTP length limit".to_string())?;
             step(
                 WinHttpSendRequest(
                     request_handle.0,
                     ptr::null(),
                     0,
                     body_bytes.as_ptr(),
-                    body_bytes.len() as u32,
-                    body_bytes.len() as u32,
+                    body_len,
+                    body_len,
                     0,
                 ) != 0,
                 "send request",
@@ -305,7 +309,10 @@ mod imp {
             }
 
             Ok(HttpsResponse {
-                status: status as u16,
+                // Checked: a wrapped status could read as a
+                // plausible 200 the endpoint never sent.
+                status: u16::try_from(status)
+                    .map_err(|_| format!("query status: implausible status {status}"))?,
                 headers: response_headers,
                 body: String::from_utf8_lossy(&bytes).into_owned(),
             })

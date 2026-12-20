@@ -335,14 +335,20 @@ fn parse_json_compiler_message(msg: &serde_json::Value) -> Option<RawDiagnostic>
         .or_else(|| spans.first())?;
 
     let file_name = primary_span.get("file_name").and_then(|v| v.as_str())?;
+    // Saturating, never truncating: on a 32-bit build a crafted
+    // line_start of 4294967297 cast to line 1 and pinned the
+    // diagnostic on the wrong line; usize::MAX stays past every
+    // real file, which is the honest reading of that input.
     let line_start = primary_span
         .get("line_start")
         .and_then(|v| v.as_u64())
-        .unwrap_or(1) as usize;
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+        .unwrap_or(1);
     let line_end = primary_span
         .get("line_end")
         .and_then(|v| v.as_u64())
-        .unwrap_or(line_start as u64) as usize;
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+        .unwrap_or(line_start);
 
     Some(RawDiagnostic {
         file_path: PathBuf::from(file_name),
@@ -575,5 +581,32 @@ mod tests {
         assert_eq!(line, 10);
         assert_eq!(level, "error");
         assert_eq!(message, "expected: Token");
+    }
+
+    #[test]
+    fn huge_compiler_line_numbers_saturate_never_wrap() {
+        // ADR-192: on a 32-bit build 4294967297 truncated to
+        // line 1; saturating keeps it past every real file.
+        let msg = serde_json::json!({
+            "level": "error",
+            "message": "boom",
+            "spans": [{
+                "file_name": "src/lib.rs",
+                "is_primary": true,
+                "line_start": 4294967297u64,
+                "line_end": 4294967298u64
+            }]
+        });
+        let raw = parse_json_compiler_message(&msg).expect("diagnostic parses");
+        assert_eq!(
+            raw.line_start,
+            usize::try_from(4294967297u64).unwrap_or(usize::MAX)
+        );
+        assert!(
+            raw.line_start > 1,
+            "wrapped to a real line: {}",
+            raw.line_start
+        );
+        assert!(raw.line_end >= raw.line_start);
     }
 }

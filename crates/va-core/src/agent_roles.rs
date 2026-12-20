@@ -951,7 +951,11 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                             "invalid {AGENT_ROLES_FILE}: `max_steps` must be 1..={MAX_STEPS_LIMIT}"
                         ));
                     }
-                    out.limits.max_steps = n as u32;
+                    out.limits.max_steps = u32::try_from(n).map_err(|_| {
+                        format!(
+                            "invalid {AGENT_ROLES_FILE}: `max_steps` must be 1..={MAX_STEPS_LIMIT}"
+                        )
+                    })?;
                 }
                 "max_cost_micros" => out.limits.max_cost_micros = n,
                 "run_timeout_ms" => {
@@ -982,7 +986,11 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                             "invalid {AGENT_ROLES_FILE}: `max_depth` must be 1..={MAX_DEPTH_LIMIT}"
                         ));
                     }
-                    out.limits.max_depth = n as u32;
+                    out.limits.max_depth = u32::try_from(n).map_err(|_| {
+                        format!(
+                            "invalid {AGENT_ROLES_FILE}: `max_depth` must be 1..={MAX_DEPTH_LIMIT}"
+                        )
+                    })?;
                 }
                 other => {
                     return Err(format!(

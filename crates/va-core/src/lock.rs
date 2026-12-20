@@ -56,12 +56,18 @@ pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    // Unix signal 0 check
+    // Unix signal 0 check. Checked, never a truncating cast: a
+    // recorded pid above i32::MAX cast to a negative i32, and
+    // kill(-1, 0) probes every process the caller may signal —
+    // a corrupt lockfile must read as dead, not as that probe.
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
     unsafe {
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
-        kill(pid as i32, 0) == 0
+        kill(pid, 0) == 0
     }
 }
 
@@ -198,7 +204,14 @@ pub fn check_task_lock(root: &Path) -> LockStatus {
     };
 
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-        let pid = val.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        // Checked: 4294967297 truncated to pid 1 (init, always
+        // alive) and the lock read as held forever. An
+        // out-of-range pid is unknown (0), which reads stale.
+        let pid = val
+            .get("pid")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
         let holder = val
             .get("holder")
             .and_then(|v| v.as_str())
@@ -407,6 +420,27 @@ mod tests {
         assert!(err_msg.contains("ADR-007"));
 
         lock.release();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_of_range_recorded_pid_reads_stale_never_truncated() {
+        // ADR-192: 4294967297 truncated to pid 1 (init, always
+        // alive) and held the lock forever; a pid above i32::MAX
+        // cast negative for kill(). Both read dead/stale now.
+        assert!(!is_pid_alive(u32::MAX));
+        let dir = std::env::temp_dir().join(format!("va-lock-huge-pid-{}", std::process::id()));
+        let ai = dir.join(".ai");
+        let _ = fs::create_dir_all(&ai);
+        fs::write(
+            lock_path(&dir),
+            r#"{"pid": 4294967297, "holder": "crafted", "acquired_at": ""}"#,
+        )
+        .unwrap();
+        match check_task_lock(&dir) {
+            LockStatus::Stale(info) => assert_eq!(info.pid, 0),
+            other => panic!("crafted pid must read stale, got {other:?}"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

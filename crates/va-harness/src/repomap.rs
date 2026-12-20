@@ -4059,7 +4059,10 @@ fn parse_scip_edges(bytes: &[u8], map: &RepoMap) -> Result<Vec<RepoEdge>, String
                                 if let Some(packed) = ovalue {
                                     let mut pos = 0;
                                     if let Some(first) = proto_varint(packed, &mut pos) {
-                                        occ.line = first as u32;
+                                        // Saturating: a wrapped line
+                                        // could land on a real block;
+                                        // u32::MAX matches nothing.
+                                        occ.line = u32::try_from(first).unwrap_or(u32::MAX);
                                     }
                                 }
                             }
@@ -4191,7 +4194,10 @@ fn proto_fields(bytes: &[u8]) -> Result<Vec<ProtoField<'_>>, String> {
     let mut pos = 0usize;
     while pos < bytes.len() {
         let tag = proto_varint(bytes, &mut pos).ok_or("scip: truncated tag")?;
-        let field = (tag >> 3) as u32;
+        // Checked: a crafted tag whose field number wraps u32
+        // could masquerade as a known field (1/2/3) and inject a
+        // document or occurrence the index never declared.
+        let field = u32::try_from(tag >> 3).map_err(|_| "scip: field number overflow")?;
         match tag & 0x7 {
             0 => {
                 let start = pos;
@@ -4199,7 +4205,11 @@ fn proto_fields(bytes: &[u8]) -> Result<Vec<ProtoField<'_>>, String> {
                 fields.push((field, Some(&bytes[start..pos])));
             }
             2 => {
-                let len = proto_varint(bytes, &mut pos).ok_or("scip: truncated length")? as usize;
+                // Checked: on a 32-bit build a wrapped length
+                // passed the past-end check with a short slice.
+                let len =
+                    usize::try_from(proto_varint(bytes, &mut pos).ok_or("scip: truncated length")?)
+                        .map_err(|_| "scip: length overflow")?;
                 let end = pos.checked_add(len).ok_or("scip: length overflow")?;
                 if end > bytes.len() {
                     return Err("scip: length past end".to_string());
@@ -5174,5 +5184,35 @@ mod edge_tests {
             &[],
         );
         assert!(rejected.contains("rejected"), "{rejected}");
+    }
+
+    #[test]
+    fn scip_proto_field_and_length_overflow_fail_closed() {
+        // ADR-192: a tag whose field number wraps u32 must not
+        // masquerade as field 2; a length past usize must not
+        // wrap into a short slice that passes the end check.
+        fn varint(mut n: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let byte = (n & 0x7f) as u8;
+                n >>= 7;
+                if n == 0 {
+                    out.push(byte);
+                    return out;
+                }
+                out.push(byte | 0x80);
+            }
+        }
+        // Field number 2 + 2^32, wire type 2, empty payload.
+        let mut wrapped_field = varint(((2u64 + (1u64 << 32)) << 3) | 2);
+        wrapped_field.push(0);
+        assert_eq!(
+            proto_fields(&wrapped_field).unwrap_err(),
+            "scip: field number overflow"
+        );
+        // Field 2 with a length of u64::MAX.
+        let mut wrapped_len = varint((2u64 << 3) | 2);
+        wrapped_len.extend(varint(u64::MAX));
+        assert!(proto_fields(&wrapped_len).is_err());
     }
 }

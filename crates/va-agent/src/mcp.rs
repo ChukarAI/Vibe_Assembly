@@ -243,8 +243,45 @@ fn tool_catalog() -> Value {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["get", "validate", "set"], "description": "get: show the effective map; validate: check it against the live Router list; set: persist roles/limits" },
-                    "roles": { "type": "object", "description": "For set: {role: {model, effort?, max_cost_micros?, max_tokens? (1..=131072), call_timeout_ms? (10000..=600000), tools?, fallbacks?}} — only the given roles change" },
-                    "limits": { "type": "object", "description": "For set: {max_steps? (1..=1000, default 50), max_cost_micros? (minimum 0, 0 = no cap, default 1000000), run_timeout_ms? (1000..=3600000, default 900000), max_depth? (1..=5, default 1), transport_retry_budget_ms? (10000..=600000, default 180000), gate_exclude_packages? (array of cargo package names)}; omitted limits keep their current values" }
+                    "roles": {
+                        "type": "object",
+                        "description": "For set: {role: {model, effort?, max_cost_micros? (minimum 0), max_tokens? (1..=131072), call_timeout_ms? (10000..=600000), tools?, fallbacks?}} keyed by boss|code|debug|judge|agent|chat|finder — only the given roles change; omitted optional fields keep their existing values, except effort, which resets to auto when omitted",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "model": { "type": "string", "description": "Model id, or the literal external when the caller does this role itself (required, non-empty, no whitespace)" },
+                                "effort": { "type": "string", "enum": ["auto", "minimal", "low", "fast", "medium", "balanced", "high", "deep", "xhigh", "x-high", "max"], "default": "auto", "description": "Reasoning effort auto|minimal|low|medium|high|xhigh (fast|balanced|deep|x-high|max are accepted aliases); omitted resets the role to default auto" },
+                                "max_cost_micros": { "type": "integer", "minimum": 0, "description": "Per-role spend cap in micro-dollars (minimum 0; 0 = no per-role cap, the run-wide cap still applies); omitted keeps the existing value" },
+                                "max_tokens": { "type": "integer", "minimum": 1, "maximum": 131072, "description": "Per-role output cap in tokens (1..=131072); omitted keeps the existing value, and with none set the 16384 run value applies" },
+                                "call_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "Per-role per-call completion timeout in milliseconds (10000..=600000); omitted keeps the existing value, and with none set the 180000 run value applies" },
+                                "tools": {
+                                    "type": "object",
+                                    "description": "Tool scope override {patch?, verify?}; omitted keeps the existing scope, but a given tools object replaces it whole: a missing key inside it means false, not the role scope",
+                                    "properties": {
+                                        "patch": { "type": "boolean", "default": false, "description": "May apply file patches (default false when a tools object is given without it)" },
+                                        "verify": { "type": "boolean", "default": false, "description": "May run verification / shell commands (default false when a tools object is given without it)" }
+                                    },
+                                    "additionalProperties": false
+                                },
+                                "fallbacks": { "type": "array", "items": { "type": "string" }, "maxItems": 5, "description": "Ordered fallback model ids, at most 5, tried on rate-limit / unreachable / 5xx-class failure; omitted keeps the existing chain, an empty array clears it, and an external role may not carry one" }
+                            },
+                            "required": ["model"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "limits": {
+                        "type": "object",
+                        "description": "For set: {max_steps? (1..=1000, default 50), max_cost_micros? (minimum 0, 0 = no cap, default 1000000), run_timeout_ms? (1000..=3600000, default 900000), max_depth? (1..=5, default 1), transport_retry_budget_ms? (10000..=600000, default 180000), gate_exclude_packages? (array of cargo package names)}; omitted limits keep their current values, so the stated defaults are the fresh-map values, not a reset",
+                        "properties": {
+                            "max_steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Step cap per run (1..=1000); omitted keeps the current value, a fresh map starts at 50" },
+                            "max_cost_micros": { "type": "integer", "minimum": 0, "description": "Run-wide spend cap in micro-dollars (minimum 0; 0 = no cap); omitted keeps the current value, a fresh map starts at 1000000" },
+                            "run_timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000, "description": "Run wall-clock deadline in milliseconds (1000..=3600000); omitted keeps the current value, a fresh map starts at 900000" },
+                            "max_depth": { "type": "integer", "minimum": 1, "maximum": 5, "description": "Assembly nesting depth cap (1..=5); omitted keeps the current value, a fresh map starts at 1" },
+                            "transport_retry_budget_ms": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "Per-step transport retry/fallback wall-clock budget in milliseconds (10000..=600000); omitted keeps the current value, a fresh map starts at 180000" },
+                            "gate_exclude_packages": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Cargo workspace package names the canonical gate may skip while untouched, at most 64; omitted keeps the current list, an empty array clears it" }
+                        },
+                        "additionalProperties": false
+                    }
                 },
                 "required": ["action"]
             }
@@ -620,12 +657,23 @@ fn tool_catalog() -> Value {
 }
 
 /// Fail-closed argument validation against the catalog schema
-/// (ADR-179): an unknown key, a wrong-typed value, or an
-/// out-of-enum string refuses with `-32602` instead of being
-/// silently ignored while the tool runs with defaults — a caller
-/// who typo'd `offline_mok` or passed `max_steps: "5"` must not
-/// get a live run they did not ask for. Unknown tools skip this
-/// (they earn the unknown-tool error). `null` counts as omitted,
+/// (ADR-179, nested since ADR-192): an unknown key, a wrong-typed
+/// value, an out-of-enum string, or a number outside its stated
+/// minimum/maximum refuses with `-32602` instead of being silently
+/// ignored while the tool runs with defaults — a caller who typo'd
+/// `offline_mok` or passed `max_steps: "5"` must not get a live run
+/// they did not ask for. Validation recurses into nested object
+/// and array-item schemas (`roles.<role>.max_tokens`,
+/// `limits.max_steps`, `candidates[0].cost_micros`), so the
+/// machine-readable ranges the slim catalog advertises are the
+/// ranges enforced at nested depth, where no handler structured
+/// error exists to preempt: top-level ranges and required keys
+/// stay handler-owned, because several tools answer those with a
+/// structured refusal document (`invalid_limit`,
+/// `invalid_models_timeout`, `confirmation_required`) a caller
+/// switches on, and a generic -32602 would erase it. Unknown
+/// tools skip this (they
+/// earn the unknown-tool error). `null` counts as omitted,
 /// matching how handlers read optional arguments.
 fn validate_tool_args(name: &str, args: &Value) -> Result<(), Value> {
     let catalog = tool_catalog();
@@ -635,84 +683,177 @@ fn validate_tool_args(name: &str, args: &Value) -> Result<(), Value> {
     else {
         return Ok(());
     };
-    let Some(properties) = entry["inputSchema"]["properties"].as_object() else {
-        return Ok(());
-    };
     if args.is_null() {
         return Ok(());
     }
-    let Some(given) = args.as_object() else {
+    if !args.is_object() {
         return Err(json!({
             "code": -32602,
             "message": format!("arguments for {name} must be a JSON object"),
         }));
-    };
-    for (key, value) in given {
-        if value.is_null() {
-            continue;
-        }
-        let Some(spec) = properties.get(key) else {
-            let mut known: Vec<&str> = properties.keys().map(String::as_str).collect();
-            known.sort_unstable();
-            return Err(json!({
-                "code": -32602,
-                "message": format!(
-                    "unknown argument `{key}` for {name} (known: {})",
-                    known.join(", ")
-                ),
-            }));
+    }
+    validate_arg_value(name, "", &entry["inputSchema"], args, 0)
+}
+
+/// One value against one schema node; `path` is the dotted
+/// argument path (`limits.max_steps`) named in every refusal, so
+/// a nested mistake points at the exact field, never at the
+/// parent object the caller then has to guess inside.
+fn validate_arg_value(
+    name: &str,
+    path: &str,
+    spec: &Value,
+    value: &Value,
+    depth: usize,
+) -> Result<(), Value> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let refuse = |message: String| json!({ "code": -32602, "message": message });
+    if let Some(want) = spec["type"].as_str() {
+        let ok = match want {
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            // Every integer argument in the catalog is a
+            // count/id/timeout: a negative value is a caller
+            // error, not a silent default.
+            "integer" => value.as_u64().is_some(),
+            "number" => value.is_number(),
+            "array" => value.is_array(),
+            "object" => value.is_object(),
+            _ => true,
         };
-        if let Some(want) = spec["type"].as_str() {
-            let ok = match want {
-                "string" => value.is_string(),
-                "boolean" => value.is_boolean(),
-                // Every integer argument in the catalog is a
-                // count/id/timeout: a negative value is a caller
-                // error, not a silent default.
-                "integer" => value.as_u64().is_some(),
-                "number" => value.is_number(),
-                "array" => value.is_array(),
-                "object" => value.is_object(),
-                _ => true,
+        if !ok {
+            return Err(refuse(format!(
+                "argument `{path}` for {name} must be of type {want}"
+            )));
+        }
+    }
+    if let Some(allowed) = spec["enum"].as_array() {
+        if !allowed.contains(value) {
+            let names: Vec<String> = allowed
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            return Err(refuse(format!(
+                "argument `{path}` for {name} must be one of: {}",
+                names.join(", ")
+            )));
+        }
+    }
+    // Depth 0 is the arguments object, 1 a top-level
+    // argument (handler-owned ranges), 2+ a nested field.
+    if depth > 1 {
+        if let Some(n) = value.as_u64() {
+            let lo = spec["minimum"].as_u64();
+            let hi = spec["maximum"].as_u64();
+            if lo.is_some_and(|lo| n < lo) || hi.is_some_and(|hi| n > hi) {
+                let range = match (lo, hi) {
+                    (Some(lo), Some(hi)) => format!("{lo}..={hi}"),
+                    (Some(lo), None) => format!("minimum {lo}"),
+                    (None, Some(hi)) => format!("maximum {hi}"),
+                    (None, None) => unreachable!("a bound fired, so a bound exists"),
+                };
+                return Err(refuse(format!(
+                    "argument `{path}` for {name} must be {range} (got {n})"
+                )));
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        if let Some(max) = spec["maxItems"].as_u64().filter(|_| depth > 1) {
+            if items.len() as u64 > max {
+                return Err(refuse(format!(
+                    "argument `{path}` for {name} carries {} items (maximum {max})",
+                    items.len()
+                )));
+            }
+        }
+        let item_spec = &spec["items"];
+        if item_spec.is_object() {
+            // The plain array-of-strings refusal keeps its exact
+            // wording; richer item schemas recurse per element.
+            if item_spec["properties"].is_object() || item_spec["minimum"].is_u64() {
+                for (idx, item) in items.iter().enumerate() {
+                    validate_arg_value(
+                        name,
+                        &format!("{path}[{idx}]"),
+                        item_spec,
+                        item,
+                        depth + 1,
+                    )?;
+                }
+            } else if let Some(item_type) = item_spec["type"].as_str() {
+                let bad = items.iter().any(|item| match item_type {
+                    "string" => !item.is_string(),
+                    "integer" => item.as_u64().is_none(),
+                    "boolean" => !item.is_boolean(),
+                    "object" => !item.is_object(),
+                    _ => false,
+                });
+                if bad {
+                    return Err(refuse(format!(
+                        "argument `{path}` for {name} must be an array of {item_type}"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(given) = value.as_object() {
+        let properties = spec["properties"].as_object();
+        if let Some(required) = spec["required"].as_array().filter(|_| depth > 1) {
+            for key in required.iter().filter_map(|v| v.as_str()) {
+                if !given.contains_key(key) {
+                    let at = if path.is_empty() {
+                        key.to_string()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    return Err(refuse(format!("argument `{at}` for {name} is required")));
+                }
+            }
+        }
+        for (key, child) in given {
+            if child.is_null() {
+                continue;
+            }
+            let child_path = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
             };
-            if !ok {
-                return Err(json!({
-                    "code": -32602,
-                    "message": format!("argument `{key}` for {name} must be of type {want}"),
+            if let Some(child_spec) = properties.and_then(|props| props.get(key)) {
+                validate_arg_value(name, &child_path, child_spec, child, depth + 1)?;
+            } else if spec["additionalProperties"].is_object() {
+                // A map-shaped argument (`roles`): every value
+                // answers to the one nested schema.
+                validate_arg_value(
+                    name,
+                    &child_path,
+                    &spec["additionalProperties"],
+                    child,
+                    depth + 1,
+                )?;
+            } else if spec["additionalProperties"].as_bool() == Some(false) {
+                let mut known: Vec<&str> = properties
+                    .map(|props| props.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                known.sort_unstable();
+                return Err(refuse(if path.is_empty() {
+                    format!(
+                        "unknown argument `{key}` for {name} (known: {})",
+                        known.join(", ")
+                    )
+                } else {
+                    format!(
+                        "unknown argument `{child_path}` for {name} (known: {})",
+                        known.join(", ")
+                    )
                 }));
             }
-        }
-        if let (Some(items), Some(item_type)) = (value.as_array(), spec["items"]["type"].as_str()) {
-            let bad = items.iter().any(|item| match item_type {
-                "string" => !item.is_string(),
-                "integer" => item.as_u64().is_none(),
-                "boolean" => !item.is_boolean(),
-                "object" => !item.is_object(),
-                _ => false,
-            });
-            if bad {
-                return Err(json!({
-                    "code": -32602,
-                    "message": format!(
-                        "argument `{key}` for {name} must be an array of {item_type}"
-                    ),
-                }));
-            }
-        }
-        if let Some(allowed) = spec["enum"].as_array() {
-            if !allowed.contains(value) {
-                let names: Vec<String> = allowed
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
-                return Err(json!({
-                    "code": -32602,
-                    "message": format!(
-                        "argument `{key}` for {name} must be one of: {}",
-                        names.join(", ")
-                    ),
-                }));
-            }
+            // No properties and no additionalProperties rule: a
+            // free-form object argument (`role_models`), whose
+            // handler owns its validation.
         }
     }
     Ok(())
@@ -5360,6 +5501,109 @@ mod tests {
             props["max_steps"].get("description").is_none(),
             "slim catalog strips prose, keeps semantics: {props}"
         );
+        // ADR-192: nested roles/limits ranges ride the slim
+        // catalog too — they were prose-only, so a caller forming
+        // a set call from tools/list alone guessed them.
+        let roles_tool = tools
+            .iter()
+            .find(|t| t["name"] == "vibe_assembly_agent_roles")
+            .unwrap();
+        let rprops = &roles_tool["inputSchema"]["properties"];
+        let limits = &rprops["limits"]["properties"];
+        assert_eq!(limits["max_steps"]["minimum"], 1);
+        assert_eq!(limits["max_steps"]["maximum"], 1000);
+        assert_eq!(limits["max_depth"]["maximum"], 5);
+        assert_eq!(limits["transport_retry_budget_ms"]["minimum"], 10000);
+        assert_eq!(limits["transport_retry_budget_ms"]["maximum"], 600000);
+        assert_eq!(limits["gate_exclude_packages"]["maxItems"], 64);
+        assert_eq!(rprops["limits"]["additionalProperties"], false);
+        let entry = &rprops["roles"]["additionalProperties"];
+        assert_eq!(entry["required"], json!(["model"]));
+        assert_eq!(entry["additionalProperties"], false);
+        assert_eq!(entry["properties"]["max_tokens"]["maximum"], 131072);
+        assert_eq!(entry["properties"]["call_timeout_ms"]["minimum"], 10000);
+        assert_eq!(entry["properties"]["effort"]["default"], "auto");
+        assert_eq!(entry["properties"]["fallbacks"]["maxItems"], 5);
+        assert_eq!(
+            entry["properties"]["tools"]["properties"]["patch"]["default"],
+            false
+        );
+        // Omitted limits keep current values: no schema default
+        // may claim a fresh-map value resets an existing map.
+        assert!(limits["max_steps"].get("default").is_none(), "{limits}");
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// ADR-192: nested argument mistakes refuse at validation
+    /// with the exact dotted path, before the handler runs and
+    /// before anything lands on disk.
+    #[test]
+    fn mcp_nested_roles_limits_arguments_fail_closed() {
+        let root = mcp_temp_root("nested-args");
+        let cases: Vec<(Value, &str)> = vec![
+            (
+                json!({"action": "set", "limits": {"max_steps": 1001}}),
+                "limits.max_steps",
+            ),
+            (
+                json!({"action": "set", "limits": {"max_depth": 0}}),
+                "limits.max_depth",
+            ),
+            (
+                json!({"action": "set", "limits": {"bogus_limit": 1}}),
+                "limits.bogus_limit",
+            ),
+            (
+                json!({"action": "set", "roles": {"code": {"model": "m", "max_tokens": 131073}}}),
+                "roles.code.max_tokens",
+            ),
+            (
+                json!({"action": "set", "roles": {"code": {"effort": "high"}}}),
+                "roles.code.model",
+            ),
+            (
+                json!({"action": "set", "roles": {"code": {"model": "m", "effort": "ludicrous"}}}),
+                "roles.code.effort",
+            ),
+            (
+                json!({"action": "set", "roles": {"code": {"model": "m", "tools": {"shell": true}}}}),
+                "roles.code.tools.shell",
+            ),
+            (
+                json!({"action": "set", "roles": {"code": {"model": "m", "fallbacks": ["a", "b", "c", "d", "e", "f"]}}}),
+                "roles.code.fallbacks",
+            ),
+            (
+                json!({"action": "set", "limits": {"gate_exclude_packages": vec!["p"; 65]}}),
+                "limits.gate_exclude_packages",
+            ),
+        ];
+        for (args, path) in cases {
+            let resp = call_tool(&root, "vibe_assembly_agent_roles", args);
+            assert_eq!(resp["error"]["code"], -32602, "{path}: {resp}");
+            let message = resp["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(path),
+                "refusal must name {path}: {message}"
+            );
+        }
+        assert!(
+            !root.join(".ai").join("agent_roles.json").exists(),
+            "refused nested arguments must not write the role map"
+        );
+        // A valid nested set still lands, aliases included.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_agent_roles",
+            json!({"action": "set",
+                   "roles": {"code": {"model": "m", "effort": "deep", "max_tokens": 8192,
+                                      "tools": {"patch": true}, "fallbacks": ["n"]}},
+                   "limits": {"max_steps": 25, "gate_exclude_packages": ["va-desktop"]}}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["roles"]["code"]["effort"], "high", "{doc}");
+        assert_eq!(doc["limits"]["max_steps"], 25, "{doc}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
