@@ -9617,12 +9617,19 @@ impl LiveRouterPlanner {
                 .iter()
                 .map(|criterion| {
                     let state = if missing.iter().any(|m| m.contains(&criterion.example)) {
-                        "ABSENT"
+                        "ABSENT or wrongly padded"
                     } else {
                         "present"
                     };
+                    // ADR-162: the integer part is part of the
+                    // demanded shape, not only the fraction.
+                    let integer = if criterion.integer_unpadded {
+                        "; integer part unpadded (`00.05` for 0.05 is wrong)"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "- exact output `{}`: fixed {}-decimal formatting {state} in workspace source",
+                        "- exact output `{}`: fixed {}-decimal formatting {state} in workspace source{integer}",
                         criterion.example, criterion.precision
                     )
                 })
@@ -11614,11 +11621,17 @@ fn scan_workspace_source(root: &Path, visit: &mut dyn FnMut(&Path, &str) -> bool
 
 /// ADR-160: one exact-output format criterion — a demanded
 /// output line whose decimal carries trailing zeros, and the
-/// fixed precision that line requires.
+/// fixed precision that line requires. ADR-162 adds whether
+/// the demanded integer part is unpadded (`30.00`, never
+/// `05.00`): then zero-padding the whole part (`{:02}` on
+/// dollars, printing `00.05` for 0.05 — wave 76's dogfood
+/// coder) is deterministically wrong even though the
+/// fraction machinery is present.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TaskFormatCriterion {
     example: String,
     precision: usize,
+    integer_unpadded: bool,
 }
 
 /// Lines of the TASK's exact-output block: the lines after a
@@ -11661,9 +11674,15 @@ fn task_exact_output_lines(task: &str) -> Vec<String> {
 /// `criterion_unmet`), while `12.57` can survive a default
 /// print, so demanding a specifier for it would risk the
 /// ADR-129 false-ABSENT trap. One criterion per precision,
-/// exemplified by its first demanded line.
+/// exemplified by its first demanded line. ADR-162: every
+/// decimal of that precision in the block votes on the
+/// integer part — any leading-zero integer (`05.25`) means
+/// padding is demanded or allowed, so `integer_unpadded`
+/// holds only when some integer part is plain (`30`, `0`)
+/// and none is zero-padded.
 fn task_format_criteria(task: &str) -> Vec<TaskFormatCriterion> {
-    let mut criteria: Vec<TaskFormatCriterion> = Vec::new();
+    // (precision, example line, integer zero-padded?)
+    let mut decimals: Vec<(usize, Option<String>, bool)> = Vec::new();
     for line in task_exact_output_lines(task) {
         let bytes = line.as_bytes();
         let mut i = 0;
@@ -11683,21 +11702,35 @@ fn task_format_criteria(task: &str) -> Vec<TaskFormatCriterion> {
                         end += 1;
                     }
                     let precision = end - frac_start;
-                    if bytes[end - 1] == b'0' && !criteria.iter().any(|c| c.precision == precision)
-                    {
-                        criteria.push(TaskFormatCriterion {
-                            example: line.clone(),
-                            precision,
-                        });
-                    }
+                    let integer = &line[start..i];
+                    let padded = integer.len() > 1 && integer.starts_with('0');
+                    let example = (bytes[end - 1] == b'0').then(|| line.clone());
+                    decimals.push((precision, example, padded));
                     i = end;
                     continue;
                 }
-                let _ = start;
                 continue;
             }
             i += 1;
         }
+    }
+    let mut criteria: Vec<TaskFormatCriterion> = Vec::new();
+    for (precision, example, _) in &decimals {
+        let Some(example) = example else { continue };
+        if criteria.iter().any(|c| c.precision == *precision) {
+            continue;
+        }
+        let same: Vec<bool> = decimals
+            .iter()
+            .filter(|(p, _, _)| p == precision)
+            .map(|(_, _, padded)| *padded)
+            .collect();
+        criteria.push(TaskFormatCriterion {
+            example: example.clone(),
+            precision: *precision,
+            integer_unpadded: same.iter().any(|padded| !padded)
+                && !same.iter().any(|padded| *padded),
+        });
     }
     criteria
 }
@@ -11797,30 +11830,322 @@ fn plain_print_suspect(content: &str) -> Option<(usize, String)> {
     fallback
 }
 
-/// ADR-160/161: exact-output format criteria with no
-/// formatting machinery anywhere in workspace source,
+/// ADR-162: zero-pad width of one format spec (`02`,
+/// `0>2`, `>02`, `+02`, Python `02d`), when it can actually
+/// add a zero (width >= 2; `{:01}` prints `0`/`5` plainly).
+/// Precision specs (`.2`) and plain widths (`2`, space pad)
+/// are not zero-pad.
+fn zero_pad_width(spec: &str) -> Option<usize> {
+    let spec = spec.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '?');
+    let spec = spec.strip_prefix(['+', '-', ' ']).unwrap_or(spec);
+    let digits = match spec.strip_prefix('0') {
+        Some(rest) => rest.strip_prefix(['<', '>', '^']).unwrap_or(rest),
+        None => spec.strip_prefix(['<', '>', '^'])?.strip_prefix('0')?,
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|width| *width >= 2)
+}
+
+/// One `{...}` placeholder of a format string literal.
+struct FormatPlaceholder {
+    /// Argument reference before `:` (empty, positional
+    /// index, or a name / Python expression).
+    arg_ref: String,
+    spec: String,
+    /// The literal text right after the placeholder starts
+    /// with `.` and another placeholder — the decimal point
+    /// of a `{:02}.{:02}` pair.
+    dot_next: Option<String>,
+}
+
+fn format_placeholders(literal: &str) -> Vec<FormatPlaceholder> {
+    let bytes = literal.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' && bytes.get(i + 1) == Some(&b'{') {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'}' && bytes.get(i + 1) == Some(&b'}') {
+            i += 2;
+            continue;
+        }
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let Some(close) = literal[i..].find('}') else {
+            break;
+        };
+        let inside = &literal[i + 1..i + close];
+        let (arg_ref, spec) = match inside.split_once(':') {
+            Some((arg, spec)) => (arg.trim().to_string(), spec.trim().to_string()),
+            None => (inside.trim().to_string(), String::new()),
+        };
+        let after = &literal[i + close + 1..];
+        let dot_next = after.strip_prefix('.').and_then(|rest| {
+            let rest = rest.strip_prefix('{')?;
+            let end = rest.find('}')?;
+            Some(rest[..end].to_string())
+        });
+        out.push(FormatPlaceholder {
+            arg_ref,
+            spec,
+            dot_next,
+        });
+        i += close + 1;
+    }
+    out
+}
+
+/// Top-level comma split of the argument text after a format
+/// string literal (depth- and string-aware, bounded by the
+/// line). Trailing `);` junk on the last argument is kept;
+/// the heuristics below only look for `/100`-style shapes.
+fn format_args(after_literal: &str) -> Vec<String> {
+    let Some(rest) = after_literal.trim_start().strip_prefix(',') else {
+        return Vec::new();
+    };
+    let mut args = Vec::new();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut current = String::new();
+    for ch in rest.chars() {
+        if in_string {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                current.push(ch);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' | ']' | '}' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                args.push(current.trim().to_string());
+                current = String::new();
+            }
+            ';' if depth == 0 => break,
+            _ => current.push(ch),
+        }
+    }
+    if !current.trim().is_empty() {
+        args.push(current.trim().to_string());
+    }
+    args
+}
+
+/// ADR-162: the first source line that zero-pads the whole
+/// part of a demanded unpadded decimal — `{:02}` applied to
+/// dollars/whole, printing `00.05` for 0.05 (wave 76's
+/// dogfood coder; the exact-output check itself only ever
+/// showed two-digit examples, so nothing caught it).
+/// Evidence, strongest first, all on one line:
+/// - the padded placeholder's own argument divides by
+///   10^precision (`cents / 100`) or names dollars/whole —
+///   that is the whole part by construction, adjacent to a
+///   decimal point or formatted separately;
+/// - a `{:02}.{:0p}` pair whose fraction argument takes
+///   `% 10^precision` (`cents % 100`);
+/// - a bare two-placeholder `{:02}.{:0p}` pair in a
+///   print/format literal (arguments on following lines),
+///   unless the whole argument names a date/time/version
+///   field. Three-placeholder shapes (dates) never count on
+///   adjacency alone, `{:02}:{:02}` times have no decimal
+///   point, comment/assert lines are skipped, and the
+///   fraction's own `{:02}` in `{}.{:02}` is not the whole
+///   part. Manual `"0"`-prefix pads, printf `%02d`, and JS
+///   `padStart` on the whole part are not detected (stated
+///   limit, ADR-162).
+fn whole_part_pad_suspect(
+    criterion: &TaskFormatCriterion,
+    content: &str,
+) -> Option<(usize, String, usize)> {
+    if !criterion.integer_unpadded {
+        return None;
+    }
+    let scale = 10usize.pow(criterion.precision as u32);
+    let divide = format!("/{scale}");
+    let modulo = format!("%{scale}");
+    for (index, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.starts_with("//") || line.starts_with('#') || line.contains("assert") {
+            continue;
+        }
+        // Every double-quoted literal on the line, with the
+        // text after it for argument mapping.
+        let bytes = line.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] != b'"' {
+                at += 1;
+                continue;
+            }
+            let mut end = at + 1;
+            let mut literal = String::new();
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'\\' if end + 1 < bytes.len() => {
+                        literal.push(bytes[end + 1] as char);
+                        end += 2;
+                    }
+                    b'"' => break,
+                    byte => {
+                        literal.push(byte as char);
+                        end += 1;
+                    }
+                }
+            }
+            let after = &line[end.saturating_add(1).min(line.len())..];
+            at = end + 1;
+            if !literal.contains('{') {
+                continue;
+            }
+            let placeholders = format_placeholders(&literal);
+            let args = format_args(after);
+            let mut sequential = 0usize;
+            for (slot, placeholder) in placeholders.iter().enumerate() {
+                // Resolve this placeholder's argument text:
+                // positional, named (`name = expr`), sequential,
+                // or the reference itself (named capture /
+                // Python f-string expression).
+                let arg = if placeholder.arg_ref.is_empty() {
+                    let arg = args.get(sequential).cloned().unwrap_or_default();
+                    sequential += 1;
+                    arg
+                } else if let Ok(position) = placeholder.arg_ref.parse::<usize>() {
+                    args.get(position).cloned().unwrap_or_default()
+                } else if let Some(named) = args.iter().find_map(|arg| {
+                    let (name, expr) = arg.split_once('=')?;
+                    (name.trim() == placeholder.arg_ref && !expr.starts_with('='))
+                        .then(|| expr.trim().to_string())
+                }) {
+                    named
+                } else {
+                    placeholder.arg_ref.clone()
+                };
+                let Some(width) = zero_pad_width(&placeholder.spec) else {
+                    continue;
+                };
+                let compact: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
+                let lower = arg.to_lowercase();
+                let whole_named = ["dollar", "whole", "int_part", "integer_part"]
+                    .iter()
+                    .any(|hint| lower.contains(hint));
+                if contains_standalone(&compact, &divide) || whole_named {
+                    return Some((index + 1, truncate_chars(line, 140), width));
+                }
+                // Decimal-pair evidence: `{:02}.{:0p}`.
+                let Some(fraction) = &placeholder.dot_next else {
+                    continue;
+                };
+                let fraction_spec = fraction
+                    .split_once(':')
+                    .map(|(_, spec)| spec.trim())
+                    .unwrap_or("");
+                if zero_pad_width(fraction_spec) != Some(criterion.precision) {
+                    continue;
+                }
+                let fraction_arg = args.get(slot + 1).cloned().unwrap_or_default();
+                let fraction_compact: String = fraction_arg
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if contains_standalone(&fraction_compact, &modulo) {
+                    return Some((index + 1, truncate_chars(line, 140), width));
+                }
+                let field_named = [
+                    "major", "minor", "version", "day", "month", "year", "hour", "minute", "second",
+                ]
+                .iter()
+                .any(|hint| lower.contains(hint));
+                let prints = [
+                    "format!",
+                    "println!",
+                    "print!",
+                    "write!",
+                    "writeln!",
+                    "eprintln!",
+                ]
+                .iter()
+                .any(|token| line.contains(token))
+                    || literal.contains(':');
+                if placeholders.len() == 2 && prints && !field_named {
+                    return Some((index + 1, truncate_chars(line, 140), width));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// ADR-160/161/162: exact-output format criteria the
+/// workspace source does not satisfy — no formatting
+/// machinery anywhere, or (ADR-162) machinery that
+/// zero-pads the whole part the TASK shows unpadded —
 /// phrased as the fix (ADR-133) with the exact suspect line
 /// and a worked before/after shape, bounded — absence plus
 /// a specifier name was not enough for the coder to land it
 /// in three rejections (wave 75).
 fn missing_task_format_criteria(task: &str, root: &Path) -> Vec<String> {
-    let mut remaining = task_format_criteria(task);
-    if remaining.is_empty() {
+    let criteria = task_format_criteria(task);
+    if criteria.is_empty() {
         return Vec::new();
     }
-    let mut suspect: Option<String> = None;
+    let mut machinery = vec![false; criteria.len()];
+    let mut plain_suspect: Option<String> = None;
+    let mut pad_suspects: Vec<Option<String>> = vec![None; criteria.len()];
     scan_workspace_source(root, &mut |rel, content| {
-        if suspect.is_none() {
+        if plain_suspect.is_none() {
             if let Some((line_no, line)) = plain_print_suspect(content) {
-                suspect = Some(format!("{}:{line_no}: `{line}`", display_rel_path(rel)));
+                plain_suspect = Some(format!("{}:{line_no}: `{line}`", display_rel_path(rel)));
             }
         }
-        remaining.retain(|criterion| !format_precision_present(criterion, content));
-        remaining.is_empty()
+        for (slot, criterion) in criteria.iter().enumerate() {
+            if !machinery[slot] && format_precision_present(criterion, content) {
+                machinery[slot] = true;
+            }
+            if pad_suspects[slot].is_none() {
+                if let Some((line_no, line, width)) = whole_part_pad_suspect(criterion, content) {
+                    pad_suspects[slot] = Some(format!(
+                        "{}:{line_no}: `{line}` ({{:0{width}}} on the whole part)",
+                        display_rel_path(rel)
+                    ));
+                }
+            }
+        }
+        // Absence of a pad suspect is only proven by the
+        // full bounded scan, so stop early only once every
+        // criterion is already decided against.
+        criteria.iter().enumerate().all(|(slot, criterion)| {
+            pad_suspects[slot].is_some() || (!criterion.integer_unpadded && machinery[slot])
+        })
     });
-    remaining
+    criteria
         .iter()
-        .map(|criterion| {
+        .enumerate()
+        .filter_map(|(slot, criterion)| {
             let p = criterion.precision;
             // Label of the demanded line (`travel: ` in
             // `travel: 30.00`) so the example snippet prints
@@ -11830,13 +12155,26 @@ fn missing_task_format_criteria(task: &str, root: &Path) -> Vec<String> {
                 .find(|c: char| c.is_ascii_digit())
                 .unwrap_or(0);
             let label = &criterion.example[..label_end];
-            let suspect_note = match &suspect {
+            let float_snippet = format!("println!(\"{label}{{:.{p}}}\", value)");
+            let cents_snippet = format!(
+                "format!(\"{{}}.{{:0{p}}}\", cents / {}, cents % {})",
+                10usize.pow(p as u32),
+                10usize.pow(p as u32)
+            );
+            if let Some(suspect) = &pad_suspects[slot] {
+                return Some(format!(
+                    "exact output `{}` shows an unpadded integer part, but {suspect} zero-pads it, printing `00.05` for 0.05 — fix shape: drop the pad from the whole part only, `{cents_snippet}` (keep `{{:0{p}}}` on the fraction) or `{float_snippet}`; every line printing this value",
+                    criterion.example
+                ));
+            }
+            if machinery[slot] {
+                return None;
+            }
+            let suspect_note = match &plain_suspect {
                 Some(found) => format!(" suspect plain-print line {found};"),
                 None => String::new(),
             };
-            let float_snippet = format!("println!(\"{label}{{:.{p}}}\", value)");
-            let cents_snippet = format!("format!(\"{{}}.{{:0{p}}}\", cents / {}, cents % {})", 10usize.pow(p as u32), 10usize.pow(p as u32));
-            format!("exact output `{}` needs fixed {p}-decimal formatting;{suspect_note} fix shape: change that print in place to `{float_snippet}` (float), or for integer cents `{cents_snippet}` — every line printing this value, not an unused specifier elsewhere; a plain print drops trailing zeros (30.0 for 30.00)", criterion.example)
+            Some(format!("exact output `{}` needs fixed {p}-decimal formatting;{suspect_note} fix shape: change that print in place to `{float_snippet}` (float), or for integer cents `{cents_snippet}` — every line printing this value, not an unused specifier elsewhere; a plain print drops trailing zeros (30.0 for 30.00)", criterion.example))
         })
         .collect()
 }
@@ -27751,6 +28089,7 @@ mod tests {
             vec![TaskFormatCriterion {
                 example: "food: 12.50".to_string(),
                 precision: 2,
+                integer_unpadded: true,
             }]
         );
         assert!(task_format_criteria("prints exactly:\ncat 2\nthe 2").is_empty());
@@ -27792,6 +28131,75 @@ mod tests {
             std::fs::write(&report, ok).unwrap();
             assert!(missing_task_format_criteria(task, &root).is_empty(), "{ok}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_output_unpadded_integer_rejects_zero_padded_whole_part() {
+        // ADR-162, wave 76's dogfood gap: the coder padded
+        // dollars too (`{:02}.{:02}`), printing `00.05` for
+        // 0.05. The demanded examples are all two-digit, so
+        // the exact-output check could not see it and the
+        // fraction machinery was present. Now the whole-part
+        // pad itself is the deterministic missing item, with
+        // the exact line and the drop-the-pad fix shape.
+        let task = "Implement the report so src/main.rs prints exactly:\n\
+                    food: 12.50\ntravel: 30.00\ntotal: 42.50\n\
+                    `format_report` prints one line per expense.";
+        let root = temp_root("format-whole-pad");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let report = root.join("src/report.rs");
+        for bad in [
+            "pub fn f(c: i64) -> String { format!(\"{:02}.{:02}\", c / 100, c % 100) }",
+            "pub fn f(c: i64) -> String { format!(\"{:0>2}.{:02}\", c / 100, c % 100) }",
+            // Whole part formatted separately from the fraction.
+            "pub fn f(c: i64) -> String { format!(\"{}.{:02}\", c / 100, c % 100) }\n\
+             pub fn g(c: i64) -> String { format!(\"{:02}\", c / 100) }",
+            // Named capture: adjacency pair, no argument list.
+            "pub fn f(dollars: i64, cents: i64) -> String { format!(\"{dollars:02}.{cents:02}\") }",
+            // Python f-string shape.
+            "def f(dollars, cents):\n    return f\"{dollars:02d}.{cents:02d}\"",
+        ] {
+            std::fs::write(&report, bad).unwrap();
+            let missing = missing_task_format_criteria(task, &root);
+            assert_eq!(missing.len(), 1, "{bad}: {missing:?}");
+            assert!(missing[0].contains("00.05"), "{bad}: {missing:?}");
+            assert!(missing[0].contains("src/report.rs:"), "{bad}: {missing:?}");
+            assert!(
+                missing[0].contains("{}.{:02}"),
+                "fix shape keeps fraction pad: {bad}: {missing:?}"
+            );
+            assert!(missing[0].chars().count() <= 560, "bounded: {missing:?}");
+        }
+        for ok in [
+            // The correct cents shape: pad only the fraction.
+            "pub fn f(c: i64) -> String { format!(\"{}.{:02}\", c / 100, c % 100) }",
+            "pub fn f(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
+            // Width 1 cannot add a zero.
+            "pub fn f(c: i64) -> String { format!(\"{:01}.{:02}\", c / 100, c % 100) }",
+            // A time and a date beside correct money formatting
+            // are not whole-part pads (no decimal pair / three
+            // placeholders, field-named arguments).
+            "pub fn f(c: i64, h: i64, m: i64) -> String { format!(\"{}.{:02} {:02}:{:02}\", c / 100, c % 100, h, m) }",
+            "pub fn f(c: i64, day: i64, month: i64, year: i64) -> String { format!(\"{}.{:02}\", c / 100, c % 100) }\n\
+             pub fn d(day: i64, month: i64, year: i64) -> String { format!(\"{day:02}.{month:02}.{year:04}\") }",
+            // Comment / assert mentions do not count.
+            "// format!(\"{:02}.{:02}\", c / 100, c % 100)\n\
+             pub fn f(c: i64) -> String { format!(\"{}.{:02}\", c / 100, c % 100) }",
+        ] {
+            std::fs::write(&report, ok).unwrap();
+            assert!(missing_task_format_criteria(task, &root).is_empty(), "{ok}");
+        }
+        // A demanded leading-zero integer means padding is
+        // the shape: the same code is correct there.
+        let padded_task = "prints exactly:\nfee: 05.00\ntax: 30.00";
+        assert!(!task_format_criteria(padded_task)[0].integer_unpadded);
+        std::fs::write(
+            &report,
+            "pub fn f(c: i64) -> String { format!(\"{:02}.{:02}\", c / 100, c % 100) }",
+        )
+        .unwrap();
+        assert!(missing_task_format_criteria(padded_task, &root).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

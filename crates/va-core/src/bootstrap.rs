@@ -420,16 +420,21 @@ pub fn init_workspace(
     templates_dir: Option<&Path>,
 ) -> Result<(), String> {
     if !is_safe_project_name(project_name) {
+        // ADR-162 cold-drive: `init .` was rejected naming
+        // allowed characters (dots among them) with no next
+        // step, so the agent had to guess that init creates a
+        // new directory and never initialises the current one.
         return Err(format!(
-            "Invalid project name '{}'. Allowed: letters, numbers, dots, underscores, hyphens.",
+            "Invalid project name '{}'. Allowed: letters, numbers, dots, underscores, hyphens (not '.' or '..'). next_action: retry as `init <name>` with a new directory name like `my-project`; init creates that directory, it does not initialise the current one.",
             project_name
         ));
     }
 
     if project_dir.exists() {
         return Err(format!(
-            "Directory '{}' already exists. Choose another name or remove it.",
-            project_dir.display()
+            "Directory '{}' already exists. next_action: choose another name, or `cd {}` and run `doctor` if it is already a workspace.",
+            project_dir.display(),
+            project_name
         ));
     }
 
@@ -468,6 +473,9 @@ mod tests {
         assert!(!is_safe_project_name(".."));
         assert!(!is_safe_project_name("foo/bar"));
         assert!(!is_safe_project_name("foo\\bar"));
+        // ADR-162: the rejection itself carries the next step.
+        let err = init_workspace(Path::new("."), ".", None, None).unwrap_err();
+        assert!(err.contains("next_action: retry as `init <name>`"), "{err}");
     }
 
     #[test]

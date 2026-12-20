@@ -114,7 +114,10 @@ sync stays labelled beta and the bundle moves as a file.
 - **Wave 76, DONE (ADR-161):** deterministic rejection feedback
   reaches the coder verbatim (exact suspect line + worked fix
   shape, bounded); expense repeat 3 2/3 (transport, check green).
-  Release notes and this plan current to ADR-161.
+- **Wave 77, DONE (ADR-162):** exact-output integer part stays
+  unpadded (`{:02}` on dollars/whole rejects with exact line +
+  fix shape; demanded `05.00` disables); `init .` next_action.
+  Release notes and this plan current to ADR-162.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.

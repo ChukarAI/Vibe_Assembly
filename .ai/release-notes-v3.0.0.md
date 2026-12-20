@@ -218,6 +218,13 @@ and the MCP-first agent binary.
   suspect line and a worked fix shape, instead of only the Boss
   planner whose replan consumed them; wave 75's coder was
   rejected three times on a criterion it never saw.
+- **Unpadded integer part (ADR-162)** — when the TASK's exact-output
+  examples show a plain integer part (`30.00`), zero-padding the
+  whole part (`{:02}` on dollars, printing `00.05` for 0.05)
+  deterministically rejects completion with the exact line and the
+  drop-the-pad fix shape; a demanded leading-zero integer (`05.00`)
+  disables the check, and times/dates/fraction pads never count.
+  `init` errors carry a `next_action`.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
