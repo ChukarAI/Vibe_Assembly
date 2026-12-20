@@ -331,9 +331,10 @@ mod tests {
         // ADR-168: a launcher PATH without ~/.cargo/bin still
         // resolves cargo for gate children; inherited order is
         // never rewritten and duplicates never repeat.
-        let cargo_bin = PathBuf::from("/home/op/.cargo/bin");
+        let cargo_bin = PathBuf::from("/home/op").join(".cargo").join("bin");
         let extra = vec![cargo_bin.clone()];
-        let joined = augmented_path(Some(OsStr::new("/usr/bin:/bin")), &extra);
+        let inherited_two = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let joined = augmented_path(Some(&inherited_two), &extra);
         assert_eq!(
             std::env::split_paths(&joined).collect::<Vec<_>>(),
             vec![
@@ -343,7 +344,7 @@ mod tests {
             ]
         );
         // Already present: byte-identical, no duplicate.
-        let inherited = std::env::join_paths(["/home/op/.cargo/bin", "/usr/bin"]).unwrap();
+        let inherited = std::env::join_paths([&cargo_bin, Path::new("/usr/bin")]).unwrap();
         assert_eq!(augmented_path(Some(&inherited), &extra), inherited);
         // No inherited PATH at all: toolchain dirs alone.
         assert_eq!(
@@ -354,12 +355,13 @@ mod tests {
 
     #[test]
     fn toolchain_dirs_come_from_cargo_home_then_home_and_must_exist() {
+        let home_bin = PathBuf::from("/home/op").join(".cargo").join("bin");
         let dirs = toolchain_bin_dirs_from(
             Some(OsStr::new("/opt/cargo")),
             Some(OsStr::new("/home/op")),
-            |dir| dir == Path::new("/home/op/.cargo/bin"),
+            |dir| dir == home_bin,
         );
-        assert_eq!(dirs, vec![PathBuf::from("/home/op/.cargo/bin")]);
+        assert_eq!(dirs, vec![home_bin.clone()]);
         let both = toolchain_bin_dirs_from(
             Some(OsStr::new("/opt/cargo")),
             Some(OsStr::new("/home/op")),
@@ -367,10 +369,7 @@ mod tests {
         );
         assert_eq!(
             both,
-            vec![
-                PathBuf::from("/opt/cargo/bin"),
-                PathBuf::from("/home/op/.cargo/bin")
-            ]
+            vec![PathBuf::from("/opt/cargo").join("bin"), home_bin]
         );
         assert!(toolchain_bin_dirs_from(None, None, |_| true).is_empty());
     }
@@ -382,7 +381,11 @@ mod tests {
         // names the launching process as the fix site.
         let dir = std::env::temp_dir().join(format!("va-adr168-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let tool = dir.join("va-fake-cargo");
+        let tool = dir.join(if cfg!(windows) {
+            "va-fake-cargo.exe"
+        } else {
+            "va-fake-cargo"
+        });
         std::fs::write(&tool, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {

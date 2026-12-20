@@ -1088,11 +1088,20 @@ mod tests {
         std::fs::write(root.join("package.json"), "{}\n").unwrap();
         let found = gate_toolchain_check(&root, |tool| {
             assert_eq!(tool, "cargo");
-            Some(std::path::PathBuf::from("/home/op/.cargo/bin/cargo"))
+            Some(
+                std::path::PathBuf::from("/home/op")
+                    .join(".cargo")
+                    .join("bin")
+                    .join("cargo"),
+            )
         });
         assert_eq!(found.status, "pass");
+        let resolved = std::path::PathBuf::from("/home/op")
+            .join(".cargo")
+            .join("bin")
+            .join("cargo");
         assert!(
-            found.detail.contains("/home/op/.cargo/bin/cargo"),
+            found.detail.contains(&resolved.display().to_string()),
             "{}",
             found.detail
         );
