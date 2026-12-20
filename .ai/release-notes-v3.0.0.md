@@ -326,6 +326,15 @@ and the MCP-first agent binary.
   prompt states the streak and orders the first patch onto the named
   line itself. The escalated model gets one extra rejection round;
   a pinned model gets none. First rejections are unchanged.
+- **Refused rewrite re-prompts (ADR-177):** a whole-file rewrite
+  that was not offered (or is over the cap, empty, or names an
+  unreadable file) no longer aborts the whole run at step 1 with
+  zero patches: nothing from the reply is applied, the coder gets
+  one corrective re-prompt naming the bound and the block-patch
+  fix, and only a repeat aborts. The rewrite itself still never
+  lands unoffered. A malformed HTTP response from the endpoint now
+  walks the fallback chain instead of ending the run unclassified
+  on the first candidate.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
@@ -347,6 +356,13 @@ and the MCP-first agent binary.
   repeat 3 ranged 6/9–9/9 as envelope/gate losses were closed;
   wave 70: 9/9 at 25,754 B/pass. Small-n variance applies
   throughout.
+  Wave 92 full repeat 3 over all 24 fixtures (first full-suite
+  baseline at 24): **59/72 (81.9%)**, 52,284 B/pass, 418 calls;
+  failures transport 8, unclassified 4 (three unoffered-rewrite
+  step-1 aborts and one malformed HTTP response, both fixed in
+  ADR-177), criterion_unmet 1. Gateway health dominates the
+  transport count; not comparable to the 16-fixture baselines
+  above.
 
 ## Known limits (honest labels)
 

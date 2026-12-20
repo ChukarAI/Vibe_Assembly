@@ -170,6 +170,11 @@ sync stays labelled beta and the bundle moves as a file.
   named file, hardened coder section, one extra round only when the
   model actually switched). Release notes and this plan current
   to ADR-176.
+- **Wave 92, DONE (ADR-177):** full eval repeat 3 (24 fixtures,
+  59/72, transport 8 / unclassified 4 / criterion 1); refused
+  rewrite earns one corrective re-prompt instead of aborting the
+  run, malformed HTTP response falls back. Release notes and this
+  plan current to ADR-177.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, dispatch the
   Release workflow once as a dry run and inspect the
   `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0

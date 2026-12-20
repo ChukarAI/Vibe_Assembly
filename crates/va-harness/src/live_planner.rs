@@ -1195,10 +1195,13 @@ enum CodeOutcome {
     /// depth outside 1..=2: one corrective re-prompt, like
     /// `MalformedRead`, naming the sanctioned shape.
     MalformedGraphQuery(String),
-    /// A well-formed reply whose return breaks the slice
-    /// capability (ADR-136): a patch/rewrite aimed at a file
-    /// outside this step's allowlist, or more patches than the
-    /// return cap. Nothing from the reply is applied. One
+    /// A well-formed reply whose return breaks a stated
+    /// capability: the slice capability (ADR-136, a patch/rewrite
+    /// aimed at a file outside this step's allowlist, or more
+    /// patches than the return cap) or the rewrite offer
+    /// (ADR-177, a rewrite that was not offered, is over the cap,
+    /// is empty, or names an unreadable file). Nothing from the
+    /// reply is applied. One
     /// corrective re-prompt names the bound; a repeat becomes an
     /// abort carrying `abort_reason` — for a scope escape that
     /// reason uses the ADR-126 planning-scope phrasing, so the
@@ -8445,8 +8448,26 @@ impl LiveRouterPlanner {
         // The rewrite is parsed after the patches so its `last_patch`
         // (whole-file, no signature) wins over any block signature a
         // dropped same-file patch just recorded.
+        // ADR-177: a refused rewrite (not offered, over the cap,
+        // empty, unreadable target) is a reply breaking a stated
+        // capability, exactly like the ADR-136 return violation
+        // below: nothing from the reply is applied and the coder
+        // gets one corrective re-prompt naming the bound, instead
+        // of the whole run aborting at step 1 with zero patches
+        // (3 of 72 attempts in the wave-92 full eval repeat 3 died
+        // this way, two with the check already green). A repeat
+        // aborts with the same reason through the ordinary arm.
         let rewrite = match value.get("rewrite") {
-            Some(item) => self.parse_rewrite(item)?,
+            Some(item) => match self.parse_rewrite(item) {
+                Ok(rewrite) => rewrite,
+                Err(EngineError::Aborted(detail)) => {
+                    return Ok(CodeOutcome::ReturnViolation {
+                        detail: format!("{detail}. Nothing from that reply was applied"),
+                        abort_reason: detail,
+                    });
+                }
+                Err(error) => return Err(error),
+            },
             None => None,
         };
         if let Some(rewrite) = &rewrite {
@@ -9402,9 +9423,11 @@ impl LiveRouterPlanner {
     /// Parse a top-level `rewrite` object (`{"file": ..., "content": ...}`)
     /// into a whole-file `Action::Rewrite`. Fail-closed: a rewrite for a
     /// file that was never offered one (too large, or no failed
-    /// verification on it) aborts the action with a reason naming the
-    /// rule, instead of silently applying a whole-file replacement the
-    /// prompt never authorised. A missing `file`/`content` is not an
+    /// verification on it) is refused with a reason naming the rule,
+    /// instead of silently applying a whole-file replacement the
+    /// prompt never authorised; the caller turns that refusal into
+    /// one corrective re-prompt (ADR-177), and only a repeat aborts.
+    /// A missing `file`/`content` is not an
     /// error — like `parse_patch`, it simply means "no rewrite", and
     /// the run proceeds with whatever patches the response carried.
     fn parse_rewrite(&mut self, item: &Value) -> Result<Option<Action>, EngineError> {
@@ -9452,7 +9475,7 @@ impl LiveRouterPlanner {
             && !self.rewrite_candidates().contains(&file)
         {
             return Err(EngineError::Aborted(format!(
-                "rewrite for {} was not offered: block patches have not failed on it yet ({} failed verifications)",
+                "rewrite for {} was not offered: block patches have not failed on it yet ({} failed verifications) - use block patches for this file instead",
                 display_rel_path(&file),
                 failures
             )));
@@ -11425,7 +11448,11 @@ impl Planner for LiveRouterPlanner {
 /// Protocol-level null content also falls back (ADR-032): a model that
 /// emits nothing (`"content":null`, e.g. after burning its budget on
 /// reasoning) is a per-model failure, not a run-ending one — the next
-/// model in the chain gets the call.
+/// model in the chain gets the call. A malformed HTTP response from
+/// the endpoint falls back too (ADR-177): the wave-92 full eval lost
+/// an attempt at step 1 to exactly that string with no fallback
+/// tried and an `unclassified` category, though it is a transport
+/// shape a different candidate could plausibly survive.
 ///
 /// This is the single source of truth for the retryable failure classes
 /// (ADR-038): the CLI auto-resume decision (`should_auto_resume` in
@@ -11451,6 +11478,7 @@ pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
         || err.contains("Connection reset")
         || err.contains("broken pipe")
         || err.contains("Broken pipe")
+        || err.contains("malformed HTTP response")
         || err.contains("no assistant content")
 }
 
@@ -16471,6 +16499,12 @@ mod tests {
         ));
         assert!(completion_failure_is_fallback_eligible(
             "write: Broken pipe (os error 32)"
+        ));
+        // ADR-177: a malformed HTTP response from the endpoint is a
+        // transport shape; the wave-92 full eval lost a step-1
+        // attempt to this exact string with no fallback tried.
+        assert!(completion_failure_is_fallback_eligible(
+            "aborted: Vibe Router chat completion failed (tried qwen/qwen4-35b-a3b): malformed HTTP response"
         ));
         // Linux spells a read-timeout expiry as EAGAIN, not "timed
         // out" (ADR-029): the raw spelling must still fall back, using
@@ -25720,15 +25754,18 @@ mod tests {
         // naming the cap — the model cannot talk the planner into
         // replacing a file the prompt never offered.
         let reply = rewrite_reply(&large);
-        let (port, server, _bodies) = run_fake_router_capturing(vec![(200, chat_body(&reply))]);
+        // ADR-177: one corrective re-prompt, then a repeat aborts
+        // naming the cap.
+        let (port, server, _bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&reply)), (200, chat_body(&reply))]);
         let (mut planner, _events) = broken_lib_planner(&root, port);
         fail_verification(&mut planner, RUSTC_UNCLOSED);
         let session = Session::new();
         match planner.code_action(&session) {
-            Err(EngineError::Aborted(msg)) => {
-                assert!(msg.contains("rewrite cap"), "message: {msg}");
+            Ok(Action::Abort { reason, .. }) => {
+                assert!(reason.contains("rewrite cap"), "reason: {reason}");
             }
-            other => panic!("expected Aborted(rewrite cap), got {other:?}"),
+            other => panic!("expected Abort(rewrite cap), got {other:?}"),
         }
         server.join().expect("fake Router thread");
         let _ = std::fs::remove_dir_all(&root);
@@ -26738,19 +26775,71 @@ mod tests {
     #[test]
     fn rewrite_rejected_when_not_offered() {
         // No failed verification yet: the first-pass Code role must
-        // not be able to rewrite, even if it tries.
+        // not be able to rewrite, even if it tries. ADR-177: the
+        // first refusal earns one corrective re-prompt naming the
+        // bound and the block-patch fix; a repeat aborts with the
+        // same reason, and nothing is ever applied.
         let root = broken_lib_root("rewrite-gate");
         let reply = rewrite_reply(FIXED_LIB);
-        let (port, server, _bodies) = run_fake_router_capturing(vec![(200, chat_body(&reply))]);
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&reply)), (200, chat_body(&reply))]);
         let (mut planner, _events) = broken_lib_planner(&root, port);
         let session = Session::new();
         match planner.code_action(&session) {
-            Err(EngineError::Aborted(msg)) => {
-                assert!(msg.contains("was not offered"), "message: {msg}");
+            Ok(Action::Abort { reason, .. }) => {
+                assert!(reason.contains("was not offered"), "reason: {reason}");
             }
-            other => panic!("expected Aborted(not offered), got {other:?}"),
+            other => panic!("expected Abort(not offered), got {other:?}"),
         }
         server.join().expect("fake Router thread");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "exactly one corrective re-prompt");
+        let reprompt = user_prompt_of(&bodies[1]);
+        assert!(
+            reprompt.contains("was not offered")
+                && reprompt.contains("use block patches for this file instead"),
+            "re-prompt names the bound and the fix: {reprompt}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            BROKEN_LIB,
+            "the refused rewrite never lands"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unoffered_rewrite_recovers_with_block_patch_after_reprompt() {
+        // ADR-177, the measured wave-92 eval shape: the coder
+        // answers step 1 with a whole-file rewrite nobody offered.
+        // Before, the run aborted there with zero patches; now the
+        // corrective re-prompt lets the same coder return a block
+        // patch and the step proceeds.
+        let root = broken_lib_root("rewrite-recover");
+        let rewrite = rewrite_reply(FIXED_LIB);
+        let patch = serde_json::json!({
+            "patches": [{
+                "file": "src/lib.rs",
+                "target_hash": "F9AA",
+                "replacement": "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {}!\", name)\n}"
+            }],
+            "done": false,
+            "abort": null
+        })
+        .to_string();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&rewrite)), (200, chat_body(&patch))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the re-prompted block patch proceeds");
+        server.join().expect("fake Router thread");
+        assert!(
+            matches!(action, Action::Patch { .. }),
+            "expected the block patch, got {action:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2, "one refusal, one recovery");
         let _ = std::fs::remove_dir_all(&root);
     }
 
