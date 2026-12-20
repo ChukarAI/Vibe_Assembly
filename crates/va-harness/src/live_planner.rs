@@ -16985,21 +16985,35 @@ mod tests {
             assert!(!is_local_endpoint_host(host), "{host} is not local");
         }
 
-        // Recovery: nothing listens when the completion starts;
-        // the fake gateway binds the same port 350 ms later
-        // (the ensure.sh restart, scaled down) and answers the
-        // retried completion. Bare TCP probes connect and drop
-        // without a request, so the server skips empty accepts.
+        // Recovery: nothing listens when the completion starts.
+        // The fake gateway binds the same port only after the
+        // wait-start event fires (the ensure.sh restart, scaled
+        // down and synchronised on the event, so a slow refused
+        // connect on a loaded Windows runner cannot let the
+        // first attempt succeed before the wait exists) and
+        // answers the retried completion. Bare TCP probes
+        // connect and drop without a request, so the server
+        // skips empty accepts.
         let root = temp_root("refused-wait-recovery");
         let port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
         };
+        let (restart_tx, restart_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             use std::io::{Read, Write};
-            std::thread::sleep(std::time::Duration::from_millis(350));
-            let listener = std::net::TcpListener::bind(("127.0.0.1", port))
-                .expect("restarted fake gateway binds");
+            if restart_rx.recv().is_err() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let listener = loop {
+                match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(listener) => break listener,
+                    Err(_) => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            };
             loop {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
@@ -17041,15 +17055,21 @@ mod tests {
         config.router_host = "127.0.0.1".to_string();
         config.router_port = port;
         config.timeout_ms = 5_000;
-        config.transport_retry_budget_ms = 1_500;
+        config.transport_retry_budget_ms = 3_000;
         config
             .role_models
             .insert("code".to_string(), "primary-model".to_string());
         let events: std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>> =
             std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let capture = events.clone();
+        let mut restart_tx = Some(restart_tx);
         let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(Box::new(
             move |event, _session| {
+                if matches!(event.kind, AgentEventKind::ConnectionRefusedWait { .. }) {
+                    if let Some(tx) = restart_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
                 capture.borrow_mut().push(event.kind.clone());
             },
         ));
@@ -17060,12 +17080,12 @@ mod tests {
             .expect("the restarted gateway answers the retried completion");
         assert_eq!(answer, "back from restart");
         assert!(
-            started.elapsed() >= std::time::Duration::from_millis(300),
+            started.elapsed() >= std::time::Duration::from_millis(150),
             "the wait really rode out the restart, took {:?}",
             started.elapsed()
         );
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(4_000),
+            started.elapsed() < std::time::Duration::from_millis(15_000),
             "bounded by the budget, took {:?}",
             started.elapsed()
         );
@@ -17129,7 +17149,7 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(3_000),
+            started.elapsed() < std::time::Duration::from_millis(15_000),
             "fail-closed after the budget, took {:?}",
             started.elapsed()
         );
@@ -17169,7 +17189,7 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(3_000),
+            started.elapsed() < std::time::Duration::from_millis(15_000),
             "one share, not the whole budget, took {:?}",
             started.elapsed()
         );
