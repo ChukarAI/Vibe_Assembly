@@ -61,6 +61,13 @@ pub enum FindingKind {
     /// it checks is the one edit a weak coder must never land
     /// silently.
     TestWeakening,
+    /// A pre-existing `pub fn` removed and not re-added anywhere
+    /// in the diff, with no task licence naming it (ADR-164).
+    /// Weak coders delete unrelated helpers while adding the
+    /// asked-for code (wave-78 dogfood: `shout` deleted
+    /// unasked); the gate stays green because nothing called
+    /// it, so only a name-level check catches the loss.
+    SymbolRemoval,
 }
 
 impl FindingKind {
@@ -74,6 +81,7 @@ impl FindingKind {
             FindingKind::ImportChurn => "import-churn",
             FindingKind::LanguageGuardrail => "language-guardrail",
             FindingKind::TestWeakening => "test-weakening",
+            FindingKind::SymbolRemoval => "symbol-removal",
         }
     }
 }
@@ -115,6 +123,12 @@ pub struct JudgeConfig {
     /// Default `false`: weakening is rejected unless the task
     /// said so in words (see [`task_allows_test_weakening`]).
     pub allow_test_weakening: bool,
+    /// The task text, for the symbol-removal licence check
+    /// (ADR-164): a removed `pub fn` is licensed only when the
+    /// task names it (or a generic function/helper removal)
+    /// with a removal/rename verb. Empty = no licence,
+    /// fail-closed (see [`task_licenses_symbol_removal`]).
+    pub removal_licence_task: String,
 }
 
 impl Default for JudgeConfig {
@@ -131,6 +145,7 @@ impl Default for JudgeConfig {
             allow_doc_comments: true,
             extra_guardrails: Vec::new(),
             allow_test_weakening: false,
+            removal_licence_task: String::new(),
         }
     }
 }
@@ -275,6 +290,18 @@ impl Judge {
         if !self.config.allow_test_weakening {
             findings.extend(test_weakening_findings(diff, line_numbers));
         }
+
+        // ADR-164: unasked symbol removal, name-level (a net
+        // count passes when the coder adds the asked-for
+        // function and deletes an unrelated one in the same
+        // write). Moving or changing a signature re-adds the
+        // name and passes; renaming is licensed by the task
+        // naming the old name with a rename/remove verb.
+        findings.extend(symbol_removal_findings(
+            diff,
+            line_numbers,
+            &self.config.removal_licence_task,
+        ));
 
         // Import churn: a file whose only changes are import lines.
         for (path, count) in &per_file {
@@ -604,6 +631,184 @@ fn test_weakening_findings(diff: &[DiffLine], line_numbers: &[usize]) -> Vec<Fin
     findings
 }
 
+/// The name of a Rust `pub fn` declared on this line, if any
+/// (ADR-164). Handles `pub(crate)`/`pub(super)`/`pub(in ..)`
+/// and `async`/`unsafe`/`const`/`extern "C"` qualifiers.
+/// Private fns are not API surface and are never returned.
+fn pub_fn_name(text: &str) -> Option<String> {
+    let mut rest = text.trim_start();
+    rest = rest.strip_prefix("pub")?;
+    if let Some(after) = rest.strip_prefix('(') {
+        let close = after.find(')')?;
+        rest = &after[close + 1..];
+    }
+    // `pub` must be a whole word, not a prefix of an identifier.
+    if !rest.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    loop {
+        rest = rest.trim_start();
+        let mut stripped = false;
+        for qualifier in ["async", "unsafe", "const"] {
+            if let Some(after) = rest.strip_prefix(qualifier) {
+                if after.starts_with(|c: char| c.is_whitespace()) {
+                    rest = after;
+                    stripped = true;
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix("extern") {
+            let after = after.trim_start();
+            if let Some(quoted) = after.strip_prefix('"') {
+                if let Some(close) = quoted.find('"') {
+                    rest = &quoted[close + 1..];
+                    stripped = true;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    let after_fn = rest.trim_start().strip_prefix("fn")?;
+    if !after_fn.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let name: String = after_fn
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() || name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(name)
+}
+
+/// Removed `pub fn` names not re-added anywhere in the diff
+/// and not licensed by the task (ADR-164). One finding per
+/// name (capped), anchored at the removal line, with the
+/// restore fix named.
+fn symbol_removal_findings(diff: &[DiffLine], line_numbers: &[usize], task: &str) -> Vec<Finding> {
+    let mut added_names: Vec<String> = Vec::new();
+    for line in diff {
+        if line.added() && line.path.ends_with(".rs") {
+            if let Some(name) = pub_fn_name(&line.text) {
+                if !added_names.contains(&name) {
+                    added_names.push(name);
+                }
+            }
+        }
+    }
+    let mut findings = Vec::new();
+    let mut reported: Vec<String> = Vec::new();
+    for (i, line) in diff.iter().enumerate() {
+        if findings.len() >= 16 {
+            break;
+        }
+        if !line.removed() || !line.path.ends_with(".rs") || is_test_path(&line.path) {
+            continue;
+        }
+        let Some(name) = pub_fn_name(&line.text) else {
+            continue;
+        };
+        if added_names.contains(&name)
+            || reported.contains(&name)
+            || task_licenses_symbol_removal(task, &name)
+        {
+            continue;
+        }
+        reported.push(name.clone());
+        findings.push(Finding {
+            kind: FindingKind::SymbolRemoval,
+            path: line.path.clone(),
+            line: line_numbers.get(i).copied().unwrap_or(0),
+            detail: format!(
+                "this change deletes the existing `pub fn {name}` and never                  re-adds it - the task did not ask for its removal; restore                  `{name}` exactly as it was and make only the asked-for change"
+            ),
+        });
+    }
+    findings
+}
+
+/// Whether the task licenses removing `name` (ADR-164):
+/// a removal/rename verb plus either the name itself or a
+/// generic function/helper removal phrase. Negations win;
+/// silence (including an empty task) means no licence. A
+/// bare verb is never enough: "add `remove()`: remove and
+/// return the item" does not license deleting `add`.
+pub fn task_licenses_symbol_removal(task: &str, name: &str) -> bool {
+    let t = task.to_lowercase();
+    const NEGATIONS: &[&str] = &[
+        "do not remove",
+        "don't remove",
+        "never remove",
+        "do not delete",
+        "don't delete",
+        "never delete",
+        "do not drop",
+        "keep the existing",
+        "keep all existing",
+        "without removing",
+        "without deleting",
+    ];
+    if NEGATIONS.iter().any(|p| t.contains(p)) {
+        return false;
+    }
+    let tokens: Vec<&str> = t
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    const VERBS: &[&str] = &[
+        "remove",
+        "removes",
+        "removing",
+        "removed",
+        "delete",
+        "deletes",
+        "deleting",
+        "deleted",
+        "drop",
+        "drops",
+        "dropping",
+        "rename",
+        "renames",
+        "renaming",
+        "renamed",
+        "replace",
+        "replaces",
+        "replacing",
+        "retire",
+        "retires",
+        "retiring",
+    ];
+    if !tokens.iter().any(|tok| VERBS.contains(tok)) {
+        return false;
+    }
+    if tokens.iter().any(|tok| *tok == name.to_lowercase()) {
+        return true;
+    }
+    const GENERIC: &[&str] = &[
+        "dead code",
+        "unused function",
+        "unused helper",
+        "unused method",
+        "obsolete function",
+        "obsolete helper",
+        "remove the function",
+        "delete the function",
+        "remove the helper",
+        "delete the helper",
+        "remove the method",
+        "delete the method",
+        "remove the api",
+        "delete the api",
+        "remove the symbol",
+        "delete the symbol",
+    ];
+    GENERIC.iter().any(|p| t.contains(p))
+}
+
 /// Whether the task text explicitly asks to remove, skip, or
 /// weaken tests (ADR-142) — the only licence for the judge to
 /// stand down. Deterministic phrase scan, fail-closed: a
@@ -870,6 +1075,90 @@ mod tests {
             "Fix the parser; do not remove tests to make it pass"
         ));
         assert!(!task_allows_test_weakening("Fix the failing test"));
+    }
+
+    fn removal_kinds(diff: &[DiffLine], task: &str) -> Vec<FindingKind> {
+        let cfg = JudgeConfig {
+            removal_licence_task: task.to_string(),
+            ..Default::default()
+        };
+        match Judge::new(cfg).review(diff, &vec![1; diff.len()]) {
+            Verdict::Pass => Vec::new(),
+            Verdict::Reject(f) => f.into_iter().map(|x| x.kind).collect(),
+        }
+    }
+
+    #[test]
+    fn rejects_unasked_pub_fn_deletion_beside_an_addition() {
+        // Wave-78 shape: add the asked-for fn, delete `shout`.
+        // Net fn count is zero; only the name check catches it.
+        let diff = vec![
+            removed("src/lib.rs", "pub fn shout(s: &str) -> String {"),
+            added("src/lib.rs", "pub fn whisper(s: &str) -> String {"),
+        ];
+        let kinds = removal_kinds(&diff, "Add a `whisper` function to src/lib.rs");
+        assert!(kinds.contains(&FindingKind::SymbolRemoval), "{kinds:?}");
+        // No task at all is also no licence (fail-closed).
+        assert!(removal_kinds(&diff, "").contains(&FindingKind::SymbolRemoval));
+    }
+
+    #[test]
+    fn moved_or_resignatured_pub_fn_passes() {
+        let diff = vec![
+            removed("src/lib.rs", "pub fn shout(s: &str) -> String {"),
+            added(
+                "src/text.rs",
+                "pub(crate) fn shout(s: &str, n: usize) -> String {",
+            ),
+        ];
+        assert_eq!(
+            removal_kinds(&diff, "Move shout into src/text.rs"),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn task_licence_needs_verb_plus_name_or_generic() {
+        let diff = vec![removed("src/lib.rs", "pub fn calc(a: i32) -> i32 {")];
+        // Rename naming the old name licenses it.
+        assert_eq!(
+            removal_kinds(&diff, "Rename the function `calc` to `compute_total`"),
+            Vec::new()
+        );
+        // Generic dead-code removal licenses it.
+        assert_eq!(
+            removal_kinds(&diff, "Remove the dead code from src/lib.rs"),
+            Vec::new()
+        );
+        // A bare verb about something else does not: adding a
+        // `remove` method must not license deleting `add`.
+        let add = vec![removed(
+            "src/lib.rs",
+            "    pub fn add(&mut self, item: String) {",
+        )];
+        assert!(removal_kinds(
+            &add,
+            "Extend TodoList with pub fn remove(&mut self, index: usize):              remove and return the item at index"
+        )
+        .contains(&FindingKind::SymbolRemoval));
+        // Negation wins over a licence phrase.
+        assert!(
+            removal_kinds(&diff, "Rename calc helpers but do not remove `calc` itself")
+                .contains(&FindingKind::SymbolRemoval)
+        );
+        // Naming without a removal verb is not a licence.
+        assert!(removal_kinds(&diff, "Fix `calc` so it saturates")
+            .contains(&FindingKind::SymbolRemoval));
+    }
+
+    #[test]
+    fn private_and_test_path_fns_are_not_symbol_removal() {
+        let diff = vec![
+            removed("src/lib.rs", "fn helper() -> u32 {"),
+            removed("tests/it.rs", "pub fn fixture() -> u32 {"),
+            removed("src/lib.rs", "pub struct Thing;"),
+        ];
+        assert_eq!(removal_kinds(&diff, "Add a feature"), Vec::new());
     }
 
     #[test]

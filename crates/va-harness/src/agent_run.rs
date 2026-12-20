@@ -2892,6 +2892,9 @@ fn execute_run(
         // ADR-142: test weakening is rejected unless the task
         // itself explicitly asks for it.
         .with_allow_test_weakening(crate::judge::task_allows_test_weakening(&req.task))
+        // ADR-164: unasked `pub fn` deletion is rejected
+        // unless the task licenses that name.
+        .with_removal_licence_task(&req.task)
         .with_context_window(context)
         .with_stagnation_policy(StagnationPolicy::EscalateTournament)
         .with_deadline(Duration::from_millis(roles.limits.run_timeout_ms))

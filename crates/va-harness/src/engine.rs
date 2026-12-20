@@ -1277,6 +1277,16 @@ impl Engine {
         self
     }
 
+    /// Give the judge the task text for the symbol-removal
+    /// licence check (ADR-164): a removed `pub fn` stands
+    /// only when the task names it with a removal/rename
+    /// verb (`judge::task_licenses_symbol_removal`).
+    pub fn with_removal_licence_task(mut self, task: &str) -> Self {
+        self.judge_config.removal_licence_task = task.to_string();
+        self.judge = Judge::new(self.judge_config.clone());
+        self
+    }
+
     pub fn with_judge_config(mut self, config: JudgeConfig) -> Self {
         self.judge_config = config.clone();
         self.judge = Judge::new(config);
@@ -1980,15 +1990,16 @@ impl Engine {
                         }
                     }
 
-                    // ADR-142: test weakening is re-judged over
-                    // the WHOLE segment at Done. The per-write
-                    // judge already rejected it once; a planner
+                    // ADR-142/164: test weakening and unasked
+                    // symbol removal are re-judged over the
+                    // WHOLE segment at Done. The per-write
+                    // judge already rejected them once; a planner
                     // that ignores that feedback and says Done
-                    // anyway must not land the weakening. Only
-                    // TestWeakening findings count here — the
-                    // rest were judged per step. Restoring the
-                    // test in the retry makes the segment net
-                    // zero and Done proceeds.
+                    // anyway must not land them. Only those two
+                    // finding kinds count here — the rest were
+                    // judged per step. Restoring the test or
+                    // function in the retry makes the segment
+                    // net zero and Done proceeds.
                     if self.stats.patches_applied > 0 {
                         if let Some(base) = self.segment_base_tree.clone() {
                             if let Verdict::Reject(findings) =
@@ -1996,7 +2007,10 @@ impl Engine {
                             {
                                 let weakening: Vec<_> = findings
                                     .into_iter()
-                                    .filter(|f| f.kind == FindingKind::TestWeakening)
+                                    .filter(|f| {
+                                        f.kind == FindingKind::TestWeakening
+                                            || f.kind == FindingKind::SymbolRemoval
+                                    })
                                     .collect();
                                 if !weakening.is_empty() {
                                     let feedback = Judge::feedback(&weakening);
@@ -2021,7 +2035,7 @@ impl Engine {
                                         self.stats.retries_used += 1;
                                         session.push(NodeKind::Thought {
                                             text: format!(
-                                                "onYield test-weakening feedback: {feedback}"
+                                                "onYield segment-guard feedback: {feedback}"
                                             ),
                                         });
                                         session.commit()?;
@@ -2029,8 +2043,9 @@ impl Engine {
                                     } else {
                                         session.push(NodeKind::Verification {
                                             passed: false,
-                                            detail: "onYield test-weakening gate rejected the segment diff"
-                                                .to_string(),
+                                            detail:
+                                                "onYield segment guard rejected the segment diff"
+                                                    .to_string(),
                                         });
                                         session.commit()?;
                                         session.rollback_to_last_verified()?;
@@ -4271,6 +4286,32 @@ mod tests {
                 assert!(feedback.contains("test-weakening"), "feedback: {feedback}");
             }
             other => panic!("expected weakening rejection, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn ignoring_the_symbol_removal_rejection_still_fails_at_done() {
+        // ADR-164: delete a pre-existing pub fn unasked, ignore
+        // the per-write rejection, say Done: the segment-wide
+        // re-judge refuses, exactly like test weakening.
+        let before = "pub fn total() -> u32 {\n    3\n}\n\npub fn shout(s: &str) -> String {\n    s.to_uppercase()\n}\n";
+        let after = "pub fn total() -> u32 {\n    3\n}\n\npub fn whisper(s: &str) -> String {\n    s.to_lowercase()\n}\n";
+        let repo = git_crate("symbol-removal-done", before);
+        let mut engine = Engine::new(&repo)
+            .with_gate_baseline(GateBaselineSetting::Off)
+            .with_removal_licence_task("Add a `whisper` function to src/lib.rs");
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![rewrite_lib(before, after), Action::Done],
+            index: 0,
+        };
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::Rejected(feedback)) => {
+                assert!(feedback.contains("symbol-removal"), "feedback: {feedback}");
+                assert!(feedback.contains("shout"), "feedback: {feedback}");
+            }
+            other => panic!("expected symbol-removal rejection, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&repo);
     }

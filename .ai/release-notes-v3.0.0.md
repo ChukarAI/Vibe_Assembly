@@ -231,6 +231,11 @@ and the MCP-first agent binary.
   `next_action`, and workspace-bound agent commands outside a
   workspace refuse with the exact `init .` fix instead of silently
   creating `.ai/` wherever the caller stood.
+- **Unasked symbol removal (ADR-164)** — deleting a pre-existing
+  `pub fn` the task never asked to remove deterministically rejects
+  by name (per write and at Done), even when the asked-for function
+  is added in the same write; renaming/moving is licensed by the
+  task naming the old symbol.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

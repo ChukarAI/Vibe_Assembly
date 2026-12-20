@@ -120,7 +120,10 @@ sync stays labelled beta and the bundle moves as a file.
 - **Wave 78, DONE (ADR-163):** stranger first-run set: `init .`
   in place (never clobbers `.ai/`), human `doctor --json`,
   workspace-bound agent commands refuse outside a workspace
-  creating nothing. Release notes and this plan current to ADR-163.
+  creating nothing.
+- **Wave 79, DONE (ADR-164):** unasked `pub fn` removal rejected
+  by name in the judge (per write + segment at Done), task-licensed
+  renames/moves pass. Release notes and this plan current to ADR-164.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.
