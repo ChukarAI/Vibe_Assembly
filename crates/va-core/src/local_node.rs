@@ -135,7 +135,7 @@ pub fn probe_vibe_local(host: &str, port: u16, timeout_ms: u64) -> Option<LocalN
         device: headers
             .get("x-vibe-local-device")
             .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty()),
+            .filter(|d| !d.is_empty() && d.len() <= 128 && !d.chars().any(|c| c.is_control())),
         lan: false,
         latency_ms: Some(latency_ms),
     })
@@ -175,9 +175,10 @@ pub fn discover_lan_workers(discovery_port: u16, timeout_ms: u64) -> Vec<LocalNo
                     continue;
                 };
                 if let Some(node) = parse_worker_announcement(text, Some(from.ip())) {
-                    if !workers
-                        .iter()
-                        .any(|w| w.host == node.host && w.port == node.port)
+                    if workers.len() < 64
+                        && !workers
+                            .iter()
+                            .any(|w| w.host == node.host && w.port == node.port)
                     {
                         workers.push(node);
                     }
@@ -277,8 +278,28 @@ pub fn parse_worker_announcement(
     let host = from_ip
         .map(|ip| ip.to_string())
         .or_else(|| fields.get("host").filter(|h| !h.trim().is_empty()).cloned())?;
-    models.retain(|m| !m.is_empty());
-    models.dedup();
+    // ADR-184: an announcement is unauthenticated LAN input.
+    // The host must be an IP or a plain hostname (it is later
+    // dialled and displayed), model ids must be usable and
+    // are deduped/capped, and display strings carry no
+    // control characters into doctor/up output.
+    let host_ok = host.parse::<IpAddr>().is_ok()
+        || (!host.is_empty()
+            && host.len() <= 253
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')));
+    if !host_ok {
+        return None;
+    }
+    let mut seen_models: std::collections::HashSet<String> = std::collections::HashSet::new();
+    models.retain(|m| {
+        !m.trim().is_empty()
+            && m.len() <= 512
+            && !m.chars().any(|c| c.is_control())
+            && seen_models.insert(m.clone())
+    });
+    models.truncate(256);
 
     Some(LocalNodeStatus {
         host: host.clone(),
@@ -290,7 +311,9 @@ pub fn parse_worker_announcement(
         device: fields
             .get("device")
             .or_else(|| fields.get("device_name"))
-            .filter(|d| !d.is_empty())
+            .filter(|d| {
+                !d.trim().is_empty() && d.len() <= 128 && !d.chars().any(|c| c.is_control())
+            })
             .cloned(),
         lan: true,
         // An announcement measures nothing; the enrichment probe in
@@ -643,18 +666,31 @@ fn http_get_local(
     path: &str,
     timeout: Duration,
 ) -> Result<(u16, BTreeMap<String, String>, String), String> {
+    // ADR-184: same hostile-endpoint bounds as the Router
+    // client — one total deadline (not a per-read idle bound
+    // a slow drip resets forever) and a capped response, so
+    // doctor/up probing a broken local endpoint stays bounded.
+    if timeout.is_zero() {
+        return Err("read: timed out (zero timeout budget)".to_string());
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+    let remaining = |deadline: Instant| -> Result<Duration, String> {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "read: timed out (total exchange budget exhausted)".to_string())
+    };
     let addr = format!("{host}:{port}")
         .to_socket_addrs()
         .map_err(|e| format!("resolve {host}:{port}: {e}"))?
         .next()
         .ok_or_else(|| format!("no address for {host}:{port}"))?;
-    let mut stream =
-        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, remaining(deadline)?)
+        .map_err(|e| format!("connect: {e}"))?;
     stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(timeout))
+        .set_write_timeout(Some(remaining(deadline)?))
         .map_err(|e| e.to_string())?;
 
     let mut req =
@@ -668,18 +704,37 @@ fn http_get_local(
         .map_err(|e| format!("write: {e}"))?;
 
     let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read: {e}"))?;
-    let text = String::from_utf8_lossy(&buf).to_string();
-    let (head, body) = text
-        .split_once("\r\n\r\n")
+    let mut chunk = [0u8; 8192];
+    loop {
+        stream
+            .set_read_timeout(Some(remaining(deadline)?))
+            .map_err(|e| e.to_string())?;
+        let read = stream.read(&mut chunk).map_err(|e| format!("read: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        if buf.len() + read > crate::router_client::MAX_HTTP_RESPONSE_BYTES {
+            return Err("malformed HTTP response: over response cap".to_string());
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+    let head_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response".to_string())?;
-    let status = head
-        .lines()
+    if head_end > 64 * 1024 {
+        return Err("malformed HTTP response: head over 64 KiB".to_string());
+    }
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let body = String::from_utf8_lossy(&buf[head_end + 4..]).into_owned();
+    let mut status_parts = head.lines().next().unwrap_or("").split_whitespace();
+    if !status_parts.next().unwrap_or("").starts_with("HTTP/") {
+        return Err("malformed HTTP response: no HTTP status line".to_string());
+    }
+    let status = status_parts
         .next()
-        .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
+        .filter(|c| (100..=599).contains(c))
         .ok_or_else(|| "no status code".to_string())?;
     let mut headers = BTreeMap::new();
     for line in head.lines().skip(1) {
@@ -687,7 +742,7 @@ fn http_get_local(
             headers.insert(k.trim().to_lowercase(), v.trim().to_string());
         }
     }
-    Ok((status, headers, body.to_string()))
+    Ok((status, headers, body))
 }
 
 #[cfg(test)]

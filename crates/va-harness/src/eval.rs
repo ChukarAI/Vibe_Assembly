@@ -69,7 +69,11 @@ pub struct Fixture {
     pub check_timeout_ms: u64,
 }
 
+// ADR-184: unknown fields refuse. A typo'd `max_step` or
+// `check_timeout` used to load silently with defaults, so the
+// eval measured a different suite than the fixture stated.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FixtureFile {
     kind: String,
     task: String,
@@ -83,6 +87,7 @@ struct FixtureFile {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CheckFile {
     command: String,
     #[serde(default)]
@@ -115,13 +120,36 @@ pub fn load_fixtures(dir: &Path) -> Result<Vec<Fixture>, String> {
     for entry in entries {
         let entry =
             entry.map_err(|e| format!("cannot read fixtures dir {}: {e}", dir.display()))?;
-        if entry
+        let file_type = entry
             .file_type()
-            .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?
-            .is_dir()
-        {
-            names.push(entry.file_name().to_string_lossy().into_owned());
+            .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
+        // ADR-184: a symlinked fixture dir used to be silently
+        // skipped (a different suite than reported) and a
+        // non-UTF-8 name loaded through its lossy rendering,
+        // which can name a different directory. Both refuse.
+        if file_type.is_symlink() {
+            return Err(format!(
+                "fixture `{}` is a symlink; fixtures must be real directories under {}",
+                entry.file_name().to_string_lossy(),
+                dir.display()
+            ));
         }
+        if file_type.is_dir() {
+            let name = entry.file_name().into_string().map_err(|raw| {
+                format!(
+                    "fixture directory name `{}` is not valid UTF-8",
+                    raw.to_string_lossy()
+                )
+            })?;
+            names.push(name);
+        }
+    }
+    if names.len() > 1024 {
+        return Err(format!(
+            "{} fixtures under {}, over the 1024-fixture cap",
+            names.len(),
+            dir.display()
+        ));
     }
     names.sort();
     if names.is_empty() {
@@ -136,23 +164,68 @@ pub fn load_fixtures(dir: &Path) -> Result<Vec<Fixture>, String> {
 
 fn load_fixture(root: &Path, name: &str) -> Result<Fixture, String> {
     let file = root.join("fixture.json");
+    // Bounded, regular-file read (ADR-184): a symlinked or
+    // huge fixture.json is not fixture data.
+    let metadata = std::fs::symlink_metadata(&file)
+        .map_err(|e| format!("fixture `{name}`: cannot read {}: {e}", file.display()))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 256 * 1024 {
+        return Err(format!(
+            "fixture `{name}`: fixture.json must be a regular file of at most 256 KiB"
+        ));
+    }
     let text = std::fs::read_to_string(&file)
         .map_err(|e| format!("fixture `{name}`: cannot read {}: {e}", file.display()))?;
     let parsed: FixtureFile = serde_json::from_str(&text)
         .map_err(|e| format!("fixture `{name}`: invalid fixture.json: {e}"))?;
+    if parsed.kind.trim().is_empty() {
+        return Err(format!("fixture `{name}`: kind is empty"));
+    }
     if parsed.task.trim().is_empty() {
         return Err(format!("fixture `{name}`: task is empty"));
     }
     if parsed.check.command.trim().is_empty() {
         return Err(format!("fixture `{name}`: check command is empty"));
     }
-    if parsed.max_steps == Some(0) {
-        return Err(format!("fixture `{name}`: max_steps must be >= 1"));
+    if parsed
+        .check
+        .stdout_contains
+        .as_deref()
+        .is_some_and(|needle| needle.is_empty())
+    {
+        return Err(format!(
+            "fixture `{name}`: check.stdout_contains is empty (a vacuous pass criterion)"
+        ));
+    }
+    // Bounds mirror the role-map limits (ADR-184): an
+    // out-of-range timeout used to reach `Instant + Duration`
+    // arithmetic, where u64::MAX milliseconds panics, and a
+    // zero check timeout failed every attempt by construction.
+    if let Some(steps) = parsed.max_steps {
+        if !(1..=1000).contains(&steps) {
+            return Err(format!("fixture `{name}`: max_steps must be 1..=1000"));
+        }
+    }
+    if let Some(timeout) = parsed.run_timeout_ms {
+        if !(1000..=3_600_000).contains(&timeout) {
+            return Err(format!(
+                "fixture `{name}`: run_timeout_ms must be 1000..=3600000"
+            ));
+        }
+    }
+    if let Some(timeout) = parsed.check_timeout_ms {
+        if !(1000..=3_600_000).contains(&timeout) {
+            return Err(format!(
+                "fixture `{name}`: check_timeout_ms must be 1000..=3600000"
+            ));
+        }
     }
     let seed_dir = root.join("seed");
-    if !seed_dir.is_dir() {
+    let seed_ok = std::fs::symlink_metadata(&seed_dir)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !seed_ok {
         return Err(format!(
-            "fixture `{name}`: missing seed workspace {}",
+            "fixture `{name}`: missing seed workspace {} (must be a real directory, not a symlink)",
             seed_dir.display()
         ));
     }
@@ -484,11 +557,35 @@ fn mean(values: impl Iterator<Item = f64>, count: usize) -> f64 {
 /// run sequentially: free-tier endpoints rate-limit, and parallel
 /// attempts would measure the limiter, not the harness.
 pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalReport, String> {
-    if options.repeats == 0 {
-        return Err("eval repeats must be >= 1".to_string());
+    if options.repeats == 0 || options.repeats > 100 {
+        return Err("eval repeats must be 1..=100".to_string());
     }
     if fixtures.is_empty() {
         return Err("eval needs at least one fixture".to_string());
+    }
+    // A programmatic fixture name becomes a workspace path
+    // component and a report identity (ADR-184): separators,
+    // traversal, control characters, and duplicates refuse
+    // before any attempt workspace is created or removed.
+    let mut seen_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for fixture in fixtures {
+        if fixture.name.trim().is_empty()
+            || fixture.name.contains(['/', '\\'])
+            || fixture.name.chars().any(|c| c.is_control())
+            || fixture.name == "."
+            || fixture.name == ".."
+        {
+            return Err(format!(
+                "eval fixture name `{}` is not a plain directory name",
+                fixture.name
+            ));
+        }
+        if !seen_names.insert(fixture.name.as_str()) {
+            return Err(format!(
+                "eval fixture name `{}` is duplicated",
+                fixture.name
+            ));
+        }
     }
     // Fail fast on a missing check toolchain: without this, a PATH
     // that lacks e.g. cargo burns every attempt (and its model
@@ -537,7 +634,14 @@ fn fixture_report(fixture: &Fixture, runs: &[EvalRunReport]) -> EvalFixtureRepor
 fn write_report_atomic(path: &Path, report: &EvalReport) -> Result<(), String> {
     let text = serde_json::to_string_pretty(report)
         .map_err(|e| format!("cannot serialize eval checkpoint: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!(
+        "json.tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| {
@@ -669,37 +773,70 @@ fn attempt_workspace(
 }
 
 /// Copy the seed tree, skipping build output and VCS state a seed
-/// should never carry (`target/`, `.git/`).
+/// should never carry (`target/`, `.git/`). Bounded and
+/// fail-closed (ADR-184): a symlink or special file in the seed
+/// used to be silently skipped, so the attempt measured a
+/// different workspace than the fixture stated; depth, file
+/// count, and total bytes are capped so a hostile seed cannot
+/// fill the disk once per repeat.
 fn copy_seed(from: &Path, to: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(to).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
-    for entry in
-        std::fs::read_dir(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?
-    {
-        let entry = entry.map_err(|e| format!("cannot read {}: {e}", from.display()))?;
-        let name = entry.file_name();
-        if name == "target" || name == ".git" {
-            continue;
-        }
-        let target = to.join(&name);
-        let kind = entry
-            .file_type()
-            .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
-        if kind.is_dir() {
-            copy_seed(&entry.path(), &target)?;
-        } else if kind.is_file() {
-            std::fs::copy(entry.path(), &target).map_err(|e| {
-                format!(
-                    "cannot copy {} to {}: {e}",
-                    entry.path().display(),
-                    target.display()
-                )
-            })?;
-        }
-        // Symlinks and special files are not copied: a seed is plain
-        // source files, and following a link out of the seed would
-        // break attempt isolation.
+    #[derive(Default)]
+    struct Budget {
+        files: usize,
+        bytes: u64,
     }
-    Ok(())
+    fn copy_into(from: &Path, to: &Path, depth: usize, budget: &mut Budget) -> Result<(), String> {
+        if depth > 32 {
+            return Err(format!(
+                "seed tree deeper than 32 levels at {}",
+                from.display()
+            ));
+        }
+        std::fs::create_dir_all(to).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
+        for entry in
+            std::fs::read_dir(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?
+        {
+            let entry = entry.map_err(|e| format!("cannot read {}: {e}", from.display()))?;
+            let name = entry.file_name();
+            if name == "target" || name == ".git" {
+                continue;
+            }
+            let target = to.join(&name);
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
+            if kind.is_dir() {
+                copy_into(&entry.path(), &target, depth + 1, budget)?;
+            } else if kind.is_file() {
+                let len = entry
+                    .metadata()
+                    .map(|m| m.len())
+                    .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
+                budget.files += 1;
+                budget.bytes = budget.bytes.saturating_add(len);
+                if budget.files > 4096 || budget.bytes > 64 * 1024 * 1024 {
+                    return Err(format!(
+                        "seed tree over the eval seed cap (4096 files / 64 MiB) at {}",
+                        entry.path().display()
+                    ));
+                }
+                std::fs::copy(entry.path(), &target).map_err(|e| {
+                    format!(
+                        "cannot copy {} to {}: {e}",
+                        entry.path().display(),
+                        target.display()
+                    )
+                })?;
+            } else {
+                return Err(format!(
+                    "seed entry {} is a symlink or special file; seeds are plain source trees",
+                    entry.path().display()
+                ));
+            }
+        }
+        Ok(())
+    }
+    copy_into(from, to, 0, &mut Budget::default())
 }
 
 fn run_attempt_in(
@@ -1027,7 +1164,19 @@ fn preflight_check_programs(
 /// The command is fixture data from this repo, run through the
 /// platform shell exactly as written; a timeout kills it and fails
 /// the attempt (a hanging check is a failed check, never a pass).
+///
+/// Bounded capture (ADR-184, mirroring the sandbox executor's
+/// ADR-129 shape, which this path never got): output drains are
+/// capped so a spewing check cannot OOM the eval, the child runs
+/// in its own process group on Unix so a timeout kills the tree
+/// (shell + cargo + test binaries), and pipe collection waits a
+/// short grace instead of joining a drain thread whose pipe a
+/// surviving grandchild holds open forever. Overflow or
+/// incomplete capture fails the attempt stated, never passes on
+/// a prefix.
 fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
+    const STDOUT_CAP: usize = 4 * 1024 * 1024;
+    const STDERR_CAP: usize = 256 * 1024;
     let mut command = if cfg!(windows) {
         let mut c = std::process::Command::new("cmd");
         c.arg("/C").arg(&fixture.check_command);
@@ -1045,6 +1194,11 @@ fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
     va_core::process::quiet_command(&mut command);
     // ADR-087: fixture checks run with the allowlist env only.
     va_core::process::scrub_env(&mut command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -1055,36 +1209,58 @@ fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
             }
         }
     };
-    // Drain both pipes on threads so a chatty check cannot deadlock
-    // against a full pipe while we poll for exit.
-    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+    // Drain both pipes on threads so a chatty check cannot
+    // deadlock against a full pipe while we poll for exit;
+    // keep only the capped prefix and count the rest.
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>, cap: usize| {
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, u64)>();
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
+            let mut kept: Vec<u8> = Vec::new();
+            let mut total: u64 = 0;
             if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut buf);
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            total += n as u64;
+                            if kept.len() < cap {
+                                let take = (cap - kept.len()).min(n);
+                                kept.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                    }
+                }
             }
-            buf
-        })
+            let _ = tx.send((kept, total));
+        });
+        rx
     };
-    let stdout_thread = drain(
+    let stdout_rx = drain(
         child
             .stdout
             .take()
             .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        STDOUT_CAP,
     );
-    let stderr_thread = drain(
+    let stderr_rx = drain(
         child
             .stderr
             .take()
             .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        STDERR_CAP,
     );
-    let deadline = Instant::now() + Duration::from_millis(fixture.check_timeout_ms);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(fixture.check_timeout_ms))
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+    let mut timed_out = false;
     let exit = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.code(),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    timed_out = true;
+                    kill_check_tree(&mut child);
                     let _ = child.wait();
                     break None;
                 }
@@ -1093,19 +1269,46 @@ fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
             Err(_) => break None,
         }
     };
-    let stdout = String::from_utf8_lossy(&stdout_thread.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default()).into_owned();
-    let mut passed = exit == Some(0);
+    // Bounded collection: pipes normally EOF at once after exit
+    // or group kill; a surviving grandchild can hold them open,
+    // so wait a grace and mark the capture incomplete.
+    let collect = |rx: std::sync::mpsc::Receiver<(Vec<u8>, u64)>| match rx
+        .recv_timeout(Duration::from_secs(1))
+    {
+        Ok(pair) => (pair.0, pair.1, true),
+        Err(_) => (Vec::new(), 0, false),
+    };
+    let (stdout_bytes, stdout_total, stdout_complete) = collect(stdout_rx);
+    let (stderr_bytes, _stderr_total, stderr_complete) = collect(stderr_rx);
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    let overflow = stdout_total > STDOUT_CAP as u64;
+    let incomplete = !stdout_complete || !stderr_complete;
+    let mut passed = exit == Some(0) && !timed_out && !overflow && !incomplete;
     if let Some(needle) = &fixture.check_stdout_contains {
         passed = passed && stdout.contains(needle.as_str());
     }
     if let Some(expected) = &fixture.check_stdout_exact {
         passed = passed && stdout.trim() == expected.trim();
     }
-    let combined = format!("{stdout}{stderr}");
+    let mut combined = format!("{stdout}{stderr}");
+    if timed_out {
+        combined.push_str(&format!(
+            "\n[check timed out after {} ms and was killed]",
+            fixture.check_timeout_ms
+        ));
+    }
+    if overflow {
+        combined.push_str(&format!(
+            "\n[check stdout was {stdout_total} bytes, over the {STDOUT_CAP}-byte capture cap; attempt failed closed]"
+        ));
+    }
+    if incomplete {
+        combined.push_str(
+            "\n[check output pipes stayed open past the collection grace; capture incomplete, attempt failed closed]",
+        );
+    }
     let tail_start = combined.len().saturating_sub(2000);
-    // Byte-index into a possibly-multibyte string: walk to a char
-    // boundary so the tail slice cannot panic.
     let mut start = tail_start;
     while start < combined.len() && !combined.is_char_boundary(start) {
         start += 1;
@@ -1115,6 +1318,27 @@ fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
         exit,
         output_tail: combined[start..].to_string(),
     }
+}
+
+/// Kill the check's whole process group on Unix (the `--` is
+/// load-bearing for procps kill, as in the sandbox executor);
+/// fall back to killing the shell alone.
+fn kill_check_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let group = format!("-{}", child.id());
+        let killed = std::process::Command::new("kill")
+            .args(["-KILL", "--", &group])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if killed {
+            return;
+        }
+    }
+    let _ = child.kill();
 }
 
 /// Serve scripted model replies on an ephemeral localhost port: one
@@ -1133,12 +1357,20 @@ fn serve_script(script: Vec<String>) -> (u16, std::thread::JoinHandle<()>) {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
-            // Read the request head, then the declared body, so the
-            // client never blocks on a half-read request.
+            // Bounded request read (ADR-184): the fake Router
+            // listens on loopback, so any local process can
+            // connect; an unbounded head or a declared
+            // content-length must not size an allocation or
+            // hold the thread forever.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
             while stream.read(&mut byte).unwrap_or(0) == 1 {
                 head.push(byte[0]);
+                if head.len() > 64 * 1024 {
+                    return;
+                }
                 if head.ends_with(b"\r\n\r\n") {
                     break;
                 }
@@ -1152,6 +1384,9 @@ fn serve_script(script: Vec<String>) -> (u16, std::thread::JoinHandle<()>) {
                         .and_then(|(_, v)| v.trim().parse::<usize>().ok())
                 })
                 .unwrap_or(0);
+            if content_len > 16 * 1024 * 1024 {
+                return;
+            }
             let mut body_buf = vec![0u8; content_len];
             let _ = stream.read_exact(&mut body_buf);
             let (status, body) = match replies.next() {
@@ -1705,6 +1940,89 @@ mod tests {
         )
         .unwrap();
         assert!(load_fixtures(&root).unwrap_err().contains("task is empty"));
+        // ADR-184 shapes: a typo'd field, an out-of-range
+        // timeout (u64::MAX used to panic deadline arithmetic),
+        // a vacuous stdout_contains, and an empty kind all
+        // refuse instead of loading with silent defaults.
+        for (doc, needle) in [
+            (
+                "{\"kind\":\"create\",\"task\":\"x\",\"check\":{\"command\":\"true\"},\"max_step\":5}",
+                "unknown field",
+            ),
+            (
+                "{\"kind\":\"create\",\"task\":\"x\",\"check\":{\"command\":\"true\"},\"check_timeout_ms\":18446744073709551615}",
+                "check_timeout_ms",
+            ),
+            (
+                "{\"kind\":\"create\",\"task\":\"x\",\"check\":{\"command\":\"true\",\"stdout_contains\":\"\"}}",
+                "stdout_contains",
+            ),
+            (
+                "{\"kind\":\" \",\"task\":\"x\",\"check\":{\"command\":\"true\"}}",
+                "kind is empty",
+            ),
+        ] {
+            std::fs::write(broken.join("fixture.json"), doc).unwrap();
+            let err = load_fixtures(&root).unwrap_err();
+            assert!(err.contains(needle), "want {needle}: {err}");
+        }
+        // A symlink inside the seed refuses the copy instead of
+        // silently seeding a different workspace.
+        #[cfg(unix)]
+        {
+            let seed = broken.join("seed");
+            std::os::unix::fs::symlink("/etc/hostname", seed.join("linked.txt")).unwrap();
+            let dest = root.join("attempt");
+            let err = copy_seed(&seed, &dest).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_timeout_kills_the_tree_and_spew_fails_closed() {
+        // A check whose grandchild holds the output pipe past
+        // the timeout used to hang the eval on drain-thread
+        // join; a spewing check grew capture without bound.
+        let root = temp_dir("check-bounds");
+        let fixture = Fixture {
+            name: "hang".to_string(),
+            kind: "create".to_string(),
+            task: "x".to_string(),
+            seed_dir: root.clone(),
+            check_command: "sleep 30 & wait".to_string(),
+            check_stdout_contains: None,
+            check_stdout_exact: None,
+            max_steps: None,
+            run_timeout_ms: None,
+            check_timeout_ms: 1000,
+        };
+        let started = Instant::now();
+        let outcome = run_check(&fixture, &root);
+        assert!(!outcome.passed);
+        assert!(
+            outcome.output_tail.contains("timed out"),
+            "{}",
+            outcome.output_tail
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "check collection hung: {:?}",
+            started.elapsed()
+        );
+        let spew = Fixture {
+            check_command: "head -c 6000000 /dev/zero | tr '\\0' 'x'".to_string(),
+            check_timeout_ms: 30_000,
+            ..fixture.clone()
+        };
+        let outcome = run_check(&spew, &root);
+        assert!(!outcome.passed, "spew must fail closed");
+        assert!(
+            outcome.output_tail.contains("capture cap"),
+            "{}",
+            outcome.output_tail
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -399,6 +399,25 @@ and the MCP-first agent binary.
   corrective re-prompt naming the hash/file and the fix, and
   only a repeat aborts. An unknown hash is still never guessed
   into a block, and an anchored patch still resolves by anchor.
+- **Hostile hunt round 3 (ADR-184):** eval fixtures with
+  typo'd fields or out-of-range timeouts refuse instead of
+  loading with silent defaults, seed copies are bounded and
+  symlink-free, and a check command that spews output or
+  leaves a grandchild holding its pipes fails closed instead
+  of hanging or growing memory. Tournament candidates are
+  validated and precomputed before any write: traversal,
+  secret, binary, duplicate-id, and empty candidates
+  disqualify, same-file patches judge cumulatively, and the
+  winner lands exactly the bytes verification judged. A
+  panicking parallel coder group fails that group, not the
+  run. The repository map never follows symlinks (a link
+  cycle or a link out of the workspace cannot explode or
+  escape it) and caps depth and file/total bytes with every
+  skip stated. Doctor/up HTTP is bounded end to end: total
+  exchange deadlines against slow-drip endpoints, a 16 MiB
+  response cap, strict chunked/content-length framing,
+  duplicate assignment roles refused, and proxy credentials
+  redacted from diagnostics.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

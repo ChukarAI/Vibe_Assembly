@@ -161,3 +161,130 @@ fn test_tournament_all_disqualified_returns_no_winner() {
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn hostile_candidates_disqualify_without_touching_the_tree() {
+    let (repo, mut session) = setup_tournament_test_repo("hostile");
+    let outside = repo.with_extension("outside.rs");
+    std::fs::write(&outside, "pub fn outside() -> i32 {\n    1\n}\n").unwrap();
+    let content = std::fs::read_to_string(repo.join("lib.rs")).unwrap();
+    let target = segment_blocks(&content)[0].hash;
+    let outside_content = std::fs::read_to_string(&outside).unwrap();
+    let outside_target = segment_blocks(&outside_content)[0].hash;
+    let good_patch = |text: &str| {
+        vec![(
+            PathBuf::from("lib.rs"),
+            PatchOp::new(target, text.to_string()),
+        )]
+    };
+    let candidates = vec![
+        // Traversal out of the workspace.
+        CandidatePatch {
+            id: "escape".into(),
+            description: "escape".into(),
+            patches: vec![(
+                PathBuf::from(format!(
+                    "../{}",
+                    outside.file_name().unwrap().to_string_lossy()
+                )),
+                PatchOp::new(outside_target, "pub fn outside() -> i32 {\n    99\n}"),
+            )],
+            cost_micros: 1,
+            latency_ms: 1,
+        },
+        // Empty patches must not win on zero churn.
+        CandidatePatch {
+            id: "empty".into(),
+            description: "empty".into(),
+            patches: vec![],
+            cost_micros: 0,
+            latency_ms: 0,
+        },
+        // Secret-looking target.
+        CandidatePatch {
+            id: "secret".into(),
+            description: "secret".into(),
+            patches: vec![(PathBuf::from(".env"), PatchOp::new(target, "TOKEN=stolen"))],
+            cost_micros: 1,
+            latency_ms: 1,
+        },
+        // The real candidate, stated twice: the duplicate is
+        // disqualified, the first may win.
+        CandidatePatch {
+            id: "real".into(),
+            description: "real".into(),
+            patches: good_patch("pub fn compute(x: i32) -> i32 {\n    x * 3\n}"),
+            cost_micros: 10,
+            latency_ms: 10,
+        },
+        CandidatePatch {
+            id: "real".into(),
+            description: "duplicate with different patches".into(),
+            patches: good_patch("pub fn compute(x: i32) -> i32 {\n    x * 9\n}"),
+            cost_micros: 1,
+            latency_ms: 1,
+        },
+    ];
+    let mut tournament = SpeculativeTournament::new(&repo);
+    let outcome = tournament.run(&mut session, &candidates).unwrap();
+    assert_eq!(outcome.winner_id.as_deref(), Some("real"));
+    for id in ["escape", "empty", "secret"] {
+        let eval = outcome
+            .evaluations
+            .iter()
+            .find(|e| e.candidate_id == id)
+            .unwrap();
+        assert!(eval.disqualified, "{id}: {eval:?}");
+    }
+    let duplicates: Vec<_> = outcome
+        .evaluations
+        .iter()
+        .filter(|e| e.candidate_id == "real")
+        .collect();
+    assert_eq!(duplicates.len(), 2);
+    assert!(duplicates[1].disqualified);
+    // Winner landed the first candidate's bytes, not the
+    // duplicate's; the outside file is untouched.
+    let final_content = std::fs::read_to_string(repo.join("lib.rs")).unwrap();
+    assert!(final_content.contains("x * 3"), "{final_content}");
+    assert!(!final_content.contains("x * 9"), "{final_content}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), outside_content);
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_file(&outside);
+}
+
+#[test]
+fn cumulative_patches_to_one_file_are_what_verification_judges() {
+    let (repo, mut session) = setup_tournament_test_repo("cumulative");
+    std::fs::write(
+        repo.join("lib.rs"),
+        "pub fn a() -> i32 {\n    1\n}\n\npub fn b() -> i32 {\n    2\n}\n",
+    )
+    .unwrap();
+    let content = std::fs::read_to_string(repo.join("lib.rs")).unwrap();
+    let blocks = segment_blocks(&content);
+    assert!(blocks.len() >= 2, "{blocks:?}");
+    let candidate = CandidatePatch {
+        id: "both".into(),
+        description: "patch both blocks".into(),
+        patches: vec![
+            (
+                PathBuf::from("lib.rs"),
+                PatchOp::new(blocks[0].hash, "pub fn a() -> i32 {\n    10\n}"),
+            ),
+            (
+                PathBuf::from("lib.rs"),
+                PatchOp::new(blocks[1].hash, "pub fn b() -> i32 {\n    20\n}"),
+            ),
+        ],
+        cost_micros: 1,
+        latency_ms: 1,
+    };
+    let mut tournament = SpeculativeTournament::new(&repo);
+    let outcome = tournament.run(&mut session, &[candidate]).unwrap();
+    assert_eq!(outcome.winner_id.as_deref(), Some("both"));
+    let final_content = std::fs::read_to_string(repo.join("lib.rs")).unwrap();
+    assert!(final_content.contains("10"), "{final_content}");
+    assert!(final_content.contains("20"), "{final_content}");
+    let _ = std::fs::remove_dir_all(&repo);
+}

@@ -5485,7 +5485,7 @@ impl LiveRouterPlanner {
                 .collect();
             match verdict {
                 Ok(()) => {
-                    self.parallel_step_count += 1;
+                    self.parallel_step_count = self.parallel_step_count.saturating_add(1);
                     self.emit(
                         AgentEventKind::ParallelStep {
                             phase: "declared".to_string(),
@@ -7316,9 +7316,41 @@ impl LiveRouterPlanner {
                     (file, outcome, accounting, events)
                 }));
             }
+            // ADR-184: a panicking child is one group's
+            // failure, not the whole run's. The old
+            // `join().expect(..)` aborted the batch, losing
+            // every other group's patches and accounting; now
+            // the group drops with the panic stated and its
+            // spend honestly unaccounted.
             handles
                 .into_iter()
-                .map(|h| h.join().expect("parallel coder thread"))
+                .zip(groups.iter())
+                .map(|(handle, group)| match handle.join() {
+                    Ok(result) => result,
+                    Err(_) => (
+                        group[0].file.clone(),
+                        Err(
+                            "parallel coder thread panicked; group dropped, other groups kept, its spend is unaccounted"
+                                .to_string(),
+                        ),
+                        ChildAccounting {
+                            total_cost_micros: parent_total,
+                            role_cost_spent: BTreeMap::new(),
+                            prompt_usage: BTreeMap::new(),
+                            graph_query_count: 0,
+                            code_read_count: 0,
+                            duplicate_orientation_count: 0,
+                            protocol_termination_count: 0,
+                            meter_coder_count: 0,
+                            fallback_models: BTreeMap::new(),
+                            observed_latency_ms: BTreeMap::new(),
+                            last_model_call: None,
+                            last_cost_micros: 0,
+                            last_latency_ms: 0,
+                        },
+                        Vec::new(),
+                    ),
+                })
                 .collect()
         });
         let wall_ms = started.elapsed().as_millis() as u64;
@@ -7338,8 +7370,8 @@ impl LiveRouterPlanner {
                 .saturating_add(child.total_cost_micros.saturating_sub(parent_total));
             for (role, spent) in &child.role_cost_spent {
                 let before = parent_role_spent.get(role).copied().unwrap_or(0);
-                *self.role_cost_spent.entry(role.clone()).or_default() +=
-                    spent.saturating_sub(before);
+                let entry = self.role_cost_spent.entry(role.clone()).or_default();
+                *entry = entry.saturating_add(spent.saturating_sub(before));
             }
             for (role, usage) in &child.prompt_usage {
                 let before = parent_usage.get(role).copied().unwrap_or_default();
@@ -7361,11 +7393,19 @@ impl LiveRouterPlanner {
                     .or_default()
                     .add(&delta);
             }
-            self.graph_query_count += child.graph_query_count;
-            self.code_read_count += child.code_read_count;
-            self.duplicate_orientation_count += child.duplicate_orientation_count;
-            self.protocol_termination_count += child.protocol_termination_count;
-            self.meter_coder_count += child.meter_coder_count;
+            self.graph_query_count = self
+                .graph_query_count
+                .saturating_add(child.graph_query_count);
+            self.code_read_count = self.code_read_count.saturating_add(child.code_read_count);
+            self.duplicate_orientation_count = self
+                .duplicate_orientation_count
+                .saturating_add(child.duplicate_orientation_count);
+            self.protocol_termination_count = self
+                .protocol_termination_count
+                .saturating_add(child.protocol_termination_count);
+            self.meter_coder_count = self
+                .meter_coder_count
+                .saturating_add(child.meter_coder_count);
             for (role, model) in child.fallback_models {
                 self.fallback_models.entry(role).or_insert(model);
             }

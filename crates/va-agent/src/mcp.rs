@@ -1314,6 +1314,23 @@ fn read_bundle_for_tool(path: &Path) -> Result<String, Value> {
     })
 }
 
+/// Load the workspace session DAG for a tool (ADR-184). A
+/// corrupt or unreadable `.ai/session.jsonl` is an error, not
+/// an empty session: the old `unwrap_or_default` discarded
+/// the recorded history and the tool then wrote the empty
+/// session back over it.
+fn load_mcp_session(session_path: &Path) -> Result<Session, Value> {
+    if !session_path.exists() {
+        return Ok(Session::new());
+    }
+    let raw = std::fs::read_to_string(session_path).map_err(|e| {
+        json!({"code": -32000, "message": format!("cannot read {}: {e}; fix or remove the file, nothing was overwritten", session_path.display())})
+    })?;
+    Session::from_jsonl(&raw).map_err(|e| {
+        json!({"code": -32000, "message": format!("{} is corrupt ({e}); fix or remove the file, nothing was overwritten", session_path.display())})
+    })
+}
+
 fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> {
     validate_tool_args(name, args)?;
     // ADR-165: discover per call, so `init .` while the server
@@ -1503,12 +1520,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 .join(".ai")
                 .join("session.jsonl");
 
-            let mut session = if session_path.exists() {
-                let raw = std::fs::read_to_string(&session_path).unwrap_or_default();
-                Session::from_jsonl(&raw).unwrap_or_default()
-            } else {
-                Session::new()
-            };
+            let mut session = load_mcp_session(&session_path)?;
 
             match action {
                 "status" => {
@@ -2623,17 +2635,25 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     || json!({"code": -32602, "message": "Missing required argument `candidates`"}),
                 )?;
 
+            // ADR-184: required fields are required. Defaulting
+            // a missing id to "cand" manufactured duplicate ids,
+            // and an unparseable target_hash became hash 0.
             let mut candidates = Vec::new();
             for c_val in candidates_val {
                 let id = c_val
                     .get("id")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("cand")
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or_else(
+                        || json!({"code": -32602, "message": "Candidate missing non-empty `id`"}),
+                    )?
                     .to_string();
                 let description = c_val
                     .get("description")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("")
+                    .ok_or_else(
+                        || json!({"code": -32602, "message": "Candidate missing `description`"}),
+                    )?
                     .to_string();
                 let patches_val = c_val.get("patches").and_then(|v| v.as_array()).ok_or_else(
                     || json!({"code": -32602, "message": "Candidate missing `patches` array"}),
@@ -2658,46 +2678,63 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         )?;
 
                     let file_path = PathBuf::from(file_str);
-                    let full = r.join(&file_path);
-                    let content = std::fs::read_to_string(&full).unwrap_or_default();
-                    let target_hash = parse_hash_val(target_str, &content).unwrap_or(0);
+                    // Only read inside the workspace to resolve
+                    // a short hash; the tournament itself
+                    // re-validates containment before any write.
+                    let content = if file_path.is_absolute()
+                        || file_path
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        String::new()
+                    } else {
+                        std::fs::read_to_string(r.join(&file_path)).unwrap_or_default()
+                    };
+                    let target_hash = parse_hash_val(target_str, &content).ok_or_else(|| {
+                        json!({"code": -32602, "message": format!("Patch target_hash `{target_str}` does not resolve to one block in `{file_str}`")})
+                    })?;
                     let op = PatchOp::new(target_hash, replacement);
                     patches.push((file_path, op));
                 }
 
+                let optional_u64 = |key: &str| -> Result<u64, Value> {
+                    match c_val.get(key) {
+                        None => Ok(0),
+                        Some(v) => v.as_u64().ok_or_else(|| {
+                            json!({"code": -32602, "message": format!("Candidate `{key}` must be a non-negative integer")})
+                        }),
+                    }
+                };
                 candidates.push(CandidatePatch {
                     id,
                     description,
                     patches,
-                    cost_micros: c_val
-                        .get("cost_micros")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    latency_ms: c_val
-                        .get("latency_ms")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
+                    cost_micros: optional_u64("cost_micros")?,
+                    latency_ms: optional_u64("latency_ms")?,
                 });
             }
 
             let session_path = r.join(".ai").join("session.jsonl");
-            let mut session = if session_path.exists() {
-                let raw = std::fs::read_to_string(&session_path).unwrap_or_default();
-                Session::from_jsonl(&raw).unwrap_or_default()
-            } else {
-                Session::new()
-            };
+            let mut session = load_mcp_session(&session_path)?;
 
             let mut tournament = SpeculativeTournament::new(r);
-            if let Some(cmd) = args.get("verification_command").and_then(|v| v.as_str()) {
-                tournament = tournament.with_verification_command(cmd);
+            match args.get("verification_command") {
+                None => {}
+                Some(v) => {
+                    let cmd = v.as_str().filter(|c| !c.trim().is_empty()).ok_or_else(|| {
+                        json!({"code": -32602, "message": "`verification_command` must be a non-empty string"})
+                    })?;
+                    tournament = tournament.with_verification_command(cmd);
+                }
             }
 
             let outcome = tournament.run(&mut session, &candidates).map_err(
                 |e| json!({"code": -32000, "message": format!("Tournament failed: {e}")}),
             )?;
 
-            let _ = std::fs::write(&session_path, session.to_jsonl());
+            std::fs::write(&session_path, session.to_jsonl()).map_err(|e| {
+                json!({"code": -32000, "message": format!("step ran but the session could not be persisted to {}: {e}", session_path.display())})
+            })?;
 
             Ok(json!({
                 "content": [{
@@ -2717,12 +2754,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 .to_string();
 
             let session_path = r.join(".ai").join("session.jsonl");
-            let mut session = if session_path.exists() {
-                let raw = std::fs::read_to_string(&session_path).unwrap_or_default();
-                Session::from_jsonl(&raw).unwrap_or_default()
-            } else {
-                Session::new()
-            };
+            let mut session = load_mcp_session(&session_path)?;
 
             let mut verifier = va_harness::recursive::SandboxJudgeVerifier::new(r);
             let recursive = va_harness::recursive::RecursiveLoop::new(
@@ -2730,7 +2762,9 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 va_harness::recursive::RecursiveConfig { k },
             );
             let outcome = recursive.execute_step(&mut session, &mut verifier, &command, &[], None);
-            let _ = std::fs::write(&session_path, session.to_jsonl());
+            std::fs::write(&session_path, session.to_jsonl()).map_err(|e| {
+                json!({"code": -32000, "message": format!("step ran but the session could not be persisted to {}: {e}", session_path.display())})
+            })?;
 
             Ok(json!({
                 "content": [{

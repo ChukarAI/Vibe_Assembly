@@ -264,8 +264,18 @@ mod imp {
 
             // WinHTTP already de-chunked and decoded the transfer encoding;
             // drain the body through the availability loop.
+            // ADR-184: same bounds as the plain-HTTP path — a
+            // total deadline (the WinHTTP receive timeout is
+            // per-read, so a slow drip would otherwise hold the
+            // call open) and the shared response-size cap. The
+            // availability value is endpoint-influenced, so it
+            // is clamped before it sizes an allocation.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
             let mut bytes: Vec<u8> = Vec::new();
             loop {
+                if std::time::Instant::now() >= deadline {
+                    return Err("read: timed out (total exchange budget exhausted)".to_string());
+                }
                 let mut available: u32 = 0;
                 step(
                     WinHttpQueryDataAvailable(request_handle.0, &mut available) != 0,
@@ -274,17 +284,23 @@ mod imp {
                 if available == 0 {
                     break;
                 }
-                let mut chunk = vec![0u8; available as usize];
+                let want = available.min(64 * 1024);
+                let mut chunk = vec![0u8; want as usize];
                 let mut read: u32 = 0;
                 step(
-                    WinHttpReadData(request_handle.0, chunk.as_mut_ptr(), available, &mut read)
-                        != 0,
+                    WinHttpReadData(request_handle.0, chunk.as_mut_ptr(), want, &mut read) != 0,
                     "read data",
                 )?;
                 if read == 0 {
                     break;
                 }
                 chunk.truncate(read as usize);
+                if bytes.len() + chunk.len() > crate::router_client::MAX_HTTP_RESPONSE_BYTES {
+                    return Err(format!(
+                        "malformed HTTP response: over {} MiB cap",
+                        crate::router_client::MAX_HTTP_RESPONSE_BYTES / (1024 * 1024)
+                    ));
+                }
                 bytes.extend_from_slice(&chunk);
             }
 

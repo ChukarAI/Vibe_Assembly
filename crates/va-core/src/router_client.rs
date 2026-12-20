@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::model_profile::StrengthTier;
 use crate::modes::ReasoningEffort;
@@ -44,6 +44,15 @@ pub const DEFAULT_CHAT_TIMEOUT_MS: u64 = 180_000;
 /// a silent clamp.
 pub const MIN_CALL_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_CALL_TIMEOUT_MS: u64 = 600_000;
+/// Hard cap on one whole HTTP response (head + body) on the
+/// non-streaming path, and on a streamed completion's content
+/// (ADR-184). The streaming path already refused bodies over
+/// 16 MiB; the plain path read to EOF with no cap, so a hostile
+/// or broken local endpoint could grow doctor/up (and any
+/// completion) without bound. 16 MiB is far above any
+/// assignment/models payload and above a 131072-token
+/// completion's JSON envelope.
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Fail-closed validation for an explicit `call_timeout_ms`:
 /// MIN_CALL_TIMEOUT_MS..=MAX_CALL_TIMEOUT_MS. Zero is not "no timeout"
@@ -694,7 +703,23 @@ pub fn visible_stream_text(raw: &str) -> String {
     out
 }
 
+/// Redact URL userinfo from a proxy string for display
+/// (ADR-184): proxy env values commonly embed credentials
+/// (`http://user:pass@host`), and the assignment-offline
+/// detail quoting one verbatim leaked them into doctor/up
+/// output and any log capturing it.
+fn redact_proxy_url(value: &str) -> String {
+    if let Some(scheme_end) = value.find("://") {
+        let rest = &value[scheme_end + 3..];
+        if let Some(at) = rest.rfind('@') {
+            return format!("{}://***@{}", &value[..scheme_end], &rest[at + 1..]);
+        }
+    }
+    value.to_string()
+}
+
 /// Discover active host proxies or local VPN tunnel ports.
+/// Display-shaped: credentials in proxy URLs are redacted.
 pub fn discover_host_proxies() -> Vec<String> {
     let mut proxies = Vec::new();
 
@@ -708,8 +733,9 @@ pub fn discover_host_proxies() -> Vec<String> {
     ] {
         if let Ok(val) = std::env::var(var) {
             let trimmed = val.trim();
-            if !trimmed.is_empty() && !proxies.contains(&trimmed.to_string()) {
-                proxies.push(trimmed.to_string());
+            let redacted = redact_proxy_url(trimmed);
+            if !trimmed.is_empty() && !proxies.contains(&redacted) {
+                proxies.push(redacted);
             }
         }
     }
@@ -820,19 +846,35 @@ fn http_request_ex(
         )?;
         return Ok((response.status, response.headers, response.body));
     }
+    // ADR-184: `timeout` is a total exchange budget, not a
+    // per-read idle bound. A slow-drip endpoint (one byte just
+    // inside every read timeout) used to hold doctor/up and
+    // completions open forever, and `read_to_end` grew memory
+    // without bound on a huge body. Every phase now draws from
+    // one deadline and the whole response is capped.
+    if timeout.is_zero() {
+        return Err("read: timed out (zero timeout budget)".to_string());
+    }
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(timeout)
+        .unwrap_or_else(|| started + Duration::from_secs(3600));
+    let remaining = |deadline: Instant| -> Result<Duration, String> {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "read: timed out (total exchange budget exhausted)".to_string())
+    };
     let addr = format!("{host}:{port}")
         .to_socket_addrs()
         .map_err(|e| format!("resolve {host}:{port}: {e}"))?
         .next()
         .ok_or_else(|| format!("no address for {host}:{port}"))?;
 
-    let mut stream =
-        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, remaining(deadline)?)
+        .map_err(|e| format!("connect: {e}"))?;
     stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(timeout))
+        .set_write_timeout(Some(remaining(deadline)?))
         .map_err(|e| e.to_string())?;
 
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n");
@@ -852,19 +894,50 @@ fn http_request_ex(
         .map_err(|e| format!("write: {e}"))?;
 
     let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .map_err(|e| normalize_read_error(&e))?;
-    let text = String::from_utf8_lossy(&buf).to_string();
+    let mut chunk = [0u8; 8192];
+    loop {
+        stream
+            .set_read_timeout(Some(remaining(deadline)?))
+            .map_err(|e| e.to_string())?;
+        let read = stream
+            .read(&mut chunk)
+            .map_err(|e| normalize_read_error(&e))?;
+        if read == 0 {
+            break;
+        }
+        if buf.len() + read > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!(
+                "malformed HTTP response: over {} MiB cap",
+                MAX_HTTP_RESPONSE_BYTES / (1024 * 1024)
+            ));
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
 
-    let (head, raw_body) = text
-        .split_once("\r\n\r\n")
+    // Split head/body on bytes: chunk sizes and content-length
+    // count bytes, and lossy UTF-8 conversion first would move
+    // every offset after a multibyte or invalid sequence (the
+    // old string-slicing chunk decoder could panic on a chunk
+    // boundary inside a character).
+    let head_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response".to_string())?;
-    let status = head
-        .lines()
+    if head_end > 64 * 1024 {
+        return Err("malformed HTTP response: head over 64 KiB".to_string());
+    }
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let raw_body = &buf[head_end + 4..];
+    let status_line = head.lines().next().unwrap_or("");
+    let mut status_parts = status_line.split_whitespace();
+    let version = status_parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/") {
+        return Err("malformed HTTP response: no HTTP status line".to_string());
+    }
+    let status = status_parts
         .next()
-        .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
+        .filter(|c| (100..=599).contains(c))
         .ok_or_else(|| "no status code".to_string())?;
 
     let mut headers = BTreeMap::new();
@@ -877,11 +950,28 @@ fn http_request_ex(
     let body_is_chunked = headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let decoded = if body_is_chunked {
-        decode_chunked(raw_body)
+    let decoded_bytes = if body_is_chunked {
+        decode_chunked(raw_body)?
+    } else if let Some(declared) = headers.get("content-length") {
+        // A declared length is a framing promise: a short body
+        // is a truncated response even when the prefix happens
+        // to parse as JSON, and bytes past it are not this
+        // response's body.
+        let declared: usize = declared
+            .trim()
+            .parse()
+            .map_err(|_| "malformed HTTP response: bad content-length".to_string())?;
+        if raw_body.len() < declared {
+            return Err(format!(
+                "malformed HTTP response: body truncated ({} of {declared} bytes)",
+                raw_body.len()
+            ));
+        }
+        raw_body[..declared].to_vec()
     } else {
-        raw_body.to_string()
+        raw_body.to_vec()
     };
+    let decoded = String::from_utf8_lossy(&decoded_bytes).into_owned();
 
     Ok((status, headers, decoded))
 }
@@ -1275,12 +1365,21 @@ pub enum StreamEvent {
 /// (`choices[0].delta.content`, legacy `choices[0].text`) and
 /// Anthropic `content_block_delta` text frames both yield
 /// [`StreamEvent::Delta`]; reasoning fields never do.
+/// Cap on one SSE line / accumulated frame (ADR-184): a
+/// hostile stream that never sends a newline, or sends endless
+/// `data:` lines with no blank-line dispatch, must not grow
+/// memory past the content cap it never reaches.
+const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 pub struct SseDecoder {
     /// Bytes not yet terminated by `\n`.
     partial_line: Vec<u8>,
     /// `data:` lines of the frame being accumulated.
     data_lines: Vec<String>,
+    /// Set once a frame exceeded the cap; the stream is dead
+    /// and further bytes are ignored after the one Error.
+    failed: bool,
     /// Last `model` echoed by a frame, when present.
     pub model: Option<String>,
     /// Last non-null `finish_reason`/`stop_reason`, when present.
@@ -1296,12 +1395,28 @@ impl SseDecoder {
     /// them, in order.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<StreamEvent> {
         let mut events = Vec::new();
+        if self.failed {
+            return events;
+        }
         for &byte in bytes {
             if byte == b'\n' {
                 let line = std::mem::take(&mut self.partial_line);
                 self.handle_line(&line, &mut events);
+                if self.failed {
+                    break;
+                }
             } else {
                 self.partial_line.push(byte);
+                if self.partial_line.len() > MAX_SSE_FRAME_BYTES {
+                    self.failed = true;
+                    self.partial_line.clear();
+                    self.data_lines.clear();
+                    events.push(StreamEvent::Error(format!(
+                        "SSE frame over {} MiB cap",
+                        MAX_SSE_FRAME_BYTES / (1024 * 1024)
+                    )));
+                    break;
+                }
             }
         }
         events
@@ -1325,6 +1440,16 @@ impl SseDecoder {
         if line.is_empty() {
             self.dispatch(events);
         } else if let Some(data) = line.strip_prefix("data:") {
+            let held: usize = self.data_lines.iter().map(|l| l.len() + 1).sum();
+            if held + data.len() > MAX_SSE_FRAME_BYTES {
+                self.failed = true;
+                self.data_lines.clear();
+                events.push(StreamEvent::Error(format!(
+                    "SSE frame over {} MiB cap",
+                    MAX_SSE_FRAME_BYTES / (1024 * 1024)
+                )));
+                return;
+            }
             self.data_lines
                 .push(data.strip_prefix(' ').unwrap_or(data).to_string());
         }
@@ -1516,6 +1641,9 @@ impl ChunkedDecoder {
                         }
                     } else {
                         line.push(byte);
+                        if line.len() > 64 * 1024 {
+                            return Err("chunk trailer line over 64 KiB".to_string());
+                        }
                     }
                 }
                 ChunkedState::Done => {
@@ -1727,7 +1855,7 @@ pub fn chat_completion_streaming(
                 break;
             }
             whole.extend_from_slice(&decode_body(&buf[..read])?);
-            if whole.len() > 16 * 1024 * 1024 {
+            if whole.len() > MAX_HTTP_RESPONSE_BYTES {
                 return Err("chat completion body over 16 MiB".to_string());
             }
         }
@@ -1792,7 +1920,7 @@ pub fn chat_completion_streaming(
             &mut chunks,
             &mut saw_done,
         )?;
-        if content.len() > 16 * 1024 * 1024 {
+        if content.len() > MAX_HTTP_RESPONSE_BYTES {
             return Err("chat completion stream over 16 MiB".to_string());
         }
     }
@@ -1817,20 +1945,19 @@ pub fn chat_completion_streaming(
     })
 }
 
-/// Decode chunked transfer encoding, which the Next.js gateway uses.
-fn decode_chunked(body: &str) -> String {
-    let mut out = String::new();
-    let mut rest = body;
-    while let Some((size_line, tail)) = rest.split_once("\r\n") {
-        let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("0"), 16)
-            .unwrap_or(0);
-        if size == 0 || tail.len() < size {
-            break;
-        }
-        out.push_str(&tail[..size]);
-        rest = tail[size..].trim_start_matches("\r\n");
+/// Decode a whole chunked body (ADR-184). Byte-based via
+/// [`ChunkedDecoder`]: the old string slicer panicked when a
+/// chunk boundary fell inside a multibyte character and
+/// silently returned the decoded prefix of a truncated or
+/// malformed body, which could parse as a live assignment.
+/// A body without its terminal chunk is malformed, full stop.
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoder = ChunkedDecoder::new();
+    let decoded = decoder.feed(body)?;
+    if !decoder.finished {
+        return Err("malformed HTTP response: chunked body missing terminal chunk".to_string());
     }
-    out
+    Ok(decoded)
 }
 
 /// Pull a string field, tolerating several plausible spellings.
@@ -1915,6 +2042,17 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
         if !["boss", "code", "debug", "judge", "agent", "chat"].contains(&norm_mode.as_str()) {
             continue;
         }
+        // ADR-184: `Boss` beside `boss` (or `hermes` beside
+        // `agent`) is one role stated twice with possibly two
+        // models; keeping both made doctor/up list duplicates
+        // and downstream pick whichever sorted first. Refuse
+        // the payload, like the role-map parser refuses the
+        // same shape in config (ADR-182).
+        if roles.iter().any(|r: &RouterRole| r.mode == norm_mode) {
+            return Err(format!(
+                "assignment payload states role `{norm_mode}` more than once"
+            ));
+        }
 
         let (
             model,
@@ -1986,6 +2124,13 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
             }
             _ => continue,
         };
+        // An empty, padded-to-nothing, control-bearing, or
+        // absurdly long model id is not a usable assignment:
+        // counting it live made `up` claim live_ready for a
+        // role no completion could ever name.
+        if model.trim().is_empty() || model.chars().any(|c| c.is_control()) || model.len() > 512 {
+            return Err(format!("role {norm_mode} has no usable model id"));
+        }
         // A per-role ticket size stated on the role itself wins
         // over the top-level map (the current Router states it
         // per role, on `code`).
@@ -2142,21 +2287,42 @@ pub fn parse_v1_models_detailed(body: &str) -> Result<Vec<GatewayModel>, String>
         serde_json::from_str(raw).map_err(|e| format!("invalid JSON in /v1/models: {e}"))?;
     let mut models = Vec::new();
 
+    // ADR-184: unusable ids (empty/control/overlong) are not
+    // models, duplicates are one model stated twice (doctor
+    // counts and the pool must not inflate), and the catalogue
+    // is capped so a hostile endpoint cannot hand downstream
+    // allocation an unbounded list inside the body cap.
+    const MAX_CATALOGUE_MODELS: usize = 4096;
+    let usable =
+        |id: &str| !id.trim().is_empty() && id.len() <= 512 && !id.chars().any(|c| c.is_control());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(data) = json.get("data").and_then(|v| v.as_array()) {
         for item in data {
+            if models.len() >= MAX_CATALOGUE_MODELS {
+                break;
+            }
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                models.push(gateway_model(item, id.to_string()));
+                if usable(id) && seen.insert(id.to_string()) {
+                    models.push(gateway_model(item, id.to_string()));
+                }
             }
         }
     } else if let Some(entries) = json.get("models").and_then(|v| v.as_array()) {
         for item in entries {
+            if models.len() >= MAX_CATALOGUE_MODELS {
+                break;
+            }
             if let Some(id) = item.as_str() {
-                models.push(GatewayModel {
-                    id: id.to_string(),
-                    ..GatewayModel::default()
-                });
+                if usable(id) && seen.insert(id.to_string()) {
+                    models.push(GatewayModel {
+                        id: id.to_string(),
+                        ..GatewayModel::default()
+                    });
+                }
             } else if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                models.push(gateway_model(item, name.to_string()));
+                if usable(name) && seen.insert(name.to_string()) {
+                    models.push(gateway_model(item, name.to_string()));
+                }
             }
         }
     }
@@ -2282,7 +2448,17 @@ pub fn fetch_assignment_with_context(
     ctx: &RequestContext,
     timeout_ms: u64,
 ) -> RouterAssignment {
-    let timeout = Duration::from_millis(timeout_ms);
+    // ADR-184: one budget for the whole fallback ladder. Each
+    // rung used to get a fresh `timeout_ms`, so a slow endpoint
+    // held doctor/up for up to four budgets (primary, public,
+    // legacy, models) while the operator had set one.
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let remaining = move || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    };
+    let timeout = remaining().unwrap_or(Duration::ZERO);
     let (status, headers, body) = match http_get(host, port, path, auth, ctx, timeout) {
         Ok(v) => v,
         Err(e) => {
@@ -2305,7 +2481,7 @@ pub fn fetch_assignment_with_context(
         if alt_path == path {
             return None;
         }
-        let (s, h, b) = http_get(host, port, alt_path, auth, ctx, timeout).ok()?;
+        let (s, h, b) = http_get(host, port, alt_path, auth, ctx, remaining()?).ok()?;
         if !(200..300).contains(&s) {
             return None;
         }
@@ -2331,15 +2507,19 @@ pub fn fetch_assignment_with_context(
         {
             return a;
         }
-        if let Ok((m_status, m_headers, m_body)) =
-            http_get(host, port, "/v1/models", auth, ctx, timeout)
-        {
-            if (200..300).contains(&m_status) {
-                if let Ok(models) = parse_v1_models(&m_body) {
-                    let mut assignment =
-                        assignment_from_models(&models, "Universal Gateway (/v1/models fallback)");
-                    assignment.telemetry = extract_telemetry(&m_headers);
-                    return assignment;
+        if let Some(budget) = remaining() {
+            if let Ok((m_status, m_headers, m_body)) =
+                http_get(host, port, "/v1/models", auth, ctx, budget)
+            {
+                if (200..300).contains(&m_status) {
+                    if let Ok(models) = parse_v1_models(&m_body) {
+                        let mut assignment = assignment_from_models(
+                            &models,
+                            "Universal Gateway (/v1/models fallback)",
+                        );
+                        assignment.telemetry = extract_telemetry(&m_headers);
+                        return assignment;
+                    }
                 }
             }
         }
@@ -3390,7 +3570,124 @@ mod tests {
     fn chunked_decoding_reassembles_the_body() {
         let raw = "{\"roles\":{\"code\":\"m\"}}";
         let enc = format!("{:x}\r\n{}\r\n0\r\n\r\n", raw.len(), raw);
-        assert_eq!(decode_chunked(&enc), raw);
+        assert_eq!(decode_chunked(enc.as_bytes()).unwrap(), raw.as_bytes());
+    }
+
+    #[test]
+    fn hostile_endpoint_shapes_fail_closed() {
+        use std::io::{Read, Write};
+        // Chunk boundary inside a multibyte character: the old
+        // string slicer panicked; a missing terminal chunk used
+        // to return the decodable prefix as if complete.
+        let body = "{\"roles\":{\"code\":\"m\u{00e9}\"}}";
+        let bytes = body.as_bytes();
+        let split = bytes.iter().position(|b| *b == 0xc3).unwrap() + 1;
+        let mut enc = Vec::new();
+        enc.extend_from_slice(format!("{:x}\r\n", split).as_bytes());
+        enc.extend_from_slice(&bytes[..split]);
+        enc.extend_from_slice(format!("\r\n{:x}\r\n", bytes.len() - split).as_bytes());
+        enc.extend_from_slice(&bytes[split..]);
+        enc.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(decode_chunked(&enc).unwrap(), bytes);
+        assert!(
+            decode_chunked(&enc[..enc.len() - 5]).is_err(),
+            "no terminal chunk"
+        );
+
+        // Duplicate canonical roles and unusable model ids are
+        // not a live assignment; duplicate/unusable catalogue
+        // ids collapse instead of inflating the pool.
+        assert!(parse_assignment(r#"{"roles":{"Boss":"a","boss":"b"}}"#).is_err());
+        assert!(parse_assignment(r#"{"roles":{"hermes":"a","agent":"b"}}"#).is_err());
+        assert!(parse_assignment(r#"{"roles":{"boss":"  "}}"#).is_err());
+        assert!(parse_assignment("{\"roles\":{\"boss\":\"a\\u001b[2J\"}}").is_err());
+        assert_eq!(
+            redact_proxy_url("http://user:secret@proxy.example:3128"),
+            "http://***@proxy.example:3128"
+        );
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+        let models =
+            parse_v1_models(r#"{"data":[{"id":"m1"},{"id":"m1"},{"id":""},{"id":"m2"}]}"#).unwrap();
+        assert_eq!(models, vec!["m1".to_string(), "m2".to_string()]);
+
+        // Slow-drip + truncated + oversized bodies over real
+        // sockets: one total budget, framing promises kept.
+        let serve = |response: Vec<u8>, drip: bool| -> u16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                if drip {
+                    for byte in response.chunks(1) {
+                        if stream.write_all(byte).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                } else {
+                    let _ = stream.write_all(&response);
+                }
+            });
+            port
+        };
+        let auth = RouterAuth::default();
+        let ctx = RequestContext::default();
+        // Drip: each byte lands inside a 400 ms idle bound, but
+        // the whole exchange must die at the 400 ms budget.
+        let port = serve(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+            true,
+        );
+        let started = Instant::now();
+        let err = http_get(
+            "127.0.0.1",
+            port,
+            "/v1/assignment",
+            &auth,
+            &ctx,
+            Duration::from_millis(400),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
+        // Truncated against its own content-length, though the
+        // prefix parses as JSON.
+        let port = serve(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{\"roles\":{\"boss\":\"m\"}}".to_vec(),
+            false,
+        );
+        let err = http_get(
+            "127.0.0.1",
+            port,
+            "/v1/assignment",
+            &auth,
+            &ctx,
+            Duration::from_millis(2000),
+        )
+        .unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+        // Not HTTP at all.
+        let port = serve(b"hello 200 world\r\n\r\n{}".to_vec(), false);
+        assert!(http_get(
+            "127.0.0.1",
+            port,
+            "/v1/assignment",
+            &auth,
+            &ctx,
+            Duration::from_millis(2000)
+        )
+        .is_err());
     }
 
     #[test]

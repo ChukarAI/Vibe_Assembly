@@ -1723,7 +1723,14 @@ impl Engine {
     /// `EngineError::DeadlineExceeded` — an honest failure, never a silent
     /// "completed". A zero duration aborts before the first step.
     pub fn with_deadline(mut self, duration: std::time::Duration) -> Self {
-        self.deadline = Some(std::time::Instant::now() + duration);
+        // ADR-184: an absurd duration saturates at one hour
+        // (the role-map run-timeout bound) instead of
+        // overflowing `Instant + Duration` into a panic.
+        let now = std::time::Instant::now();
+        self.deadline = Some(
+            now.checked_add(duration)
+                .unwrap_or_else(|| now + std::time::Duration::from_secs(3600)),
+        );
         self
     }
 

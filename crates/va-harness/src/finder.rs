@@ -470,11 +470,26 @@ pub fn verify_locations(
             dropped += 1;
             continue;
         }
+        // ADR-184: a claimed line of 0 (the parser refuses it,
+        // a direct caller might not) must drop, not underflow;
+        // and verification never reads a file past the graph
+        // file cap whole.
+        let Some(line_index) = claim.line.checked_sub(1) else {
+            dropped += 1;
+            continue;
+        };
+        let bounded = std::fs::metadata(&canonical)
+            .map(|m| m.len() <= crate::repomap::MAX_GRAPH_FILE_BYTES)
+            .unwrap_or(false);
+        if !bounded {
+            dropped += 1;
+            continue;
+        }
         let Ok(content) = std::fs::read_to_string(&canonical) else {
             dropped += 1;
             continue;
         };
-        let Some(line_text) = content.lines().nth(claim.line - 1) else {
+        let Some(line_text) = content.lines().nth(line_index) else {
             dropped += 1;
             continue;
         };

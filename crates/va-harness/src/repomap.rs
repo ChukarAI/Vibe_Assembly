@@ -160,6 +160,56 @@ impl GraphRefresh {
 /// states itself stale instead of sweeping without bound.
 pub const MAX_GRAPH_FILES: usize = 10_000;
 
+/// Hostile-repo bounds (ADR-184). The scan used to follow
+/// symlinks (a link cycle exploded into thousands of duplicate
+/// entries; a link out of the workspace indexed outside files
+/// into the map and prompts), recurse without a depth bound,
+/// and read every indexable file whole with no size cap, so
+/// one huge or binary `.rs` could OOM or hang first touch.
+/// Symlinks are never followed, depth and per-file/total bytes
+/// are capped, and every skip is stated in `stale_reason`
+/// instead of the graph claiming freshness over a partial map.
+/// 4 MiB per file stays above this repo's largest source file
+/// (1.4 MiB); 64 MiB total is ~9x this repo's indexed bytes.
+pub const MAX_GRAPH_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_GRAPH_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_GRAPH_DEPTH: usize = 64;
+
+/// Read one indexable file under the hostile-repo bounds:
+/// regular file only (a symlink swapped in after the walk is
+/// refused), size-capped before the read, UTF-8 or refused.
+fn read_indexable(full: &Path) -> Result<(String, (u64, u128)), String> {
+    let metadata = std::fs::symlink_metadata(full).map_err(|e| format!("unreadable: {e}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("not a regular file (symlinks are not followed)".to_string());
+    }
+    if metadata.len() > MAX_GRAPH_FILE_BYTES {
+        return Err(format!(
+            "{} bytes, over the {}-byte graph file cap",
+            metadata.len(),
+            MAX_GRAPH_FILE_BYTES
+        ));
+    }
+    let stamp = file_stamp(&metadata);
+    let content =
+        std::fs::read_to_string(full).map_err(|e| format!("unreadable or non-UTF-8: {e}"))?;
+    if content.len() as u64 > MAX_GRAPH_FILE_BYTES {
+        return Err(format!(
+            "grew past the {MAX_GRAPH_FILE_BYTES}-byte graph file cap while reading"
+        ));
+    }
+    Ok((content, stamp))
+}
+
+fn join_stale(parts: Vec<Option<String>>) -> Option<String> {
+    let kept: Vec<String> = parts.into_iter().flatten().collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("; "))
+    }
+}
+
 pub(crate) fn graph_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -195,21 +245,48 @@ impl RepoMap {
     pub fn scan(root: &Path) -> Self {
         let mut map = Self::new(root);
         let exclusions = scan_exclusions(root);
-        let (paths, stale) = collect_indexable_files(root, &exclusions);
-        for rel in paths {
-            let full = root.join(&rel);
-            if let Ok(content) = std::fs::read_to_string(&full) {
-                let stamp = std::fs::metadata(&full)
-                    .map(|m| file_stamp(&m))
-                    .unwrap_or((content.len() as u64, 0));
-                map.add_file_with_stamp(&rel, &content, stamp);
+        let collected = collect_indexable_files(root, &exclusions);
+        let mut notes: Vec<String> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        for rel in &collected.paths {
+            let full = root.join(rel);
+            match read_indexable(&full) {
+                Ok((content, stamp)) => {
+                    if total_bytes.saturating_add(content.len() as u64) > MAX_GRAPH_TOTAL_BYTES {
+                        notes.push(format!(
+                            "graph total cap of {MAX_GRAPH_TOTAL_BYTES} indexed bytes reached; remaining files not indexed"
+                        ));
+                        break;
+                    }
+                    total_bytes += content.len() as u64;
+                    map.add_file_with_stamp(rel, &content, stamp);
+                }
+                Err(reason) => {
+                    notes.push(format!(
+                        "{} skipped: {reason}",
+                        crate::display_rel_path(rel)
+                    ));
+                }
             }
         }
+        // Bounded stated incompleteness: name the first few
+        // skips, count the rest, never claim a fresh full map.
+        let skip_note = if notes.is_empty() {
+            None
+        } else if notes.len() <= 3 {
+            Some(notes.join("; "))
+        } else {
+            Some(format!(
+                "{}; and {} more skipped file(s)",
+                notes[..3].join("; "),
+                notes.len() - 3
+            ))
+        };
         let now = graph_now_ms();
         map.generation = 1;
         map.updated_at_ms = now;
         map.checked_at_ms = now;
-        map.stale_reason = stale;
+        map.stale_reason = join_stale(vec![collected.cap_stale, collected.skipped, skip_note]);
         map
     }
 
@@ -225,7 +302,9 @@ impl RepoMap {
     pub fn refresh_incremental(&mut self) -> GraphRefresh {
         let now = graph_now_ms();
         let exclusions = scan_exclusions(&self.root);
-        let (paths, cap_stale) = collect_indexable_files(&self.root, &exclusions);
+        let collected = collect_indexable_files(&self.root, &exclusions);
+        let paths = collected.paths;
+        let cap_stale = collected.cap_stale;
         let mut report = GraphRefresh {
             generation: self.generation,
             checked_files: paths.len(),
@@ -240,12 +319,15 @@ impl RepoMap {
             return report;
         }
         let seen: BTreeSet<PathBuf> = paths.iter().cloned().collect();
-        let mut stale: Option<String> = None;
+        let mut stale: Option<String> = collected.skipped;
+        let mut total_bytes: u64 = 0;
         for rel in &paths {
             let full = self.root.join(rel);
-            let metadata = match std::fs::metadata(&full) {
-                Ok(m) => m,
-                Err(_) => continue, // raced deletion; removal pass handles it
+            let metadata = match std::fs::symlink_metadata(&full) {
+                Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
+                // Raced deletion or a symlink swapped in: the
+                // removal pass drops any stale entry.
+                _ => continue,
             };
             let stamp = file_stamp(&metadata);
             if let Some(entry) = self.files.get(rel) {
@@ -253,23 +335,41 @@ impl RepoMap {
                     && entry.file_len == stamp.0
                     && entry.modified_nanos == stamp.1
                 {
+                    total_bytes = total_bytes.saturating_add(entry.file_len);
                     report.unchanged_files += 1;
                     continue;
                 }
             }
-            let content = match std::fs::read_to_string(&full) {
-                Ok(c) => c,
-                Err(e) => {
-                    stale = Some(format!(
-                        "{} unreadable during graph refresh: {e}",
-                        crate::display_rel_path(rel)
-                    ));
+            let (content, stamp) = match read_indexable(&full) {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    stale = join_stale(vec![
+                        stale,
+                        Some(format!(
+                            "{} skipped during graph refresh: {reason}",
+                            crate::display_rel_path(rel)
+                        )),
+                    ]);
                     if self.files.remove(rel).is_some() {
                         report.removed_files += 1;
                     }
                     continue;
                 }
             };
+            if total_bytes.saturating_add(content.len() as u64) > MAX_GRAPH_TOTAL_BYTES {
+                stale = join_stale(vec![
+                    stale,
+                    Some(format!(
+                        "graph total cap of {MAX_GRAPH_TOTAL_BYTES} indexed bytes reached; {} not indexed",
+                        crate::display_rel_path(rel)
+                    )),
+                ]);
+                if self.files.remove(rel).is_some() {
+                    report.removed_files += 1;
+                }
+                continue;
+            }
+            total_bytes += content.len() as u64;
             let hash = hash_file(&content);
             match self.files.get_mut(rel) {
                 Some(entry) if entry.file_hash == hash => {
@@ -771,44 +871,109 @@ fn scan_exclusions(root: &Path) -> HashSet<String> {
     }
     // Parse root .gitignore if available (same rule as the
     // original scan: plain names only, no glob semantics).
-    if let Ok(content) = std::fs::read_to_string(root.join(".gitignore")) {
-        for line in content.lines() {
-            let l = line.trim();
-            if l.is_empty() || l.starts_with('#') {
-                continue;
-            }
-            let clean = l.trim_matches('/').trim_matches('\\');
-            if !clean.is_empty() && !clean.contains('*') {
-                exclusions.insert(clean.to_string());
+    // ADR-184: a symlinked or huge .gitignore is not read —
+    // exclusions must come from the workspace itself, bounded.
+    let gitignore = root.join(".gitignore");
+    let bounded = std::fs::symlink_metadata(&gitignore)
+        .map(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= 1024 * 1024)
+        .unwrap_or(false);
+    if bounded {
+        if let Ok(content) = std::fs::read_to_string(&gitignore) {
+            for line in content.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') {
+                    continue;
+                }
+                let clean = l.trim_matches('/').trim_matches('\\');
+                if !clean.is_empty() && !clean.contains('*') {
+                    exclusions.insert(clean.to_string());
+                }
             }
         }
     }
     exclusions
 }
 
+/// Outcome of one indexable-file walk. `cap_stale` means the
+/// file-count cap tripped and the path list is partial (a
+/// refresh must keep the previous graph whole); `skipped`
+/// means named classes were deliberately not walked
+/// (symlinks, non-UTF-8 names, past-depth directories) while
+/// the rest of the list is complete, so a refresh proceeds
+/// and states the incompleteness.
+struct CollectedFiles {
+    paths: Vec<PathBuf>,
+    cap_stale: Option<String>,
+    skipped: Option<String>,
+}
+
+#[derive(Default)]
+struct SkipCounts {
+    symlinks: usize,
+    non_utf8: usize,
+    past_depth: usize,
+}
+
+impl SkipCounts {
+    fn note(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.symlinks > 0 {
+            parts.push(format!("{} symlink(s) not followed", self.symlinks));
+        }
+        if self.non_utf8 > 0 {
+            parts.push(format!("{} non-UTF-8 path(s) skipped", self.non_utf8));
+        }
+        if self.past_depth > 0 {
+            parts.push(format!(
+                "{} directorie(s) past depth {MAX_GRAPH_DEPTH} not walked",
+                self.past_depth
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("graph incomplete: {}", parts.join(", ")))
+        }
+    }
+}
+
 /// Every indexable file under root, workspace-relative and
-/// sorted, with the sweep bound stated when it trips. The
+/// sorted, with the sweep bounds stated when they trip. The
 /// walk itself is the cheap part; contents are read only for
-/// files whose stamp moved.
-fn collect_indexable_files(
-    root: &Path,
-    exclusions: &HashSet<String>,
-) -> (Vec<PathBuf>, Option<String>) {
+/// files whose stamp moved. Symlinks are never followed
+/// (ADR-184): a cloned repo's link cycle or link out of the
+/// workspace must not explode or escape the map.
+fn collect_indexable_files(root: &Path, exclusions: &HashSet<String>) -> CollectedFiles {
     let mut paths = Vec::new();
-    let mut stale = None;
-    collect_indexable_into(root, root, exclusions, &mut paths, &mut stale);
+    let mut cap_stale = None;
+    let mut skips = SkipCounts::default();
+    collect_indexable_into(
+        root,
+        root,
+        exclusions,
+        0,
+        &mut paths,
+        &mut cap_stale,
+        &mut skips,
+    );
     paths.sort();
-    (paths, stale)
+    CollectedFiles {
+        paths,
+        cap_stale,
+        skipped: skips.note(),
+    }
 }
 
 fn collect_indexable_into(
     current: &Path,
     root: &Path,
     exclusions: &HashSet<String>,
+    depth: usize,
     paths: &mut Vec<PathBuf>,
-    stale: &mut Option<String>,
+    cap_stale: &mut Option<String>,
+    skips: &mut SkipCounts,
 ) {
-    if stale.is_some() {
+    if cap_stale.is_some() {
         return;
     }
     let entries = match std::fs::read_dir(current) {
@@ -816,22 +981,39 @@ fn collect_indexable_into(
         Err(_) => return,
     };
     for entry in entries.flatten() {
-        if stale.is_some() {
+        if cap_stale.is_some() {
             return;
         }
-        let path = entry.path();
-        let file_name = entry.file_name().to_string_lossy().to_string();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            skips.symlinks += 1;
+            continue;
+        }
+        // A non-UTF-8 name renders lossy and can collide with
+        // another file's display path; the map must never
+        // present an ambiguous path as patchable evidence.
+        let Some(file_name) = entry.file_name().to_str().map(str::to_string) else {
+            skips.non_utf8 += 1;
+            continue;
+        };
         if exclusions.contains(&file_name) {
             continue;
         }
-        if path.is_dir() {
+        let path = entry.path();
+        if file_type.is_dir() {
             if file_name.starts_with('.') && file_name != ".ai" {
                 continue;
             }
-            collect_indexable_into(&path, root, exclusions, paths, stale);
-        } else if path.is_file() && is_indexable_source(&path) {
+            if depth >= MAX_GRAPH_DEPTH {
+                skips.past_depth += 1;
+                continue;
+            }
+            collect_indexable_into(&path, root, exclusions, depth + 1, paths, cap_stale, skips);
+        } else if file_type.is_file() && is_indexable_source(&path) {
             if paths.len() >= MAX_GRAPH_FILES {
-                *stale = Some(format!(
+                *cap_stale = Some(format!(
                     "graph sweep capped at {MAX_GRAPH_FILES} indexable files; graph may be stale"
                 ));
                 return;
@@ -4076,9 +4258,18 @@ pub struct GraphCache {
 }
 
 pub fn load_graph_cache(root: &Path, fingerprint: u64) -> Option<Vec<RepoEdge>> {
-    let text = std::fs::read_to_string(graph_cache_path(root)).ok()?;
+    // ADR-184: the cache lives in the workspace, so a hostile
+    // repo can plant a huge or symlinked one; bound it before
+    // reading and cap the edge count it may hand back.
+    let path = graph_cache_path(root);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 16 * 1024 * 1024
+    {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
     let cache: GraphCache = serde_json::from_str(&text).ok()?;
-    if cache.fingerprint == fingerprint {
+    if cache.fingerprint == fingerprint && cache.edges.len() <= 200_000 {
         Some(cache.edges)
     } else {
         None
@@ -4251,6 +4442,72 @@ mod edge_tests {
         assert_eq!(graph.generation, 3);
         assert!(graph.updated_at_ms > 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hostile_repo_scan_bounds_symlinks_binary_and_huge_files() {
+        let root = std::env::temp_dir().join(format!(
+            "va-hostile-graph-{}-{}",
+            std::process::id(),
+            graph_now_ms()
+        ));
+        let outside = root.with_extension("outside");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn inside() {}\n").unwrap();
+        std::fs::write(outside.join("secret.rs"), "pub fn outside_secret() {}\n").unwrap();
+        // Binary content wearing a source extension, and a
+        // file past the per-file cap.
+        std::fs::write(root.join("src/blob.rs"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        std::fs::write(
+            root.join("src/huge.rs"),
+            "x".repeat((MAX_GRAPH_FILE_BYTES + 1) as usize),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.rs"), root.join("src/alias.rs"))
+                .unwrap();
+            // A link cycle: the old walk exploded into
+            // thousands of duplicate entries.
+            std::os::unix::fs::symlink("..", root.join("src/up")).unwrap();
+            std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
+            let bad_name = std::ffi::OsStr::from_bytes(b"bad-\xff.rs");
+            std::fs::write(root.join("src").join(bad_name), "pub fn bad() {}\n").unwrap();
+        }
+        let mut map = RepoMap::scan(&root);
+        assert_eq!(
+            map.total_files(),
+            1,
+            "{:?}",
+            map.files.keys().collect::<Vec<_>>()
+        );
+        assert!(map.find_symbols("outside_secret").is_empty());
+        let stale = map.stale_reason.clone().unwrap_or_default();
+        assert!(stale.contains("blob.rs"), "{stale}");
+        assert!(stale.contains("huge.rs"), "{stale}");
+        #[cfg(unix)]
+        {
+            assert!(stale.contains("symlink"), "{stale}");
+            assert!(stale.contains("non-UTF-8"), "{stale}");
+        }
+        // Refresh still proceeds (skips are not the file-count
+        // cap) and picks up a real edit beside the hostile bits.
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn inside() {}\npub fn edited() {}\n",
+        )
+        .unwrap();
+        let report = map.refresh_incremental();
+        assert_eq!(report.changed_files, 1, "{report:?}");
+        assert!(!map.find_symbols("edited").is_empty());
+        assert!(map.stale_reason.is_some(), "incompleteness stays stated");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

@@ -218,6 +218,18 @@ sync stays labelled beta and the bundle moves as a file.
   compares binary --version to the workspace version,
   re-publish ends published, parity guard covers the v3.0.0
   draft. Release notes and this plan current to ADR-182.
+- **Wave 99, DONE (ADR-184):** hostile hunt round 3 (eval
+  inputs, tournament/parallel edges, graph on hostile repos,
+  doctor/up vs hostile endpoints): fixture shapes that loaded
+  silently refuse, check output/tree-kill bounded; tournament
+  candidates validate and precompute before any write, judged
+  bytes are landed bytes, duplicate/empty/traversal candidates
+  disqualify; parallel child panic is one group's failure;
+  repomap never follows symlinks and caps depth/file/total
+  bytes with skips stated; HTTP timeouts are total budgets,
+  responses capped, chunked/content-length framing strict,
+  duplicate assignment roles refuse, proxy credentials
+  redacted. Release notes and this plan current to ADR-184.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md`
   (verify refuses it), dispatch the
