@@ -281,6 +281,14 @@ and the MCP-first agent binary.
   file:line with the fix shape. Model envelopes carrying one item
   without its array brackets (`"patches":{…}`, `"files":"src/a.rs"`)
   are repaired by wrapping; strict key decoding still applies.
+- **Plain float + precomputed pair (ADR-173)** — a plain float
+  print (`{}` on `cents as f64 / 100.0`, a precomputed dollars
+  variable, Python `f"{c / 100}"`) and a bare decimal pair fed by
+  precomputed whole/fraction variables no longer hide behind
+  correct fixed-precision formatting elsewhere: each is the
+  deterministic missing item, named by exact file:line with the
+  fix shape. Formatted-string variables and integer whole-part
+  helpers never match.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

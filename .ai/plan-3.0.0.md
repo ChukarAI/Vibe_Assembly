@@ -152,6 +152,9 @@ sync stays labelled beta and the bundle moves as a file.
 - **Wave 87, DONE (ADR-172):** bare decimal pair never hides
   behind format machinery elsewhere; single-item envelope
   shapes wrap. Release notes and this plan current to ADR-172.
+- **Wave 88, DONE (ADR-173):** plain float print and precomputed
+  whole/fraction pair never hide behind format machinery
+  elsewhere. Release notes and this plan current to ADR-173.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.

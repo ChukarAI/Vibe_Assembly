@@ -12175,6 +12175,281 @@ fn whole_part_pad_suspect(
     None
 }
 
+/// ADR-173: variables one file precomputes at the demanded
+/// scale, `(name, line)` each: whole (`let whole = c / 100`),
+/// fraction (`let frac = c % 100`), and float dollars
+/// (`let dollars = c as f64 / 100.0`). ADR-172 judged only
+/// arguments written inline at the print, so precomputing the
+/// pair (or the float) one line earlier hid the same wrong
+/// stdout behind machinery elsewhere. An assignment whose
+/// expression already formats (`let s = format!("{:.2}", …)`)
+/// is recorded as formatted and never counts as scaled: the
+/// variable holds the finished string. Tuple destructuring
+/// and Python `dollars = c / 100` (float there, whole in Rust;
+/// indistinguishable line-locally) are not float evidence.
+struct ScaledAssignments {
+    whole: Vec<(String, usize)>,
+    fraction: Vec<(String, usize)>,
+    float_dollars: Vec<(String, usize)>,
+    formatted: Vec<String>,
+}
+
+impl ScaledAssignments {
+    /// `name` was assigned this scaled shape on or shortly
+    /// before `line` (1-based; one-line bodies assign and
+    /// print together): the bound keeps a same-named variable
+    /// in an unrelated function later in the file from
+    /// incriminating a print it never fed.
+    fn assigned_before(list: &[(String, usize)], name: &str, line: usize) -> bool {
+        list.iter()
+            .any(|(assigned, at)| assigned == name && *at <= line && line - at <= 60)
+    }
+
+    fn is_formatted(&self, name: &str) -> bool {
+        self.formatted.iter().any(|formatted| formatted == name)
+    }
+}
+
+fn scaled_assignments(criterion: &TaskFormatCriterion, content: &str) -> ScaledAssignments {
+    let scale = 10usize.pow(criterion.precision as u32);
+    let divide = format!("/{scale}");
+    let float_divide = format!("/{scale}.0");
+    let modulo = format!("%{scale}");
+    let mut out = ScaledAssignments {
+        whole: Vec::new(),
+        fraction: Vec::new(),
+        float_dollars: Vec::new(),
+        formatted: Vec::new(),
+    };
+    for (index, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
+        // Assignment candidates: the line itself (Python
+        // `dollars = …`, reassignment) and every `let` on it
+        // (one-line bodies assign inside the function line).
+        let mut candidates: Vec<&str> = vec![line];
+        let mut search = line;
+        while let Some(at) = search.find("let ") {
+            let rest = &search[at + 4..];
+            candidates.push(rest.strip_prefix("mut ").unwrap_or(rest));
+            search = rest;
+        }
+        for rest in candidates {
+            let name_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if name_len == 0 || rest.as_bytes()[0].is_ascii_digit() {
+                continue;
+            }
+            let name = &rest[..name_len];
+            let after_name = rest[name_len..].trim_start();
+            // `name = expr`, `name: type = expr`; never `==`,
+            // `+=`, a field assignment, or a comparison.
+            let Some(eq) = after_name.find('=') else {
+                continue;
+            };
+            if after_name[eq..].starts_with("==")
+                || after_name[..eq].contains(['+', '-', '*', '/', '%', '.', '(', '<', '>', '!'])
+            {
+                continue;
+            }
+            // The expression ends at the statement end, so a
+            // following assignment on the same line cannot
+            // lend this variable its scaled shape.
+            let expr = after_name[eq + 1..].split(';').next().unwrap_or("");
+            let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains("format!") || compact.contains(":.") || compact.contains("toFixed(")
+            {
+                out.formatted.push(name.to_string());
+                continue;
+            }
+            let at = index + 1;
+            if compact.match_indices(&float_divide).any(|(pos, _)| {
+                compact[pos + float_divide.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_digit())
+            }) {
+                out.float_dollars.push((name.to_string(), at));
+            } else if contains_standalone(&compact, &divide) {
+                // Also Python floor division: `c // 100`
+                // contains `/100` at its second slash.
+                out.whole.push((name.to_string(), at));
+            }
+            if compact.match_indices(&modulo).any(|(pos, _)| {
+                compact[pos + modulo.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_digit() && c != '/')
+            }) {
+                out.fraction.push((name.to_string(), at));
+            }
+        }
+    }
+    out
+}
+
+/// Whether a bare placeholder's argument text proves a float
+/// at the demanded scale printed plainly: division by the
+/// float scale (`c as f64 / 100.0`, Python `c / 100.0`), the
+/// reciprocal multiply (`c as f64 * 0.01`), Python true
+/// division by the scale inside a Python print/format line
+/// (`f"{c / 100}"` prints `30.0`), or a variable precomputed
+/// that way (ADR-173). A nested format or a formatted-string
+/// variable is the correct shape, never evidence.
+fn float_argument_evidence(
+    criterion: &TaskFormatCriterion,
+    arg: &str,
+    python_line: bool,
+    assignments: &ScaledAssignments,
+    line: usize,
+) -> bool {
+    let scale = 10usize.pow(criterion.precision as u32);
+    let compact: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("format!") || compact.contains(":.") || compact.contains("toFixed(") {
+        return false;
+    }
+    let name = compact.trim_matches(|c| c == '(' || c == ')');
+    if assignments.is_formatted(name) {
+        return false;
+    }
+    if ScaledAssignments::assigned_before(&assignments.float_dollars, name, line) {
+        return true;
+    }
+    let float_divide = format!("/{scale}.0");
+    if compact.match_indices(&float_divide).any(|(pos, _)| {
+        compact[pos + float_divide.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_digit())
+    }) {
+        return true;
+    }
+    let reciprocal = format!("*0.{}1", "0".repeat(criterion.precision - 1));
+    if compact.match_indices(&reciprocal).any(|(pos, _)| {
+        compact[pos + reciprocal.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_digit())
+    }) {
+        return true;
+    }
+    python_line && !compact.contains("//") && contains_standalone(&compact, &format!("/{scale}"))
+}
+
+/// ADR-173: the first source line that prints the demanded
+/// decimal as a plain float — `println!("{}", c as f64 /
+/// 100.0)`, a precomputed `dollars` variable, Python
+/// `print(f"{c / 100}")` — printing `30`/`30.0` for 30.00.
+/// Machinery presence is workspace-wide (ADR-160), so a
+/// correct `{:.2}` total line masked this line exactly as it
+/// masked the bare pair before ADR-172; the plain float was
+/// that ADR's stated limit. Evidence stays narrow: a
+/// print/format line, one bare placeholder with no decimal
+/// pair after it, and float-at-scale argument proof
+/// (`float_argument_evidence`). A bare integer whole-part
+/// helper (`format!("{}", c / 100)`), a count/version print,
+/// a formatted string, and comment/assert lines never match;
+/// a float variable with no scaled assignment in the file
+/// stays reviewer-judged.
+fn plain_float_print_suspect(
+    criterion: &TaskFormatCriterion,
+    content: &str,
+) -> Option<(usize, String)> {
+    let assignments = scaled_assignments(criterion, content);
+    for (index, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.starts_with("//") || line.starts_with('#') || line.contains("assert") {
+            continue;
+        }
+        let prints = [
+            "format!",
+            "println!",
+            "print!",
+            "write!",
+            "writeln!",
+            "eprintln!",
+            "print(",
+            ".format(",
+            "return f\"",
+            "return f'",
+        ]
+        .iter()
+        .any(|token| line.contains(token));
+        if !prints {
+            continue;
+        }
+        let python_line = line.contains("print(")
+            || line.contains(".format(")
+            || line.contains("f\"")
+            || line.contains("f'");
+        let bytes = line.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] != b'"' && bytes[at] != b'\'' {
+                at += 1;
+                continue;
+            }
+            let quote = bytes[at];
+            let mut end = at + 1;
+            let mut literal = String::new();
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'\\' if end + 1 < bytes.len() => {
+                        literal.push(bytes[end + 1] as char);
+                        end += 2;
+                    }
+                    byte if byte == quote => break,
+                    byte => {
+                        literal.push(byte as char);
+                        end += 1;
+                    }
+                }
+            }
+            let after = &line[end.saturating_add(1).min(line.len())..];
+            at = end + 1;
+            if !literal.contains('{') {
+                continue;
+            }
+            let args = match after.trim_start().strip_prefix(".format(") {
+                Some(rest) => format_args(&format!(",{rest}")),
+                None => format_args(after),
+            };
+            let placeholders = format_placeholders(&literal);
+            let mut sequential = 0usize;
+            for placeholder in &placeholders {
+                let slot = sequential;
+                if placeholder.arg_ref.is_empty() {
+                    sequential += 1;
+                }
+                if !placeholder.spec.is_empty() || placeholder.dot_next.is_some() {
+                    continue;
+                }
+                let arg = if placeholder.arg_ref.is_empty() {
+                    args.get(slot).cloned().unwrap_or_default()
+                } else if let Ok(position) = placeholder.arg_ref.parse::<usize>() {
+                    args.get(position).cloned().unwrap_or_default()
+                } else if let Some(named) = args.iter().find_map(|arg| {
+                    let (name, expr) = arg.split_once('=')?;
+                    (name.trim() == placeholder.arg_ref && !expr.starts_with('='))
+                        .then(|| expr.trim().to_string())
+                }) {
+                    named
+                } else {
+                    placeholder.arg_ref.clone()
+                };
+                if float_argument_evidence(criterion, &arg, python_line, &assignments, index + 1) {
+                    return Some((index + 1, truncate_chars(line, 140)));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// ADR-172: the first source line that prints the demanded
 /// decimal as a bare pair — `{}.{} ` fed by `cents / 100` and
 /// `cents % 100` (or named `{dollars}.{cents}`) — printing
@@ -12192,6 +12467,7 @@ fn plain_decimal_pair_suspect(
     criterion: &TaskFormatCriterion,
     content: &str,
 ) -> Option<(usize, String)> {
+    let assignments = scaled_assignments(criterion, content);
     let scale = 10usize.pow(criterion.precision as u32);
     let divide = format!("/{scale}");
     let modulo = format!("%{scale}");
@@ -12277,6 +12553,23 @@ fn plain_decimal_pair_suspect(
                 if whole_named && fraction_named {
                     return Some((index + 1, truncate_chars(line, 140)));
                 }
+                // ADR-173: the pair precomputed into variables
+                // (`let whole = c / 100; let frac = c % 100;`
+                // then `{whole}.{frac}`) is the same bare pair;
+                // ADR-172 only judged inline arguments.
+                if ScaledAssignments::assigned_before(
+                    &assignments.whole,
+                    &placeholder.arg_ref,
+                    index + 1,
+                ) && ScaledAssignments::assigned_before(
+                    &assignments.fraction,
+                    fraction_ref,
+                    index + 1,
+                ) && !assignments.is_formatted(&placeholder.arg_ref)
+                    && !assignments.is_formatted(fraction_ref)
+                {
+                    return Some((index + 1, truncate_chars(line, 140)));
+                }
                 // Argument pair: sequential slots, or the
                 // positional indices both placeholders name.
                 let pair = if placeholder.arg_ref.is_empty() && fraction_ref.is_empty() {
@@ -12331,16 +12624,34 @@ fn plain_decimal_pair_suspect(
                 if contains_standalone(&compact(args.get(whole_at)), &divide) && bare_modulo {
                     return Some((index + 1, truncate_chars(line, 140)));
                 }
+                // ADR-173: sequential/positional arguments that
+                // are exactly the precomputed whole/fraction
+                // variables.
+                let whole_arg = args.get(whole_at).map(|a| a.trim()).unwrap_or("");
+                let fraction_arg = args.get(fraction_at).map(|a| a.trim()).unwrap_or("");
+                if ScaledAssignments::assigned_before(&assignments.whole, whole_arg, index + 1)
+                    && ScaledAssignments::assigned_before(
+                        &assignments.fraction,
+                        fraction_arg,
+                        index + 1,
+                    )
+                    && !assignments.is_formatted(whole_arg)
+                    && !assignments.is_formatted(fraction_arg)
+                {
+                    return Some((index + 1, truncate_chars(line, 140)));
+                }
             }
         }
     }
     None
 }
 
-/// ADR-160/161/162/171: exact-output format criteria the
+/// ADR-160/161/162/172/173: exact-output format criteria the
 /// workspace source does not satisfy — no formatting
 /// machinery anywhere, a bare decimal pair printing the
-/// fraction unpadded (ADR-172), or (ADR-162) machinery that
+/// fraction unpadded (ADR-172, precomputed variables
+/// ADR-173), a plain float print (ADR-173), or (ADR-162)
+/// machinery that
 /// zero-pads the whole part the TASK shows unpadded —
 /// phrased as the fix (ADR-133) with the exact suspect line
 /// and a worked before/after shape, bounded — absence plus
@@ -12355,6 +12666,7 @@ fn missing_task_format_criteria(task: &str, root: &Path) -> Vec<String> {
     let mut plain_suspect: Option<String> = None;
     let mut pad_suspects: Vec<Option<String>> = vec![None; criteria.len()];
     let mut pair_suspects: Vec<Option<String>> = vec![None; criteria.len()];
+    let mut float_suspects: Vec<Option<String>> = vec![None; criteria.len()];
     scan_workspace_source(root, &mut |rel, content| {
         if plain_suspect.is_none() {
             if let Some((line_no, line)) = plain_print_suspect(content) {
@@ -12379,12 +12691,19 @@ fn missing_task_format_criteria(task: &str, root: &Path) -> Vec<String> {
                         Some(format!("{}:{line_no}: `{line}`", display_rel_path(rel)));
                 }
             }
+            if float_suspects[slot].is_none() {
+                if let Some((line_no, line)) = plain_float_print_suspect(criterion, content) {
+                    float_suspects[slot] =
+                        Some(format!("{}:{line_no}: `{line}`", display_rel_path(rel)));
+                }
+            }
         }
         // Absence of a suspect is only proven by the full
         // bounded scan, so stop early only once every
         // criterion is already decided against.
         criteria.iter().enumerate().all(|(slot, criterion)| {
             pair_suspects[slot].is_some()
+                || float_suspects[slot].is_some()
                 || pad_suspects[slot].is_some()
                 || (!criterion.integer_unpadded && machinery[slot])
         })
@@ -12411,6 +12730,12 @@ fn missing_task_format_criteria(task: &str, root: &Path) -> Vec<String> {
             if let Some(suspect) = &pair_suspects[slot] {
                 return Some(format!(
                     "exact output `{}` needs a zero-padded {p}-digit fraction, but {suspect} prints it bare, dropping trailing zeros (`30.0` for 30.00 at 2 decimals) — fix shape: change that print in place to `{cents_snippet}` (keep the whole part unpadded) or `{float_snippet}`; formatting machinery elsewhere does not fix this line",
+                    criterion.example
+                ));
+            }
+            if let Some(suspect) = &float_suspects[slot] {
+                return Some(format!(
+                    "exact output `{}` needs fixed {p}-decimal formatting, but {suspect} prints the float plainly, dropping trailing zeros (`30`/`30.0` for 30.00 at 2 decimals) — fix shape: change that print in place to `{float_snippet}` or `{cents_snippet}`; formatting machinery elsewhere does not fix this line",
                     criterion.example
                 ));
             }
@@ -28591,6 +28916,78 @@ mod tests {
             // stdout already exact): the bare pair's fraction
             // argument is itself a nested zero-pad format.
             "pub fn f(total: i64) -> String { format!(\"total: {}.{}\", total / 100, format!(\"{:02}\", total % 100)) }",
+        ] {
+            std::fs::write(&report, ok).unwrap();
+            assert!(missing_task_format_criteria(task, &root).is_empty(), "{ok}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_output_plain_float_and_precomputed_pair_never_hide_behind_machinery() {
+        // ADR-173: ADR-172's stated limits. A plain float
+        // print (`{}` on dollars) and a bare pair whose
+        // whole/fraction were precomputed into variables both
+        // hid behind a correct `{:.2}`/`{:02}` elsewhere and
+        // finished Done over `travel: 30`/`30.0`. Scaled
+        // assignment evidence now makes each the missing item.
+        let task = "Implement the report so src/main.rs prints exactly:\n\
+                    food: 12.50\ntravel: 30.00\ntotal: 42.50\n\
+                    `format_report` prints one line per expense.";
+        let root = temp_root("format-plain-float");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let report = root.join("src/report.rs");
+        for bad in [
+            // Direct float division beside a correct total.
+            "pub fn f(c: i64) -> String { format!(\"travel: {}\", c as f64 / 100.0) }\n\
+             pub fn t(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
+            // Reciprocal multiply.
+            "pub fn f(c: i64) -> String { format!(\"{}\", c as f64 * 0.01) }\n\
+             pub fn t(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
+            // Precomputed float variable, named capture.
+            "pub fn f(c: i64) -> String { let dollars = c as f64 / 100.0; format!(\"travel: {dollars}\") }\n\
+             pub fn t(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
+            // Precomputed pair variables, sequential args.
+            "pub fn f(c: i64) -> String { let whole = c / 100;\nlet frac = c % 100;\nformat!(\"{}.{}\", whole, frac) }\n\
+             pub fn t(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
+            // Precomputed pair variables, named captures with
+            // names carrying no whole/fraction hint.
+            "pub fn f(c: i64) -> String { let a = c / 100;\nlet b = c % 100;\nformat!(\"{a}.{b}\") }\n\
+             pub fn t(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
+            // Python true division prints 30.0 plainly.
+            "def f(c):\n    return f\"travel: {c / 100}\"\n\
+             def t(c):\n    return f\"{c / 100:.2f}\"",
+        ] {
+            std::fs::write(&report, bad).unwrap();
+            let missing = missing_task_format_criteria(task, &root);
+            assert_eq!(missing.len(), 1, "{bad}: {missing:?}");
+            assert!(missing[0].contains("src/report.rs:"), "{bad}: {missing:?}");
+            assert!(
+                missing[0].contains("{:.2}") || missing[0].contains("{}.{:02}"),
+                "fix shape named: {bad}: {missing:?}"
+            );
+            assert!(missing[0].chars().count() <= 560, "bounded: {missing:?}");
+        }
+        for ok in [
+            // The correct float shape alone.
+            "pub fn f(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
+            // A formatted-string variable printed bare holds
+            // the finished text, not a plain float.
+            "pub fn f(c: i64) -> String { let s = format!(\"{:.2}\", c as f64 / 100.0);\nformat!(\"travel: {s}\") }",
+            // Nested format argument (wave-87 live shape).
+            "pub fn f(c: i64) -> String { format!(\"travel: {}\", format!(\"{:.2}\", c as f64 / 100.0)) }",
+            // Integer whole-part helper beside correct cents
+            // formatting is not a plain float.
+            "pub fn w(c: i64) -> String { format!(\"{}\", c / 100) }\n\
+             pub fn f(c: i64) -> String { format!(\"{}.{:02}\", c / 100, c % 100) }",
+            // A count print beside correct money formatting.
+            "pub fn f(c: i64, n: i64) -> String { format!(\"{} items {:.2}\", n, c as f64 / 100.0) }",
+            // Float variable with no scaled assignment in the
+            // file stays reviewer-judged, never ABSENT.
+            "pub fn f(dollars: f64, c: i64) -> String { format!(\"travel: {dollars} {:.2}\", c as f64 / 100.0) }",
+            // Comment mention does not count.
+            "// format!(\"{}\", c as f64 / 100.0)\n\
+             pub fn f(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
         ] {
             std::fs::write(&report, ok).unwrap();
             assert!(missing_task_format_criteria(task, &root).is_empty(), "{ok}");
