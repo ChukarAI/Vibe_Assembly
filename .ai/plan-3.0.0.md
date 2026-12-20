@@ -165,6 +165,11 @@ sync stays labelled beta and the bundle moves as a file.
   candidate, probe reserve, still-refusing keeps
   `upstream_unavailable`). Release notes and this plan current
   to ADR-175.
+- **Wave 91, DONE (ADR-176):** repeated deterministic rejection
+  escalates once (different coder model, Boss replan narrowed to the
+  named file, hardened coder section, one extra round only when the
+  model actually switched). Release notes and this plan current
+  to ADR-176.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, dispatch the
   Release workflow once as a dry run and inspect the
   `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0

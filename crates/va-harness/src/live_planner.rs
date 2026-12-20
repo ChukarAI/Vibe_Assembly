@@ -909,6 +909,27 @@ pub struct LiveRouterPlanner {
     /// when patches land (the next review recomputes it) and
     /// on an accepting review.
     pending_deterministic_missing: Vec<String>,
+    /// ADR-176: consecutive rejecting reviews per deterministic
+    /// item identity (criterion key, not the suspect line text,
+    /// which shifts as the coder patches around it). Wave 88's
+    /// coder was handed the identical named-line rejection three
+    /// times by the identical model inside identically-shaped
+    /// replans and never landed it: nothing in the loop changed
+    /// between rejections, so nothing could break the repeat.
+    /// A repeat (streak >= 2) escalates once: the code role
+    /// advances along its fallback chain, the Boss replan is
+    /// narrowed to the named file, the coder section hardens,
+    /// and the escalated model earns one extra rejection round.
+    /// Cleared on an accepting review and at `begin_task`; a
+    /// rejecting review without the item resets its streak.
+    deterministic_rejection_streaks: BTreeMap<String, u32>,
+    /// ADR-176: the model the code role escalated to on a
+    /// repeated deterministic rejection, if a fallback candidate
+    /// existed. Its presence grants exactly one extra rejection
+    /// round (the new model has not failed this item yet); a
+    /// pinned/exhausted chain grants none and the ordinary bound
+    /// stands, with the hardened section as the only change.
+    deterministic_rejection_escalated_to: Option<String>,
     /// ADR-126: planning-scope aborts converted into a bounded
     /// Boss replan in this segment. A coder/debug abort that
     /// proves the root cause lives in an existing file outside
@@ -1503,6 +1524,8 @@ impl LiveRouterPlanner {
             completion_review_rejections: 0,
             pending_completion_missing: Vec::new(),
             pending_deterministic_missing: Vec::new(),
+            deterministic_rejection_streaks: BTreeMap::new(),
+            deterministic_rejection_escalated_to: None,
             scope_replans: 0,
             slice_expansion_identifiers: Vec::new(),
             pending_actions: VecDeque::new(),
@@ -2152,6 +2175,8 @@ impl LiveRouterPlanner {
         self.completion_review_rejections = 0;
         self.pending_completion_missing.clear();
         self.pending_deterministic_missing.clear();
+        self.deterministic_rejection_streaks.clear();
+        self.deterministic_rejection_escalated_to = None;
         self.scope_replans = 0;
         self.slice_expansion_identifiers.clear();
         self.pending_actions.clear();
@@ -6232,6 +6257,35 @@ impl LiveRouterPlanner {
         if self.pending_deterministic_missing.is_empty() {
             return String::new();
         }
+        // ADR-176: a repeated item is not the same prompt again.
+        // The header states the streak and orders the first patch
+        // onto the named line/file itself; the escalated model is
+        // named when the code role switched, so the new coder
+        // knows it is not repeating its own attempt.
+        let streak = self
+            .pending_deterministic_missing
+            .iter()
+            .map(|item| {
+                self.deterministic_rejection_streaks
+                    .get(&deterministic_rejection_key(item))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
+        let header = if streak >= 2 {
+            let escalated = match &self.deterministic_rejection_escalated_to {
+                Some(model) => format!(
+                    " This round was escalated to a different coder model ({model}); do not repeat the previous coder's approach."
+                ),
+                None => String::new(),
+            };
+            format!(
+                "REPEATED DETERMINISTIC REJECTION (the item(s) below already rejected this work {streak} times, checked in source, not by opinion — the previous coder did not land the named fix, so this round is deliberately not a repeat: your FIRST patch must change the named line/file itself to the fix shape, adapting names to this code; patches elsewhere, machinery elsewhere, and done:true do not count and will reject again.{escalated})"
+            )
+        } else {
+            "DETERMINISTIC REJECTION (a completion review already rejected this work on the item(s) below, checked in source, not by opinion — apply the named fix shape in place, adapting names to this code; do not add an unused specifier/literal/read elsewhere just to satisfy the check, and do not reply done:true while an item is unaddressed)".to_string()
+        };
         let items = self
             .pending_deterministic_missing
             .iter()
@@ -6247,9 +6301,7 @@ impl LiveRouterPlanner {
         } else {
             String::new()
         };
-        let section = format!(
-            "\nDETERMINISTIC REJECTION (a completion review already rejected this work on the item(s) below, checked in source, not by opinion — apply the named fix shape in place, adapting names to this code; do not add an unused specifier/literal/read elsewhere just to satisfy the check, and do not reply done:true while an item is unaddressed)\n{items}{extra}\n"
-        );
+        let section = format!("\n{header}\n{items}{extra}\n");
         if section.chars().count() > 1536 {
             let mut cut: String = section.chars().take(1490).collect();
             cut.push_str("\n[deterministic rejection truncated]\n");
@@ -9875,10 +9927,70 @@ impl LiveRouterPlanner {
         };
         if complete {
             self.pending_deterministic_missing.clear();
+            self.deterministic_rejection_streaks.clear();
+            self.deterministic_rejection_escalated_to = None;
             return Ok(Action::Done);
         }
+        // ADR-176: track consecutive repeats of the same
+        // deterministic item. Identity is the criterion key, so
+        // a suspect line that merely moved or was edited around
+        // still counts as the same unlanded fix; an item absent
+        // from this review loses its streak.
+        let mut next_streaks: BTreeMap<String, u32> = BTreeMap::new();
+        for item in &deterministic_missing {
+            let key = deterministic_rejection_key(item);
+            let streak = self
+                .deterministic_rejection_streaks
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            next_streaks.insert(key, streak);
+        }
+        self.deterministic_rejection_streaks = next_streaks;
+        let repeated = self
+            .deterministic_rejection_streaks
+            .iter()
+            .filter(|(_, streak)| **streak >= 2)
+            .max_by_key(|(_, streak)| **streak)
+            .map(|(key, streak)| (key.clone(), *streak));
+        if let Some((key, streak)) = &repeated {
+            if self.deterministic_rejection_escalated_to.is_none() {
+                // Escalate once per segment: a different coder
+                // model, sticky and announced by the usual
+                // FallbackUsed event. No candidate (pinned model
+                // or exhausted chain) keeps the current model;
+                // the hardened section and narrowed replan below
+                // still apply, and no extra round is granted.
+                let next_model = self.advance_role_fallback(
+                    "code",
+                    session,
+                    "repeated deterministic rejection: the same named fix was not landed",
+                    &[],
+                );
+                let action = if next_model.is_some() {
+                    "deterministic_rejection_model_escalation"
+                } else {
+                    "deterministic_rejection_repeat_no_candidate"
+                };
+                self.deterministic_rejection_escalated_to = next_model;
+                self.emit(
+                    AgentEventKind::StagnationBreak {
+                        attempts: *streak,
+                        action: action.to_string(),
+                        signature: truncate_chars(key, 200),
+                    },
+                    session,
+                );
+            }
+        }
         self.completion_review_rejections += 1;
-        if self.completion_review_rejections > MAX_COMPLETION_REVIEW_REJECTIONS {
+        // ADR-176: the escalated model earns exactly one extra
+        // rejection round; without a model switch the ordinary
+        // bound stands unchanged.
+        let rejection_bound = MAX_COMPLETION_REVIEW_REJECTIONS
+            + u32::from(self.deterministic_rejection_escalated_to.is_some());
+        if self.completion_review_rejections > rejection_bound {
             return Err(EngineError::ReviewRejected(format!(
                 "completion review still incomplete after {} rejections in this run segment — still missing: {}; refusing to finish ok (resume to continue)",
                 self.completion_review_rejections,
@@ -9895,6 +10007,15 @@ impl LiveRouterPlanner {
         // replan and rides the coder prompt verbatim.
         self.pending_deterministic_missing = deterministic_missing;
         self.pending_completion_missing = missing;
+        // ADR-176: narrow the replan on a repeat — one step,
+        // only the file the repeated item names (or the single
+        // file that must change for it), no other work riding
+        // along to dilute the one fix that keeps not landing.
+        if let Some((_, streak)) = &repeated {
+            self.pending_completion_missing.push(format!(
+                "REPEATED DETERMINISTIC REJECTION ({streak} times): plan exactly one step targeting only the file named in the repeated item above (or the single file that must change for it) and nothing else — no other files, no other work; keep the fix shape verbatim in the step"
+            ));
+        }
         self.boss_done = false;
         self.plan_targets.clear();
         self.plan_remainder_files.clear();
@@ -11563,6 +11684,24 @@ const COMPLETION_REVIEW_SCHEMA: &str =
 /// landing, cannot loop the run forever. An accepting review ends
 /// the run `ok` whenever it comes.
 const MAX_COMPLETION_REVIEW_REJECTIONS: u32 = 2;
+
+/// ADR-176: the identity of a deterministic rejection item for
+/// repeat detection — the criterion itself, not the suspect
+/// line. Every deterministic item leads with its criterion in
+/// backticks (`exact output \`travel: 30.00\``, `task literal
+/// \`X\``, `task flag \`--limit\``), so the key is the text
+/// through that first backticked span: a suspect line that
+/// moved, or was edited without landing the fix, still keys
+/// identically, while a different criterion never collides.
+/// Items without a backticked span key on a bounded prefix.
+fn deterministic_rejection_key(item: &str) -> String {
+    if let Some(open) = item.find('`') {
+        if let Some(close) = item[open + 1..].find('`') {
+            return item[..open + 1 + close + 1].to_string();
+        }
+    }
+    truncate_chars(item, 120)
+}
 
 /// Caps for one completion review (ADR-050): at most this many
 /// missing items are carried into the next planning round (each
@@ -29000,6 +29139,123 @@ mod tests {
                 .enumerate()
                 .all(|(i, r)| r.0 == (i as u32) + 1 && !r.1 && r.2 == 1),
             "reviews: {reviews:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repeated_deterministic_rejection_escalates_coder_and_narrows_replan() {
+        // ADR-176, the wave-88 loss: the ADR-172 bare-pair
+        // suspect named the exact line and the coder missed the
+        // fix in 3 rejections — every round was the identical
+        // model, identically-shaped replan, identical section.
+        // Now the first repeat escalates once: code role advances
+        // along its fallback chain, the Boss replan narrows to
+        // the named file, the coder section hardens, and the
+        // escalated model earns one extra rejection round before
+        // the honest abort.
+        // Identity is the criterion, not the suspect line: a
+        // moved/edited line keys the same, another criterion
+        // never collides.
+        assert_eq!(
+            deterministic_rejection_key(
+                "exact output `travel: 30.00` needs a zero-padded 2-digit fraction, but src/lib.rs:1: `x` prints it bare"
+            ),
+            deterministic_rejection_key(
+                "exact output `travel: 30.00` needs fixed 2-decimal formatting; suspect plain-print line src/lib.rs:9: `y`"
+            )
+        );
+        assert_ne!(
+            deterministic_rejection_key("task literal `alpha` is absent"),
+            deterministic_rejection_key("task literal `beta` is absent")
+        );
+        let lib = "pub fn f(c: i64) -> String { format!(\"{}.{}\", c / 100, (c % 100).abs()) }\n\
+                   pub fn t(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }\n";
+        let root = cargo_project_root("review-repeat-escalation", lib);
+        std::fs::write(
+            root.join(".ai/active_task.md"),
+            "Implement the report so src/lib.rs prints exactly:\nfood: 12.50\ntravel: 30.00\ntotal: 42.50\nOne line per expense.",
+        )
+        .unwrap();
+        let boss = r#"{"files":["src/lib.rs"],"verify":"cargo check --all-targets","done":false}"#;
+        let code_done = r#"{"done":true}"#;
+        // The reviewer accepts every time; the deterministic
+        // bare-pair item overrides (ADR-172) and rejects.
+        let mut script = Vec::new();
+        for _ in 0..4 {
+            script.push((200, chat_body(boss)));
+            script.push((200, chat_body(code_done)));
+            script.push((200, chat_body(REVIEW_ACCEPT)));
+        }
+        let (port, server, bodies) = run_fake_router_capturing(script);
+        let (mut planner, events) = review_planner(&root, port);
+        planner
+            .config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let mut engine = crate::engine::Engine::new(&root);
+        let mut session = Session::new();
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::ReviewRejected(msg)) => {
+                assert!(
+                    msg.contains("after 4 rejections"),
+                    "escalated model earns exactly one extra round: {msg}"
+                );
+            }
+            other => panic!("expected the bounded review rejection, got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 12, "bodies: {bodies:?}");
+        let models = models_of(&bodies);
+        // Coder rounds: same model twice, escalated model after
+        // the repeat (bodies 1/4 vs 7/10).
+        assert_eq!(models[1], "code-model", "models: {models:?}");
+        assert_eq!(models[4], "code-model", "models: {models:?}");
+        assert_eq!(models[7], "fallback-model", "models: {models:?}");
+        assert_eq!(models[10], "fallback-model", "models: {models:?}");
+        // First replan: ordinary section, no repeat hardening.
+        let first_coder = user_prompt_of(&bodies[4]);
+        assert!(
+            first_coder.contains("DETERMINISTIC REJECTION")
+                && !first_coder.contains("REPEATED DETERMINISTIC REJECTION"),
+            "first repeat must not harden early: {first_coder}"
+        );
+        // Escalated replan: Boss narrowed to one step/one file,
+        // coder section hardened and naming the new model.
+        let boss_replan = user_prompt_of(&bodies[6]);
+        assert!(
+            boss_replan.contains("REPEATED DETERMINISTIC REJECTION")
+                && boss_replan.contains("exactly one step targeting only the file named"),
+            "boss replan must narrow: {boss_replan}"
+        );
+        let escalated_coder = user_prompt_of(&bodies[7]);
+        assert!(
+            escalated_coder.contains("REPEATED DETERMINISTIC REJECTION")
+                && escalated_coder.contains("FIRST patch must change the named line/file itself")
+                && escalated_coder.contains("fallback-model"),
+            "escalated coder section must harden: {escalated_coder}"
+        );
+        let breaks: Vec<(u32, String)> = events
+            .borrow()
+            .iter()
+            .filter_map(|k| match k {
+                AgentEventKind::StagnationBreak {
+                    attempts, action, ..
+                } => Some((*attempts, action.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            breaks,
+            vec![(2, "deterministic_rejection_model_escalation".to_string())],
+            "exactly one escalation event: {breaks:?}"
+        );
+        assert_eq!(
+            fallback_events(&events).len(),
+            1,
+            "events: {:?}",
+            events.borrow()
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -233,12 +233,18 @@ pub enum AgentEventKind {
     /// normalized verification failure repeated, so the next Debug
     /// round is deliberately not a repeat of the last one.
     /// `action` is `strategy_change` (second identical failure:
-    /// exact span + block, previous patch shape forbidden) or
+    /// exact span + block, previous patch shape forbidden),
     /// `model_escalation` (third: the debug role advanced along
-    /// its fallback chain, paired with a `FallbackUsed` event).
+    /// its fallback chain, paired with a `FallbackUsed` event),
+    /// `gate_pressure_escalation` (ADR-135), or
+    /// `deterministic_rejection_model_escalation` /
+    /// `deterministic_rejection_repeat_no_candidate` (ADR-176:
+    /// the same deterministic completion-review item rejected
+    /// again; the code role advanced when a candidate existed).
     /// `signature` is the normalized failure core both rounds
-    /// share. A fourth identical failure stops the run with a
-    /// structured stagnation diagnosis instead of looping.
+    /// share (the criterion key for ADR-176). A fourth identical
+    /// failure stops the run with a structured stagnation
+    /// diagnosis instead of looping.
     StagnationBreak {
         attempts: u32,
         action: String,

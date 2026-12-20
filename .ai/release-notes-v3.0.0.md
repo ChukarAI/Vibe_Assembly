@@ -317,6 +317,15 @@ and the MCP-first agent binary.
   gateway still refusing after the wait ends `upstream_unavailable`
   with the wait stated and the doctor-preflight/resume next action.
   Remote endpoints, timeouts, resets and 5xx never wait.
+- **Repeated rejection escalates (ADR-176):** when the same
+  deterministic completion-review item (exact-output format, task
+  literal, parsed-but-unread flag) rejects the work a second time,
+  the next round is deliberately not a repeat of the last: the coder
+  role advances to the next model in its fallback chain, the Boss
+  replans exactly one step on the file the item names, and the coder
+  prompt states the streak and orders the first patch onto the named
+  line itself. The escalated model gets one extra rejection round;
+  a pinned model gets none. First rejections are unchanged.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
