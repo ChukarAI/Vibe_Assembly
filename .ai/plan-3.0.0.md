@@ -139,6 +139,13 @@ sync stays labelled beta and the bundle moves as a file.
   doctor `gate_toolchain` check, command-not-found gate
   never baseline-excludes or passes by identity.
   Release notes and this plan current to ADR-168.
+- **Wave 84, DONE (ADR-169):** gate did-not-run shapes beyond
+  not-found (permission, interpreter, loader, toolchain absent,
+  sandbox spawn, build-dir unwritable) never baseline-exclude or
+  pass by identity; doctor names the permission fix.
+- **Wave 85, DONE (ADR-170):** upstream death earns doctor
+  preflight + exact resume/verify detail, never a bare abort.
+  Release notes and this plan current to ADR-170.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.

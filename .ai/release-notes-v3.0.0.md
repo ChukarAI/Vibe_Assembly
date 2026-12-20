@@ -260,6 +260,12 @@ and the MCP-first agent binary.
   exact resolved path or the launching-process fix, and a gate tool
   that cannot resolve is did-not-run: it never becomes a baseline
   exclusion and never passes by signature identity.
+- **Upstream preflight/resume detail (ADR-170)** — a run that dies
+  because the Router/gateway is unavailable no longer reads as a bare
+  abort: its next-action detail names the exact sequence
+  (`doctor --json` preflight until the Router check passes, then the
+  exact resume command, with patched work staying patched; or verify
+  patched work before any fresh run when no checkpoint loads).
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

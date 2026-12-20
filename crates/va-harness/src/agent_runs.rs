@@ -1124,6 +1124,31 @@ fn derive_run_next_action_with_status(
         );
     }
     let next_action = NextAction::derive(stop_reason, budget_kind, resumable, finished);
+    // ADR-170: an upstream death (gateway connection refused
+    // mid-run, wave-83 eval sole failure — the check already
+    // passed, the run still read as a bare abort) earns the
+    // exact preflight + resume/fresh-run sequence instead of
+    // "when the Router answers again" (how would a cold agent
+    // know?) or "fix the cause, then start a fresh run" (which
+    // invites redoing work already patched). The action value
+    // is unchanged; only the detail stops forcing guesses.
+    if finished && stop_reason == StopReason::UpstreamUnavailable {
+        let detail = if resumable {
+            format!(
+                "upstream unavailable; preflight with `vibe-assembly-agent doctor --json` until its Router check passes, then vibe-assembly-agent resume {} — work already patched stays patched, do not start a fresh run",
+                record.run_id
+            )
+        } else if record.patches > 0 {
+            format!(
+                "upstream unavailable; preflight with `vibe-assembly-agent doctor --json` until its Router check passes; this run cannot be resumed (no usable checkpoint), so inspect the work already patched (vibe-assembly-agent runs show {}) and verify it before starting a fresh run",
+                record.run_id
+            )
+        } else {
+            "upstream unavailable; preflight with `vibe-assembly-agent doctor --json` until its Router check passes, then start a fresh run — nothing was patched and this run cannot be resumed"
+                .to_string()
+        };
+        return (stop_reason, budget_kind, resumable, next_action, detail);
+    }
     let detail = next_action.detail(
         stop_reason,
         budget_kind,
@@ -2748,6 +2773,79 @@ mod tests {
         let summary = summarize_run(&root, "run-died").unwrap();
         assert_eq!(summary.next_action, NextAction::Resume);
         assert!(summary.resumable);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upstream_unavailable_detail_names_preflight_and_resume() {
+        // ADR-170: gateway died mid-run (wave-83 eval shape).
+        // Every upstream shape names the doctor preflight and
+        // the exact next command; patched work is never sent
+        // back to a blind fresh run.
+        let root = temp_root("upstream-next-action");
+        let now = now_ms();
+
+        // Mid-run death, checkpoint loads: preflight, then resume.
+        let mut record = RunRecord::new("run-upstream", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.stop_reason = Some(StopReason::UpstreamUnavailable);
+        record.patches = 2;
+        save_record(&root, &record).unwrap();
+        save_checkpoint_session(&root, "run-upstream", &Session::new()).unwrap();
+        let (reason, _, resumable, action, detail) = derive_run_next_action(&root, &record, now);
+        assert_eq!(reason, StopReason::UpstreamUnavailable);
+        assert!(resumable);
+        assert_eq!(action, NextAction::Resume);
+        assert!(
+            detail.contains("vibe-assembly-agent doctor --json"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("vibe-assembly-agent resume run-upstream"),
+            "{detail}"
+        );
+        assert!(detail.contains("do not start a fresh run"), "{detail}");
+        assert!(!detail.contains('\n'), "{detail}");
+        let summary = summarize_run(&root, "run-upstream").unwrap();
+        assert_eq!(summary.next_action_detail, detail);
+
+        // Mid-run death, no checkpoint, work patched: verify
+        // the patched work before any fresh run.
+        let mut record = RunRecord::new("run-upstream-lost", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.stop_reason = Some(StopReason::UpstreamUnavailable);
+        record.patches = 1;
+        save_record(&root, &record).unwrap();
+        let (_, _, resumable, action, detail) = derive_run_next_action(&root, &record, now);
+        assert!(!resumable);
+        assert_eq!(action, NextAction::Inspect);
+        assert!(
+            detail.contains("vibe-assembly-agent doctor --json"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("vibe-assembly-agent runs show run-upstream-lost"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("verify it before starting a fresh run"),
+            "{detail}"
+        );
+
+        // Pre-flight refusal, nothing patched: fresh run only
+        // after the preflight passes.
+        let mut record = RunRecord::new("run-upstream-pre", "do a thing", "code");
+        record.status = RunStatus::RouterUnreachable;
+        save_record(&root, &record).unwrap();
+        let (reason, _, resumable, action, detail) = derive_run_next_action(&root, &record, now);
+        assert_eq!(reason, StopReason::UpstreamUnavailable);
+        assert!(!resumable);
+        assert_eq!(action, NextAction::Inspect);
+        assert!(
+            detail.contains("vibe-assembly-agent doctor --json"),
+            "{detail}"
+        );
+        assert!(detail.contains("nothing was patched"), "{detail}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -3232,20 +3232,14 @@ fn finalize_run(
             summary.resumable,
         ),
         None => {
-            let resumable = {
-                let s = state.borrow();
-                s.record.is_resumable(now_ms())
-                    && crate::agent_runs::has_usable_checkpoint(&s.root, &s.record.run_id)
-            };
-            let action =
-                NextAction::derive(result.stop_reason, result.budget_kind, resumable, true);
-            let detail = action.detail(
-                result.stop_reason,
-                result.budget_kind,
-                resumable,
-                true,
-                &result.run_id,
-            );
+            // ADR-170: the shared derivation, not a bare
+            // NextAction::detail — an upstream death must carry
+            // the same preflight/resume detail here as in the
+            // summary, or the two surfaces disagree exactly
+            // when the digest failed.
+            let s = state.borrow();
+            let (_, _, resumable, action, detail) =
+                crate::agent_runs::derive_run_next_action(&s.root, &s.record, now_ms());
             (action, detail, resumable)
         }
     };
