@@ -240,6 +240,34 @@ pub struct EvalRunReport {
     pub patches: u32,
     pub verifications: u32,
     pub judge_rejections: u32,
+    /// Boss planning rounds and completion reviews/rejections
+    /// (ADR-178): the logical Boss calls. Wire excess over
+    /// plans + reviews in `usage_by_role.boss.calls` is
+    /// retries/fallbacks/repairs/orientation, so replan churn
+    /// is attributable instead of guessed from meter lines.
+    #[serde(default)]
+    pub boss_plans: u32,
+    #[serde(default)]
+    pub completion_reviews: u32,
+    #[serde(default)]
+    pub completion_review_rejections: u32,
+    /// Deterministic rejections (ADR-178, mechanism ADR-176):
+    /// rejecting reviews carrying a deterministic item, items
+    /// across them, repeat reviews (streak >= 2), model
+    /// escalations, and repeat reviews with no fallback
+    /// candidate. Zero in reports written before ADR-178 —
+    /// which is exactly why wave 91 could not show whether an
+    /// escalation happened live.
+    #[serde(default)]
+    pub deterministic_rejection_reviews: u32,
+    #[serde(default)]
+    pub deterministic_rejection_items: u32,
+    #[serde(default)]
+    pub deterministic_rejection_repeats: u32,
+    #[serde(default)]
+    pub deterministic_rejection_escalations: u32,
+    #[serde(default)]
+    pub deterministic_rejection_no_candidate_repeats: u32,
     /// Graph queries answered (ADR-096/097): orientation via the
     /// live graph instead of reading files.
     #[serde(default)]
@@ -423,6 +451,25 @@ pub struct EvalReport {
     /// recovered or not.
     #[serde(default)]
     pub total_protocol_terminations: u64,
+    /// ADR-178 totals over all attempts (per-attempt fields
+    /// carry the detail; these make the human summary line
+    /// read without re-walking fixtures). Zero in old reports.
+    #[serde(default)]
+    pub total_boss_plans: u64,
+    #[serde(default)]
+    pub total_completion_reviews: u64,
+    #[serde(default)]
+    pub total_completion_review_rejections: u64,
+    #[serde(default)]
+    pub total_deterministic_rejection_reviews: u64,
+    #[serde(default)]
+    pub total_deterministic_rejection_items: u64,
+    #[serde(default)]
+    pub total_deterministic_rejection_repeats: u64,
+    #[serde(default)]
+    pub total_deterministic_rejection_escalations: u64,
+    #[serde(default)]
+    pub total_deterministic_rejection_no_candidate_repeats: u64,
 }
 
 fn mean(values: impl Iterator<Item = f64>, count: usize) -> f64 {
@@ -569,6 +616,18 @@ fn aggregate_reports(fixture_reports: Vec<EvalFixtureReport>, partial: bool) -> 
         },
         protocol_terminated_attempts,
         total_protocol_terminations,
+        total_boss_plans: sum(|r| r.boss_plans as u64),
+        total_completion_reviews: sum(|r| r.completion_reviews as u64),
+        total_completion_review_rejections: sum(|r| r.completion_review_rejections as u64),
+        total_deterministic_rejection_reviews: sum(|r| r.deterministic_rejection_reviews as u64),
+        total_deterministic_rejection_items: sum(|r| r.deterministic_rejection_items as u64),
+        total_deterministic_rejection_repeats: sum(|r| r.deterministic_rejection_repeats as u64),
+        total_deterministic_rejection_escalations: sum(|r| {
+            r.deterministic_rejection_escalations as u64
+        }),
+        total_deterministic_rejection_no_candidate_repeats: sum(|r| {
+            r.deterministic_rejection_no_candidate_repeats as u64
+        }),
         fixtures: fixture_reports,
     }
 }
@@ -779,6 +838,14 @@ fn run_attempt_in(
         patches: stats.patches_applied,
         verifications: stats.verifications_run,
         judge_rejections: stats.judge_rejections,
+        boss_plans: planner.boss_plan_count(),
+        completion_reviews: planner.completion_review_counts().0,
+        completion_review_rejections: planner.completion_review_counts().1,
+        deterministic_rejection_reviews: planner.deterministic_rejection_counts().0,
+        deterministic_rejection_items: planner.deterministic_rejection_counts().1,
+        deterministic_rejection_repeats: planner.deterministic_rejection_counts().2,
+        deterministic_rejection_escalations: planner.deterministic_rejection_counts().3,
+        deterministic_rejection_no_candidate_repeats: planner.deterministic_rejection_counts().4,
         graph_queries: planner.orientation_counts().0,
         code_reads: planner.orientation_counts().1,
         duplicate_orientation: planner.duplicate_orientation_count(),
@@ -1297,6 +1364,20 @@ pub fn render_human(report: &EvalReport) -> String {
             "  run meter: {meter_boss} boss replan(s), {meter_escalation} escalation(s), {meter_coder} coder permission line(s)\n"
         ));
     }
+    // ADR-178: always printed, zeros included — a missing
+    // line is what made ADR-176 unobservable in wave 91; an
+    // explicit zero is a measurement, not an absence.
+    out.push_str(&format!(
+        "  boss/review: {} boss plan(s), {} completion review(s), {} rejection(s); deterministic rejections: {} review(s), {} item(s), {} repeat(s), {} escalation(s), {} repeat(s) without candidate\n",
+        report.total_boss_plans,
+        report.total_completion_reviews,
+        report.total_completion_review_rejections,
+        report.total_deterministic_rejection_reviews,
+        report.total_deterministic_rejection_items,
+        report.total_deterministic_rejection_repeats,
+        report.total_deterministic_rejection_escalations,
+        report.total_deterministic_rejection_no_candidate_repeats
+    ));
     out.push_str(&format!(
         "  early exit: {}/{} attempts failed in <{} calls ({:.1}%), {} protocol-terminated, {} protocol-termination replies\n",
         report.early_exit_attempts,
@@ -1422,6 +1503,78 @@ mod tests {
         assert!(report.failure_categories.is_empty());
         // The attempt workspace was cleaned up.
         assert!(!Path::new(&run.workspace).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deterministic_rejection_is_reported_per_attempt() {
+        // ADR-178: wave 91's eval could not show an ADR-176
+        // rejection/escalation at all (only judge_rejections +
+        // meter). Script: Boss plans, coder says done without
+        // the demanded quoted literal, reviewer accepts but
+        // the deterministic literal check overrides and
+        // rejects; replan, real patch, accepting review. The
+        // attempt must carry the deterministic counts and the
+        // logical Boss calls beside the wire calls.
+        let root = temp_dir("deterministic-report");
+        write_greet_fixture(&root);
+        std::fs::write(
+            root.join("greet-fn/fixture.json"),
+            serde_json::json!({
+                "kind": "add-feature",
+                "task": "Add a greet function returning `\"Hello, {}!\"` with the name substituted.",
+                "check": {"command": "cargo test --quiet && grep -q 'pub fn greet' src/lib.rs"},
+                "max_steps": 20,
+                "run_timeout_ms": 120000
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fixtures = load_fixtures(&root).unwrap();
+        let greet = greet_script();
+        let mut options = EvalOptions::new(AgentRoles::default());
+        options.offline_script = Some(vec![
+            greet[0].clone(),
+            "{\"done\":true}".to_string(),
+            greet[2].clone(),
+            greet[0].clone(),
+            greet[1].clone(),
+            greet[2].clone(),
+        ]);
+        options.work_root = Some(root.clone());
+        let report = run_eval(&fixtures, &options).expect("eval runs");
+        let run = &report.fixtures[0].runs[0];
+        assert!(run.passed, "report: {}", render_human(&report));
+        assert_eq!(run.boss_plans, 2, "run: {run:?}");
+        assert_eq!(run.completion_reviews, 2, "run: {run:?}");
+        assert_eq!(run.completion_review_rejections, 1, "run: {run:?}");
+        assert_eq!(run.deterministic_rejection_reviews, 1, "run: {run:?}");
+        assert!(run.deterministic_rejection_items >= 1, "run: {run:?}");
+        assert_eq!(run.deterministic_rejection_repeats, 0, "run: {run:?}");
+        assert_eq!(run.deterministic_rejection_escalations, 0, "run: {run:?}");
+        assert_eq!(
+            run.deterministic_rejection_no_candidate_repeats, 0,
+            "run: {run:?}"
+        );
+        assert_eq!(report.total_boss_plans, 2);
+        assert_eq!(report.total_deterministic_rejection_reviews, 1);
+        assert!(
+            render_human(&report).contains(
+                "boss/review: 2 boss plan(s), 2 completion review(s), 1 rejection(s); deterministic rejections: 1 review(s)"
+            ),
+            "human: {}",
+            render_human(&report)
+        );
+        // Old reports (fields absent) still deserialize as zero.
+        let mut value = serde_json::to_value(&report).unwrap();
+        value.as_object_mut().unwrap().remove("total_boss_plans");
+        value["fixtures"][0]["runs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("deterministic_rejection_reviews");
+        let old: EvalReport = serde_json::from_value(value).unwrap();
+        assert_eq!(old.total_boss_plans, 0);
+        assert_eq!(old.fixtures[0].runs[0].deterministic_rejection_reviews, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

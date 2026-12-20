@@ -46,7 +46,13 @@ Exit code is nonzero when any attempt fails its check.
 Per fixture and aggregate: pass rate, steps, patches, model calls
 (wire attempts, retries/fallbacks included), prompt bytes sent
 (system/user split, per role), completion bytes, wall time, and
-the stop-reason distribution. Headline efficiency number:
+the stop-reason distribution. Per attempt also: Boss plans,
+completion reviews/rejections, and deterministic-rejection
+counts (ADR-178: reviews carrying a deterministic item, items,
+repeats at streak >= 2, ADR-176 model escalations, repeats
+without a fallback candidate) — logical Boss calls beside wire
+calls, so replan churn separates from retries/fallbacks/repairs.
+Headline efficiency number:
 **prompt bytes per pass** — a prompt diet must move it down
 without dropping pass rate.
 

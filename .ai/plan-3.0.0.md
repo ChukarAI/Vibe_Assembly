@@ -175,6 +175,12 @@ sync stays labelled beta and the bundle moves as a file.
   rewrite earns one corrective re-prompt instead of aborting the
   run, malformed HTTP response falls back. Release notes and this
   plan current to ADR-177.
+- **Wave 93, DONE (ADR-178):** eval report surfaces deterministic
+  rejections/escalations per attempt plus Boss plans and
+  completion reviews/rejections (logical vs wire Boss calls);
+  expense call inflation diagnosed as wire excess over bounded
+  replans, not replan churn; observability only, no behaviour
+  change. Release notes and this plan current to ADR-178.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, dispatch the
   Release workflow once as a dry run and inspect the
   `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0

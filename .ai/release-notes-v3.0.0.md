@@ -335,6 +335,14 @@ and the MCP-first agent binary.
   lands unoffered. A malformed HTTP response from the endpoint now
   walks the fallback chain instead of ending the run unclassified
   on the first candidate.
+- **Eval shows deterministic rejections (ADR-178):** every eval
+  attempt now reports Boss plans, completion reviews/rejections,
+  and deterministic-rejection counts (reviews, items, repeats,
+  ADR-176 escalations, repeats without a fallback candidate),
+  with totals and an always-printed summary line, zeros included.
+  Wave 91 could not show whether an escalation happened live;
+  now a zero is a measurement, not an absence. No harness
+  behaviour change.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

@@ -930,6 +930,27 @@ pub struct LiveRouterPlanner {
     /// pinned/exhausted chain grants none and the ordinary bound
     /// stands, with the hardened section as the only change.
     deterministic_rejection_escalated_to: Option<String>,
+    /// ADR-178: deterministic-rejection observability counters
+    /// for the eval report (wave 91: ADR-176 escalations were
+    /// invisible live — the report carried only judge
+    /// rejections and meter lines, so a repeat/escalation could
+    /// not be told from an ordinary replan). Reviews = rejecting
+    /// completion reviews carrying at least one deterministic
+    /// item; items = deterministic items across those reviews;
+    /// repeats = those reviews where an item's streak reached
+    /// 2; escalations / no_candidate = the once-per-segment
+    /// ADR-176 outcome. Reset by `begin_task`.
+    deterministic_rejection_review_count: u32,
+    deterministic_rejection_item_count: u32,
+    deterministic_rejection_repeat_count: u32,
+    deterministic_rejection_escalation_count: u32,
+    deterministic_rejection_no_candidate_count: u32,
+    /// ADR-178: Boss planning rounds entered this segment, so
+    /// eval can attribute Boss wire calls: plans + completion
+    /// reviews are the logical calls; any excess in
+    /// `usage_by_role.boss.calls` is retries/fallbacks/repairs/
+    /// orientation, not replan churn. Reset by `begin_task`.
+    boss_plan_count: u32,
     /// ADR-126: planning-scope aborts converted into a bounded
     /// Boss replan in this segment. A coder/debug abort that
     /// proves the root cause lives in an existing file outside
@@ -1529,6 +1550,12 @@ impl LiveRouterPlanner {
             pending_deterministic_missing: Vec::new(),
             deterministic_rejection_streaks: BTreeMap::new(),
             deterministic_rejection_escalated_to: None,
+            deterministic_rejection_review_count: 0,
+            deterministic_rejection_item_count: 0,
+            deterministic_rejection_repeat_count: 0,
+            deterministic_rejection_escalation_count: 0,
+            deterministic_rejection_no_candidate_count: 0,
+            boss_plan_count: 0,
             scope_replans: 0,
             slice_expansion_identifiers: Vec::new(),
             pending_actions: VecDeque::new(),
@@ -1939,6 +1966,34 @@ impl LiveRouterPlanner {
         )
     }
 
+    /// Deterministic-rejection counters (ADR-178): (rejecting
+    /// reviews carrying a deterministic item, deterministic
+    /// items across them, repeat reviews at streak >= 2,
+    /// ADR-176 model escalations, repeats with no fallback
+    /// candidate). Eval surfaces these per attempt so an
+    /// escalation is observable live, not only in tests.
+    pub fn deterministic_rejection_counts(&self) -> (u32, u32, u32, u32, u32) {
+        (
+            self.deterministic_rejection_review_count,
+            self.deterministic_rejection_item_count,
+            self.deterministic_rejection_repeat_count,
+            self.deterministic_rejection_escalation_count,
+            self.deterministic_rejection_no_candidate_count,
+        )
+    }
+
+    /// Boss planning rounds entered (ADR-178) and completion
+    /// reviews / rejections (ADR-050): the logical Boss calls,
+    /// against which wire-call excess (retries, fallbacks,
+    /// repairs, orientation) reads directly in eval.
+    pub fn boss_plan_count(&self) -> u32 {
+        self.boss_plan_count
+    }
+
+    pub fn completion_review_counts(&self) -> (u32, u32) {
+        (self.completion_reviews, self.completion_review_rejections)
+    }
+
     /// The measured run-meter snapshot (ADR-148) from the
     /// accounting the planner already keeps: ADR-075 wire
     /// usage, measured spend, the configured cap, the engine
@@ -2180,6 +2235,12 @@ impl LiveRouterPlanner {
         self.pending_deterministic_missing.clear();
         self.deterministic_rejection_streaks.clear();
         self.deterministic_rejection_escalated_to = None;
+        self.deterministic_rejection_review_count = 0;
+        self.deterministic_rejection_item_count = 0;
+        self.deterministic_rejection_repeat_count = 0;
+        self.deterministic_rejection_escalation_count = 0;
+        self.deterministic_rejection_no_candidate_count = 0;
+        self.boss_plan_count = 0;
         self.scope_replans = 0;
         self.slice_expansion_identifiers.clear();
         self.pending_actions.clear();
@@ -4563,6 +4624,7 @@ impl LiveRouterPlanner {
     }
 
     fn boss_plan(&mut self, session: &Session) -> Result<(), EngineError> {
+        self.boss_plan_count = self.boss_plan_count.saturating_add(1);
         let (surface, _) = session
             .context_surface_with_budget(&self.config.context)
             .map_err(|e| EngineError::Aborted(format!("context surface: {e}")))?;
@@ -9971,6 +10033,15 @@ impl LiveRouterPlanner {
             next_streaks.insert(key, streak);
         }
         self.deterministic_rejection_streaks = next_streaks;
+        // ADR-178: count before the rejection bound below, so
+        // the final aborting review is in the numbers too.
+        if !deterministic_missing.is_empty() {
+            self.deterministic_rejection_review_count =
+                self.deterministic_rejection_review_count.saturating_add(1);
+            self.deterministic_rejection_item_count = self
+                .deterministic_rejection_item_count
+                .saturating_add(deterministic_missing.len() as u32);
+        }
         let repeated = self
             .deterministic_rejection_streaks
             .iter()
@@ -9978,6 +10049,8 @@ impl LiveRouterPlanner {
             .max_by_key(|(_, streak)| **streak)
             .map(|(key, streak)| (key.clone(), *streak));
         if let Some((key, streak)) = &repeated {
+            self.deterministic_rejection_repeat_count =
+                self.deterministic_rejection_repeat_count.saturating_add(1);
             if self.deterministic_rejection_escalated_to.is_none() {
                 // Escalate once per segment: a different coder
                 // model, sticky and announced by the usual
@@ -9996,6 +10069,15 @@ impl LiveRouterPlanner {
                 } else {
                     "deterministic_rejection_repeat_no_candidate"
                 };
+                if next_model.is_some() {
+                    self.deterministic_rejection_escalation_count = self
+                        .deterministic_rejection_escalation_count
+                        .saturating_add(1);
+                } else {
+                    self.deterministic_rejection_no_candidate_count = self
+                        .deterministic_rejection_no_candidate_count
+                        .saturating_add(1);
+                }
                 self.deterministic_rejection_escalated_to = next_model;
                 self.emit(
                     AgentEventKind::StagnationBreak {
@@ -29340,6 +29422,21 @@ mod tests {
             vec![(2, "deterministic_rejection_model_escalation".to_string())],
             "exactly one escalation event: {breaks:?}"
         );
+        // ADR-178: the counters eval surfaces per attempt —
+        // 4 deterministic rejection reviews, repeats at streak
+        // 2/3/4, exactly one escalation, no no-candidate repeat;
+        // 4 Boss plans and 4 completion reviews/rejections, so
+        // logical Boss calls attribute against wire calls.
+        let (reviews, items, repeats, escalations, no_candidate) =
+            planner.deterministic_rejection_counts();
+        assert_eq!(
+            (reviews, repeats, escalations, no_candidate),
+            (4, 3, 1, 0),
+            "deterministic counters"
+        );
+        assert!(items >= 4, "at least one item per review: {items}");
+        assert_eq!(planner.boss_plan_count(), 4);
+        assert_eq!(planner.completion_review_counts(), (4, 4));
         assert_eq!(
             fallback_events(&events).len(),
             1,

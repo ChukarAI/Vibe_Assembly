@@ -489,11 +489,21 @@ pub fn init_workspace(
                 ));
             }
         }
-    } else if project_dir.exists() {
+    } else if project_dir.exists() || project_dir.symlink_metadata().is_ok() {
+        // Wave-92 bug hunt: a regular file (or dangling symlink)
+        // at the target got the directory message, whose fix
+        // (`init .` inside it, `cd` into it) is impossible to
+        // follow. Name what is actually there.
+        if project_dir.is_dir() {
+            return Err(format!(
+                "Directory '{}' already exists. next_action: choose another name, run `init .` inside it to initialise it in place, or `cd {}` and run `doctor` if it is already a workspace.",
+                project_dir.display(),
+                project_name
+            ));
+        }
         return Err(format!(
-            "Directory '{}' already exists. next_action: choose another name, run `init .` inside it to initialise it in place, or `cd {}` and run `doctor` if it is already a workspace.",
-            project_dir.display(),
-            project_name
+            "'{}' already exists and is not a directory. next_action: choose another name for `init <name>`, or move that file aside first; nothing was written.",
+            project_dir.display()
         ));
     } else {
         fs::create_dir_all(project_dir)
@@ -542,6 +552,20 @@ mod tests {
         let err = init_workspace(Path::new("no-such-dir-xyz"), "..", None, None).unwrap_err();
         assert!(err.contains("next_action: retry as `init <name>`"), "{err}");
         assert!(err.contains("`init .`"), "{err}");
+        // Wave-92 bug hunt: init onto an existing file must not
+        // prescribe cd-ing into it.
+        let file_dir = std::env::temp_dir().join(format!(
+            "va-bootstrap-test-init-file-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&file_dir);
+        fs::create_dir_all(&file_dir).unwrap();
+        let file_path = file_dir.join("afile");
+        fs::write(&file_path, "x").unwrap();
+        let err = init_workspace(&file_path, "afile", None, None).unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
+        assert!(!err.contains("cd afile"), "{err}");
+        let _ = fs::remove_dir_all(&file_dir);
         assert!(is_current_dir_init("."));
         assert!(is_current_dir_init("./"));
         assert!(!is_current_dir_init(".."));
