@@ -148,6 +148,10 @@ pub enum AgentEventKind {
         source: String,
         commands: Vec<String>,
         failing_tests: Vec<String>,
+        /// ADR-158 per-test failure fingerprints, carried so a
+        /// resumed segment keeps identical-failure exclusion.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        failing_test_fingerprints: std::collections::BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         check_signature: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

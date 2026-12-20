@@ -2948,6 +2948,7 @@ mod tests {
                     source: "captured".to_string(),
                     commands: vec!["cargo test".to_string()],
                     failing_tests: vec!["tests::old".to_string()],
+                    failing_test_fingerprints: Default::default(),
                     check_signature: None,
                     test_signature: None,
                     duration_ms: 1234,

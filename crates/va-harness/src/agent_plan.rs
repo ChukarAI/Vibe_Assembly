@@ -198,6 +198,80 @@ pub struct PlanStepPreview {
     pub preview: Option<AgentRunPreview>,
 }
 
+/// The one derivation every surface reads a plan's next move
+/// from (ADR-158, mirroring ADR-151 for runs): cold-drive
+/// found plan-create/status/cancel/run results carried no
+/// `next_action`, so an external Boss had to guess the exact
+/// next command from help text. `needs_caller_step` names the
+/// step awaiting the caller's outcome when the plan is
+/// `AwaitingCaller`.
+pub fn derive_plan_next_action(
+    plan_id: &str,
+    status: PlanStatus,
+    needs_caller_step: Option<&str>,
+) -> (&'static str, String) {
+    match status {
+        PlanStatus::Pending => (
+            "run_plan",
+            format!(
+                "plan created, nothing executed yet — vibe-assembly-agent plan-run {plan_id} (or MCP vibe_assembly_plan action=run plan_id={plan_id}); plan-run --only-next executes one step then pauses"
+            ),
+        ),
+        PlanStatus::Running => (
+            "wait",
+            format!(
+                "plan is executing — vibe-assembly-agent plan-status {plan_id} to watch it; do not run it twice"
+            ),
+        ),
+        PlanStatus::AwaitingCaller => (
+            "submit_step",
+            format!(
+                "step {} needs the caller: perform it, then vibe-assembly-agent plan-step {plan_id} --status ok --summary \"<what you did>\" (or MCP vibe_assembly_plan action=step), then plan-run {plan_id} to continue",
+                needs_caller_step.unwrap_or("<unknown>")
+            ),
+        ),
+        PlanStatus::Done => (
+            "none",
+            "plan complete — every step done; nothing to run".to_string(),
+        ),
+        PlanStatus::Failed => (
+            "inspect",
+            format!(
+                "plan failed — vibe-assembly-agent plan-status {plan_id} names the failed step and its error; fix the cause, then create a new plan for the remaining work"
+            ),
+        ),
+        PlanStatus::Cancelled => (
+            "none",
+            "plan cancelled — remaining steps are skipped; create a new plan to redo the work"
+                .to_string(),
+        ),
+    }
+}
+
+impl PlanRecord {
+    /// `(next_action, detail)` for this plan (ADR-158).
+    pub fn next_action(&self) -> (&'static str, String) {
+        let needs = self
+            .steps
+            .iter()
+            .find(|s| s.status == PlanStepStatus::NeedsCaller)
+            .map(|s| s.id.as_str());
+        derive_plan_next_action(&self.plan_id, self.status, needs)
+    }
+}
+
+impl PlanRunResult {
+    /// `(next_action, detail)` for this result (ADR-158).
+    pub fn next_action(&self) -> (&'static str, String) {
+        let needs = self
+            .steps
+            .iter()
+            .find(|s| s.status == PlanStepStatus::NeedsCaller)
+            .map(|s| s.step_id.as_str());
+        derive_plan_next_action(&self.plan_id, self.status, needs)
+    }
+}
+
 fn plan_path(root: &Path, plan_id: &str) -> PathBuf {
     runs_dir(root).join(format!("{plan_id}.plan.json"))
 }
@@ -907,6 +981,29 @@ mod tests {
     use crate::agent_runs::{acquire_run_lock, ENV_GUARD};
     use va_core::agent_roles::RoleModel;
     use va_core::modes::ReasoningEffort;
+
+    #[test]
+    fn plan_next_action_names_exact_next_command_per_status() {
+        let (action, detail) = derive_plan_next_action("plan-x", PlanStatus::Pending, None);
+        assert_eq!(action, "run_plan");
+        assert!(detail.contains("plan-run plan-x"), "{detail}");
+        let (action, detail) =
+            derive_plan_next_action("plan-x", PlanStatus::AwaitingCaller, Some("step-2"));
+        assert_eq!(action, "submit_step");
+        assert!(detail.contains("step-2"), "{detail}");
+        assert!(detail.contains("plan-step plan-x"), "{detail}");
+        for status in [PlanStatus::Done, PlanStatus::Cancelled] {
+            assert_eq!(derive_plan_next_action("plan-x", status, None).0, "none");
+        }
+        assert_eq!(
+            derive_plan_next_action("plan-x", PlanStatus::Failed, None).0,
+            "inspect"
+        );
+        assert_eq!(
+            derive_plan_next_action("plan-x", PlanStatus::Running, None).0,
+            "wait"
+        );
+    }
 
     fn temp_root() -> PathBuf {
         // A per-test counter: pid + milliseconds alone collide when

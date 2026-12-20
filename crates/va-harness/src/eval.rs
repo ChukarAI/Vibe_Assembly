@@ -190,6 +190,14 @@ pub struct EvalOptions {
     /// Parent directory for attempt workspaces; `None` uses the
     /// system temp dir.
     pub work_root: Option<PathBuf>,
+    /// Checkpoint report path (ADR-158): after every attempt
+    /// the partial report (`partial: true`) is written here
+    /// atomically, so a crash/restart mid-eval keeps every
+    /// finished attempt instead of losing the whole sample
+    /// (wave 73: a VM restart at fixture 19/24 lost 57
+    /// attempts). A checkpoint write failure aborts the eval:
+    /// burning model calls with no durable record is worse.
+    pub checkpoint_path: Option<PathBuf>,
 }
 
 impl EvalOptions {
@@ -200,6 +208,7 @@ impl EvalOptions {
             offline_script: None,
             keep_workspaces: false,
             work_root: None,
+            checkpoint_path: None,
         }
     }
 }
@@ -368,6 +377,12 @@ pub struct EvalFixtureReport {
 /// The whole eval, aggregated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReport {
+    /// True for a checkpoint written mid-eval (ADR-158): the
+    /// aggregates cover finished attempts only and must not be
+    /// read as the full sample. Absent/false in final reports
+    /// and in reports written before ADR-158.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     pub fixtures: Vec<EvalFixtureReport>,
     pub fixture_count: usize,
     pub run_count: usize,
@@ -438,21 +453,55 @@ pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalRepor
         let mut runs = Vec::new();
         for attempt in 1..=options.repeats {
             runs.push(run_attempt(fixture, attempt, options)?);
+            if let Some(path) = &options.checkpoint_path {
+                let mut partial_reports = fixture_reports.clone();
+                partial_reports.push(fixture_report(fixture, &runs));
+                let partial = aggregate_reports(partial_reports, true);
+                write_report_atomic(path, &partial)?;
+            }
         }
-        let passes = runs.iter().filter(|r| r.passed).count() as u32;
-        let count = runs.len();
-        fixture_reports.push(EvalFixtureReport {
-            name: fixture.name.clone(),
-            kind: fixture.kind.clone(),
-            pass_rate: passes as f64 / count as f64,
-            mean_steps: mean(runs.iter().map(|r| r.steps as f64), count),
-            mean_model_calls: mean(runs.iter().map(|r| r.model_calls as f64), count),
-            mean_prompt_bytes: mean(runs.iter().map(|r| r.prompt_bytes as f64), count),
-            mean_wall_ms: mean(runs.iter().map(|r| r.wall_ms as f64), count),
-            passes,
-            runs,
-        });
+        fixture_reports.push(fixture_report(fixture, &runs));
     }
+    Ok(aggregate_reports(fixture_reports, false))
+}
+
+fn fixture_report(fixture: &Fixture, runs: &[EvalRunReport]) -> EvalFixtureReport {
+    let passes = runs.iter().filter(|r| r.passed).count() as u32;
+    let count = runs.len();
+    EvalFixtureReport {
+        name: fixture.name.clone(),
+        kind: fixture.kind.clone(),
+        pass_rate: if count == 0 {
+            0.0
+        } else {
+            passes as f64 / count as f64
+        },
+        mean_steps: mean(runs.iter().map(|r| r.steps as f64), count),
+        mean_model_calls: mean(runs.iter().map(|r| r.model_calls as f64), count),
+        mean_prompt_bytes: mean(runs.iter().map(|r| r.prompt_bytes as f64), count),
+        mean_wall_ms: mean(runs.iter().map(|r| r.wall_ms as f64), count),
+        passes,
+        runs: runs.to_vec(),
+    }
+}
+
+/// Write a report via a sibling temp file + rename, so a crash
+/// mid-write never leaves a torn checkpoint (ADR-158).
+fn write_report_atomic(path: &Path, report: &EvalReport) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(report)
+        .map_err(|e| format!("cannot serialize eval checkpoint: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            format!(
+                "cannot write eval checkpoint {}: {e}; aborting rather than burning model calls with no durable record",
+                path.display()
+            )
+        })
+}
+
+fn aggregate_reports(fixture_reports: Vec<EvalFixtureReport>, partial: bool) -> EvalReport {
     let run_count: usize = fixture_reports.iter().map(|f| f.runs.len()).sum();
     let passes: usize = fixture_reports.iter().map(|f| f.passes as usize).sum();
     let mut stop_reasons: BTreeMap<String, usize> = BTreeMap::new();
@@ -493,7 +542,8 @@ pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalRepor
             .map(pick)
             .fold(0u64, |a, b| a.saturating_add(b))
     };
-    Ok(EvalReport {
+    EvalReport {
+        partial,
         fixture_count: fixture_reports.len(),
         run_count,
         passes,
@@ -520,7 +570,7 @@ pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalRepor
         protocol_terminated_attempts,
         total_protocol_terminations,
         fixtures: fixture_reports,
-    })
+    }
 }
 
 fn run_attempt(
@@ -1372,6 +1422,40 @@ mod tests {
         assert!(report.failure_categories.is_empty());
         // The attempt workspace was cleaned up.
         assert!(!Path::new(&run.workspace).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkpoint_writes_partial_report_after_each_attempt() {
+        // ADR-158: --out is a per-attempt checkpoint. After the
+        // eval the file holds the last partial write (the final
+        // report is the caller's to write over it); a crash
+        // mid-eval would leave exactly this shape.
+        let root = temp_dir("checkpoint");
+        write_greet_fixture(&root);
+        let fixtures = load_fixtures(&root).unwrap();
+        let checkpoint = root.join("report.json");
+        let mut options = EvalOptions::new(AgentRoles::default());
+        options.offline_script = Some(greet_script());
+        options.work_root = Some(root.clone());
+        options.checkpoint_path = Some(checkpoint.clone());
+        let report = run_eval(&fixtures, &options).expect("eval runs");
+        assert!(!report.partial);
+        let saved: EvalReport =
+            serde_json::from_str(&std::fs::read_to_string(&checkpoint).unwrap()).unwrap();
+        assert!(saved.partial, "checkpoint must be marked partial");
+        assert_eq!(saved.run_count, 1);
+        assert_eq!(saved.passes, 1);
+        assert!(!root.join("report.json.tmp").exists(), "no torn temp left");
+
+        // An unwritable checkpoint aborts instead of burning
+        // attempts with no durable record.
+        let mut options = EvalOptions::new(AgentRoles::default());
+        options.offline_script = Some(greet_script());
+        options.work_root = Some(root.clone());
+        options.checkpoint_path = Some(root.join("no-such-dir/report.json"));
+        let err = run_eval(&fixtures, &options).expect_err("checkpoint failure aborts");
+        assert!(err.contains("checkpoint"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

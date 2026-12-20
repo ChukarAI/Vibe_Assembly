@@ -332,11 +332,12 @@ fn print_preview(preview: &va_harness::agent_run::AgentRunPreview, json: bool) -
 /// code: 0 for done / awaiting-caller / pending (all normal pauses),
 /// 1 for a failed plan.
 fn print_plan_result(result: &va_harness::agent_plan::PlanRunResult, json: bool) -> ExitCode {
+    let (next_action, next_detail) = result.next_action();
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(result).unwrap_or_default()
-        );
+        let mut doc = serde_json::to_value(result).unwrap_or_default();
+        doc["next_action"] = serde_json::json!(next_action);
+        doc["next_action_detail"] = serde_json::json!(next_detail);
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
     } else {
         println!();
         println!(
@@ -369,6 +370,7 @@ fn print_plan_result(result: &va_harness::agent_plan::PlanRunResult, json: bool)
         if let Some(error) = &result.error {
             println!("   error: {error}");
         }
+        println!("   next: {next_detail}");
         println!();
     }
     match result.status {
@@ -429,8 +431,12 @@ fn read_plan_input(
 /// Print a persisted plan record (plan-create / plan-status /
 /// plan-cancel).
 fn print_plan_record(plan: &va_harness::agent_plan::PlanRecord, json: bool) -> ExitCode {
+    let (next_action, next_detail) = plan.next_action();
     if json {
-        println!("{}", serde_json::to_string_pretty(plan).unwrap_or_default());
+        let mut doc = serde_json::to_value(plan).unwrap_or_default();
+        doc["next_action"] = serde_json::json!(next_action);
+        doc["next_action_detail"] = serde_json::json!(next_detail);
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
     } else {
         println!();
         println!(
@@ -445,6 +451,7 @@ fn print_plan_record(plan: &va_harness::agent_plan::PlanRecord, json: bool) -> E
                 step.id, step.role, step.status, step.task
             );
         }
+        println!("   next: {next_detail}");
         println!();
     }
     ExitCode::SUCCESS
@@ -1599,6 +1606,9 @@ fn run_eval_command(
     options.repeats = repeat;
     options.offline_script = offline_script;
     options.keep_workspaces = keep_workspaces;
+    // ADR-158: --out doubles as the per-attempt checkpoint, so
+    // a crash mid-eval keeps every finished attempt.
+    options.checkpoint_path = out.map(Path::to_path_buf);
     let report = match run_eval(&fixtures, &options) {
         Ok(report) => report,
         Err(e) => return agent_error(&e, json),

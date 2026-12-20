@@ -780,6 +780,15 @@ fn mcp_plan_steps(args: &Value) -> Result<Vec<va_harness::agent_plan::PlanStepRe
     parse_plan_steps(inputs).map_err(|e| agent_error_json(&e))
 }
 
+/// Plan record/result JSON with the derived next move
+/// (ADR-158): an external Boss never guesses the next call.
+fn plan_doc<T: serde::Serialize>(value: &T, next: (&str, String)) -> Value {
+    let mut doc = serde_json::to_value(value).unwrap_or(Value::Null);
+    doc["next_action"] = json!(next.0);
+    doc["next_action_detail"] = json!(next.1);
+    doc
+}
+
 /// One tool result carrying a JSON document as its text content.
 fn tool_text(doc: &Value) -> Value {
     json!({
@@ -1890,9 +1899,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 "create" => {
                     let steps = mcp_plan_steps(args)?;
                     let plan = create_plan(r, steps).map_err(|e| agent_error_json(&e))?;
-                    Ok(tool_text(
-                        &serde_json::to_value(&plan).unwrap_or(Value::Null),
-                    ))
+                    Ok(tool_text(&plan_doc(&plan, plan.next_action())))
                 }
                 "run" => {
                     let plan_id = plan_id_arg()?;
@@ -1921,7 +1928,9 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     let result = run_plan(r, &plan_id, &base, only_next, sink)
                         .map_err(|e| agent_error_json(&e))?;
                     let is_error = result.status == PlanStatus::Failed;
-                    let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+                    let text =
+                        serde_json::to_string_pretty(&plan_doc(&result, result.next_action()))
+                            .unwrap_or_default();
                     Ok(json!({
                         "content": [{ "type": "text", "text": text }],
                         "isError": is_error
@@ -1952,7 +1961,9 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     let result = submit_plan_step_outcome(r, &plan_id, outcome)
                         .map_err(|e| agent_error_json(&e))?;
                     let is_error = result.status == PlanStatus::Failed;
-                    let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+                    let text =
+                        serde_json::to_string_pretty(&plan_doc(&result, result.next_action()))
+                            .unwrap_or_default();
                     Ok(json!({
                         "content": [{ "type": "text", "text": text }],
                         "isError": is_error
@@ -1961,9 +1972,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 "status" => {
                     let plan_id = plan_id_arg()?;
                     let plan = load_plan(r, &plan_id).map_err(|e| agent_error_json(&e))?;
-                    Ok(tool_text(
-                        &serde_json::to_value(&plan).unwrap_or(Value::Null),
-                    ))
+                    Ok(tool_text(&plan_doc(&plan, plan.next_action())))
                 }
                 "cancel" => {
                     let plan_id = plan_id_arg()?;
@@ -1973,9 +1982,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                         .unwrap_or("cancelled by the caller");
                     let plan =
                         cancel_plan(r, &plan_id, reason).map_err(|e| agent_error_json(&e))?;
-                    Ok(tool_text(
-                        &serde_json::to_value(&plan).unwrap_or(Value::Null),
-                    ))
+                    Ok(tool_text(&plan_doc(&plan, plan.next_action())))
                 }
                 "preview" => {
                     let (plan_id, steps) = match args.get("plan_id").and_then(|v| v.as_str()) {

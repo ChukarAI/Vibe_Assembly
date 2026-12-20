@@ -101,7 +101,10 @@ sync stays labelled beta and the bundle moves as a file.
   prompt (exact normalized-core match, redacted, provenance, hard cap).
 - **Wave 72 — DONE (ADR-157):** deterministic failure taxonomy (one
   category per failed run/attempt, eval histogram, runs-list filter).
-  Release notes and this plan current to ADR-157.
+- **Wave 73, DONE (ADR-158):** full eval repeat 3 measured 71/72
+  (37,330 B/pass); identical-failure baseline exclusion, eval
+  per-attempt checkpoints, plan `next_action` on CLI+MCP.
+  Release notes and this plan current to ADR-158.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.

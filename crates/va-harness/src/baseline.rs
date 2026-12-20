@@ -13,7 +13,10 @@
 //! Identity rules, fail-closed:
 //! - A failing `cargo test` gate passes only when every failing
 //!   test name it reports is covered by the declared list or the
-//!   baseline. One uncovered name fails the gate.
+//!   baseline. One uncovered name fails the gate. A baseline
+//!   name with a captured failure fingerprint (ADR-158) covers
+//!   only the identical failure: same name, changed assertion
+//!   or values is a new failure, not a pre-existing one.
 //! - A failing canonical check (or a test gate that produced no
 //!   parseable failing names, e.g. a compile error) passes only
 //!   when its normalized failure core (ADR-117 `failure_core`)
@@ -28,6 +31,7 @@
 //! the run record, so resume segments reuse the first segment's
 //! baseline instead of recapturing on a possibly patched tree.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -88,6 +92,17 @@ pub struct GateBaseline {
     /// paths when captured; operator spellings when from
     /// config). Sorted, deduplicated.
     pub failing_tests: Vec<String>,
+    /// Per-test failure fingerprint captured with the baseline
+    /// (ADR-158): hash of the panic message plus assertion
+    /// left/right values. Name-only exclusion certified a run
+    /// Done while its target test still failed differently
+    /// (wave-73 eval, `criterion_unmet`): the baseline name was
+    /// covered, so the changed failure read as pre-existing.
+    /// Exclusion now requires the identical fingerprint when
+    /// one was captured; a name without one (pre-ADR-158
+    /// records, unparseable section) keeps name-only cover.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failing_test_fingerprints: BTreeMap<String, String>,
     /// Normalized failure core of the baseline check command
     /// when it failed; `None` when it passed, timed out, or
     /// never ran.
@@ -170,6 +185,73 @@ pub fn failing_test_names(stdout: &str, stderr: &str) -> Vec<String> {
     names
 }
 
+/// Per-test failure fingerprints from cargo-test output
+/// (ADR-158): for each `---- NAME stdout ----` panic section,
+/// hash the panic message and assertion left/right values.
+/// Location (`src/lib.rs:23:9`) is excluded: line shifts from
+/// unrelated edits must not change identity, but a different
+/// assertion or different values must. A section with no
+/// panic/left/right lines fingerprints its first three
+/// non-empty lines, bounded.
+pub fn failing_test_fingerprints(stdout: &str, stderr: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut current: Option<(String, Vec<String>)> = None;
+    let mut flush = |current: &mut Option<(String, Vec<String>)>| {
+        if let Some((name, lines)) = current.take() {
+            let mut parts: Vec<String> = Vec::new();
+            let mut iter = lines.iter().peekable();
+            while let Some(line) = iter.next() {
+                let trimmed = line.trim();
+                if trimmed.contains("panicked at") {
+                    let inline = trimmed
+                        .split_once("panicked at")
+                        .map(|(_, rest)| rest.trim())
+                        .unwrap_or("");
+                    if let Some(quoted) = inline.strip_prefix('\'') {
+                        parts.push(quoted.split('\'').next().unwrap_or("").to_string());
+                    } else if let Some(next) = iter.peek() {
+                        parts.push(next.trim().to_string());
+                    }
+                } else if trimmed.starts_with("left:") || trimmed.starts_with("right:") {
+                    parts.push(trimmed.to_string());
+                }
+            }
+            if parts.is_empty() {
+                parts = lines
+                    .iter()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .take(3)
+                    .collect();
+            }
+            if !parts.is_empty() {
+                let joined = parts.join("\n");
+                let bounded: String = joined.chars().take(512).collect();
+                out.insert(name, sha256_hex(bounded.as_bytes()));
+            }
+        }
+    };
+    for line in stdout.lines().chain(stderr.lines()) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("---- ") {
+            if let Some(name) = rest.strip_suffix(" stdout ----") {
+                flush(&mut current);
+                current = Some((name.trim().to_string(), Vec::new()));
+                continue;
+            }
+        }
+        if trimmed == "failures:" {
+            flush(&mut current);
+            continue;
+        }
+        if let Some((_, lines)) = &mut current {
+            lines.push(line.to_string());
+        }
+    }
+    flush(&mut current);
+    out
+}
+
 /// Whether a declared/baseline name covers one failing test
 /// from cargo output. Cargo prints unit tests with their
 /// module path (`commands::tests::foo`) while operators
@@ -222,14 +304,36 @@ pub fn judge_gate(
         && (!known_failing_tests.is_empty() || !baseline_names.is_empty())
     {
         let failing = failing_test_names(stdout, stderr);
-        if !failing.is_empty()
-            && failing.iter().all(|name| {
-                known_failing_tests
-                    .iter()
-                    .chain(baseline_names.iter())
-                    .any(|k| known_failing_covers(k, name))
+        // ADR-158: a baseline name with a captured fingerprint
+        // covers only the identical failure. A changed
+        // assertion/values under the same name is a new
+        // failure the change owns, not a pre-existing one.
+        // Operator-declared names stay name-only (the operator
+        // declared the test itself, not one failure shape).
+        let current_fingerprints = baseline
+            .filter(|b| !b.failing_test_fingerprints.is_empty())
+            .map(|_| failing_test_fingerprints(stdout, stderr));
+        let covered = |name: &str| {
+            if known_failing_tests
+                .iter()
+                .any(|k| known_failing_covers(k, name))
+            {
+                return true;
+            }
+            baseline_names.iter().any(|k| {
+                if !known_failing_covers(k, name) {
+                    return false;
+                }
+                match baseline.and_then(|b| b.failing_test_fingerprints.get(k)) {
+                    None => true,
+                    Some(expected) => current_fingerprints
+                        .as_ref()
+                        .and_then(|prints| prints.get(name))
+                        .is_some_and(|actual| actual == expected),
+                }
             })
-        {
+        };
+        if !failing.is_empty() && failing.iter().all(|name| covered(name)) {
             return GateJudgement {
                 passed: true,
                 note: format!(
@@ -317,6 +421,7 @@ pub fn capture_baseline(
     mut runner: impl FnMut(&str) -> Result<BaselineCommandOutcome, String>,
 ) -> GateBaseline {
     let mut failing_tests: Vec<String> = Vec::new();
+    let mut failing_fingerprints: BTreeMap<String, String> = BTreeMap::new();
     let mut check_signature: Option<String> = None;
     let mut test_signature: Option<String> = None;
     let mut duration_ms: u64 = 0;
@@ -337,6 +442,9 @@ pub fn capture_baseline(
                 }
                 if is_test {
                     failing_tests = failing_test_names(&outcome.stdout, &outcome.stderr);
+                    failing_fingerprints =
+                        failing_test_fingerprints(&outcome.stdout, &outcome.stderr);
+                    failing_fingerprints.retain(|name, _| failing_tests.contains(name));
                     if failing_tests.is_empty() {
                         let core = failure_core(&format!("{}\n{}", outcome.stdout, outcome.stderr));
                         if !core.is_empty() {
@@ -388,6 +496,7 @@ pub fn capture_baseline(
         source: BaselineSource::Captured,
         commands: commands.to_vec(),
         failing_tests,
+        failing_test_fingerprints: failing_fingerprints,
         check_signature,
         test_signature,
         duration_ms,
@@ -1121,6 +1230,7 @@ mod tests {
                 "cargo test".to_string(),
             ],
             failing_tests: names.iter().map(|n| n.to_string()).collect(),
+            failing_test_fingerprints: Default::default(),
             check_signature: None,
             test_signature: None,
             duration_ms: 10,
@@ -1135,6 +1245,57 @@ mod tests {
             out.push_str(&format!("test {name} ... FAILED\n"));
         }
         out
+    }
+
+    fn panic_output(name: &str, line: u32, left: i64, right: i64) -> String {
+        format!(
+            "test {name} ... FAILED\n\nfailures:\n\n---- {name} stdout ----\n\nthread '{name}' panicked at src/lib.rs:{line}:9:\nassertion `left == right` failed\n  left: {left}\n right: {right}\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    {name}\n"
+        )
+    }
+
+    #[test]
+    fn judge_baseline_exclusion_requires_identical_failure_fingerprint() {
+        // Wave-73 eval shape: baseline test still failing after
+        // the patch, but with different assertion values, read
+        // as pre-existing by name and certified Done.
+        let baseline_out = panic_output("tests::inclusive", 21, 6, 10);
+        let mut baseline = baseline_with(&["tests::inclusive"]);
+        baseline.failing_test_fingerprints = failing_test_fingerprints(&baseline_out, "");
+        assert_eq!(baseline.failing_test_fingerprints.len(), 1);
+
+        // Identical failure (line shifted) still excluded.
+        let same = judge_gate(
+            "cargo test",
+            false,
+            &panic_output("tests::inclusive", 23, 6, 10),
+            "",
+            &[],
+            Some(&baseline),
+        );
+        assert!(same.passed, "{same:?}");
+
+        // Same name, changed values: a new failure, gate fails.
+        let changed = judge_gate(
+            "cargo test",
+            false,
+            &panic_output("tests::inclusive", 23, 0, -10),
+            "",
+            &[],
+            Some(&baseline),
+        );
+        assert!(!changed.passed, "{changed:?}");
+        assert!(changed.excluded.is_empty());
+
+        // Operator-declared names stay name-only.
+        let declared = judge_gate(
+            "cargo test",
+            false,
+            &panic_output("tests::inclusive", 23, 0, -10),
+            "",
+            &["inclusive".to_string()],
+            Some(&baseline),
+        );
+        assert!(declared.passed, "{declared:?}");
     }
 
     #[test]
