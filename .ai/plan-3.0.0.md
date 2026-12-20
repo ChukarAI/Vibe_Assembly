@@ -123,7 +123,11 @@ sync stays labelled beta and the bundle moves as a file.
   creating nothing.
 - **Wave 79, DONE (ADR-164):** unasked `pub fn` removal rejected
   by name in the judge (per write + segment at Done), task-licensed
-  renames/moves pass. Release notes and this plan current to ADR-164.
+  renames/moves pass.
+- **Wave 80, DONE (ADR-165):** MCP workspace parity: bound tools
+  refuse outside a workspace with `next_action: init_workspace`
+  creating nothing, discovery tools work anywhere, workspace
+  discovered per call. Release notes and this plan current to ADR-165.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.

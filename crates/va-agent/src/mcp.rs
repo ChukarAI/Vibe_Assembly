@@ -40,6 +40,16 @@
 //! `confirm: true`), and `vibe_assembly_graph_health` (ADR-100
 //! import-edge cycles + dead-code candidates, bounded, candidates
 //! never claimed dead).
+//!
+//! ADR-165: workspace parity with the CLI (ADR-163). The server
+//! takes the launch directory and discovers the workspace on every
+//! call, so `init .` while it runs is picked up with no restart.
+//! Workspace-bound tools outside a workspace refuse with
+//! `next_action: init_workspace` and create nothing (they used to
+//! fall back to `.` and silently write `.ai/session.jsonl` wherever
+//! the client stood); discovery tools (judge, auto-combo, Router
+//! models, recommend, computer-use dry-run, doctor, roles
+//! get/validate) work anywhere.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -61,6 +71,7 @@ use va_core::router_client::{
     resolve_router_endpoint, strip_think_blocks, RouterAuth,
 };
 use va_core::runtime::AtomicStateSync;
+use va_core::state::Workspace;
 use va_harness::agent_events::AgentEvent;
 use va_harness::agent_plan::{
     cancel_plan, create_plan, load_plan, parse_plan_steps, preview_plan_steps, run_plan,
@@ -119,8 +130,11 @@ pub struct JsonRpcResponse {
     pub error: Option<Value>,
 }
 
-/// Run the stdio MCP server loop.
-pub fn run_mcp_server(workspace_root: Option<&Path>) -> std::io::Result<()> {
+/// Run the stdio MCP server loop. `start` is the launch directory;
+/// the workspace is discovered from it on every call (ADR-165), so
+/// initialising the directory while the server runs needs no
+/// restart.
+pub fn run_mcp_server(start: &Path) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut handle = stdin.lock();
@@ -129,7 +143,7 @@ pub fn run_mcp_server(workspace_root: Option<&Path>) -> std::io::Result<()> {
     while handle.read_line(&mut line)? > 0 {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
-            if let Some(resp) = handle_mcp_request(trimmed, workspace_root) {
+            if let Some(resp) = handle_mcp_request(trimmed, start) {
                 stdout.write_all(resp.as_bytes())?;
                 stdout.write_all(b"\n")?;
                 stdout.flush()?;
@@ -141,7 +155,8 @@ pub fn run_mcp_server(workspace_root: Option<&Path>) -> std::io::Result<()> {
 }
 
 /// Process a single JSON-RPC string, returning the serialized response (if not a notification).
-pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
+/// `start` is the launch directory the workspace is discovered from.
+pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
     let req: JsonRpcRequest = match serde_json::from_str(raw) {
         Ok(r) => r,
         Err(e) => {
@@ -174,14 +189,15 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
             "serverInfo": {
                 "name": "vibe-assembly",
                 "version": env!("CARGO_PKG_VERSION")
-            }
+            },
+            "instructions": "Workspace-bound tools (every vibe_assembly_* tool except the discovery ones below, plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Discovery tools work anywhere: vibe_assembly_judge_diff, vibe_assembly_auto_combo, vibe_assembly_router_models, vibe_assembly_recommend_models, vibe_assembly_computer_use_dry_run, vibe_assembly_agent_doctor, vibe_assembly_agent_roles get/validate. On any error, switch on data.next_action when present instead of parsing prose."
         })),
         "notifications/initialized" => return None,
         "tools/list" => Ok(json!({
             "tools": [
                 {
                     "name": "vibe_assembly_list_blocks",
-                    "description": "List hash-anchored indentation-scoped code blocks for a file.",
+                    "description": "List hash-anchored indentation-scoped code blocks for a file. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -195,7 +211,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_patch_block",
-                    "description": "Apply a deterministic hash-anchored patch to a file block with 1-hop recovery.",
+                    "description": "Apply a deterministic hash-anchored patch to a file block with 1-hop recovery. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -220,7 +236,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_session_dag",
-                    "description": "Inspect or mutate the transactional session trajectory DAG (status, fork, rollback, compact).",
+                    "description": "Inspect or mutate the transactional session trajectory DAG (status, fork, rollback, compact). Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -250,7 +266,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_roles",
-                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat, finder) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth, transport_retry_budget_ms: per-step wall-clock budget for transport retries/fallbacks, 10000..=600000, default 180000; gate_exclude_packages: array of cargo workspace package names the canonical gate may skip while untouched, e.g. a heavy GUI crate — touching an excluded package or any Cargo manifest expands the terminal gate to the full workspace; absent from get output means the default). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error, a role may declare an optional \"max_tokens\" output cap (1..=131072) that wins over the 16384 default for that role, and a role may declare an optional \"call_timeout_ms\" per-call completion timeout (10000..=600000) that wins over the 180000 default for that role. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
+                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat, finder) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth, transport_retry_budget_ms: per-step wall-clock budget for transport retries/fallbacks, 10000..=600000, default 180000; gate_exclude_packages: array of cargo workspace package names the canonical gate may skip while untouched, e.g. a heavy GUI crate — touching an excluded package or any Cargo manifest expands the terminal gate to the full workspace; absent from get output means the default). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error, a role may declare an optional \"max_tokens\" output cap (1..=131072) that wins over the 16384 default for that role, and a role may declare an optional \"call_timeout_ms\" per-call completion timeout (10000..=600000) that wins over the 180000 default for that role. get and validate work anywhere (defaults outside a workspace); set is workspace-bound and refuses outside one with next_action init_workspace. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -274,7 +290,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_run_task",
-                    "description": "Run one task through Assembly's Observe -> Think -> Patch -> Verify -> Debug -> Judge loop in the given mode (code, web, chat, debug), with the agent role map applied. Chat mode is a single read-only ask. The run enforces the recursion guard, a cost cap, and a wall-clock deadline, pre-flights the Router, and returns a structured result (status, stop_reason, resumable, next_action + next_action_detail naming the exact next command, models used, steps, patches, cost, duration, files touched). On a non-ok result switch on next_action (resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete) — do not parse the error prose. This call blocks until the run finishes; set max_steps / run_timeout_ms to bound it.",
+                    "description": "Run one task through Assembly's Observe -> Think -> Patch -> Verify -> Debug -> Judge loop in the given mode (code, web, chat, debug), with the agent role map applied. Chat mode is a single read-only ask. The run enforces the recursion guard, a cost cap, and a wall-clock deadline, pre-flights the Router, and returns a structured result (status, stop_reason, resumable, next_action + next_action_detail naming the exact next command, models used, steps, patches, cost, duration, files touched). On a non-ok result switch on next_action (resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete) — do not parse the error prose. This call blocks until the run finishes; set max_steps / run_timeout_ms to bound it. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -300,7 +316,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_plan",
-                    "description": "Drive a plan step by step for an external Boss. create: persist an ordered list of steps ({role, task} each) and get a plan id. run: execute the plan's steps one by one (each model step is its own run); a step whose role is external pauses the plan as needs-caller instead of failing it. step: submit the caller's outcome for the needs-caller step (status ok|failed, summary, files_touched, cost_micros) and continue with run. status: the plan's state and per-step results. cancel: stop the plan (remaining steps become skipped). preview: per-step dry-run previews (external steps preview as needs-caller) without executing anything.",
+                    "description": "Drive a plan step by step for an external Boss. create: persist an ordered list of steps ({role, task} each) and get a plan id. run: execute the plan's steps one by one (each model step is its own run); a step whose role is external pauses the plan as needs-caller instead of failing it. step: submit the caller's outcome for the needs-caller step (status ok|failed, summary, files_touched, cost_micros) and continue with run. status: the plan's state and per-step results. cancel: stop the plan (remaining steps become skipped). preview: per-step dry-run previews (external steps preview as needs-caller) without executing anything. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -331,7 +347,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_runs",
-                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume.",
+                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -353,7 +369,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_agent_doctor",
-                    "description": "Pre-flight check for the agent surface: workspace initialised, role map parses, caps set, depth sane, Router reachable, mapped models resolvable against the live pool, Vibe Local health and offer state (reachable/latency/model/tier; detected-but-unaccepted is an offer, never a silent provider; absence is a pass — Assembly runs fully without local models), local role targets resolvable against the accepted catalogue. Each check reports pass/warn/fail with a fix. With probe: true, also prove each mapped role's primary and first fallback model actually answer in the exact JSON envelope shape on the wire a run sends (resolved temperature/effort per the per-model wire-contract registry, ADR-141; one tiny completion per model, sequential, external roles skipped; per-role pass/warn/fail/skipped with latency, error class, temperature/source, contract-known, effort wire value and shape verdict; failed when any role's primary and fallback both fail). Plain doctor makes no completion calls.",
+                    "description": "Pre-flight check for the agent surface (works outside a workspace too: the missing .ai/ is a failed check with next_action init_workspace; a local_offer answer is workspace-bound): workspace initialised, role map parses, caps set, depth sane, Router reachable, mapped models resolvable against the live pool, Vibe Local health and offer state (reachable/latency/model/tier; detected-but-unaccepted is an offer, never a silent provider; absence is a pass — Assembly runs fully without local models), local role targets resolvable against the accepted catalogue. Each check reports pass/warn/fail with a fix. With probe: true, also prove each mapped role's primary and first fallback model actually answer in the exact JSON envelope shape on the wire a run sends (resolved temperature/effort per the per-model wire-contract registry, ADR-141; one tiny completion per model, sequential, external roles skipped; per-role pass/warn/fail/skipped with latency, error class, temperature/source, contract-known, effort wire value and shape verdict; failed when any role's primary and fallback both fail). Plain doctor makes no completion calls.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -378,7 +394,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_repomap",
-                    "description": "Generate a compact, hash-anchored repository symbol map within a token budget.",
+                    "description": "Generate a compact, hash-anchored repository symbol map within a token budget. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -401,7 +417,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_diagnose_blocks",
-                    "description": "Parse compiler errors (JSON or text) and pinpoint exact hash-anchored code blocks and snippets.",
+                    "description": "Parse compiler errors (JSON or text) and pinpoint exact hash-anchored code blocks and snippets. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -418,7 +434,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_tournament_step",
-                    "description": "Run a speculative multi-branch tournament evaluating competing candidate patches and merge winner.",
+                    "description": "Run a speculative multi-branch tournament evaluating competing candidate patches and merge winner. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -457,7 +473,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_propose_probe_compose",
-                    "description": "Run the Harness² Propose -> Probe -> Compose contrastive loop: fast path on first-try success, else fork invariant/domain branches, probe with sandbox+judge, and merge the winner.",
+                    "description": "Run the Harness² Propose -> Probe -> Compose contrastive loop: fast path on first-try success, else fork invariant/domain branches, probe with sandbox+judge, and merge the winner. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -474,7 +490,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_query_experience",
-                    "description": "Query durable .ai/EXPERIENCE.md lessons, optionally filtered by language/domain.",
+                    "description": "Query durable .ai/EXPERIENCE.md lessons, optionally filtered by language/domain. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -512,7 +528,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_chat_list",
-                    "description": "List persisted chat conversations (.ai/chats/, ADR-112), newest activity first: id, title, created/updated ms, user turns, message count. Corrupt conversation files are named in `errors`, never silently dropped. Read-only.",
+                    "description": "List persisted chat conversations (.ai/chats/, ADR-112), newest activity first: id, title, created/updated ms, user turns, message count. Corrupt conversation files are named in `errors`, never silently dropped. Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -522,7 +538,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_chat_show",
-                    "description": "Show one persisted conversation by id: header plus messages in append order, each assistant reply carrying its model/latency/prompt-bytes call record when one was measured. Unknown or corrupt ids fail closed with a structured error. Read-only.",
+                    "description": "Show one persisted conversation by id: header plus messages in append order, each assistant reply carrying its model/latency/prompt-bytes call record when one was measured. Unknown or corrupt ids fail closed with a structured error. Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -534,7 +550,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_chat_ask",
-                    "description": "Ask one read-only chat question (ADR-112): appends the question and the answer to a conversation (a new one, or `chat_id` to continue an existing thread with its turns as context) and returns the answer with the model/latency/prompt-bytes call record when measured (null for the offline mock — unknown, never invented). Chat never writes workspace files; the only write is the conversation file. The role map's chat model/fallbacks/effort apply; an external chat role is refused (the caller does that role itself). A failed query persists a system notice in the thread, like the CLI, and returns a structured error naming the conversation.",
+                    "description": "Ask one read-only chat question (ADR-112): appends the question and the answer to a conversation (a new one, or `chat_id` to continue an existing thread with its turns as context) and returns the answer with the model/latency/prompt-bytes call record when measured (null for the offline mock — unknown, never invented). Chat never writes workspace files; the only write is the conversation file. The role map's chat model/fallbacks/effort apply; an external chat role is refused (the caller does that role itself). A failed query persists a system notice in the thread, like the CLI, and returns a structured error naming the conversation. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -551,7 +567,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_sync_export",
-                    "description": "Export a sync bundle (ADR-114, beta): conversations, run records (metadata only), and a workspace manifest (paths/sizes/SHA-256) in one checksummed JSONL file at `path` (workspace-relative, confined to the workspace; secret-denied paths are never read or listed, and the bundle target itself may not be a secret path or inside .ai/). File contents travel only with include_contents: true (per-file/total caps stated in the report). Refuses to overwrite an existing bundle without force: true. Returns the export report.",
+                    "description": "Export a sync bundle (ADR-114, beta): conversations, run records (metadata only), and a workspace manifest (paths/sizes/SHA-256) in one checksummed JSONL file at `path` (workspace-relative, confined to the workspace; secret-denied paths are never read or listed, and the bundle target itself may not be a secret path or inside .ai/). File contents travel only with include_contents: true (per-file/total caps stated in the report). Refuses to overwrite an existing bundle without force: true. Returns the export report. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -564,7 +580,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_sync_inspect",
-                    "description": "Verify a sync bundle (ADR-114) without importing: schema version and every entry + trailer checksum are checked, and the report states origin, section counts, and whether contents are carried. Imports nothing. A corrupt, truncated, edited, or wrong-schema bundle fails closed with a structured error naming the line or entry.",
+                    "description": "Verify a sync bundle (ADR-114) without importing: schema version and every entry + trailer checksum are checked, and the report states origin, section counts, and whether contents are carried. Imports nothing. A corrupt, truncated, edited, or wrong-schema bundle fails closed with a structured error naming the line or entry. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -575,7 +591,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_sync_import",
-                    "description": "Import a sync bundle (ADR-114, beta) into this workspace: append-only merge — new chats/runs are added, existing chats gain only messages they lack, conflicts are stated with the local side kept, nothing is ever overwritten, and re-importing the same bundle is a stated no-change. Workspace files are written only when the bundle carries contents AND apply_contents: true, and then only to paths that do not exist yet. Secret-denied or escaping manifest paths reject the whole bundle before any write. REQUIRES confirm: true — without it the call is refused and nothing is read or written; inspect first with vibe_assembly_sync_inspect.",
+                    "description": "Import a sync bundle (ADR-114, beta) into this workspace: append-only merge — new chats/runs are added, existing chats gain only messages they lack, conflicts are stated with the local side kept, nothing is ever overwritten, and re-importing the same bundle is a stated no-change. Workspace files are written only when the bundle carries contents AND apply_contents: true, and then only to paths that do not exist yet. Secret-denied or escaping manifest paths reject the whole bundle before any write. REQUIRES confirm: true — without it the call is refused and nothing is read or written; inspect first with vibe_assembly_sync_inspect. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -588,7 +604,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
                 },
                 {
                     "name": "vibe_assembly_graph_health",
-                    "description": "Graph health (ADR-100) over text edges: dependency cycles (strongly connected file sets over exact/resolved import edges) and dead-code CANDIDATES (zero exact/resolved inbound, not an entry point — candidates only, never claimed dead; macros, reflection, FFI, trait dispatch, and external callers are invisible to text edges). Ambiguous edges are counted, never given a target; per-candidate ambiguous inbound is stated. Output is bounded with totals and omissions stated. SCIP-resolved edges are not consulted.",
+                    "description": "Graph health (ADR-100) over text edges: dependency cycles (strongly connected file sets over exact/resolved import edges) and dead-code CANDIDATES (zero exact/resolved inbound, not an entry point — candidates only, never claimed dead; macros, reflection, FFI, trait dispatch, and external callers are invisible to text edges). Ambiguous edges are counted, never given a target; per-candidate ambiguous inbound is stated. Output is bounded with totals and omissions stated. SCIP-resolved edges are not consulted. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -603,7 +619,7 @@ pub fn handle_mcp_request(raw: &str, root: Option<&Path>) -> Option<String> {
             let params = req.params.unwrap_or(Value::Null);
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            execute_tool(tool_name, &args, root)
+            execute_tool(tool_name, &args, start)
         }
         other => Err(json!({
             "code": -32601,
@@ -807,13 +823,78 @@ fn agent_roles_json(roles: &AgentRoles) -> Value {
     va_core::agent_roles::to_json(roles)
 }
 
-/// The workspace root every ADR-120 tool needs (chat/sync/graph
-/// state lives under it), refused the same way the run/plan/doctor
-/// tools refuse a missing root.
-fn workspace_root(root: Option<&Path>) -> Result<&Path, Value> {
-    root.ok_or_else(|| {
-        json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
+/// Whether an MCP tool needs an existing workspace (ADR-165),
+/// mirroring the CLI split (ADR-163): tools that read or write
+/// `.ai/` state or workspace files are bound; pure, Router, and
+/// reporting tools are discovery and work anywhere. Two tools are
+/// split by argument, exactly like the CLI: `agent_roles` get and
+/// validate are discovery, set writes the role map; `agent_doctor`
+/// reports anywhere, but a `local_offer` answer is recorded under
+/// `.ai/`. An unknown tool is not bound: it earns the unknown-tool
+/// error, not an init instruction for a tool that does not exist.
+fn mcp_tool_requires_workspace(name: &str, args: &Value) -> bool {
+    match name {
+        "vibe_assembly_judge_diff"
+        | "vibe_assembly_auto_combo"
+        | "vibe_assembly_router_models"
+        | "vibe_assembly_recommend_models"
+        | "vibe_assembly_computer_use_dry_run" => false,
+        "vibe_assembly_agent_roles" => args.get("action").and_then(|v| v.as_str()) == Some("set"),
+        "vibe_assembly_agent_doctor" => args.get("local_offer").is_some_and(|v| !v.is_null()),
+        "vibe_assembly_list_blocks"
+        | "vibe_assembly_patch_block"
+        | "vibe_assembly_session_dag"
+        | "vibe_assembly_run_task"
+        | "vibe_assembly_agent_runs"
+        | "vibe_assembly_plan"
+        | "vibe_assembly_repomap"
+        | "vibe_assembly_diagnose_blocks"
+        | "vibe_assembly_tournament_step"
+        | "vibe_assembly_propose_probe_compose"
+        | "vibe_assembly_query_experience"
+        | "vibe_assembly_chat_list"
+        | "vibe_assembly_chat_show"
+        | "vibe_assembly_chat_ask"
+        | "vibe_assembly_sync_export"
+        | "vibe_assembly_sync_inspect"
+        | "vibe_assembly_sync_import"
+        | "vibe_assembly_graph_health" => true,
+        _ => false,
+    }
+}
+
+/// Refusal for a workspace-bound MCP tool outside a workspace
+/// (ADR-165): the CLI's `next_action: init_workspace` vocabulary in
+/// the structured-error shape, naming the exact fix. Nothing was
+/// created, and the same server picks the workspace up on the next
+/// call once it exists, so the retry needs no restart guess.
+fn no_workspace_error(start: &Path, tool: &str) -> Value {
+    let message = format!(
+        "no .ai/ directory found at or above {}; not a Vibe Assembly workspace",
+        start.display()
+    );
+    let detail = format!(
+        "run `vibe-assembly-agent init .` in {} to initialise it in place, or `init <name>` for a new directory and start the MCP server there, then retry {tool}; nothing was created, and this same server picks the workspace up on the next call (no restart)",
+        start.display()
+    );
+    json!({
+        "code": -32602,
+        "message": message,
+        "data": {
+            "kind": "no_workspace",
+            "message": message,
+            "next_action": "init_workspace",
+            "next_action_detail": detail,
+        }
     })
+}
+
+/// The workspace root a bound tool needs, refused with the same
+/// `init_workspace` shape the central guard returns. The guard in
+/// `execute_tool` fires first; this stays as the fail-closed
+/// backstop inside each arm.
+fn workspace_root<'a>(root: Option<&'a Path>, start: &Path, tool: &str) -> Result<&'a Path, Value> {
+    root.ok_or_else(|| no_workspace_error(start, tool))
 }
 
 /// A structured tool refusal in the `agent_error_json` shape: the
@@ -976,7 +1057,15 @@ fn read_bundle_for_tool(path: &Path) -> Result<String, Value> {
     })
 }
 
-fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, Value> {
+fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> {
+    // ADR-165: discover per call, so `init .` while the server
+    // runs is picked up on the next call; a bound tool outside a
+    // workspace refuses before touching anything.
+    let discovered = Workspace::discover(start);
+    let root = discovered.as_deref();
+    if root.is_none() && mcp_tool_requires_workspace(name, args) {
+        return Err(no_workspace_error(start, name));
+    }
     match name {
         "vibe_assembly_list_blocks" => {
             let file_str = args.get("file").and_then(|v| v.as_str()).ok_or_else(
@@ -1093,9 +1182,9 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 .get("action")
                 .and_then(|v| v.as_str())
                 .unwrap_or("status");
-            let session_path = root
-                .map(|r| r.join(".ai").join("session.jsonl"))
-                .unwrap_or_else(|| PathBuf::from(".ai/session.jsonl"));
+            let session_path = workspace_root(root, start, name)?
+                .join(".ai")
+                .join("session.jsonl");
 
             let mut session = if session_path.exists() {
                 let raw = std::fs::read_to_string(&session_path).unwrap_or_default();
@@ -1226,8 +1315,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                     .collect();
                 (list, "caller-supplied".to_string())
             } else {
-                let r = root.unwrap_or_else(|| Path::new("."));
-                available_model_pool(r)
+                available_model_pool(root.unwrap_or(start))
             };
             if models.is_empty() {
                 return Err(
@@ -1258,9 +1346,10 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             }))
         }
         "vibe_assembly_agent_roles" => {
-            let r = root.ok_or_else(|| {
-                json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
-            })?;
+            // ADR-165: get/validate are discovery (defaults when no
+            // workspace, like the CLI); set was refused by the guard
+            // outside a workspace, so `r` is the workspace there.
+            let r = root.unwrap_or(start);
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
             match action {
                 "get" => {
@@ -1586,9 +1675,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             })))
         }
         "vibe_assembly_run_task" => {
-            let r = root.ok_or_else(|| {
-                json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
-            })?;
+            let r = workspace_root(root, start, name)?;
             let task = args
                 .get("task")
                 .and_then(|v| v.as_str())
@@ -1683,9 +1770,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             }))
         }
         "vibe_assembly_agent_runs" => {
-            let r = root.ok_or_else(|| {
-                json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
-            })?;
+            let r = workspace_root(root, start, name)?;
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
             if action == "list" {
                 // ADR-157: a filter typo fails closed naming the
@@ -1859,9 +1944,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             }
         }
         "vibe_assembly_plan" => {
-            let r = root.ok_or_else(|| {
-                json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
-            })?;
+            let r = workspace_root(root, start, name)?;
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
             // The run-wide settings the plan's model steps inherit.
             let plan_base = |args: &Value| -> Result<AgentRunRequest, Value> {
@@ -2007,9 +2090,11 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             }
         }
         "vibe_assembly_agent_doctor" => {
-            let r = root.ok_or_else(|| {
-                json!({"code": -32602, "message": "No workspace root: start the MCP server inside a Vibe Assembly workspace"})
-            })?;
+            // ADR-165: doctor reports anywhere (the missing
+            // workspace is a failed check with next_action
+            // init_workspace, like the CLI); only a local_offer
+            // answer is bound, and the guard refused that outside.
+            let r = root.unwrap_or(start);
             // ADR-063 probe arguments, fail-closed like the CLI flags:
             // a timeout without probe, a non-boolean probe, or an
             // out-of-range timeout is an error, never a silent default.
@@ -2061,9 +2146,19 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             };
             let failed = checks.iter().any(|c| c.status == "fail")
                 || probe_report.as_ref().is_some_and(|p| p.failed);
+            // ADR-165: same next_action the CLI doctor derives
+            // (ADR-159); the MCP doc had checks only, so a caller
+            // had to parse prose to learn the next step. Outside a
+            // workspace that is init_workspace.
+            let (next_action, next_detail) = crate::commands::doctor_next_action(
+                &checks,
+                probe_report.as_ref().is_some_and(|p| p.failed),
+            );
             let mut doc = json!({
                 "checks": checks,
                 "failed": failed,
+                "next_action": next_action,
+                "next_action_detail": next_detail,
             });
             if let Some(message) = &offer_message {
                 doc["local_offer"] = json!(message);
@@ -2133,7 +2228,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
                 })
                 .unwrap_or_default();
 
-            let r = root.unwrap_or_else(|| Path::new("."));
+            let r = workspace_root(root, start, name)?;
             let repomap = RepoMap::scan(r);
             let format = args
                 .get("format")
@@ -2161,7 +2256,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             }))
         }
         "vibe_assembly_diagnose_blocks" => {
-            let r = root.unwrap_or_else(|| Path::new("."));
+            let r = workspace_root(root, start, name)?;
             let output_text = if let Some(raw) = args.get("output").and_then(|v| v.as_str()) {
                 raw.to_string()
             } else {
@@ -2203,7 +2298,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             }))
         }
         "vibe_assembly_tournament_step" => {
-            let r = root.unwrap_or_else(|| Path::new("."));
+            let r = workspace_root(root, start, name)?;
             let candidates_val = args
                 .get("candidates")
                 .and_then(|v| v.as_array())
@@ -2296,7 +2391,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             }))
         }
         "vibe_assembly_propose_probe_compose" => {
-            let r = root.unwrap_or_else(|| Path::new("."));
+            let r = workspace_root(root, start, name)?;
             let k = args.get("k").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let command = args
                 .get("verification_command")
@@ -2336,7 +2431,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             }))
         }
         "vibe_assembly_query_experience" => {
-            let r = root.unwrap_or_else(|| Path::new("."));
+            let r = workspace_root(root, start, name)?;
             let language = args.get("language").and_then(|v| v.as_str()).unwrap_or("");
             let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("");
             let store = va_harness::experience::ExperienceStore::load(r);
@@ -2431,7 +2526,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
         // CLI and desktop already speak — no second implementation
         // of merge, denylist, checksum, or candidate rules.
         "vibe_assembly_chat_list" => {
-            let r = workspace_root(root)?;
+            let r = workspace_root(root, start, name)?;
             let limit = mcp_bounded_count_arg(args, "limit", 50, 500)?;
             let list = list_conversations(r);
             let total = list.conversations.len();
@@ -2452,7 +2547,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             })))
         }
         "vibe_assembly_chat_show" => {
-            let r = workspace_root(root)?;
+            let r = workspace_root(root, start, name)?;
             let chat_id = args.get("chat_id").and_then(|v| v.as_str()).ok_or_else(
                 || json!({"code": -32602, "message": "Missing required argument `chat_id`"}),
             )?;
@@ -2473,7 +2568,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             Ok(tool_text(&doc))
         }
         "vibe_assembly_chat_ask" => {
-            let r = workspace_root(root)?;
+            let r = workspace_root(root, start, name)?;
             let question = args
                 .get("question")
                 .and_then(|v| v.as_str())
@@ -2650,7 +2745,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             }
         }
         "vibe_assembly_sync_export" => {
-            let r = workspace_root(root)?;
+            let r = workspace_root(root, start, name)?;
             let path_arg = args.get("path").and_then(|v| v.as_str()).ok_or_else(
                 || json!({"code": -32602, "message": "Missing required argument `path`"}),
             )?;
@@ -2703,7 +2798,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             Ok(tool_text(&doc))
         }
         "vibe_assembly_sync_inspect" => {
-            let r = workspace_root(root)?;
+            let r = workspace_root(root, start, name)?;
             let path_arg = args.get("path").and_then(|v| v.as_str()).ok_or_else(
                 || json!({"code": -32602, "message": "Missing required argument `path`"}),
             )?;
@@ -2716,7 +2811,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             Ok(tool_text(&doc))
         }
         "vibe_assembly_sync_import" => {
-            let r = workspace_root(root)?;
+            let r = workspace_root(root, start, name)?;
             // Confirmation gate first, before the bundle is even
             // read: import is the one sync tool that writes, so
             // an unconfirmed call changes nothing and learns
@@ -2749,7 +2844,7 @@ fn execute_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, 
             Ok(tool_text(&doc))
         }
         "vibe_assembly_graph_health" => {
-            let r = workspace_root(root)?;
+            let r = workspace_root(root, start, name)?;
             let max_cycles = mcp_bounded_count_arg(args, "max_cycles", 20, 200)?;
             let max_candidates = mcp_bounded_count_arg(args, "max_candidates", 50, 500)?;
             let repomap = RepoMap::scan(r);
@@ -2892,7 +2987,8 @@ mod tests {
         })
         .to_string();
 
-        let resp_str = handle_mcp_request(&req, None).expect("must produce response");
+        let bare = mcp_bare_root("initialize");
+        let resp_str = handle_mcp_request(&req, &bare).expect("must produce response");
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         assert_eq!(resp["id"], 1);
         assert_eq!(resp["result"]["serverInfo"]["name"], "vibe-assembly");
@@ -2912,7 +3008,8 @@ mod tests {
         })
         .to_string();
 
-        let resp_str = handle_mcp_request(&req, None).expect("must produce response");
+        let bare = mcp_bare_root("tools-list");
+        let resp_str = handle_mcp_request(&req, &bare).expect("must produce response");
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
@@ -3031,11 +3128,21 @@ mod tests {
         })
         .to_string();
 
-        let resp_str = handle_mcp_request(&req, None).expect("must produce response");
+        let bare = mcp_bare_root("judge");
+        let resp_str = handle_mcp_request(&req, &bare).expect("must produce response");
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         assert_eq!(resp["result"]["isError"], false);
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("\"verdict\": \"pass\""));
+    }
+
+    /// A directory with no `.ai/` at or above it (the temp dir
+    /// itself carries none): the outside-a-workspace launch point.
+    fn mcp_bare_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("va-mcp-bare-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     fn mcp_temp_root(tag: &str) -> PathBuf {
@@ -3054,7 +3161,7 @@ mod tests {
             "params": { "name": name, "arguments": arguments }
         })
         .to_string();
-        let resp_str = handle_mcp_request(&req, Some(root)).expect("response");
+        let resp_str = handle_mcp_request(&req, root).expect("response");
         serde_json::from_str(&resp_str).unwrap()
     }
 
@@ -3080,6 +3187,157 @@ mod tests {
         );
         assert_eq!(ok["result"]["isError"], false);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_workspace_guard_refuses_bound_allows_discovery_creates_nothing() {
+        // ADR-165: parity with the CLI guard (ADR-163). Every
+        // workspace-bound tool outside a workspace refuses with
+        // next_action init_workspace and the exact fix, creating
+        // nothing; discovery tools work; after `init .` the same
+        // server (same start dir) picks the workspace up.
+        let bare = mcp_bare_root("guard");
+        std::fs::write(bare.join("lib.rs"), "pub fn a() -> u32 {\n    1\n}\n").unwrap();
+        let bound: Vec<(&str, Value)> = vec![
+            ("vibe_assembly_list_blocks", json!({"file": "lib.rs"})),
+            (
+                "vibe_assembly_patch_block",
+                json!({"file": "lib.rs", "target_hash": "0000", "replacement": "pub fn a() -> u32 {\n    2\n}"}),
+            ),
+            ("vibe_assembly_session_dag", json!({"action": "status"})),
+            (
+                "vibe_assembly_session_dag",
+                json!({"action": "compact", "from_id": 0, "to_id": 0, "summary": "s"}),
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "do it", "offline_mock": true}),
+            ),
+            ("vibe_assembly_agent_runs", json!({"action": "list"})),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "status", "plan_id": "plan-x"}),
+            ),
+            ("vibe_assembly_repomap", json!({})),
+            (
+                "vibe_assembly_diagnose_blocks",
+                json!({"output": "error: x"}),
+            ),
+            ("vibe_assembly_tournament_step", json!({"candidates": []})),
+            ("vibe_assembly_propose_probe_compose", json!({})),
+            ("vibe_assembly_query_experience", json!({})),
+            ("vibe_assembly_chat_list", json!({})),
+            ("vibe_assembly_chat_show", json!({"chat_id": "chat-x"})),
+            (
+                "vibe_assembly_chat_ask",
+                json!({"question": "hi", "offline_mock": true}),
+            ),
+            (
+                "vibe_assembly_sync_export",
+                json!({"path": "b.va-sync.jsonl"}),
+            ),
+            (
+                "vibe_assembly_sync_inspect",
+                json!({"path": "b.va-sync.jsonl"}),
+            ),
+            (
+                "vibe_assembly_sync_import",
+                json!({"path": "b.va-sync.jsonl", "confirm": true}),
+            ),
+            ("vibe_assembly_graph_health", json!({})),
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "roles": {"boss": {"model": "m"}}}),
+            ),
+            (
+                "vibe_assembly_agent_doctor",
+                json!({"local_offer": "decline"}),
+            ),
+        ];
+        for (name, args) in &bound {
+            assert!(mcp_tool_requires_workspace(name, args), "{name} {args}");
+            let resp = call_tool(&bare, name, args.clone());
+            let err = &resp["error"];
+            assert_eq!(err["data"]["kind"], "no_workspace", "{name}: {resp}");
+            assert_eq!(err["data"]["next_action"], "init_workspace", "{name}");
+            let detail = err["data"]["next_action_detail"].as_str().unwrap();
+            assert!(detail.contains("init ."), "{name}: {detail}");
+            assert!(
+                detail.contains(&bare.display().to_string()),
+                "{name}: {detail}"
+            );
+            assert!(detail.contains("nothing was created"), "{name}: {detail}");
+        }
+        // Nothing created, the one pre-existing file untouched.
+        assert!(!bare.join(".ai").exists(), "guard created .ai/");
+        assert_eq!(
+            std::fs::read_to_string(bare.join("lib.rs")).unwrap(),
+            "pub fn a() -> u32 {\n    1\n}\n"
+        );
+        assert_eq!(std::fs::read_dir(&bare).unwrap().count(), 1);
+
+        // Discovery works anywhere (Router-touching tools are
+        // classified, not called: no network in a unit test).
+        for name in [
+            "vibe_assembly_router_models",
+            "vibe_assembly_recommend_models",
+        ] {
+            assert!(!mcp_tool_requires_workspace(name, &json!({})), "{name}");
+        }
+        let judge = call_tool(
+            &bare,
+            "vibe_assembly_judge_diff",
+            json!({"diff": "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-pub fn a() {}\n+pub fn a() { }\n"}),
+        );
+        assert_eq!(judge["result"]["isError"], false, "{judge}");
+        let combo = call_tool(
+            &bare,
+            "vibe_assembly_auto_combo",
+            json!({"models": ["m1", "m2"]}),
+        );
+        assert_eq!(combo["result"]["isError"], false, "{combo}");
+        let dry = call_tool(
+            &bare,
+            "vibe_assembly_computer_use_dry_run",
+            json!({"actions": [{"type": "screenshot"}]}),
+        );
+        assert_eq!(dry["result"]["isError"], false, "{dry}");
+        let roles = call_tool(&bare, "vibe_assembly_agent_roles", json!({"action": "get"}));
+        assert_eq!(tool_doc(&roles)["file_exists"], false, "{roles}");
+        let validate = call_tool(
+            &bare,
+            "vibe_assembly_agent_roles",
+            json!({"action": "validate"}),
+        );
+        assert_eq!(tool_doc(&validate)["file_exists"], false, "{validate}");
+        // Doctor reports the missing workspace instead of refusing.
+        let doctor = call_tool(&bare, "vibe_assembly_agent_doctor", json!({}));
+        let doc = tool_doc(&doctor);
+        assert_eq!(doc["failed"], true, "{doc}");
+        assert_eq!(doc["next_action"], "init_workspace", "{doc}");
+        assert!(
+            doc["next_action_detail"]
+                .as_str()
+                .unwrap()
+                .contains("init ."),
+            "{doc}"
+        );
+        assert!(!bare.join(".ai").exists(), "discovery created .ai/");
+
+        // An unknown tool earns the unknown-tool error, not init.
+        let unknown = call_tool(&bare, "vibe_assembly_nope", json!({}));
+        assert_eq!(unknown["error"]["code"], -32601, "{unknown}");
+
+        // After init (here: .ai/ appears), the same start dir works
+        // with no server restart.
+        std::fs::create_dir_all(bare.join(".ai")).unwrap();
+        let blocks = call_tool(
+            &bare,
+            "vibe_assembly_list_blocks",
+            json!({"file": "lib.rs"}),
+        );
+        assert_eq!(blocks["result"]["isError"], false, "{blocks}");
+        let _ = std::fs::remove_dir_all(&bare);
     }
 
     #[test]
@@ -3167,7 +3425,8 @@ mod tests {
         })
         .to_string();
 
-        let resp_str = handle_mcp_request(&req, None).expect("must produce response");
+        let bare = mcp_bare_root("auto-combo");
+        let resp_str = handle_mcp_request(&req, &bare).expect("must produce response");
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         assert_eq!(resp["result"]["isError"], false);
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
@@ -3190,7 +3449,8 @@ mod tests {
         })
         .to_string();
 
-        let resp_str = handle_mcp_request(&req, None).expect("must produce response");
+        let root = mcp_temp_root("repomap");
+        let resp_str = handle_mcp_request(&req, &root).expect("must produce response");
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         assert_eq!(resp["result"]["isError"], false);
     }
@@ -3211,7 +3471,8 @@ mod tests {
         })
         .to_string();
 
-        let resp_str = handle_mcp_request(&req, None).expect("must produce response");
+        let root = mcp_temp_root("diagnose");
+        let resp_str = handle_mcp_request(&req, &root).expect("must produce response");
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         assert_eq!(resp["result"]["isError"], false);
     }

@@ -236,6 +236,12 @@ and the MCP-first agent binary.
   by name (per write and at Done), even when the asked-for function
   is added in the same write; renaming/moving is licensed by the
   task naming the old symbol.
+- **MCP workspace parity (ADR-165)** — workspace-bound MCP tools
+  launched outside a workspace refuse with `next_action:
+  init_workspace` and the exact `init .` fix, creating nothing
+  (no silent `./.ai/`); discovery tools (judge, models, recommend,
+  doctor, roles get/validate) work anywhere, and the server picks
+  up a workspace initialised while it runs, no restart.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

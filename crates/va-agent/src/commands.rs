@@ -3244,6 +3244,15 @@ pub fn doctor_next_action(
 ) -> (String, String) {
     if let Some(check) = checks.iter().find(|c| c.status == "fail") {
         let fix = check.fix.clone().unwrap_or_else(|| check.detail.clone());
+        // ADR-165: a missing workspace is the init_workspace
+        // refusal vocabulary (ADR-163), not a generic check fix,
+        // on every surface that derives from these checks.
+        if check.name == "workspace_initialised" {
+            return (
+                "init_workspace".to_string(),
+                format!("{fix}; then re-run `vibe-assembly-agent doctor --json`"),
+            );
+        }
         return (
             "fix_doctor_check".to_string(),
             format!(

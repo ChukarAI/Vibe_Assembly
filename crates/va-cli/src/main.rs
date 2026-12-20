@@ -576,8 +576,7 @@ fn real_main() -> ExitCode {
             return run_diagnose(&root, command.as_deref(), *json);
         }
         Some(Command::Mcp) => {
-            let root = Workspace::discover(&start);
-            if let Err(e) = va_agent::run_mcp_server(root.as_deref()) {
+            if let Err(e) = va_agent::run_mcp_server(&start) {
                 eprintln!("❌ MCP server error: {e}");
                 return ExitCode::from(1);
             }

@@ -87,8 +87,7 @@ fn real_main() -> ExitCode {
         None => {
             // No arguments: the MCP server on stdio, the way MCP clients
             // launch the agent version.
-            let root = Workspace::discover(&start);
-            if let Err(e) = run_mcp_server(root.as_deref()) {
+            if let Err(e) = run_mcp_server(&start) {
                 eprintln!("❌ MCP server error: {e}");
                 return ExitCode::from(1);
             }
@@ -113,8 +112,7 @@ fn real_main() -> ExitCode {
             run_up(&root, profile.as_deref(), *json, &style)
         }
         Some(Command::Mcp) => {
-            let root = Workspace::discover(&start);
-            if let Err(e) = run_mcp_server(root.as_deref()) {
+            if let Err(e) = run_mcp_server(&start) {
                 eprintln!("❌ MCP server error: {e}");
                 return ExitCode::from(1);
             }
