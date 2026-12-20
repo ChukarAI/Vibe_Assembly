@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1178 tests in the workspace (1176 passing locally; the 2
+**Current status:** 1181 tests in the workspace (1179 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -89,7 +89,12 @@ cargo build --release -p va-cli -p va-agent
 # Windows (desktop GUI + CLI + agent)
 cargo build --release -p va-desktop -p va-cli -p va-agent
 
-# Optional: put both CLIs on PATH
+# Put the built CLIs on PATH for this shell (every command below
+# assumes this step; without it, bare `vibe-assembly` is not found)
+export PATH="$PWD/target/release:$PATH"          # Linux / macOS
+# $env:Path = "$PWD\target\release;$env:Path"    # Windows PowerShell
+
+# Or install both CLIs onto PATH permanently
 cargo install --path crates/va-cli
 cargo install --path crates/va-agent
 ```
@@ -128,9 +133,10 @@ all launch and design-preview flags in its help output.
 ## Quick start
 
 ```bash
-# From the repository root, so templates/ is discoverable.
-# (With the binaries on PATH, plain `vibe-assembly` works anywhere.)
-./target/release/vibe-assembly init my-project
+# From the repository root, with target/release on PATH (Install
+# above), so templates/ is discoverable and the bare commands
+# below resolve after `cd`.
+vibe-assembly init my-project
 cd my-project
 # Already standing in your project? `vibe-assembly init .` seeds .ai/ in place
 # (refuses if .ai/ already exists; your files are untouched).
@@ -142,7 +148,9 @@ vibe-assembly doctor          # workspace health check (says plainly when no Rou
 vibe-assembly profile         # hardware specs and adaptive storage mode
 vibe-assembly tui             # terminal dashboard with selectors (alias: top)
 
-# Execute one task in a chosen mode and language lens
+# Execute one task in a chosen mode and language lens (live:
+# needs a running Router, see Router integration; without one,
+# start from `run --offline-mock` below)
 vibe-assembly prompt "Add a health endpoint and its test" \
   --mode code --lang rust
 
@@ -162,10 +170,11 @@ vibe-assembly run --live --auto-combo --tournament
 # the first success that needs no Router at all
 vibe-assembly run --offline-mock
 
-# Default Liquid Glass desktop
+# Default Liquid Glass desktop (Windows only today; on Linux use
+# the CLI/agent above — there is no Linux desktop build yet)
 cargo run -p va-desktop
 
-# Paper & Ink editor workbench for a workspace
+# Paper & Ink editor workbench for a workspace (Windows only)
 cargo run -p va-desktop -- --workbench --root . --mode web --lang ts
 
 # Visual-only Computer Use overlay demo (Windows; Esc aborts)
@@ -556,6 +565,36 @@ Model resolution order: pinned `--model`, per-mode override
 `.ai/model_combo.txt`, then a conservative default. The judge is always
 deterministic and independent; `--judge-model` is reported for audit and display.
 
+**Proving the Router path end to end.** Assignment answering is not
+completion proof: a role can read `status: ready` while its
+`readiness` says `never_observed` with a last upstream error (bad
+key, exhausted free quota). `up --json` therefore claims
+`live_ready` only when `GET /v1/assignment` returns a usable role
+map (a bare TCP listener on the port is `fix_router_endpoint`,
+never live), doctor's `router_assignment` check warns on
+unproven readiness, and `doctor --probe` sends one tiny
+completion per distinct assigned model even with no role map.
+The exact sequence, against your Router's real address (the
+zero-config default is `127.0.0.1:20128`; set the URL when yours
+listens elsewhere):
+
+```bash
+export VIBE_ROUTER_URL=http://127.0.0.1:20140   # your Router's address
+vibe-assembly-agent up --json        # live_ready + router_assignment roles
+vibe-assembly-agent init proof && cd proof
+vibe-assembly-agent doctor --json    # router_assignment: ready vs never_observed
+vibe-assembly-agent doctor --probe --json   # completion proof per assigned model
+vibe-assembly-agent run --task "Reply with OK" --mode chat --json
+vibe-assembly-agent run --task "Add a health endpoint." --mode code --dry-run --json
+# then the same code task without --dry-run in a real repository
+```
+
+Proof is: probe passes for every assigned model, the chat run
+returns `status: ok`, and the code run completes with its gate
+green. Anything less (probe 403/404/429, chat error) is an
+upstream key/quota problem to fix at the Router, stated as such
+by doctor — not a live-ready claim.
+
 ## Vibe Local integration
 
 `va-core::local_node` closes the ChukarAI ecosystem triangle (Vibe Assembly
@@ -765,7 +804,7 @@ vibe-assembly-agent resume run-9f2c41ab77      # continue an interrupted/cancell
 vibe-assembly-agent cancel run-9f2c41ab77      # stop a running run
 vibe-assembly-agent runs summary run-9f2c41ab77  # compact digest: what happened, what failed, what is left open
 vibe-assembly-agent runs diff run-9f2c41ab77     # bounded unified diff of what the run changed
-vibe-assembly-agent doctor --probe               # prove each role model answers, not just that it is advertised
+vibe-assembly-agent doctor --probe               # prove each mapped (or, unmapped, assignment-resolved) model answers
 ```
 
 The result carries `status` (`ok` | `stagnation` | `error` |
@@ -867,7 +906,10 @@ workspace initialised, role map parses, caps set, depth sane, gate
 scope (`gate_scope`: which workspace members the canonical gate
 covers), gate toolchain (`gate_toolchain`: the gate tools resolve on
 the gate child's PATH and answer their version probe), Router
-reachable, models resolvable, Vibe Local reachable — each check
+reachable, Router assignment + observed readiness
+(`router_assignment`: assigned roles/classes, warning when a
+`ready` role has never been observed completing), models
+resolvable, Vibe Local reachable — each check
 `{name, status pass|warn|fail, detail, fix}`. Exit 0 unless any check fails.
 Every failure on the agent surface reports a structured error
 `{"error": {"code", "message", "fix", "suggestions", "alternatives"}}`,

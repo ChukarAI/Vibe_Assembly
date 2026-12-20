@@ -2139,8 +2139,8 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                         "{}",
                         serde_json::json!({
                             "file_exists": false,
-                            "note": "no .ai/agent_roles.json; defaults apply, nothing to validate",
-                            "router_reachable": false,
+                            "note": "no .ai/agent_roles.json; defaults apply, nothing to validate; Router not checked",
+                            "router_reachable": null,
                             "results": [],
                         })
                     );
@@ -3037,7 +3037,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             // a passing doctor left the caller guessing the run
             // command from help.
             let (next_action, next_detail) =
-                doctor_next_action(&checks, probe_report.as_ref().is_some_and(|p| p.failed));
+                doctor_next_action(&checks, probe_report.as_ref().map(|p| p.failed));
             if *json {
                 let mut doc = serde_json::json!({
                     "checks": checks,
@@ -3257,9 +3257,10 @@ pub fn runs_list_next_action(empty: bool, filtered: bool) -> (&'static str, &'st
     }
 }
 
+/// `probe_failed`: `None` = probe not run, `Some(failed)` = it ran.
 pub fn doctor_next_action(
     checks: &[crate::doctor::DoctorCheck],
-    probe_failed: bool,
+    probe_failed: Option<bool>,
 ) -> (String, String) {
     if let Some(check) = checks.iter().find(|c| c.status == "fail") {
         let fix = check.fix.clone().unwrap_or_else(|| check.detail.clone());
@@ -3280,10 +3281,26 @@ pub fn doctor_next_action(
             ),
         );
     }
-    if probe_failed {
+    if probe_failed == Some(true) {
         return (
             "fix_doctor_probe".to_string(),
             "checks pass but a role probe completion failed; see the probe report above, fix that model/endpoint, then re-run `vibe-assembly-agent doctor --probe --json`"
+                .to_string(),
+        );
+    }
+    // ADR-181: assignment readiness unproven (never observed /
+    // not ready) and no probe has run yet — the next move is the
+    // probe, not a live task that discovers it mid-run. A passed
+    // probe is the proof, so it clears this even while the
+    // Router's own readiness record still lags.
+    if probe_failed.is_none()
+        && checks
+            .iter()
+            .any(|c| c.name == "router_assignment" && c.status == "warn")
+    {
+        return (
+            "doctor_probe".to_string(),
+            "assignment answered but completion readiness is unproven (see the router_assignment check); prove it with `vibe-assembly-agent doctor --probe --json` before a live task, or run `--offline-mock` now"
                 .to_string(),
         );
     }
@@ -3297,12 +3314,24 @@ pub fn doctor_next_action(
 /// What `up` tells a first-time caller to do next (ADR-152).
 /// `ready: true` alone read as "live runs will work" even with no
 /// Router and no local node; the honest split is `live_ready`
-/// (a model endpoint actually answered) plus a named next action.
-pub fn up_next_action(router_live: bool, local_live: bool) -> (&'static str, &'static str) {
+/// plus a named next action. ADR-181: `router_live` means the
+/// assignment endpoint answered with a usable role map — a bare
+/// TCP listener on the port (any process) used to read as a live
+/// Router while doctor failed on the same endpoint.
+pub fn up_next_action(
+    router_live: bool,
+    tcp_answering_unusable: bool,
+    local_live: bool,
+) -> (&'static str, &'static str) {
     if router_live {
         (
             "none_live",
-            "Router is live — run `vibe-assembly-agent doctor --json`, then a first task",
+            "Router assignment answered — run `vibe-assembly-agent doctor --json`, then a first task",
+        )
+    } else if tcp_answering_unusable {
+        (
+            "fix_router_endpoint",
+            "something answers TCP on the Router port but GET /v1/assignment is unusable — it is not a working Router (or needs auth): check what listens there, start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at one; `run --offline-mock` works now",
         )
     } else if local_live {
         (
@@ -3403,20 +3432,55 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         .map(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok())
         .unwrap_or(false);
 
+    // ADR-181: TCP liveness is not Router liveness. Verify the
+    // assignment endpoint answers with a usable role map before
+    // claiming live_ready; the detail rides along either way.
+    let assignment = if final_alive {
+        Some(va_core::router_client::fetch_assignment(
+            &router.host,
+            router.port,
+            &router.assignment_path,
+            &auth,
+            2_000,
+        ))
+    } else {
+        None
+    };
+    let router_live = assignment
+        .as_ref()
+        .is_some_and(|a| a.status == va_core::router_client::RouterStatus::Live);
+    let tcp_unusable = final_alive && !router_live;
+
     let (local_node, spawned_local) = ensure_vibe_local(root);
     let lan_workers = discover_lan_workers(discovery_port(), 200);
 
     if json {
         let payload = serde_json::json!({
-            "status": if final_alive { "live" } else { "offline" },
+            "status": if router_live { "live" } else { "offline" },
             "endpoint": endpoint,
             "spawned_router": started,
             "has_auth": !auth.is_empty(),
             "ready": true,
-            "live_ready": final_alive || local_node.is_some(),
-            "next_action": up_next_action(final_alive, local_node.is_some()).0,
-            "next_action_detail": up_next_action(final_alive, local_node.is_some()).1,
-            "mode": if final_alive { "vibe-link" } else { "standalone-offline" },
+            "live_ready": router_live || local_node.is_some(),
+            "router_assignment": assignment.as_ref().map(|a| serde_json::json!({
+                "status": if router_live { "live" } else { "offline" },
+                "source": a.source,
+                "detail": a.detail,
+                "roles": a.roles.iter().map(|r| serde_json::json!({
+                    "role": r.mode,
+                    "model": r.model,
+                    "class": r.class,
+                    "status": r.status,
+                    "readiness_warning": r.readiness_warning(),
+                })).collect::<Vec<_>>(),
+            })).unwrap_or_else(|| serde_json::json!({
+                "status": "not_checked",
+                "detail": "nothing answers TCP on the Router port",
+                "roles": [],
+            })),
+            "next_action": up_next_action(router_live, tcp_unusable, local_node.is_some()).0,
+            "next_action_detail": up_next_action(router_live, tcp_unusable, local_node.is_some()).1,
+            "mode": if router_live { "vibe-link" } else { "standalone-offline" },
             "vibe_local": local_node.as_ref().map(|node| serde_json::json!({
                 "status": "live",
                 "endpoint": node.endpoint,
@@ -3454,7 +3518,7 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         root.display(),
         style.reset
     );
-    if final_alive {
+    if router_live {
         println!(
             "   {}Router:{}     {}🟢 LIVE ({}){}",
             style.dim, style.reset, style.green, endpoint, style.reset
@@ -3475,6 +3539,8 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             "   {}Synergy:{}    {}Vibe-Link active (cost telemetry + failure failover){}",
             style.dim, style.reset, style.green, style.reset
         );
+    } else if tcp_unusable {
+        println!("   {}Router:{}     {}⚠ Something answers TCP at {} but assignment is unusable — not a working Router{}", style.dim, style.reset, style.yellow, endpoint, style.reset);
     } else {
         println!("   {}Router:{}     {}⚠ Standalone mode (router offline - local knowledge auto-combo ready){}", style.dim, style.reset, style.yellow, style.reset);
     }
@@ -3520,13 +3586,13 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             style.reset
         );
     }
-    if !final_alive {
+    if !router_live {
         println!(
             "   {}Next:{}       {}{}{}",
             style.dim,
             style.reset,
             style.yellow,
-            up_next_action(false, local_node.is_some()).1,
+            up_next_action(false, tcp_unusable, local_node.is_some()).1,
             style.reset
         );
     }
@@ -4386,12 +4452,15 @@ mod tests {
             init_next_command(".", "vibe-assembly-agent doctor --json"),
             "vibe-assembly-agent doctor --json"
         );
-        assert_eq!(up_next_action(true, false).0, "none_live");
+        assert_eq!(up_next_action(true, false, false).0, "none_live");
         assert_eq!(
-            up_next_action(false, true).0,
+            up_next_action(false, false, true).0,
             "accept_local_or_start_router"
         );
-        let (action, detail) = up_next_action(false, false);
+        // ADR-181: a TCP listener that is not a Router is its own
+        // named fix, never none_live.
+        assert_eq!(up_next_action(false, true, false).0, "fix_router_endpoint");
+        let (action, detail) = up_next_action(false, false, false);
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
         assert!(detail.contains("only probes"), "{detail}");
@@ -4471,7 +4540,7 @@ mod tests {
             detail: "ok".to_string(),
             fix: None,
         };
-        let (action, detail) = doctor_next_action(std::slice::from_ref(&pass), false);
+        let (action, detail) = doctor_next_action(std::slice::from_ref(&pass), None);
         assert_eq!(action, "run_task");
         assert!(detail.contains("run --task"), "{detail}");
         let fail = crate::doctor::DoctorCheck {
@@ -4480,11 +4549,24 @@ mod tests {
             detail: "no answer".to_string(),
             fix: Some("start the Router".to_string()),
         };
-        let (action, detail) = doctor_next_action(&[pass, fail], false);
+        let (action, detail) = doctor_next_action(&[pass, fail], None);
         assert_eq!(action, "fix_doctor_check");
         assert!(detail.contains("router_reachable"), "{detail}");
         assert!(detail.contains("start the Router"), "{detail}");
-        let (action, _) = doctor_next_action(&[], true);
+        let (action, _) = doctor_next_action(&[], Some(true));
         assert_eq!(action, "fix_doctor_probe");
+        // ADR-181: unproven assignment readiness names the probe,
+        // and a passed probe clears it back to run_task.
+        let warn = crate::doctor::DoctorCheck {
+            name: "router_assignment",
+            status: "warn",
+            detail: "never observed".to_string(),
+            fix: Some("probe".to_string()),
+        };
+        let (action, detail) = doctor_next_action(std::slice::from_ref(&warn), None);
+        assert_eq!(action, "doctor_probe");
+        assert!(detail.contains("doctor --probe"), "{detail}");
+        let (action, _) = doctor_next_action(std::slice::from_ref(&warn), Some(false));
+        assert_eq!(action, "run_task");
     }
 }

@@ -231,6 +231,46 @@ pub struct RouterRole {
     /// advertised, never zero.
     #[serde(default)]
     pub latency_p50_ms: Option<u64>,
+    /// ADR-181: observed-readiness evidence from the assignment's
+    /// `readiness` object, when stated. `status: ready` alone is
+    /// the Router's assignment claim; a `never_observed` basis or
+    /// a last error with no observed success means no completion
+    /// through that role has been seen to work, and surfaces must
+    /// say so instead of reading `ready` as proof.
+    #[serde(default)]
+    pub readiness_basis: Option<String>,
+    #[serde(default)]
+    pub readiness_last_error_status: Option<u64>,
+    #[serde(default)]
+    pub readiness_last_success_age_secs: Option<u64>,
+    #[serde(default)]
+    pub readiness_retry_after_secs: Option<u64>,
+}
+
+impl RouterRole {
+    /// Why this role's `ready` claim is not yet proof, when the
+    /// assignment itself says so (ADR-181). `None` when readiness
+    /// is unstated or a success has been observed since the last
+    /// error the Router reports.
+    pub fn readiness_warning(&self) -> Option<String> {
+        let never = self.readiness_basis.as_deref() == Some("never_observed");
+        let error_without_success = self.readiness_last_error_status.is_some()
+            && self.readiness_last_success_age_secs.is_none();
+        if !never && !error_without_success {
+            return None;
+        }
+        let mut parts = vec![format!(
+            "role `{}` ({}) is assigned ready but no successful completion has been observed",
+            self.mode, self.model
+        )];
+        if let Some(status) = self.readiness_last_error_status {
+            parts.push(format!("last upstream error HTTP {status}"));
+        }
+        if let Some(secs) = self.readiness_retry_after_secs {
+            parts.push(format!("retry after {secs}s"));
+        }
+        Some(parts.join("; "))
+    }
 }
 
 /// Parse stated model intelligence (ADR-094) from one advertised
@@ -858,6 +898,31 @@ fn http_get(
     http_request("GET", host, port, path, auth, ctx, None, timeout)
 }
 
+/// The 401/403 completion error (ADR-181). A Router can relay an
+/// upstream 403 (blocked account, exhausted quota) with the reason
+/// in the body; discarding it and prescribing a Router token sent
+/// the operator to fix the wrong credential. An upstream-shaped
+/// body is quoted (bounded) with no token prescription; anything
+/// else keeps the auth hint, with the body excerpt when present.
+fn auth_status_error(status: u16, body: &str, tls: bool) -> String {
+    let excerpt: String = body.trim().chars().take(400).collect();
+    if excerpt.to_ascii_lowercase().contains("upstream") {
+        return format!("gateway returned {status}: {excerpt}");
+    }
+    let hint = if tls {
+        format!("provider returned {status} - check the API key saved for this provider")
+    } else {
+        format!(
+            "gateway returned {status} - set VIBE_ROUTER_TOKEN, VIBE_ROUTER_API_KEY, or place .vibe_router_token in the workspace"
+        )
+    };
+    if excerpt.is_empty() {
+        hint
+    } else {
+        format!("{hint} (gateway said: {excerpt})")
+    }
+}
+
 /// POST an OpenAI-compatible chat completion and parse content plus telemetry.
 ///
 /// The request carries the full Vibe-Link header set (`X-Vibe-Role`,
@@ -972,13 +1037,7 @@ fn chat_completion_impl(
     )?;
 
     if status == 401 || status == 403 {
-        return Err(if tls {
-            format!("provider returned {status} - check the API key saved for this provider")
-        } else {
-            format!(
-                "gateway returned {status} - set VIBE_ROUTER_TOKEN, VIBE_ROUTER_API_KEY, or place .vibe_router_token in the workspace"
-            )
-        });
+        return Err(auth_status_error(status, &response_body, tls));
     }
     if !(200..300).contains(&status) {
         return Err(format!(
@@ -1643,8 +1702,10 @@ pub fn chat_completion_streaming(
             }
         }
         if status == 401 || status == 403 {
-            return Err(format!(
-                "gateway returned {status} - set VIBE_ROUTER_TOKEN, VIBE_ROUTER_API_KEY, or place .vibe_router_token in the workspace"
+            return Err(auth_status_error(
+                status,
+                &String::from_utf8_lossy(&error_body),
+                false,
             ));
         }
         return Err(format!(
@@ -1855,55 +1916,76 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
             continue;
         }
 
-        let (model, class, context_window, status, role_size, intelligence, latency_p50_ms) =
-            match value {
-                serde_json::Value::String(s) => (
-                    s.clone(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    (None, None, None, None, None),
-                    None,
-                ),
-                serde_json::Value::Object(o) => {
-                    let m = o
-                        .get("model")
-                        .or_else(|| o.get("name"))
-                        .or_else(|| o.get("id"))
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| format!("role {norm_mode} has no model"))?
-                        .to_string();
-                    let c = o.get("class").and_then(|v| v.as_str()).map(String::from);
-                    // ADR-081 signals: only stated values are kept — a
-                    // non-integer context or a non-string status is
-                    // "not advertised", never coerced.
-                    let context_window = o
-                        .get("context_window")
-                        .or_else(|| o.get("context_length"))
-                        .and_then(|v| v.as_u64())
-                        .filter(|n| *n > 0);
-                    let status = o.get("status").and_then(|v| v.as_str()).map(String::from);
-                    let role_size = o
-                        .get("recommended_ticket_size")
-                        .or_else(|| o.get("ticket_size"))
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    let intelligence = parse_intelligence(&serde_json::Value::Object(o.clone()));
-                    let latency_p50_ms =
-                        parse_latency_p50_ms(&serde_json::Value::Object(o.clone()));
-                    (
-                        m,
-                        c,
-                        context_window,
-                        status,
-                        role_size,
-                        intelligence,
-                        latency_p50_ms,
-                    )
-                }
-                _ => continue,
-            };
+        let (
+            model,
+            class,
+            context_window,
+            status,
+            role_size,
+            intelligence,
+            latency_p50_ms,
+            readiness,
+        ) = match value {
+            serde_json::Value::String(s) => (
+                s.clone(),
+                None,
+                None,
+                None,
+                None,
+                (None, None, None, None, None),
+                None,
+                (None, None, None, None),
+            ),
+            serde_json::Value::Object(o) => {
+                let m = o
+                    .get("model")
+                    .or_else(|| o.get("name"))
+                    .or_else(|| o.get("id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("role {norm_mode} has no model"))?
+                    .to_string();
+                let c = o.get("class").and_then(|v| v.as_str()).map(String::from);
+                // ADR-081 signals: only stated values are kept — a
+                // non-integer context or a non-string status is
+                // "not advertised", never coerced.
+                let context_window = o
+                    .get("context_window")
+                    .or_else(|| o.get("context_length"))
+                    .and_then(|v| v.as_u64())
+                    .filter(|n| *n > 0);
+                let status = o.get("status").and_then(|v| v.as_str()).map(String::from);
+                let role_size = o
+                    .get("recommended_ticket_size")
+                    .or_else(|| o.get("ticket_size"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let intelligence = parse_intelligence(&serde_json::Value::Object(o.clone()));
+                let latency_p50_ms = parse_latency_p50_ms(&serde_json::Value::Object(o.clone()));
+                // ADR-181: observed readiness, stated values
+                // only; a malformed readiness object is
+                // "not advertised", never coerced.
+                let readiness = match o.get("readiness").and_then(|v| v.as_object()) {
+                    Some(r) => (
+                        r.get("basis").and_then(|v| v.as_str()).map(String::from),
+                        r.get("last_error_status").and_then(|v| v.as_u64()),
+                        r.get("last_success_age_secs").and_then(|v| v.as_u64()),
+                        r.get("retry_after_secs").and_then(|v| v.as_u64()),
+                    ),
+                    None => (None, None, None, None),
+                };
+                (
+                    m,
+                    c,
+                    context_window,
+                    status,
+                    role_size,
+                    intelligence,
+                    latency_p50_ms,
+                    readiness,
+                )
+            }
+            _ => continue,
+        };
         // A per-role ticket size stated on the role itself wins
         // over the top-level map (the current Router states it
         // per role, on `code`).
@@ -1925,6 +2007,10 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
             stated_tier,
             coding_strength_permille,
             latency_p50_ms,
+            readiness_basis: readiness.0,
+            readiness_last_error_status: readiness.1,
+            readiness_last_success_age_secs: readiness.2,
+            readiness_retry_after_secs: readiness.3,
         });
     }
 
@@ -3145,6 +3231,50 @@ mod tests {
         let chat = a.roles.iter().find(|r| r.mode == "chat").unwrap();
         assert_eq!(chat.context_window, None);
         assert_eq!(chat.status, None);
+    }
+
+    #[test]
+    fn assignment_readiness_never_observed_is_not_proof() {
+        // ADR-181: the live Router states `status: ready` beside
+        // `readiness.basis: never_observed` and a last upstream
+        // error. The claim and the evidence both parse, and the
+        // warning names the gap; an observed success clears it.
+        let body = r#"{"roles":{
+            "boss":{"model":"big","class":"flagship","status":"ready",
+                    "readiness":{"basis":"never_observed","last_error_status":403,
+                                 "last_success_age_secs":null,"retry_after_secs":null}},
+            "chat":{"model":"tiny","class":"fast","status":"ready",
+                    "readiness":{"basis":"observed","last_error_status":429,
+                                 "last_success_age_secs":60,"retry_after_secs":null}},
+            "code":{"model":"small","class":"coder","status":"ready"}}}"#;
+        let a = parse_assignment(body).unwrap();
+        let boss = a.roles.iter().find(|r| r.mode == "boss").unwrap();
+        assert_eq!(boss.readiness_basis.as_deref(), Some("never_observed"));
+        assert_eq!(boss.readiness_last_error_status, Some(403));
+        let warning = boss.readiness_warning().expect("never observed warns");
+        assert!(warning.contains("no successful completion"), "{warning}");
+        assert!(warning.contains("HTTP 403"), "{warning}");
+        let chat = a.roles.iter().find(|r| r.mode == "chat").unwrap();
+        assert_eq!(chat.readiness_warning(), None);
+        let code = a.roles.iter().find(|r| r.mode == "code").unwrap();
+        assert_eq!(code.readiness_basis, None);
+        assert_eq!(code.readiness_warning(), None);
+    }
+
+    #[test]
+    fn upstream_403_body_is_quoted_not_replaced_by_token_hint() {
+        // ADR-181: the live Router relayed an upstream 403
+        // (blocked account) and Assembly prescribed a Router
+        // token, discarding the reason.
+        let body = r#"{"error":{"code":"upstream_error","message":"Upstream provider `openrouter` returned an invalid response (upstream 403): Inference is blocked on this account."}}"#;
+        let err = auth_status_error(403, body, false);
+        assert!(err.contains("Inference is blocked"), "{err}");
+        assert!(!err.contains("VIBE_ROUTER_TOKEN"), "{err}");
+        let bare = auth_status_error(401, "", false);
+        assert!(bare.contains("VIBE_ROUTER_TOKEN"), "{bare}");
+        let said = auth_status_error(403, r#"{"error":"bad key"}"#, false);
+        assert!(said.contains("bad key"), "{said}");
+        assert!(said.contains("VIBE_ROUTER_TOKEN"), "{said}");
     }
 
     #[test]

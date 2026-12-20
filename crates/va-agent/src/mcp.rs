@@ -1686,8 +1686,8 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     let Some(roles) = loaded else {
                         return Ok(tool_text(&json!({
                             "file_exists": false,
-                            "note": "no .ai/agent_roles.json; defaults apply, nothing to validate",
-                            "router_reachable": false,
+                            "note": "no .ai/agent_roles.json; defaults apply, nothing to validate; Router not checked",
+                            "router_reachable": null,
                             "results": []
                         })));
                     };
@@ -2469,7 +2469,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             // workspace that is init_workspace.
             let (next_action, next_detail) = crate::commands::doctor_next_action(
                 &checks,
-                probe_report.as_ref().is_some_and(|p| p.failed),
+                probe_report.as_ref().map(|p| p.failed),
             );
             let mut doc = json!({
                 "checks": checks,
@@ -4495,6 +4495,7 @@ mod tests {
             "depth_sane",
             "gate_scope",
             "router_reachable",
+            "router_assignment",
             "models_resolvable",
             "vibe_local_reachable",
         ] {
@@ -4521,8 +4522,14 @@ mod tests {
             let resp = call_tool(&root, "vibe_assembly_agent_doctor", args);
             assert_eq!(resp["error"]["code"], -32602, "{resp}");
         }
-        // Probe with no roles mapped: nothing to probe, said plainly,
-        // and the probe itself does not fail the report.
+        // ADR-181: probe with no roles mapped probes the Router
+        // assignment instead of proving nothing, so this test maps
+        // an external role (skipped, no network) to stay hermetic.
+        std::fs::write(
+            root.join(".ai").join("agent_roles.json"),
+            r#"{"version":3,"roles":{"boss":{"model":"external"}}}"#,
+        )
+        .unwrap();
         let resp = call_tool(
             &root,
             "vibe_assembly_agent_doctor",
@@ -4532,14 +4539,8 @@ mod tests {
         let doc = tool_doc(&resp);
         assert_eq!(doc["probe"]["timeout_ms"], 5000);
         assert_eq!(doc["probe"]["failed"], false);
-        assert_eq!(doc["probe"]["roles"].as_array().unwrap().len(), 0);
-        assert!(
-            doc["probe"]["note"]
-                .as_str()
-                .unwrap()
-                .contains("no roles mapped"),
-            "{doc}"
-        );
+        assert_eq!(doc["probe"]["roles"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["probe"]["roles"][0]["status"], "skipped");
         let _ = std::fs::remove_dir_all(&root);
     }
 

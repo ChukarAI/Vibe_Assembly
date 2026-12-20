@@ -195,6 +195,19 @@ sync stays labelled beta and the bundle moves as a file.
   time (ADR-177 limitation); repeat aborts, stale anchors keep
   the engine write-failure round. Release notes and this plan
   current to ADR-180.
+- **Wave 96, DONE (ADR-181):** stranger-checkout rehearsal +
+  Router-path proof readiness. README first run verbatim failed
+  at bare `vibe-assembly` after `cd` (PATH step was optional);
+  `up` claimed live_ready for any TCP listener; doctor passed
+  all checks while assignment readiness was never_observed with
+  upstream 403/404, and `--probe` with no role map proved
+  nothing. Fixed: PATH step explicit, desktop/prompt labelled,
+  up assignment-verified, doctor `router_assignment` check,
+  probe covers assignment models, upstream 403 body quoted.
+  Live Router 20140: assignment 200, probe honestly failed
+  (403 blocked / 404), no completion proof claimed. Exact
+  owner-keys proof sequence in README. Release notes and this
+  plan current to ADR-181.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, dispatch the
   Release workflow once as a dry run and inspect the
   `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0

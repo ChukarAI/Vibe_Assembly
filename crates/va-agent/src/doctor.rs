@@ -32,8 +32,9 @@ use va_core::local_node::{
 };
 use va_core::modes::{LanguageLens, ReasoningEffort};
 use va_core::router_client::{
-    chat_completion, fetch_v1_models_detailed_default, resolve_models_timeout_ms,
-    resolve_router_endpoint, ChatMessage, GatewayModel, RequestContext, RouterAuth, RouterEndpoint,
+    chat_completion, fetch_assignment, fetch_v1_models_detailed_default, resolve_models_timeout_ms,
+    resolve_router_endpoint, ChatMessage, GatewayModel, RequestContext, RouterAssignment,
+    RouterAuth, RouterEndpoint, RouterStatus,
 };
 use va_core::wire_contract::{
     classify_probe_reply, probe_prompt, resolve_temperature, wire_contract_for, ProbeShape,
@@ -196,33 +197,150 @@ pub fn apply_local_offer_action(root: &Path, action: LocalOfferAction) -> Result
     }
 }
 
-/// Run every check. The Router is fetched at most once and the result
-/// shared between the checks that need it. This path makes no
-/// completion calls, ever (ADR-063): the only Router traffic is the
-/// one `GET /v1/models` below, bounded by the resolved models-fetch
-/// timeout (ADR-073): `models_timeout_ms` (CLI `--models-timeout-ms`
-/// / MCP `models_timeout_ms`) wins over
+/// Run every check. This path makes no completion calls, ever
+/// (ADR-063): the only Router traffic is `GET /v1/models` and
+/// `GET /v1/assignment` (ADR-181), each bounded by the resolved
+/// models-fetch timeout (ADR-073): `models_timeout_ms` (CLI
+/// `--models-timeout-ms` / MCP `models_timeout_ms`) wins over
 /// `VIBE_ROUTER_MODELS_TIMEOUT_MS`, which wins over the 900 ms
 /// default. A malformed override makes no call and fails the
 /// `router_reachable` check naming the bad value — doctor reports
 /// configuration problems as checks, it does not abort the report.
 pub fn run_doctor_checks(root: &Path, models_timeout_ms: Option<u64>) -> Vec<DoctorCheck> {
-    let advertised: Result<Vec<GatewayModel>, String> =
-        match resolve_models_timeout_ms(models_timeout_ms) {
-            Ok(timeout_ms) => fetch_v1_models_detailed_default(timeout_ms),
-            Err(e) => Err(format!(
+    let (advertised, assignment) = match resolve_models_timeout_ms(models_timeout_ms) {
+        Ok(timeout_ms) => {
+            let advertised = fetch_v1_models_detailed_default(timeout_ms);
+            // ADR-181: assignment is what an unmapped run actually
+            // resolves through; a models list alone proved a
+            // catalogue, not role assignment or observed readiness.
+            let assignment = match resolve_router_endpoint() {
+                Ok(endpoint) => fetch_assignment(
+                    &endpoint.host,
+                    endpoint.port,
+                    &endpoint.assignment_path,
+                    &RouterAuth::discover(Some(root)),
+                    timeout_ms.max(900),
+                ),
+                Err(e) => RouterAssignment::offline(format!("invalid router endpoint: {e}")),
+            };
+            (advertised, assignment)
+        }
+        Err(e) => (
+            Err(format!(
                 "invalid models timeout: {e} (no Router call was made)"
             )),
-        };
-    run_doctor_checks_with(root, &advertised, &LocalDoctorState::gather(root))
+            RouterAssignment::offline("no Router call was made (invalid models timeout)"),
+        ),
+    };
+    run_doctor_checks_with_assignment(
+        root,
+        &advertised,
+        &assignment,
+        &LocalDoctorState::gather(root),
+    )
 }
 
-/// [`run_doctor_checks`] with the model-list fetch already done, so
-/// tests can drive the plain checks without a Router — and assert the
-/// plain path's whole Router surface is that one list.
+/// The `router_assignment` check (ADR-181): assignment answered,
+/// every assigned role's status stated, and observed-readiness
+/// evidence surfaced — `ready` beside `never_observed` and a last
+/// upstream error is a warning with the probe as the fix, never a
+/// silent pass. An unusable assignment while the catalogue answers
+/// fails: an unmapped run resolves through assignment, so doctor
+/// must not call that workspace ready.
+fn router_assignment_check(assignment: &RouterAssignment, models_ok: bool) -> DoctorCheck {
+    if assignment.status != RouterStatus::Live {
+        let detail = assignment
+            .detail
+            .clone()
+            .unwrap_or_else(|| "assignment did not answer".to_string());
+        let fix = "point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a Router that answers GET /v1/assignment (or pin every role with `vibe-assembly-agent roles-set`), then re-run `vibe-assembly-agent doctor --json`";
+        return if models_ok {
+            DoctorCheck::fail(
+                "router_assignment",
+                format!("assignment unusable while /v1/models answers: {detail}"),
+                fix,
+            )
+        } else {
+            DoctorCheck::warn(
+                "router_assignment",
+                format!("assignment not checked against a live Router: {detail}"),
+                fix,
+            )
+        };
+    }
+    let mut warnings: Vec<String> = assignment
+        .roles
+        .iter()
+        .filter_map(|role| role.readiness_warning())
+        .collect();
+    for role in &assignment.roles {
+        if let Some(status) = &role.status {
+            if status != "ready" {
+                warnings.push(format!(
+                    "role `{}` ({}) status is `{status}`, not ready",
+                    role.mode, role.model
+                ));
+            }
+        }
+    }
+    let summary = assignment
+        .roles
+        .iter()
+        .map(|role| {
+            format!(
+                "{}={} [{}]",
+                role.mode,
+                role.model,
+                role.class.as_deref().unwrap_or("class unstated")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if warnings.is_empty() {
+        DoctorCheck::pass(
+            "router_assignment",
+            format!(
+                "GET /v1/assignment answered ({} role(s): {summary}); no readiness warning stated",
+                assignment.roles.len()
+            ),
+        )
+    } else {
+        DoctorCheck::warn(
+            "router_assignment",
+            format!(
+                "assignment answered ({summary}) but readiness is unproven: {}",
+                warnings.join("; ")
+            ),
+            "prove completions before a live run: `vibe-assembly-agent doctor --probe --json` (one tiny completion per assigned model); if it fails, fix the upstream key/quota for the named model, then re-probe",
+        )
+    }
+}
+
+/// [`run_doctor_checks`] with the fetches already done, so tests can
+/// drive the plain checks without a Router.
+#[cfg(test)]
 fn run_doctor_checks_with(
     root: &Path,
     advertised: &Result<Vec<GatewayModel>, String>,
+    local: &LocalDoctorState,
+) -> Vec<DoctorCheck> {
+    // Test seam: a live assignment with no readiness warning, so
+    // existing check assertions keep their meaning.
+    let assignment = RouterAssignment {
+        status: RouterStatus::Live,
+        source: "test".to_string(),
+        roles: Vec::new(),
+        recommended_ticket_sizes: Default::default(),
+        detail: None,
+        telemetry: Default::default(),
+    };
+    run_doctor_checks_with_assignment(root, advertised, &assignment, local)
+}
+
+fn run_doctor_checks_with_assignment(
+    root: &Path,
+    advertised: &Result<Vec<GatewayModel>, String>,
+    assignment: &RouterAssignment,
     local: &LocalDoctorState,
 ) -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
@@ -409,6 +527,9 @@ fn run_doctor_checks_with(
             ));
         }
     }
+
+    // 6b. Router assignment + observed readiness (ADR-181).
+    checks.push(router_assignment_check(assignment, advertised.is_ok()));
 
     // 7. Vibe Local health + offer state (ADR-113). Local models are
     // optional: absence is a pass with the fact stated, never a
@@ -1302,7 +1423,56 @@ pub fn run_doctor_probe(root: &Path, timeout_ms: u64) -> DoctorProbe {
     let auth = RouterAuth::discover(Some(root));
     let local =
         va_core::local_node::accepted_local_node(root, 400).map(|node| (node.host, node.port));
+    if roles.roles.is_empty() {
+        // ADR-181: a fresh workspace has no role map, and the old
+        // probe proved nothing there while doctor said run_task.
+        // An unmapped run resolves through Router assignment, so
+        // probe exactly those assigned models (deduped: boss/code/
+        // debug often share one). No assignment = the probe fails
+        // closed with the fix, never a silent pass.
+        let assignment = fetch_assignment(
+            &endpoint.host,
+            endpoint.port,
+            &endpoint.assignment_path,
+            &auth,
+            5_000,
+        );
+        if assignment.status != RouterStatus::Live {
+            return cannot_probe(format!(
+                "cannot probe: no roles mapped in .ai/agent_roles.json and Router assignment did not answer ({}); start your Router or point VIBE_ROUTER_URL at one, or pin roles with `vibe-assembly-agent roles-set --role boss --model <id>`, then re-run `vibe-assembly-agent doctor --probe --json`",
+                assignment.detail.as_deref().unwrap_or("offline")
+            ));
+        }
+        let probed = assignment_probe_roles(&assignment);
+        let mut report = probe_roles_at(&probed, timeout_ms, &endpoint, &auth, local);
+        report.note = Some(format!(
+            "no roles mapped in .ai/agent_roles.json — probed the {} distinct model(s) Router assignment resolves unmapped roles to",
+            probed.roles.len()
+        ));
+        return report;
+    }
     probe_roles_at(&roles, timeout_ms, &endpoint, &auth, local)
+}
+
+/// The role map an unmapped run effectively uses (ADR-181): one
+/// entry per distinct assigned model, keyed by the first role the
+/// assignment gives it, so a shared boss/code/debug model is
+/// probed once, not three times against a free tier.
+fn assignment_probe_roles(assignment: &RouterAssignment) -> AgentRoles {
+    let mut seen: Vec<String> = Vec::new();
+    let mut roles = serde_json::Map::new();
+    for role in &assignment.roles {
+        if seen.contains(&role.model) {
+            continue;
+        }
+        seen.push(role.model.clone());
+        roles.insert(
+            role.mode.clone(),
+            serde_json::json!({ "model": role.model }),
+        );
+    }
+    let doc = serde_json::json!({ "version": 3, "roles": roles }).to_string();
+    va_core::agent_roles::parse_agent_roles(&doc).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -2167,6 +2337,47 @@ mod tests {
         assert!(report.failed, "no accepted endpoint fails closed");
         let primary = report.roles[0].primary.as_ref().unwrap();
         assert!(primary.error.as_deref().unwrap().contains("--accept-local"));
+    }
+
+    #[test]
+    fn router_assignment_check_warns_on_unproven_readiness() {
+        // ADR-181: ready + never_observed + last error warns with
+        // the probe as fix; unusable assignment beside a live
+        // catalogue fails; beside a dead catalogue it warns (the
+        // router_reachable fail already carries the verdict).
+        let assignment = va_core::router_client::parse_assignment(
+            r#"{"roles":{"boss":{"model":"big","class":"flagship","status":"ready",
+                "readiness":{"basis":"never_observed","last_error_status":403,
+                             "last_success_age_secs":null,"retry_after_secs":null}},
+               "chat":{"model":"tiny","class":"fast","status":"cooling"}}}"#,
+        )
+        .unwrap();
+        let check = router_assignment_check(&assignment, true);
+        assert_eq!(check.name, "router_assignment");
+        assert_eq!(check.status, "warn", "{check:?}");
+        assert!(check.detail.contains("HTTP 403"), "{}", check.detail);
+        assert!(check.detail.contains("cooling"), "{}", check.detail);
+        assert!(
+            check
+                .fix
+                .as_deref()
+                .unwrap_or("")
+                .contains("doctor --probe"),
+            "{check:?}"
+        );
+        let offline = RouterAssignment::offline("gateway unreachable: refused");
+        assert_eq!(router_assignment_check(&offline, true).status, "fail");
+        assert_eq!(router_assignment_check(&offline, false).status, "warn");
+        // Probe synthesis dedupes a shared boss/code/debug model.
+        let shared = va_core::router_client::parse_assignment(
+            r#"{"roles":{"boss":{"model":"same"},"code":{"model":"same"},
+                         "debug":{"model":"same"},"chat":{"model":"tiny"}}}"#,
+        )
+        .unwrap();
+        let probed = assignment_probe_roles(&shared);
+        assert_eq!(probed.roles.len(), 2, "{probed:?}");
+        assert!(probed.roles.values().any(|r| r.model == "same"));
+        assert!(probed.roles.values().any(|r| r.model == "tiny"));
     }
 
     #[test]

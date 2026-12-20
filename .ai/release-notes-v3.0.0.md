@@ -362,6 +362,19 @@ and the MCP-first agent binary.
   the sanctioned shape, and only a repeat aborts. A malformed
   anchor is still never guessed into a line, and stale anchors
   keep the nearest-current-anchors write-failure round.
+- **Stranger rehearsal + Router proof readiness (ADR-181):**
+  the README first run now puts the built CLIs on PATH before
+  any bare command (verbatim, it died at `command not found`
+  after `cd`), desktop and live-prompt steps are labelled
+  Windows/Router-only, and the exact Router proof sequence is
+  documented. `up --json` claims `live_ready` only when
+  assignment answers with a usable role map (any TCP listener
+  used to pass), doctor gains a `router_assignment` check that
+  warns when a `ready` role has never been observed completing,
+  `doctor --probe` probes assignment-resolved models when no
+  role map exists (it used to prove nothing in a fresh
+  workspace), and an upstream-relayed 403 quotes the Router's
+  reason instead of prescribing a token.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
