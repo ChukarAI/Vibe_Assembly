@@ -358,22 +358,23 @@ mod tests {
 
     #[test]
     fn toolchain_dirs_come_from_cargo_home_then_home_and_must_exist() {
-        let home_bin = PathBuf::from("/home/op").join(".cargo").join("bin");
+        // Absolute on every platform ("/home/op" has no drive
+        // letter on Windows, so it is not absolute there).
+        let root = std::env::temp_dir().join("va-adr168-roots");
+        let cargo_home = root.join("cargo-home");
+        let home = root.join("home-op");
+        let home_bin = home.join(".cargo").join("bin");
         let dirs = toolchain_bin_dirs_from(
-            Some(OsStr::new("/opt/cargo")),
-            Some(OsStr::new("/home/op")),
+            Some(cargo_home.as_os_str()),
+            Some(home.as_os_str()),
             |dir| dir == home_bin,
         );
         assert_eq!(dirs, vec![home_bin.clone()]);
-        let both = toolchain_bin_dirs_from(
-            Some(OsStr::new("/opt/cargo")),
-            Some(OsStr::new("/home/op")),
-            |_| true,
-        );
-        assert_eq!(
-            both,
-            vec![PathBuf::from("/opt/cargo").join("bin"), home_bin]
-        );
+        let both =
+            toolchain_bin_dirs_from(Some(cargo_home.as_os_str()), Some(home.as_os_str()), |_| {
+                true
+            });
+        assert_eq!(both, vec![cargo_home.join("bin"), home_bin]);
         assert!(toolchain_bin_dirs_from(None, None, |_| true).is_empty());
         // A relative HOME/CARGO_HOME never appends: it would
         // resolve inside the gate child's working directory.
