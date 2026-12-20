@@ -470,6 +470,58 @@ struct RunSnapshots {
     files: BTreeMap<String, SnapshotEntry>,
 }
 
+/// On-disk snapshot store size cap (ADR-187): the write side
+/// caps content at SNAPSHOT_MAX_TOTAL_BYTES, but JSON escaping
+/// can expand it several-fold, so the read cap is generous —
+/// still a hard bound, so a hostile or corrupted multi-GB
+/// store is refused as unreadable instead of being read whole
+/// into memory by `runs diff` or a resume.
+const SNAPSHOT_STORE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Load and validate a snapshot store from disk. Returns the
+/// store plus whether an existing store was unreadable (over
+/// the size cap, unparseable, or carrying entries the write
+/// side could never have produced: too many files, an
+/// over-cap before-image, or over-cap total content). An
+/// unreadable store is never overwritten and never diffed
+/// from — its images may still be recoverable by hand.
+fn load_snapshot_store(path: &Path) -> (RunSnapshots, bool) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (RunSnapshots::default(), false);
+    };
+    if !meta.is_file() || meta.len() > SNAPSHOT_STORE_MAX_BYTES {
+        return (RunSnapshots::default(), true);
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (RunSnapshots::default(), true);
+    };
+    let Ok(data) = serde_json::from_str::<RunSnapshots>(&text) else {
+        return (RunSnapshots::default(), true);
+    };
+    let total: usize = data
+        .files
+        .values()
+        .filter_map(|e| e.before.as_ref().map(|b| b.len()))
+        .fold(0usize, usize::saturating_add);
+    let valid = data.files.len() <= SNAPSHOT_MAX_FILES
+        && total <= SNAPSHOT_MAX_TOTAL_BYTES
+        && data.files.values().all(|e| {
+            e.before
+                .as_ref()
+                .map(|b| b.len() <= SNAPSHOT_MAX_FILE_BYTES)
+                .unwrap_or(true)
+                && e.unavailable
+                    .as_ref()
+                    .map(|u| u.len() <= 1024)
+                    .unwrap_or(true)
+        });
+    if valid {
+        (data, false)
+    } else {
+        (RunSnapshots::default(), true)
+    }
+}
+
 /// The per-run snapshot store (ADR-062): lazy first-touch
 /// before-images, persisted beside the run record so they survive
 /// resume segments. First touch wins — a file first patched in an
@@ -499,18 +551,12 @@ impl SnapshotStore {
             };
         }
         let path = snapshots_path(root, run_id);
-        let (data, unreadable) = match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<RunSnapshots>(&text) {
-                Ok(data) => (data, false),
-                Err(_) => (RunSnapshots::default(), true),
-            },
-            Err(_) => (RunSnapshots::default(), false),
-        };
+        let (data, unreadable) = load_snapshot_store(&path);
         let stored_bytes = data
             .files
             .values()
             .filter_map(|e| e.before.as_ref().map(|b| b.len()))
-            .sum();
+            .fold(0usize, usize::saturating_add);
         Self {
             root: root.to_path_buf(),
             run_id: run_id.to_string(),
@@ -622,14 +668,7 @@ pub fn run_diff(root: &Path, run_id: &str) -> Result<RunDiff, AgentError> {
             notes.push(text);
         }
     };
-    let (snapshots, store_unreadable) = match std::fs::read_to_string(snapshots_path(root, run_id))
-    {
-        Ok(text) => match serde_json::from_str::<RunSnapshots>(&text) {
-            Ok(data) => (data, false),
-            Err(_) => (RunSnapshots::default(), true),
-        },
-        Err(_) => (RunSnapshots::default(), false),
-    };
+    let (snapshots, store_unreadable) = load_snapshot_store(&snapshots_path(root, run_id));
     if store_unreadable {
         note(
             &mut notes,
@@ -3991,6 +4030,36 @@ mod tests {
             "tail: {}",
             &result.diff[result.diff.len().saturating_sub(200)..]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ADR-187: a snapshot store the write side could never
+    /// have produced (over-cap entry, too many files) loads as
+    /// unreadable: diff notes say so, and a resume segment
+    /// captures nothing over it instead of trusting it.
+    #[test]
+    fn hostile_snapshot_store_loads_unreadable_not_trusted() {
+        let root = temp_root("diff-hostile-snap");
+        std::fs::write(root.join("a.txt"), "current\n").unwrap();
+        diff_record(&root, "run-hostile", &["a.txt"]);
+        let path = snapshots_path(&root, "run-hostile");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let big = "x".repeat(SNAPSHOT_MAX_FILE_BYTES + 1);
+        std::fs::write(
+            &path,
+            serde_json::json!({"files": {"a.txt": {"before": big}}}).to_string(),
+        )
+        .unwrap();
+        let result = run_diff(&root, "run-hostile").unwrap();
+        assert_eq!(result.files_changed, 0);
+        assert!(
+            result.notes.iter().any(|n| n.contains("unreadable")),
+            "notes: {:?}",
+            result.notes
+        );
+        let mut store = SnapshotStore::load(&root, "run-hostile");
+        assert!(!store.record_first_touch(Path::new("a.txt"), "before\n"));
+        assert!(store.save().is_err(), "unreadable store overwritten");
         let _ = std::fs::remove_dir_all(&root);
     }
 

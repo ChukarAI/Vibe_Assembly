@@ -3418,6 +3418,23 @@ impl Engine {
             return Ok(());
         }
         let checkpoint = self.slice_checkpoint.take().expect("checked above");
+        // ADR-187 preflight: a parent directory deleted during
+        // the window is recreated (the slice-start file lived
+        // there), and a target replaced by a directory refuses
+        // before any file is restored — never a half-restore
+        // discovered midway.
+        for (path, _) in &checkpoint.files {
+            let full = self.repo.join(path);
+            if full.is_dir() {
+                return Err(EngineError::Io(std::io::Error::other(format!(
+                    "slice checkpoint restore refused: {} is now a directory; no files were restored",
+                    display_rel_path(path)
+                ))));
+            }
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
         let mut restored: Vec<PathBuf> = Vec::new();
         for (path, content) in &checkpoint.files {
             let full = self.repo.join(path);

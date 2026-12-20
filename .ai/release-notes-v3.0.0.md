@@ -445,6 +445,23 @@ and the MCP-first agent binary.
   table gains Finder. A guard test derives the tool and check
   names from the code, so either list drifting again fails CI
   instead of reaching a stranger. No behaviour change.
+- **Measurement refresh + last-surface hunt (ADR-187):** under
+  current upstream reality the doctor probe answers 4/7
+  assignment roles and a two-fixture live eval died twice on
+  Boss transport (read timeout ~182 s, no completion bytes) —
+  reported as transport, with no pass-rate claim on n=2; the
+  offline scripted runner passes 1/1. Hardening: atomic writes
+  preserve permission bits (a patched executable keeps +x, a
+  private file stays private, new state files land owner-only),
+  template apply and template reset preflight whole and refuse
+  traversal, symlinks, and clobbering existing app files, init
+  fails named instead of reporting success with unwritten
+  seeds, the snapshot store loads bounded and validated
+  (unreadable stores are never diffed from or overwritten),
+  slice-checkpoint restore preflights before writing, finder
+  replies cannot forge Boss-prompt lines with control
+  characters and its sweep storage is bounded, and plan/session
+  cost totals saturate instead of overflow-panicking.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

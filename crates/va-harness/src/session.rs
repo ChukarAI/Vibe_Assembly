@@ -565,12 +565,18 @@ impl Session {
 
     /// Sum of all recorded cost_micros in this session.
     pub fn total_cost_micros(&self) -> u64 {
-        self.nodes.values().filter_map(|n| n.cost_micros).sum()
+        self.nodes
+            .values()
+            .filter_map(|n| n.cost_micros)
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Sum of all recorded latency_ms in this session.
     pub fn total_latency_ms(&self) -> u64 {
-        self.nodes.values().filter_map(|n| n.latency_ms).sum()
+        self.nodes
+            .values()
+            .filter_map(|n| n.latency_ms)
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Serialize to a JSONL-compatible string: one node per line.

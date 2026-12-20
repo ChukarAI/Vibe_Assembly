@@ -341,30 +341,75 @@ pub struct AtomicStateSync;
 
 impl AtomicStateSync {
     /// Write content to path using atomic write-to-temp + fsync + atomic rename.
+    ///
+    /// ADR-187: the temp name carries pid + a process counter
+    /// beside the clock, so parallel writers in one directory
+    /// cannot collide on the same nanosecond and fail spuriously.
+    /// On Unix the temp is created owner-only (0600) so content
+    /// is never briefly world-readable, and before the rename it
+    /// takes the existing target's permission bits (masked to
+    /// 0o777: a patched executable keeps its +x, a 0600 file
+    /// stays 0600 instead of widening to the umask default, and
+    /// setuid/setgid bits never survive a content rewrite). A
+    /// brand-new target lands owner-only; every caller writes
+    /// workspace/state files for the owner.
     pub fn write_atomic(target_path: &Path, content: &[u8]) -> std::io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
-        let temp_path = parent.join(format!(
-            ".atomic_{}.tmp",
-            std::time::SystemTime::now()
+        let mut attempt = 0u32;
+        let (temp_path, mut file) = loop {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_nanos()
-        ));
-
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
+                .as_nanos();
+            let candidate =
+                parent.join(format!(".atomic_{}_{seq}_{nanos}.tmp", std::process::id()));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&candidate) {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
 
         use std::io::Write;
-        file.write_all(content)?;
-        file.sync_all()?;
+        let written = file.write_all(content).and_then(|()| file.sync_all());
         drop(file);
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(target_path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if let Err(e) =
+                    std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(mode))
+                {
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(e);
+                }
+            }
+        }
 
         if let Err(e) = std::fs::rename(&temp_path, target_path) {
             if cfg!(windows) && target_path.exists() {
                 let _ = std::fs::remove_file(target_path);
-                std::fs::rename(&temp_path, target_path)?;
+                if let Err(e) = std::fs::rename(&temp_path, target_path) {
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(e);
+                }
             } else {
                 let _ = std::fs::remove_file(&temp_path);
                 return Err(e);
@@ -462,5 +507,56 @@ mod tests {
         let read_back = std::fs::read(&temp).unwrap();
         assert_eq!(read_back, content);
         let _ = std::fs::remove_file(&temp);
+    }
+
+    /// ADR-187: a rewrite must not change who can read or run
+    /// the file. Before this, patching a 0755 script dropped
+    /// +x and patching a 0600 file widened it to the umask
+    /// default; a brand-new target was umask-default too.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_preserves_mode_and_new_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("va-atomic-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let script = dir.join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        AtomicStateSync::write_atomic(&script, b"#!/bin/sh\necho hi\n").unwrap();
+        assert_eq!(mode_of(&script), 0o755, "executable bit lost");
+
+        let private = dir.join("private.txt");
+        std::fs::write(&private, "secret").unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        AtomicStateSync::write_atomic(&private, b"rotated").unwrap();
+        assert_eq!(mode_of(&private), 0o600, "private file widened");
+
+        let fresh = dir.join("fresh.txt");
+        AtomicStateSync::write_atomic(&fresh, b"new").unwrap();
+        assert_eq!(mode_of(&fresh), 0o600, "new file not owner-only");
+
+        // Parallel writers in one directory: unique temps, no
+        // spurious AlreadyExists, no temp left behind.
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let target = dir.join(format!("parallel-{i}.txt"));
+                std::thread::spawn(move || {
+                    AtomicStateSync::write_atomic(&target, b"x").unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".atomic_"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

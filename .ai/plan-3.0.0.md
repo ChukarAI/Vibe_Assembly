@@ -253,6 +253,17 @@ sync stays labelled beta and the bundle moves as a file.
   guard test derives tool/check names from code so the lists
   cannot drift silently again. Release notes and this plan
   current to ADR-186.
+- **Wave 102, DONE (ADR-187):** eval/dogfood measurement
+  refresh + hostile hunt (installer/update, snapshot restore,
+  finder, budget/cost): probe 4/7 roles answer, live eval
+  0/2 both transport (Boss read timeout ~182 s; n=2, no
+  pass-rate claim), offline runner 1/1; atomic writes preserve
+  mode and land new files owner-only, template/reset/init
+  preflight whole and refuse symlinks/clobber/traversal,
+  snapshot store load bounded and validated, checkpoint
+  restore preflights, finder control characters refuse and
+  sweep storage bounds, cost totals saturate. Release notes
+  and this plan current to ADR-187.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

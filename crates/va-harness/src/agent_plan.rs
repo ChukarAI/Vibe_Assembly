@@ -695,7 +695,12 @@ pub fn run_plan(
             step.cost_micros = result.cost_micros;
             step.files_touched = result.files_touched.clone();
         }
-        plan.total_cost_micros = plan.steps.iter().map(|s| s.cost_micros).sum();
+        // ADR-187: caller-reported step costs are u64s from
+        // outside; saturate instead of overflow-panicking.
+        plan.total_cost_micros = plan
+            .steps
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.cost_micros));
         for f in &result.files_touched {
             if !plan.files_touched.contains(f) {
                 plan.files_touched.push(f.clone());
@@ -872,7 +877,12 @@ pub fn submit_plan_step_outcome(
         step.status = PlanStepStatus::Done;
         plan.status = PlanStatus::Pending;
     }
-    plan.total_cost_micros = plan.steps.iter().map(|s| s.cost_micros).sum();
+    // ADR-187: caller-reported step costs are u64s from
+    // outside; saturate instead of overflow-panicking.
+    plan.total_cost_micros = plan
+        .steps
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.cost_micros));
     for f in &outcome.files_touched {
         if !plan.files_touched.contains(f) {
             plan.files_touched.push(f.clone());

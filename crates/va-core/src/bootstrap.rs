@@ -302,9 +302,26 @@ pub fn reset_template_state(project_dir: &Path) -> Result<(), String> {
     }
 
     let lock = acquire_task_lock(project_dir, "reset-template-state")?;
+    // ADR-187: preflight every target before writing any, so a
+    // hostile shape (a state file swapped for a symlink out of
+    // the workspace, or a directory in its place) refuses the
+    // whole reset instead of following the link or leaving a
+    // half-reset .ai/. Writes are atomic (mode-preserving).
+    for (filename, _) in pristine_template_files() {
+        let p = ai_dir.join(filename);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "Refusing to reset {}: it is not a regular file (symlink or directory in its place); nothing was written.",
+                    p.display()
+                ));
+            }
+        }
+    }
     for (filename, content) in pristine_template_files() {
         let p = ai_dir.join(filename);
-        fs::write(&p, content).map_err(|e| format!("Failed to reset {}: {e}", p.display()))?;
+        crate::runtime::AtomicStateSync::write_atomic(&p, content.as_bytes())
+            .map_err(|e| format!("Failed to reset {}: {e}", p.display()))?;
     }
     lock.release();
     Ok(())
@@ -347,6 +364,14 @@ pub fn apply_project_template(
     templates_dir: &Path,
     project_dir: &Path,
 ) -> Result<(), String> {
+    // ADR-187: the name is one directory name, never a path —
+    // enforced here too, not only in init_workspace, so a direct
+    // caller cannot point the copy outside the templates dir.
+    if !is_safe_project_name(template_name) {
+        return Err(format!(
+            "Template '{template_name}' is not a plain template name. next_action: retry without --template, or name a directory inside the templates dir; nothing was written."
+        ));
+    }
     let src = templates_dir.join(template_name);
     if !src.is_dir() {
         return Err(format!(
@@ -356,44 +381,122 @@ pub fn apply_project_template(
         ));
     }
 
+    // Preflight the whole app tree before copying any of it:
+    // symlinks (a template link must not pull outside content
+    // in), depth, and destination files that already exist
+    // (an in-place init must never clobber the user's app/).
     let app_src = src.join("app");
     let app_dst = project_dir.join("app");
+    let mut plan: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     if app_src.is_dir() {
-        copy_dir_recursive(&app_src, &app_dst)?;
+        collect_template_copy(&app_src, &app_dst, 0, &mut plan)?;
     }
-
+    // Same preflight for the .ai seeds: regular files only, no
+    // symlinks, errors stated instead of silently skipped.
     let seed_ai = src.join(".ai");
     let target_ai = project_dir.join(".ai");
+    let mut seed_plan: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     if seed_ai.is_dir() {
-        let _ = fs::create_dir_all(&target_ai);
-        if let Ok(entries) = fs::read_dir(&seed_ai) {
-            for entry in entries.flatten() {
-                let target = target_ai.join(entry.file_name());
-                let _ = fs::copy(entry.path(), target);
+        let entries = fs::read_dir(&seed_ai)
+            .map_err(|e| format!("Failed to read dir {}: {}", seed_ai.display(), e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            if ft.is_symlink() || !ft.is_file() {
+                return Err(format!(
+                    "Template seed {} is not a regular file; refusing the whole template, nothing was written.",
+                    entry.path().display()
+                ));
             }
+            seed_plan.push((entry.path(), target_ai.join(entry.file_name())));
+        }
+    }
+
+    for (from, to) in &plan {
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create dir {}: {}", parent.display(), e))?;
+        }
+        fs::copy(from, to).map_err(|e| format!("Failed to copy file {}: {}", from.display(), e))?;
+    }
+    if !seed_plan.is_empty() {
+        fs::create_dir_all(&target_ai)
+            .map_err(|e| format!("Failed to create dir {}: {}", target_ai.display(), e))?;
+        for (from, to) in &seed_plan {
+            // A seed target swapped for a symlink must not be
+            // followed out of the workspace.
+            if fs::symlink_metadata(to)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "Refusing to overwrite {}: it is a symlink.",
+                    to.display()
+                ));
+            }
+            fs::copy(from, to)
+                .map_err(|e| format!("Failed to copy file {}: {}", from.display(), e))?;
         }
     }
 
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst)
-        .map_err(|e| format!("Failed to create dir {}: {}", dst.display(), e))?;
+/// Template app-tree depth cap: a template nested deeper than
+/// this is hostile or broken, and unbounded recursion on it
+/// would overflow the stack instead of refusing.
+const MAX_TEMPLATE_DEPTH: usize = 32;
 
+fn collect_template_copy(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    plan: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+) -> Result<(), String> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return Err(format!(
+            "Template tree under {} is nested over {MAX_TEMPLATE_DEPTH} levels; refusing the whole template, nothing was written.",
+            src.display()
+        ));
+    }
     let entries =
         fs::read_dir(src).map_err(|e| format!("Failed to read dir {}: {}", src.display(), e))?;
-
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
         let ft = entry.file_type().map_err(|e| e.to_string())?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
-
-        if ft.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
+        if ft.is_symlink() {
+            return Err(format!(
+                "Template entry {} is a symlink; refusing the whole template, nothing was written.",
+                src_path.display()
+            ));
+        } else if ft.is_dir() {
+            if fs::symlink_metadata(&dst_path)
+                .map(|m| !m.is_dir())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "Template directory {} would replace the existing non-directory {}; refusing, nothing was written.",
+                    src_path.display(),
+                    dst_path.display()
+                ));
+            }
+            collect_template_copy(&src_path, &dst_path, depth + 1, plan)?;
+        } else if ft.is_file() {
+            if fs::symlink_metadata(&dst_path).is_ok() {
+                return Err(format!(
+                    "Template file {} would overwrite the existing {}; refusing to clobber it, nothing was written. next_action: move the existing file aside or retry without --template.",
+                    src_path.display(),
+                    dst_path.display()
+                ));
+            }
+            plan.push((src_path, dst_path));
         } else {
-            fs::copy(&src_path, &dst_path)
-                .map_err(|e| format!("Failed to copy file {}: {}", src_path.display(), e))?;
+            return Err(format!(
+                "Template entry {} is not a regular file or directory; refusing the whole template, nothing was written.",
+                src_path.display()
+            ));
         }
     }
     Ok(())
@@ -534,7 +637,11 @@ pub fn init_workspace(
     // workspace is complete enough to pass `doctor` before Boss runs.
     for (filename, content) in init_seed_files() {
         let p = ai_dir.join(filename);
-        let _ = fs::write(p, content);
+        // ADR-187: a seed that cannot be written fails init
+        // here, named — reporting success with missing seeds
+        // left doctor to fail later with no cause stated.
+        crate::runtime::AtomicStateSync::write_atomic(&p, content.as_bytes())
+            .map_err(|e| format!("Failed to write seed {}: {e}", p.display()))?;
     }
 
     if let (Some(t_name), Some(t_dir)) = (template, templates_dir) {
@@ -730,6 +837,69 @@ mod tests {
             fs::read_to_string(ai.join("ticket_contract.md")).unwrap(),
             contract
         );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// ADR-187 installer edges: a template may not traverse out
+    /// of the templates dir, pull outside content in through a
+    /// symlink, or clobber an existing app file; a reset may not
+    /// follow a state-file symlink out of the workspace. Every
+    /// refusal is whole: nothing is written first.
+    #[test]
+    fn template_and_reset_refuse_hostile_shapes_whole() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("va-bootstrap-test-hostile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let templates = temp_dir.join("templates");
+        let tpl_app = templates.join("tpl").join("app");
+        fs::create_dir_all(&tpl_app).unwrap();
+        fs::write(tpl_app.join("main.txt"), "from template\n").unwrap();
+        let project = temp_dir.join("project");
+        fs::create_dir_all(project.join("app")).unwrap();
+        fs::write(project.join("app").join("main.txt"), "mine\n").unwrap();
+
+        // Traversal name refuses even for a direct caller.
+        let err = apply_project_template("../tpl", &templates, &project).unwrap_err();
+        assert!(err.contains("nothing was written"), "{err}");
+        // Existing app file: refuse, keep the user's bytes.
+        let err = apply_project_template("tpl", &templates, &project).unwrap_err();
+        assert!(err.contains("refusing to clobber"), "{err}");
+        assert_eq!(
+            fs::read_to_string(project.join("app").join("main.txt")).unwrap(),
+            "mine\n"
+        );
+
+        #[cfg(unix)]
+        {
+            // Symlink inside the template app tree refuses whole.
+            let outside = temp_dir.join("outside.txt");
+            fs::write(&outside, "outside\n").unwrap();
+            std::os::unix::fs::symlink(&outside, tpl_app.join("link.txt")).unwrap();
+            let fresh = temp_dir.join("fresh");
+            fs::create_dir_all(&fresh).unwrap();
+            let err = apply_project_template("tpl", &templates, &fresh).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            assert!(!fresh.join("app").exists(), "partial copy landed");
+
+            // Reset refuses a state-file symlink and writes none
+            // of the other state files either.
+            let ws = temp_dir.join("ws");
+            init_workspace(&ws, "ws", None, None).expect("init");
+            let victim = temp_dir.join("victim.md");
+            fs::write(&victim, "victim\n").unwrap();
+            fs::remove_file(ws.join(".ai").join("current_state.md")).unwrap();
+            std::os::unix::fs::symlink(&victim, ws.join(".ai").join("current_state.md")).unwrap();
+            fs::write(ws.join(".ai").join("active_task.md"), "hand edited\n").unwrap();
+            let err = reset_template_state(&ws).unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "victim\n");
+            assert_eq!(
+                fs::read_to_string(ws.join(".ai").join("active_task.md")).unwrap(),
+                "hand edited\n",
+                "half-reset landed before the refusal"
+            );
+        }
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
