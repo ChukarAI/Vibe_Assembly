@@ -191,6 +191,35 @@ fn tool_in_path(tool: &str, path: &OsStr) -> Option<PathBuf> {
     None
 }
 
+/// The first non-executable file named `tool` on the child
+/// PATH, when no executable one precedes it (ADR-169).
+/// Measured shell behaviour (dash and bash): a
+/// non-executable namesake is skipped when a working
+/// install sits later on the PATH, and reported as
+/// `cargo: Permission denied` only when nothing executable
+/// follows. So a shadow matters exactly when
+/// [`tool_on_child_path`] resolves nothing: then the fix is
+/// the file's permission, not an install. Unix-shaped by
+/// construction — on Windows [`is_executable_file`] is
+/// existence, so nothing shadows.
+pub fn tool_shadow_on_child_path(tool: &str) -> Option<PathBuf> {
+    tool_shadow_in_path(tool, &child_path())
+}
+
+fn tool_shadow_in_path(tool: &str, path: &OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path) {
+        let candidate = dir.join(tool);
+        if candidate.is_file() {
+            return if is_executable_file(&candidate) {
+                None
+            } else {
+                Some(candidate)
+            };
+        }
+    }
+    None
+}
+
 fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -405,7 +434,30 @@ mod tests {
             std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let path = augmented_path(Some(OsStr::new("/usr/bin")), std::slice::from_ref(&dir));
-        assert_eq!(tool_in_path("va-fake-cargo", &path), Some(tool));
+        assert_eq!(tool_in_path("va-fake-cargo", &path), Some(tool.clone()));
+        // ADR-169: an executable first hit shadows nothing.
+        assert_eq!(tool_shadow_in_path("va-fake-cargo", &path), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A non-executable namesake ahead of the working
+            // install is reported as the shadow; doctor only
+            // acts on it when nothing executable resolves
+            // (the shell skips it otherwise, measured).
+            let shadow_dir =
+                std::env::temp_dir().join(format!("va-adr169-shadow-{}", std::process::id()));
+            std::fs::create_dir_all(&shadow_dir).unwrap();
+            let shadow = shadow_dir.join("va-fake-cargo");
+            std::fs::write(&shadow, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let shadowed = augmented_path(Some(shadow_dir.as_os_str()), std::slice::from_ref(&dir));
+            assert_eq!(tool_in_path("va-fake-cargo", &shadowed), Some(tool));
+            assert_eq!(
+                tool_shadow_in_path("va-fake-cargo", &shadowed),
+                Some(shadow)
+            );
+            let _ = std::fs::remove_dir_all(&shadow_dir);
+        }
         assert_eq!(tool_in_path("va-no-such-tool-168", &path), None);
         let _ = std::fs::remove_dir_all(&dir);
         let fix = tool_not_found_remediation("cargo");

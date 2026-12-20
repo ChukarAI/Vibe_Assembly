@@ -49,7 +49,7 @@ pub use parser::{
 };
 pub use process::{
     child_path, env_allowlisted, quiet_command, scrub_env, tool_not_found_remediation,
-    tool_on_child_path, toolchain_bin_dirs,
+    tool_on_child_path, tool_shadow_on_child_path, toolchain_bin_dirs,
 };
 pub use prompts::Role;
 pub use router::{fetch_live_assignment, resolve_assignment, RoleAllocation, RouterAssignment};

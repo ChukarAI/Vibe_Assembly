@@ -2686,10 +2686,21 @@ impl Engine {
                 session,
             );
             if !judgement.passed {
-                let detail = format!(
-                    "{reason}; engine re-ran the canonical gate before Done and `{cmd}` failed: {}",
-                    res.stderr
-                );
+                // ADR-169: a did-not-run judgement's note (the
+                // remediation) leads, exactly like the Verify
+                // and onYield paths; the bare shell error names
+                // no fix.
+                let detail = if !judgement.note.is_empty() {
+                    format!(
+                        "{reason}; engine re-ran the canonical gate before Done and `{cmd}` failed: {}",
+                        judgement.note
+                    )
+                } else {
+                    format!(
+                        "{reason}; engine re-ran the canonical gate before Done and `{cmd}` failed: {}",
+                        res.stderr
+                    )
+                };
                 session.push(NodeKind::Verification {
                     passed: false,
                     detail: detail.clone(),

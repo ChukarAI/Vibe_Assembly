@@ -24,11 +24,14 @@
 //!   failure and fails.
 //! - A baseline command that timed out or could not start
 //!   contributes no exclusions: partial output proves nothing.
-//! - A gate tool that cannot be resolved at all (`cargo: not
-//!   found`, ADR-168) is never a baseline exclusion and never
-//!   passes by signature identity: the gate did not run, so
-//!   there is no failure to call pre-existing. The verdict
-//!   names the remediation instead.
+//! - A gate that did not run at all (ADR-168/169: tool not
+//!   found, permission denied, exec format error, missing
+//!   interpreter, loader/toolchain absent, sandbox spawn
+//!   failure, cargo build directory unwritable) is never a
+//!   baseline exclusion and never passes by signature
+//!   identity: nothing compiled, so there is no failure to
+//!   call pre-existing. The verdict names the remediation
+//!   instead.
 //!
 //! The captured baseline is cached in
 //! `.ai/agent_runs/gate-baseline.json` under a workspace
@@ -285,72 +288,348 @@ pub struct GateJudgement {
     pub note: String,
 }
 
-/// The tool a gate command could not resolve, when its output
-/// is the shell's command-not-found shape (ADR-168):
-/// `sh: 1: cargo: not found`, `bash: cargo: command not
-/// found`, `zsh: command not found: cargo`, `cargo: command
-/// not found`, or the Windows `'cargo' is not recognized as
-/// an internal or external command`. Deliberately narrow: a
-/// compiler or test line that merely contains "not found"
-/// (a missing method, a failed assertion) never matches, so
-/// real failures keep their baseline treatment.
-pub fn command_not_found_tool(stdout: &str, stderr: &str) -> Option<String> {
-    fn valid_tool(token: &str) -> Option<String> {
-        let token = token.trim().trim_matches('\'').trim_matches('"');
-        if !token.is_empty()
-            && token.len() <= 64
-            && token
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
-            && token.chars().any(|c| c.is_ascii_alphabetic())
-        {
-            Some(token.to_string())
-        } else {
-            None
-        }
+/// Why a gate command never ran (ADR-169). Every kind is an
+/// environment/toolchain failure, not a workspace failure:
+/// nothing compiled and no test executed, so there is no
+/// failure to call pre-existing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DidNotRunKind {
+    /// The shell could not resolve the tool (ADR-168), a
+    /// script's interpreter is missing, or `env` could not
+    /// find the interpreter a shebang named.
+    NotFound,
+    /// The tool resolved but is not executable by this user.
+    PermissionDenied,
+    /// The tool file is not a runnable binary for this
+    /// machine (wrong architecture, truncated download).
+    ExecFormat,
+    /// The dynamic loader could not find a shared library
+    /// the tool links against: a broken/partial install.
+    LoaderMissing,
+    /// The tool is a shim whose real toolchain is absent
+    /// (rustup with no installed/default toolchain, go with
+    /// a broken GOROOT).
+    ToolchainMissing,
+    /// The confinement wrapper itself failed to start the
+    /// command (bwrap/sandbox-exec), so the shell never ran.
+    SandboxSpawn,
+    /// Cargo could not create its build directory (a file
+    /// where `target/` belongs, unwritable tree, full disk):
+    /// it ran, but nothing compiled.
+    BuildDirUnwritable,
+}
+
+/// A gate result that proves the gate did not run, with the
+/// remediation the verdict/capture detail leads with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateDidNotRun {
+    pub kind: DidNotRunKind,
+    /// The tool that could not run, when the shape names one.
+    pub tool: Option<String>,
+    /// What is broken and the exact operator fix. The fix
+    /// lives outside the workspace (launcher environment,
+    /// toolchain install, permissions), never in a patch.
+    pub remediation: String,
+}
+
+fn valid_tool_token(token: &str) -> Option<String> {
+    let token = token.trim().trim_matches('\'').trim_matches('"');
+    // A path-shaped token (`/home/op/.cargo/bin/cargo`)
+    // names its tool by basename.
+    let token = token.rsplit('/').next().unwrap_or(token);
+    let token = token.rsplit('\\').next().unwrap_or(token);
+    if !token.is_empty()
+        && token.len() <= 64
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        && token.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        Some(token.to_string())
+    } else {
+        None
     }
+}
+
+const GATE_SHELLS: [&str; 5] = ["sh", "bash", "dash", "zsh", "fish"];
+
+/// The tool segment of a shell-shaped line head
+/// (`sh: 1: cargo`, `bash: line 1: /path/cargo`, bare
+/// `cargo`), or `None` when the head is not shell-shaped.
+/// `bare_ok` allows the single-segment form; it stays off
+/// for suffixes real failure text also ends with.
+fn shell_shaped_tool(head: &str, bare_ok: bool) -> Option<String> {
+    let segments: Vec<&str> = head.split(": ").collect();
+    let tool = segments.last().copied().unwrap_or("");
+    // `sh: 1: cargo`, `bash: line 1: /path/cargo`, and the
+    // zsh line-number form `zsh:1: /path/go` (no space after
+    // the first colon, so it lands inside the first segment).
+    let shell_shaped = (segments.len() == 1 && bare_ok)
+        || segments.first().is_some_and(|first| {
+            GATE_SHELLS.contains(first)
+                || GATE_SHELLS.iter().any(|shell| {
+                    first
+                        .strip_prefix(shell)
+                        .and_then(|rest| rest.strip_prefix(':'))
+                        .is_some_and(|rest| {
+                            rest.split(':').next().is_some_and(|n| {
+                                !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+                            })
+                        })
+                })
+        });
+    if shell_shaped {
+        valid_tool_token(tool)
+    } else {
+        None
+    }
+}
+
+fn did_not_run(kind: DidNotRunKind, tool: Option<String>) -> GateDidNotRun {
+    let named = tool.as_deref().unwrap_or("the gate tool");
+    let remediation = match kind {
+        DidNotRunKind::NotFound => match &tool {
+            Some(tool) => va_core::tool_not_found_remediation(tool),
+            None => "the gate tool is not resolvable on the gate PATH Assembly children \
+                     inherit; install it or add its bin directory to the PATH of the \
+                     process that launched Assembly, then restart that process (for MCP, \
+                     restart the server) so gate children inherit it"
+                .to_string(),
+        },
+        DidNotRunKind::PermissionDenied => format!(
+            "`{named}` resolved on the gate PATH but is not executable by this user \
+             (permission denied); fix the file's execute permission or ownership, or \
+             point the launching process's PATH at a working install, then restart \
+             that process (for MCP, restart the server)"
+        ),
+        DidNotRunKind::ExecFormat => format!(
+            "`{named}` resolved on the gate PATH but is not a runnable binary for this \
+             machine (exec format error: wrong architecture or a truncated/corrupt \
+             install); reinstall `{named}` for this platform or point the launching \
+             process's PATH at a working install, then restart that process (for MCP, \
+             restart the server)"
+        ),
+        DidNotRunKind::LoaderMissing => format!(
+            "`{named}` could not start because a shared library it links against is \
+             missing (broken or partial install); reinstall `{named}` or restore the \
+             missing library, then restart the process that launched Assembly (for \
+             MCP, restart the server)"
+        ),
+        DidNotRunKind::ToolchainMissing => {
+            if named == "cargo" {
+                "the rustup shim resolved but no Rust toolchain is installed or set as \
+                 default for this user, so cargo never ran; run `rustup default stable` \
+                 (or install the toolchain the workspace pins) under the same \
+                 HOME/RUSTUP_HOME the launching process sees, then restart that \
+                 process (for MCP, restart the server)"
+                    .to_string()
+            } else {
+                format!(
+                    "`{named}` resolved but its toolchain installation is incomplete, \
+                     so it never ran; repair the `{named}` install for this user, then \
+                     restart the process that launched Assembly (for MCP, restart the \
+                     server)"
+                )
+            }
+        }
+        DidNotRunKind::SandboxSpawn => "the sandbox wrapper (bwrap/sandbox-exec) failed \
+             to start the gate command, so the shell never ran; check that the \
+             workspace directory still exists and that user namespaces/sandboxing are \
+             permitted on this host, or set the sandbox mode to danger-full-access in \
+             the role map if confinement cannot work here"
+            .to_string(),
+        DidNotRunKind::BuildDirUnwritable => "cargo could not create its build \
+             directory, so nothing compiled; remove whatever blocks the `target/` \
+             path (a file in its place, wrong ownership/permissions, a full disk) \
+             and rerun"
+            .to_string(),
+    };
+    GateDidNotRun {
+        kind,
+        tool,
+        remediation,
+    }
+}
+
+/// Classify one gate result as did-not-run (ADR-169), when
+/// its output is one of the measured environment-failure
+/// shapes: shell command-not-found (ADR-168), permission
+/// denied, exec format error, missing script interpreter
+/// (`env`/bad-interpreter/cannot-execute), dynamic-loader
+/// missing library, rustup/go toolchain absent, sandbox
+/// wrapper spawn failure, or cargo unable to create its
+/// build directory. Deliberately narrow and shell/tool
+/// shaped: compiler or test text that merely contains
+/// "not found" or "Permission denied" (a missing method, an
+/// io-error assertion) never matches, so real failures keep
+/// their baseline treatment. A did-not-run gate records no
+/// baseline signature, excludes nothing, and never passes
+/// by signature identity, including against a baseline
+/// captured before this rule existed.
+pub fn gate_did_not_run(stdout: &str, stderr: &str) -> Option<GateDidNotRun> {
     for line in stdout.lines().chain(stderr.lines()) {
         let line = line.trim();
+        // Sandbox wrapper failed before the shell started:
+        // `bwrap: Can't chdir to /gone: No such file or
+        // directory`, `bwrap: Creating new namespace failed:
+        // Operation not permitted`.
+        for wrapper in ["bwrap: ", "sandbox-exec: "] {
+            if let Some(rest) = line.strip_prefix(wrapper) {
+                if [
+                    "failed",
+                    "Can't",
+                    "Cannot",
+                    "can't",
+                    "No such file",
+                    "Permission denied",
+                    "Operation not permitted",
+                ]
+                .iter()
+                .any(|marker| rest.contains(marker))
+                {
+                    return Some(did_not_run(DidNotRunKind::SandboxSpawn, None));
+                }
+            }
+        }
+        // Cargo could not create its build directory.
+        if line.starts_with("error: failed to create directory") {
+            return Some(did_not_run(
+                DidNotRunKind::BuildDirUnwritable,
+                Some("cargo".to_string()),
+            ));
+        }
+        // Rustup shim with no toolchain behind it.
+        if line.starts_with("error: toolchain '") && line.contains("is not installed") {
+            return Some(did_not_run(
+                DidNotRunKind::ToolchainMissing,
+                Some("cargo".to_string()),
+            ));
+        }
+        if let Some(rest) = line.strip_prefix("error: rustup could not choose a version of ") {
+            let tool = rest.split_whitespace().next().and_then(valid_tool_token);
+            return Some(did_not_run(DidNotRunKind::ToolchainMissing, tool));
+        }
+        // Go with a broken GOROOT (string-shape tested; go is
+        // not installed on the measuring host).
+        if line.starts_with("go: cannot find GOROOT directory:") {
+            return Some(did_not_run(
+                DidNotRunKind::ToolchainMissing,
+                Some("go".to_string()),
+            ));
+        }
+        // Dynamic loader: `cmake: error while loading shared
+        // libraries: libf.so: cannot open shared object file:
+        // No such file or directory`.
+        if let Some((tool, rest)) = line.split_once(": error while loading shared libraries: ") {
+            if rest.contains("cannot open shared object file") {
+                if let Some(tool) = valid_tool_token(tool) {
+                    return Some(did_not_run(DidNotRunKind::LoaderMissing, Some(tool)));
+                }
+            }
+        }
+        // `env` could not find the shebang's interpreter:
+        // `/usr/bin/env: 'python': No such file or directory`.
+        if let Some((_, rest)) = line.split_once("env: ") {
+            if line.starts_with("env: ") || line.contains("/env: ") {
+                if let Some(tool) = rest
+                    .strip_suffix(": No such file or directory")
+                    .and_then(valid_tool_token)
+                {
+                    return Some(did_not_run(DidNotRunKind::NotFound, Some(tool)));
+                }
+            }
+        }
         // Windows cmd.
+        if line == "Access is denied." {
+            return Some(did_not_run(DidNotRunKind::PermissionDenied, None));
+        }
         if let Some(rest) = line.strip_prefix('\'') {
             if let Some((tool, tail)) = rest.split_once('\'') {
                 if tail.trim_start().starts_with("is not recognized") {
-                    if let Some(tool) = valid_tool(tool) {
-                        return Some(tool);
+                    if let Some(tool) = valid_tool_token(tool) {
+                        return Some(did_not_run(DidNotRunKind::NotFound, Some(tool)));
                     }
                 }
             }
         }
-        // zsh: `zsh: command not found: cargo`
-        for shell in ["sh", "bash", "dash", "zsh", "fish"] {
+        // zsh: `zsh: command not found: cargo`,
+        // `zsh:1: permission denied: cargo`.
+        for shell in GATE_SHELLS {
             if let Some(tool) = line
                 .strip_prefix(shell)
                 .and_then(|rest| rest.strip_prefix(": command not found: "))
             {
-                if let Some(tool) = valid_tool(tool) {
-                    return Some(tool);
+                if let Some(tool) = valid_tool_token(tool) {
+                    return Some(did_not_run(DidNotRunKind::NotFound, Some(tool)));
                 }
             }
         }
-        // `sh: 1: cargo: not found` / `bash: cargo: command
-        // not found` / bare `cargo: command not found`.
+        if let Some(tool) = line
+            .strip_prefix("zsh:")
+            .and_then(|rest| rest.split_once(": permission denied: "))
+            .map(|(_, tool)| tool)
+        {
+            if let Some(tool) = valid_tool_token(tool) {
+                return Some(did_not_run(DidNotRunKind::PermissionDenied, Some(tool)));
+            }
+        }
+        // Missing script interpreter, bash/zsh shapes:
+        // `bash: line 1: /path/go: cannot execute: required
+        // file not found`, `zsh:1: /path/go: bad interpreter:
+        // /nonexistent: no such file or directory`.
+        if let Some(head) = line.strip_suffix(": cannot execute: required file not found") {
+            if let Some(tool) = shell_shaped_tool(head, false) {
+                return Some(did_not_run(DidNotRunKind::NotFound, Some(tool)));
+            }
+        }
+        if let Some((head, _)) = line.split_once(": bad interpreter: ") {
+            if let Some(tool) = shell_shaped_tool(head, false) {
+                return Some(did_not_run(DidNotRunKind::NotFound, Some(tool)));
+            }
+        }
+        // Exec format: `bash: line 1: /path/cc: cannot
+        // execute binary file: Exec format error`.
+        if let Some(head) = line.strip_suffix(": cannot execute binary file: Exec format error") {
+            if let Some(tool) = shell_shaped_tool(head, false) {
+                return Some(did_not_run(DidNotRunKind::ExecFormat, Some(tool)));
+            }
+        }
+        if let Some(head) = line.strip_suffix(": Exec format error") {
+            if let Some(tool) = shell_shaped_tool(head, false) {
+                return Some(did_not_run(DidNotRunKind::ExecFormat, Some(tool)));
+            }
+        }
+        // Permission denied, shell-shaped only: `sh: 1:
+        // cargo: Permission denied`, `bash: line 1:
+        // /path/cargo: Permission denied`. Bare single-segment
+        // stays unmatched: real failure text ends this way
+        // too often to trust without the shell prefix.
+        if let Some(head) = line.strip_suffix(": Permission denied") {
+            if let Some(tool) = shell_shaped_tool(head, false) {
+                return Some(did_not_run(DidNotRunKind::PermissionDenied, Some(tool)));
+            }
+        }
+        // Command not found (ADR-168): `sh: 1: cargo: not
+        // found` / `bash: cargo: command not found` / bare
+        // `cargo: command not found`.
         for suffix in [": command not found", ": not found"] {
             if let Some(head) = line.strip_suffix(suffix) {
-                let segments: Vec<&str> = head.split(": ").collect();
-                let tool = segments.last().copied().unwrap_or("");
-                let shell_shaped = segments.len() == 1 && suffix == ": command not found"
-                    || segments
-                        .first()
-                        .is_some_and(|first| ["sh", "bash", "dash", "zsh", "fish"].contains(first));
-                if shell_shaped {
-                    if let Some(tool) = valid_tool(tool) {
-                        return Some(tool);
-                    }
+                if let Some(tool) = shell_shaped_tool(head, suffix == ": command not found") {
+                    return Some(did_not_run(DidNotRunKind::NotFound, Some(tool)));
                 }
             }
         }
     }
     None
+}
+
+/// The tool a gate command could not resolve, when its
+/// output is a command-not-found shape (ADR-168; the
+/// NotFound kind of [`gate_did_not_run`], ADR-169).
+pub fn command_not_found_tool(stdout: &str, stderr: &str) -> Option<String> {
+    gate_did_not_run(stdout, stderr)
+        .filter(|did| did.kind == DidNotRunKind::NotFound)
+        .and_then(|did| did.tool)
 }
 
 /// Judge one gate result against the declared known-failing
@@ -372,19 +651,18 @@ pub fn judge_gate(
     if success {
         return plain(true);
     }
-    // ADR-168: a tool that never resolved means the gate did
-    // not run. It must not pass by baseline signature identity
-    // (a baseline captured under the same broken PATH recorded
-    // exactly this shape before ADR-168), and the verdict
-    // names the fix instead of a bare shell error.
-    if let Some(tool) = command_not_found_tool(stdout, stderr) {
+    // ADR-168/169: a gate that did not run (tool unresolved,
+    // not executable, toolchain/loader absent, sandbox spawn
+    // failure, ...) must not pass by baseline signature
+    // identity (a baseline captured under the same broken
+    // environment recorded exactly this shape before the
+    // rule), and the verdict names the fix instead of a bare
+    // shell error.
+    if let Some(did) = gate_did_not_run(stdout, stderr) {
         return GateJudgement {
             passed: false,
             excluded: Vec::new(),
-            note: format!(
-                "gate command `{command}` did not run: {}",
-                va_core::tool_not_found_remediation(&tool)
-            ),
+            note: format!("gate command `{command}` did not run: {}", did.remediation),
         };
     }
     let baseline_names: &[String] = baseline.map(|b| b.failing_tests.as_slice()).unwrap_or(&[]);
@@ -528,15 +806,15 @@ pub fn capture_baseline(
                 if outcome.success {
                     continue;
                 }
-                // ADR-168: an unresolvable gate tool is not a
-                // pre-existing failure. Recording its
-                // `cargo: not found` core as the baseline
-                // signature would let every later gate pass by
-                // identity without ever compiling.
-                if let Some(tool) = command_not_found_tool(&outcome.stdout, &outcome.stderr) {
+                // ADR-168/169: a gate that did not run is not
+                // a pre-existing failure. Recording its error
+                // core as the baseline signature would let
+                // every later gate pass by identity without
+                // ever compiling.
+                if let Some(did) = gate_did_not_run(&outcome.stdout, &outcome.stderr) {
                     notes.push(format!(
                         "`{command}` did not run during baseline capture: {}; its failures are not excluded and the gate will fail until this is fixed",
-                        va_core::tool_not_found_remediation(&tool)
+                        did.remediation
                     ));
                     continue;
                 }
@@ -1636,6 +1914,171 @@ mod tests {
         assert!(!judgement.passed);
         assert!(judgement.note.contains("did not run"), "{}", judgement.note);
         assert!(judgement.note.contains("restart"), "{}", judgement.note);
+    }
+
+    #[test]
+    fn did_not_run_shapes_never_exclude_and_name_the_fix() {
+        // ADR-169: every measured environment-failure shape
+        // beyond ADR-168's command-not-found. Strings are the
+        // exact stderr measured on this host (dash/bash/zsh,
+        // env, loader, rustup, bwrap, cargo) except the two
+        // labelled string-shape-only (go absent here, Windows
+        // cmd). Each must classify, record no baseline
+        // signature, exclude nothing, and fail judging even
+        // against a legacy baseline whose signature IS this
+        // shape's failure core.
+        let shapes: &[(&str, DidNotRunKind, Option<&str>)] = &[
+            (
+                "sh: 1: cargo: Permission denied\n",
+                DidNotRunKind::PermissionDenied,
+                Some("cargo"),
+            ),
+            (
+                "bash: line 1: /home/op/.cargo/bin/cargo: Permission denied\n",
+                DidNotRunKind::PermissionDenied,
+                Some("cargo"),
+            ),
+            (
+                "zsh:1: permission denied: cargo\n",
+                DidNotRunKind::PermissionDenied,
+                Some("cargo"),
+            ),
+            // String-shape only (Windows cmd, not measurable here).
+            (
+                "Access is denied.\n",
+                DidNotRunKind::PermissionDenied,
+                None,
+            ),
+            (
+                "bash: line 1: /usr/local/bin/cc: cannot execute binary file: Exec format error\n",
+                DidNotRunKind::ExecFormat,
+                Some("cc"),
+            ),
+            (
+                "bash: line 1: /home/op/go/bin/go: cannot execute: required file not found\n",
+                DidNotRunKind::NotFound,
+                Some("go"),
+            ),
+            (
+                "zsh:1: /home/op/go/bin/go: bad interpreter: /nonexistent/interp: no such file or directory\n",
+                DidNotRunKind::NotFound,
+                Some("go"),
+            ),
+            (
+                "/usr/bin/env: 'python': No such file or directory\n",
+                DidNotRunKind::NotFound,
+                Some("python"),
+            ),
+            (
+                "cmake: error while loading shared libraries: libf.so: cannot open shared object file: No such file or directory\n",
+                DidNotRunKind::LoaderMissing,
+                Some("cmake"),
+            ),
+            (
+                "error: toolchain 'stable-x86_64-unknown-linux-gnu' is not installed\n",
+                DidNotRunKind::ToolchainMissing,
+                Some("cargo"),
+            ),
+            (
+                "error: rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured.\n",
+                DidNotRunKind::ToolchainMissing,
+                Some("cargo"),
+            ),
+            // String-shape only (go not installed on the measuring host).
+            (
+                "go: cannot find GOROOT directory: /usr/local/go\n",
+                DidNotRunKind::ToolchainMissing,
+                Some("go"),
+            ),
+            (
+                "bwrap: Can't chdir to /gone/workspace: No such file or directory\n",
+                DidNotRunKind::SandboxSpawn,
+                None,
+            ),
+            (
+                "bwrap: Creating new namespace failed: Operation not permitted\n",
+                DidNotRunKind::SandboxSpawn,
+                None,
+            ),
+            (
+                "error: failed to create directory `/home/op/ws/target/debug`\n",
+                DidNotRunKind::BuildDirUnwritable,
+                Some("cargo"),
+            ),
+        ];
+        let commands = vec![
+            "cargo check --all-targets".to_string(),
+            "cargo test".to_string(),
+        ];
+        for (stderr, kind, tool) in shapes {
+            let did = gate_did_not_run("", stderr)
+                .unwrap_or_else(|| panic!("shape must classify did-not-run: {stderr}"));
+            assert_eq!(did.kind, *kind, "{stderr}");
+            assert_eq!(did.tool.as_deref(), *tool, "{stderr}");
+            assert!(!did.remediation.is_empty(), "{stderr}");
+
+            let captured = capture_baseline(&commands, "fp".to_string(), |_command| {
+                Ok(BaselineCommandOutcome {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: stderr.to_string(),
+                    timed_out: false,
+                    duration_ms: 3,
+                })
+            });
+            assert!(captured.check_signature.is_none(), "{stderr}");
+            assert!(captured.test_signature.is_none(), "{stderr}");
+            assert!(!captured.excludes_anything(), "{stderr}");
+            assert!(
+                captured
+                    .detail
+                    .contains("did not run during baseline capture"),
+                "{stderr}: {}",
+                captured.detail
+            );
+
+            // Legacy baseline recorded under the broken
+            // environment: identity must never pass.
+            let mut legacy = captured.clone();
+            legacy.check_signature = Some(failure_core(stderr));
+            let judgement = judge_gate(
+                "cargo check --all-targets",
+                false,
+                "",
+                stderr,
+                &[],
+                Some(&legacy),
+            );
+            assert!(!judgement.passed, "{stderr}");
+            assert!(judgement.excluded.is_empty(), "{stderr}");
+            assert!(
+                judgement.note.contains("did not run"),
+                "{stderr}: {}",
+                judgement.note
+            );
+        }
+    }
+
+    #[test]
+    fn real_failure_text_never_classifies_did_not_run() {
+        // ADR-169 narrowness: compiler/test text containing
+        // the same words keeps its baseline treatment. A
+        // panic asserting an io error, cargo reporting a
+        // source-file permission problem mid-build, and a
+        // test printing a bwrap-shaped line are real failures
+        // the change owns, not environment failures.
+        for stderr in [
+            "error[E0599]: no method named `factory` found\n",
+            "assertion failed: value not found in map\n",
+            "thread 'tests::io' panicked at src/lib.rs:9:5:\nPermission denied (os error 13)\n",
+            "test m::tests::x ... FAILED\n",
+            "error: could not compile `ws` (lib) due to 1 previous error\n",
+            "warning: unused variable: `permission_denied`\n",
+            "bwrap: all good, namespace created\n",
+            "error: failed to run custom build command for `ws v0.1.0`\n",
+        ] {
+            assert_eq!(gate_did_not_run("", stderr), None, "{stderr}");
+        }
     }
 
     #[test]

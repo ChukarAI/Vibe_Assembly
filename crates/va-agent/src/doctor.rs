@@ -340,7 +340,11 @@ fn run_doctor_checks_with(
     // this shell resolves but what a gate child would. A
     // launcher with a minimal PATH (MCP host, systemd, cron)
     // stranded cargo in wave 81 while doctor said nothing.
-    checks.push(gate_toolchain_check(root, va_core::tool_on_child_path));
+    checks.push(gate_toolchain_check(
+        root,
+        va_core::tool_on_child_path,
+        va_core::tool_shadow_on_child_path,
+    ));
 
     // 5 + 6. Router reachable, and every mapped model resolvable
     // against its live pool. One fetch, shared.
@@ -559,6 +563,7 @@ fn gate_tools_for(root: &Path) -> Vec<(String, String)> {
 fn gate_toolchain_check(
     root: &Path,
     resolve: impl Fn(&str) -> Option<std::path::PathBuf>,
+    shadow: impl Fn(&str) -> Option<std::path::PathBuf>,
 ) -> DoctorCheck {
     let tools = gate_tools_for(root);
     if tools.is_empty() {
@@ -588,10 +593,23 @@ fn gate_toolchain_check(
                     }
                 ));
             }
-            None => missing.push(format!(
-                "`{tool}` (gate `{command}`): {}",
-                va_core::tool_not_found_remediation(tool)
-            )),
+            // ADR-169: unresolved but a non-executable
+            // namesake sits on the PATH: the gate shell
+            // reports permission denied, and the fix is that
+            // file's permission, not an install. (With a
+            // working install later on the PATH the shell
+            // skips the namesake, measured dash+bash, so a
+            // resolved tool passes above regardless.)
+            None => match shadow(tool) {
+                Some(shadow_path) => missing.push(format!(
+                    "`{tool}` (gate `{command}`) exists at {} but is not executable, and no working install follows it on the gate PATH, so the gate shell reports permission denied; fix its execute permission or ownership, or point the PATH of the process that launched Assembly at a working install, then restart that process (for MCP, restart the server)",
+                    shadow_path.display()
+                )),
+                None => missing.push(format!(
+                    "`{tool}` (gate `{command}`): {}",
+                    va_core::tool_not_found_remediation(tool)
+                )),
+            },
         }
     }
     if missing.is_empty() {
@@ -1065,12 +1083,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        let bare = gate_toolchain_check(&root, |_| None);
+        let bare = gate_toolchain_check(&root, |_| None, |_| None);
         assert_eq!(bare.status, "pass");
         assert!(bare.detail.contains("no gate manifest"), "{}", bare.detail);
 
         std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
-        let missing = gate_toolchain_check(&root, |_| None);
+        let missing = gate_toolchain_check(&root, |_| None, |_| None);
         assert_eq!(missing.status, "fail");
         assert!(missing.detail.contains("`cargo`"), "{}", missing.detail);
         assert!(
@@ -1086,15 +1104,19 @@ mod tests {
         // Polyglot tree: the canonical gate is cargo alone, so
         // npm is never demanded.
         std::fs::write(root.join("package.json"), "{}\n").unwrap();
-        let found = gate_toolchain_check(&root, |tool| {
-            assert_eq!(tool, "cargo");
-            Some(
-                std::path::PathBuf::from("/home/op")
-                    .join(".cargo")
-                    .join("bin")
-                    .join("cargo"),
-            )
-        });
+        let found = gate_toolchain_check(
+            &root,
+            |tool| {
+                assert_eq!(tool, "cargo");
+                Some(
+                    std::path::PathBuf::from("/home/op")
+                        .join(".cargo")
+                        .join("bin")
+                        .join("cargo"),
+                )
+            },
+            |_| None,
+        );
         assert_eq!(found.status, "pass");
         let resolved = std::path::PathBuf::from("/home/op")
             .join(".cargo")
@@ -1104,6 +1126,42 @@ mod tests {
             found.detail.contains(&resolved.display().to_string()),
             "{}",
             found.detail
+        );
+        // ADR-169: unresolved with a non-executable namesake
+        // on the PATH fails doctor naming permission as the
+        // fix; resolved behind a namesake passes, because
+        // the gate shell skips it (measured dash+bash).
+        let shadow_path = std::path::PathBuf::from("/home/op")
+            .join("bin")
+            .join("cargo");
+        let shadowed = gate_toolchain_check(&root, |_| None, |_| Some(shadow_path.clone()));
+        assert_eq!(shadowed.status, "fail", "{}", shadowed.detail);
+        assert!(
+            shadowed.detail.contains("is not executable"),
+            "{}",
+            shadowed.detail
+        );
+        assert!(
+            shadowed.detail.contains("permission denied"),
+            "{}",
+            shadowed.detail
+        );
+        let resolved_behind_shadow = gate_toolchain_check(
+            &root,
+            |_| {
+                Some(
+                    std::path::PathBuf::from("/home/op")
+                        .join(".cargo")
+                        .join("bin")
+                        .join("cargo"),
+                )
+            },
+            |_| Some(shadow_path.clone()),
+        );
+        assert_eq!(
+            resolved_behind_shadow.status, "pass",
+            "{}",
+            resolved_behind_shadow.detail
         );
         let _ = std::fs::remove_dir_all(&root);
 
@@ -1115,10 +1173,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&py_root);
         std::fs::create_dir_all(&py_root).unwrap();
         std::fs::write(py_root.join("pyproject.toml"), "[project]\n").unwrap();
-        let python = gate_toolchain_check(&py_root, |tool| match tool {
-            "python" => Some(std::path::PathBuf::from("/usr/bin/python")),
-            _ => None,
-        });
+        let python = gate_toolchain_check(
+            &py_root,
+            |tool| match tool {
+                "python" => Some(std::path::PathBuf::from("/usr/bin/python")),
+                _ => None,
+            },
+            |_| None,
+        );
         assert_eq!(python.status, "pass", "{}", python.detail);
         assert!(python.detail.contains("`python`"), "{}", python.detail);
         let _ = std::fs::remove_dir_all(&py_root);

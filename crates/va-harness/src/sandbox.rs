@@ -102,8 +102,19 @@ pub struct SandboxResult {
 
 #[derive(Debug)]
 pub enum SandboxError {
-    OutsideRoot { path: PathBuf, root: PathBuf },
-    SpawnFailed(std::io::Error),
+    OutsideRoot {
+        path: PathBuf,
+        root: PathBuf,
+    },
+    /// The command never started (ADR-169): the shell or
+    /// sandbox wrapper binary is missing, or the working
+    /// directory is gone. Program and cwd ride along so the
+    /// operator sees which spawn failed, not a bare os error.
+    SpawnFailed {
+        program: String,
+        cwd: PathBuf,
+        source: std::io::Error,
+    },
     Io(std::io::Error),
 }
 
@@ -118,7 +129,15 @@ impl std::fmt::Display for SandboxError {
                     root.display()
                 )
             }
-            SandboxError::SpawnFailed(e) => write!(f, "failed to spawn process: {e}"),
+            SandboxError::SpawnFailed {
+                program,
+                cwd,
+                source,
+            } => write!(
+                f,
+                "failed to spawn `{program}` in `{}`: {source}; the command did not run — check the workspace directory still exists and the shell/sandbox binary is installed",
+                cwd.display()
+            ),
             SandboxError::Io(e) => write!(f, "io error: {e}"),
         }
     }
@@ -281,7 +300,11 @@ impl SandboxExecutor {
             cmd.process_group(0);
         }
 
-        let mut child = cmd.spawn().map_err(SandboxError::SpawnFailed)?;
+        let mut child = cmd.spawn().map_err(|source| SandboxError::SpawnFailed {
+            program: argv[0].clone(),
+            cwd: work_dir.clone(),
+            source,
+        })?;
 
         // Drain both pipes concurrently while the child runs. Reading only
         // after exit deadlocks any command that outwrites the OS pipe buffer
@@ -919,6 +942,34 @@ mod tests {
             "gate cwd escaped the workspace: {pwd:?} ({})",
             res.confinement
         );
+    }
+
+    #[test]
+    fn deleted_workspace_root_never_passes_and_names_the_spawn() {
+        // ADR-169 sandbox spawn failure: the workspace root
+        // is gone before the gate runs. Either the spawn
+        // itself fails (named program + cwd, never a bare os
+        // error) or the bwrap wrapper reports it — which the
+        // did-not-run classifier catches. Never a success,
+        // never a baseline-eligible failure.
+        let root = std::env::temp_dir().join(format!("va-sandbox-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sandbox = SandboxExecutor::new(
+            SandboxConfig::default_for(&root).with_timeout(Duration::from_secs(15)),
+        );
+        match sandbox.execute("echo hi", None) {
+            Err(e) => {
+                let text = e.to_string();
+                assert!(text.contains("did not run"), "{text}");
+                assert!(text.contains(&root.display().to_string()), "{text}");
+            }
+            Ok(res) => {
+                assert!(!res.success, "{res:?}");
+                let did = crate::baseline::gate_did_not_run(&res.stdout, &res.stderr)
+                    .unwrap_or_else(|| panic!("wrapper failure must classify: {res:?}"));
+                assert_eq!(did.kind, crate::baseline::DidNotRunKind::SandboxSpawn);
+            }
+        }
     }
 
     #[test]
