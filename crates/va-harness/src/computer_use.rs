@@ -38,6 +38,7 @@ use crate::session::fnv1a64;
 /// A rectangle in screenshot space. All fields are `f64` so scale math stays
 /// in one numeric domain; origins may be non-zero for offset monitors.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenRect {
     /// Left edge in screenshot pixels.
     pub x: f64,
@@ -54,6 +55,7 @@ pub struct ScreenRect {
 /// A downscaled screenshot of a 1920-wide display at 960 pixels has a uniform
 /// scale of `2.0`: physical coordinates are larger than screenshot ones.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenshotScale {
     /// Horizontal scale factor (must be finite and `> 0`).
     pub scale_x: f64,
@@ -73,6 +75,7 @@ impl ScreenshotScale {
 
 /// A point in screenshot space, as emitted by a model. Untrusted.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenPoint {
     /// Horizontal coordinate in screenshot pixels.
     pub x: f64,
@@ -388,6 +391,14 @@ impl ComputerAction {
                 if !dx.is_finite() || !dy.is_finite() {
                     return Err(ComputerUseError::NonFinite);
                 }
+                // ADR-185: a finite but astronomical delta is not a
+                // scroll a human surface can perform; bound it like
+                // every other untrusted magnitude in the batch.
+                if dx.abs() > MAX_SCROLL_DELTA || dy.abs() > MAX_SCROLL_DELTA {
+                    return Err(ComputerUseError::InvalidAction(format!(
+                        "scroll delta exceeds {MAX_SCROLL_DELTA} per axis"
+                    )));
+                }
                 Ok(Some(to_physical(
                     ScreenPoint { x: *x, y: *y },
                     scale,
@@ -400,6 +411,15 @@ impl ComputerAction {
                         "keypress requires at least one non-empty key".to_string(),
                     ));
                 }
+                if keys.len() > MAX_KEYPRESS_KEYS
+                    || keys.iter().any(|k| {
+                        k.chars().count() > MAX_KEY_NAME_CHARS || k.chars().any(char::is_control)
+                    })
+                {
+                    return Err(ComputerUseError::InvalidAction(format!(
+                        "keypress is capped at {MAX_KEYPRESS_KEYS} keys of {MAX_KEY_NAME_CHARS} chars, no control characters"
+                    )));
+                }
                 Ok(None)
             }
             Self::Type { text } => {
@@ -407,6 +427,19 @@ impl ComputerAction {
                     return Err(ComputerUseError::InvalidAction(
                         "type requires non-empty text".to_string(),
                     ));
+                }
+                if text.chars().count() > MAX_TYPE_CHARS {
+                    return Err(ComputerUseError::InvalidAction(format!(
+                        "type text is capped at {MAX_TYPE_CHARS} chars"
+                    )));
+                }
+                Ok(None)
+            }
+            Self::Takeover { reason } => {
+                if reason.trim().is_empty() || reason.chars().count() > MAX_TAKEOVER_REASON_CHARS {
+                    return Err(ComputerUseError::InvalidAction(format!(
+                        "takeover requires a reason of at most {MAX_TAKEOVER_REASON_CHARS} chars"
+                    )));
                 }
                 Ok(None)
             }
@@ -418,9 +451,73 @@ impl ComputerAction {
     }
 }
 
+/// Caps on untrusted action magnitudes (ADR-185). A batch is model
+/// output: every field that can grow without bound is bounded here,
+/// in the one validation path both dry-run surfaces share.
+pub const MAX_SCROLL_DELTA: f64 = 100_000.0;
+/// Maximum keys in one keypress chord/sequence.
+pub const MAX_KEYPRESS_KEYS: usize = 16;
+/// Maximum characters in one key name.
+pub const MAX_KEY_NAME_CHARS: usize = 32;
+/// Maximum characters in one `type` action.
+pub const MAX_TYPE_CHARS: usize = 100_000;
+/// Maximum characters in a takeover reason.
+pub const MAX_TAKEOVER_REASON_CHARS: usize = 512;
+
+/// Parse an action batch from JSON, refusing unknown fields.
+///
+/// Serde's internally-tagged enum decoding silently ignores extra
+/// keys, so a typo'd field (`"buton"`, a stray `"x"` on a screenshot)
+/// used to simulate a different batch than the plan stated. The key
+/// set of every action object is checked against its `type` first;
+/// anything unlisted is an error naming the field (ADR-185).
+pub fn parse_actions_value(value: &serde_json::Value) -> Result<Vec<ComputerAction>, String> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| "actions must be an array".to_string())?;
+    for (index, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("actions[{index}] must be an object"))?;
+        let kind = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("actions[{index}] requires a string `type`"))?;
+        let allowed: &[&str] = match kind {
+            "screenshot" => &["type"],
+            "move" => &["type", "x", "y"],
+            "click" | "double_click" => &["type", "button", "x", "y"],
+            "drag" => &["type", "from_x", "from_y", "to_x", "to_y"],
+            "scroll" => &["type", "x", "y", "dx", "dy"],
+            "keypress" => &["type", "keys"],
+            "type" => &["type", "text"],
+            "wait" => &["type", "ms"],
+            "takeover" => &["type", "reason"],
+            other => return Err(format!("actions[{index}] has unknown type `{other}`")),
+        };
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(format!(
+                    "actions[{index}] ({kind}) has unknown field `{key}`"
+                ));
+            }
+        }
+    }
+    serde_json::from_value(value.clone()).map_err(|e| e.to_string())
+}
+
+/// Parse a target context from JSON, refusing unknown fields (a
+/// typo'd `is_password_or_payment` must never read as false).
+/// [`TargetContext`] also carries `deny_unknown_fields`; this wrapper
+/// gives both dry-run surfaces one error shape.
+pub fn parse_target_value(value: &serde_json::Value) -> Result<TargetContext, String> {
+    serde_json::from_value(value.clone()).map_err(|e| e.to_string())
+}
+
 /// What the agent believes it is acting on. Supplied by the operator/plan,
 /// never derived from screen content alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TargetContext {
     /// Application name, matched case-insensitively against policy lists.
     pub app_name: String,
@@ -450,6 +547,7 @@ impl Default for TargetContext {
 pub const SENSITIVE_MARKERS: &[&str] = &[
     "password",
     "passwd",
+    "passcode",
     "pin",
     "credit card",
     "card number",
@@ -459,9 +557,40 @@ pub const SENSITIVE_MARKERS: &[&str] = &[
     "bank",
     "secret",
     "otp",
+    "one-time code",
+    "verification code",
     "two-factor",
     "2fa",
+    "private key",
+    "seed phrase",
+    "iban",
+    "social security",
 ];
+
+/// Markers short enough to hide inside ordinary words (`pin` in
+/// "shipping"/"Pinterest", `otp` in a filename): these match only
+/// at a non-alphanumeric boundary on both sides, so a benign title
+/// does not force takeover while "enter PIN" still does.
+const BOUNDARY_MARKERS: &[&str] = &["pin", "cvv", "otp", "2fa", "iban"];
+
+fn marker_matches(haystack: &str, marker: &str) -> bool {
+    if !BOUNDARY_MARKERS.contains(&marker) {
+        return haystack.contains(marker);
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(found) = haystack[start..].find(marker) {
+        let at = start + found;
+        let before_ok = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+        let after = at + marker.len();
+        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + 1;
+    }
+    false
+}
 
 /// True when the target is credential/payment sensitive: the explicit flag
 /// is set, or the window title / field hint contains a sensitive marker
@@ -471,15 +600,22 @@ pub fn is_sensitive_target(target: &TargetContext) -> bool {
     if target.is_password_or_payment {
         return true;
     }
-    let title = target.window_title.to_ascii_lowercase();
-    let hint = target
-        .field_hint
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    // ADR-185: the app name and domain are target evidence too — a
+    // banking app or a checkout domain is sensitive even when the
+    // window title and field hint say nothing.
+    let fields = [
+        target.window_title.to_ascii_lowercase(),
+        target
+            .field_hint
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase(),
+        target.app_name.to_ascii_lowercase(),
+        target.domain.as_deref().unwrap_or("").to_ascii_lowercase(),
+    ];
     SENSITIVE_MARKERS
         .iter()
-        .any(|marker| title.contains(marker) || hint.contains(marker))
+        .any(|marker| fields.iter().any(|field| marker_matches(field, marker)))
 }
 
 /// Per-application approval mode (after Qoder's Computer Use precedent).
@@ -542,6 +678,7 @@ impl PolicyDecision {
 /// Screen/OCR content can never mutate a policy: runners take
 /// `&SafetyPolicy`, never `&mut SafetyPolicy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafetyPolicy {
     /// Per-app approval modes, keyed by app name (matched case-insensitively).
     pub app_modes: BTreeMap<String, AppApprovalMode>,
@@ -596,18 +733,34 @@ impl SafetyPolicy {
     /// The approval mode for an app: its explicit entry (case-insensitive)
     /// or the policy default.
     pub fn mode_for(&self, app: &str) -> AppApprovalMode {
+        // ADR-185: case-variant duplicate keys (`TestApp` auto_run
+        // beside `testapp` disabled) used to resolve by map order,
+        // letting the permissive spelling win. Every case-insensitive
+        // match is considered and the most restrictive mode governs.
+        let app = app.trim();
+        let rank = |mode: AppApprovalMode| match mode {
+            AppApprovalMode::AutoRun => 0,
+            AppApprovalMode::AskEveryTime => 1,
+            AppApprovalMode::Disabled => 2,
+        };
         self.app_modes
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(app))
+            .filter(|(name, _)| name.trim().eq_ignore_ascii_case(app))
             .map(|(_, mode)| *mode)
+            .max_by_key(|mode| rank(*mode))
             .unwrap_or(self.default_mode)
     }
 
     /// True only when the app is explicitly allowlisted (case-insensitive).
     pub fn app_allowed(&self, app: &str) -> bool {
-        self.allowed_apps
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(app))
+        // An empty app name is never allowlisted, not even by an
+        // empty allowlist entry (ADR-185).
+        let app = app.trim();
+        !app.is_empty()
+            && self
+                .allowed_apps
+                .iter()
+                .any(|name| name.trim().eq_ignore_ascii_case(app))
     }
 
     /// True when a domain may be acted on. `None` (no domain in scope) is
@@ -616,10 +769,14 @@ impl SafetyPolicy {
     pub fn domain_allowed(&self, domain: Option<&str>) -> bool {
         match domain {
             None => true,
-            Some(domain) => self
-                .allowed_domains
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(domain)),
+            Some(domain) => {
+                let domain = domain.trim();
+                !domain.is_empty()
+                    && self
+                        .allowed_domains
+                        .iter()
+                        .any(|name| name.trim().eq_ignore_ascii_case(domain))
+            }
         }
     }
 
@@ -677,6 +834,13 @@ impl SafetyPolicy {
             }
         };
 
+        if actions.is_empty() {
+            escalate(
+                PolicyDecision::Denied,
+                "empty action batch: nothing to simulate".to_string(),
+                &mut reasons,
+            );
+        }
         if actions.len() > self.max_steps {
             escalate(
                 PolicyDecision::Denied,
@@ -929,6 +1093,28 @@ pub fn append_audit_jsonl(path: &Path, entries: &[AuditEntry]) -> Result<(), Com
         .map_err(|e| ComputerUseError::DriverFailed(format!("cannot write audit log: {e}")))
 }
 
+/// The audit-log rendering of an action: identical to its JSON
+/// shape except `type` text and `keypress` keys, which are replaced
+/// by a redaction marker carrying only the length. The driver still
+/// receives the real action; only the durable record is redacted.
+fn audit_action_json(action: &ComputerAction) -> String {
+    let redacted = match action {
+        ComputerAction::Type { text } => Some(serde_json::json!({
+            "type": "type",
+            "text": format!("<redacted {} chars>", text.chars().count()),
+        })),
+        ComputerAction::Keypress { keys } => Some(serde_json::json!({
+            "type": "keypress",
+            "keys": format!("<redacted {} keys>", keys.len()),
+        })),
+        _ => None,
+    };
+    match redacted {
+        Some(value) => value.to_string(),
+        None => serde_json::to_string(action).unwrap_or_else(|_| format!("{action:?}")),
+    }
+}
+
 /// Outcome of a batch that was not rejected before execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchReport {
@@ -982,7 +1168,10 @@ impl ComputerUseRunner {
     ) -> AuditEntry {
         AuditEntry {
             timestamp_ms: self.started.elapsed().as_millis() as u64,
-            action: serde_json::to_string(action).unwrap_or_else(|_| format!("{action:?}")),
+            // ADR-185: the audit log is a durable record; typed text
+            // and key sequences are exactly where a credential would
+            // appear, so they are recorded by shape, never verbatim.
+            action: audit_action_json(action),
             target_app: target.app_name.clone(),
             window_title: target.window_title.clone(),
             coordinates,
@@ -1021,6 +1210,11 @@ impl ComputerUseRunner {
         bounds: &ScreenRect,
     ) -> Result<BatchReport, ComputerUseError> {
         // --- Pre-flight: nothing executes before every gate passes. ---
+        if actions.is_empty() {
+            return Err(ComputerUseError::InvalidAction(
+                "empty action batch: nothing to simulate".to_string(),
+            ));
+        }
         if actions.len() > policy.max_steps {
             return Err(ComputerUseError::StepLimitExceeded);
         }
@@ -1090,8 +1284,9 @@ impl ComputerUseRunner {
                 break;
             }
             if policy.cost_per_action_micros > 0
-                && (report.executed as u64 + 1) * policy.cost_per_action_micros
-                    > policy.max_cost_micros
+                && (report.executed as u64 + 1)
+                    .checked_mul(policy.cost_per_action_micros)
+                    .is_none_or(|total| total > policy.max_cost_micros)
             {
                 report.stopped_reason = Some("cost_limit".to_string());
                 break;
@@ -1169,6 +1364,24 @@ impl ComputerUseRunner {
                     }
                 },
                 ComputerAction::Wait { ms } => {
+                    // ADR-185: the duration budget gates the wait
+                    // before it is executed or counted — an
+                    // over-budget wait used to execute, count as
+                    // executed, and still report verdict allowed.
+                    if virtual_elapsed_ms.saturating_add(*ms) > policy.max_duration_ms {
+                        report.audit.push(self.entry(
+                            action,
+                            target,
+                            coordinates,
+                            "duration_limit",
+                            approver,
+                            false,
+                            None,
+                            None,
+                        ));
+                        report.stopped_reason = Some("duration_limit".to_string());
+                        break;
+                    }
                     if let Err(e) = driver.execute_action(action) {
                         report.audit.push(self.entry(
                             action,
@@ -1195,10 +1408,6 @@ impl ComputerUseRunner {
                         None,
                         None,
                     ));
-                    if virtual_elapsed_ms > policy.max_duration_ms {
-                        report.stopped_reason = Some("duration_limit".to_string());
-                        break;
-                    }
                 }
                 _ if action.tier() == ActionTier::ReadOnly => {
                     // Move: executed, no verification screenshot required.

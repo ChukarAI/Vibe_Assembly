@@ -96,8 +96,8 @@ use va_harness::chat_store::{
     Conversation,
 };
 use va_harness::computer_use::{
-    ComputerAction, ComputerUseRunner, DryRunDriver, PolicyDecision, SafetyPolicy, ScreenRect,
-    ScreenshotScale, TargetContext,
+    parse_actions_value, parse_target_value, ComputerUseRunner, DryRunDriver, PolicyDecision,
+    SafetyPolicy, ScreenRect, ScreenshotScale, TargetContext,
 };
 use va_harness::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use va_harness::judge::{Judge, Verdict};
@@ -2802,19 +2802,25 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             let actions_value = args.get("actions").cloned().ok_or_else(
                 || json!({"code": -32602, "message": "Missing required argument `actions`"}),
             )?;
-            let actions: Vec<ComputerAction> = serde_json::from_value(actions_value).map_err(
+            // ADR-185: strict shapes, same as the CLI plan parser —
+            // unknown action/target fields refuse instead of
+            // simulating a different batch, and `approved` must be
+            // a boolean rather than silently reading as false.
+            let actions = parse_actions_value(&actions_value).map_err(
                 |e| json!({"code": -32602, "message": format!("Invalid `actions`: {e}")}),
             )?;
             let target: TargetContext = match args.get("target") {
-                Some(t) => serde_json::from_value(t.clone()).map_err(
+                Some(t) => parse_target_value(t).map_err(
                     |e| json!({"code": -32602, "message": format!("Invalid `target`: {e}")}),
                 )?,
                 None => TargetContext::default(),
             };
-            let approved = args
-                .get("approved")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let approved = match args.get("approved") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(
+                    || json!({"code": -32602, "message": "`approved` must be a boolean"}),
+                )?,
+            };
             let mut policy = SafetyPolicy::default();
             if let Some(apps) = args.get("allowed_apps") {
                 policy.allowed_apps = serde_json::from_value(apps.clone()).map_err(
@@ -2856,9 +2862,25 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 }
                 Err(e) => (PolicyDecision::Denied.as_str(), 0, 0, Some(e.to_string())),
             };
+            let mut reasons = preflight.reasons.clone();
+            if approved {
+                reasons.retain(|r| !r.contains("require approval"));
+            }
+            if result.is_err() {
+                if let Some(reason) = &stopped_reason {
+                    if !reasons.contains(reason) {
+                        reasons.push(reason.clone());
+                    }
+                }
+            }
+            // The verdict is the simulation's answer, not a tool
+            // error: denied/needs_approval/takeover_required and a
+            // stopped-early batch all return as results with the
+            // reason stated (the CLI maps the same shapes to a
+            // nonzero exit for shell callers).
             let payload = json!({
                 "verdict": verdict,
-                "reasons": preflight.reasons,
+                "reasons": reasons,
                 "executed": executed,
                 "audit_entries": audit_entries,
                 "stopped_reason": stopped_reason,
@@ -3570,6 +3592,40 @@ mod tests {
         );
         let body = payload(&resp);
         assert_eq!(body["verdict"], "denied", "resp: {resp}");
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "the verdict is the answer"
+        );
+        // ADR-185: unknown action fields refuse as invalid params
+        // and an over-budget wait executed nothing.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_computer_use_dry_run",
+            json!({
+                "actions": [{ "type": "screenshot", "x": 1 }],
+                "target": target,
+                "allowed_apps": ["TestApp"]
+            }),
+        );
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unknown field")),
+            "resp: {resp}"
+        );
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_computer_use_dry_run",
+            json!({
+                "actions": [{ "type": "wait", "ms": 999999999 }],
+                "target": target,
+                "allowed_apps": ["TestApp"]
+            }),
+        );
+        let body = payload(&resp);
+        assert_eq!(body["executed"], 0, "resp: {resp}");
+        assert_eq!(body["stopped_reason"], "duration_limit");
+        assert_eq!(resp["result"]["isError"], false);
     }
 
     #[test]

@@ -68,7 +68,7 @@ sync stays labelled beta and the bundle moves as a file.
   breakers, gate baseline, parallel steps, MCP chat/sync/graph-health,
   rename/stale-reference recovery, Router assignment preview; eval
   repeat-3 wave 37: 46/48 (95.8%), 30,831 B/pass.
-- **Wave 41 — Launch readiness audit:** eval repeat-3 confirm, checklist
+- **Wave 41 — Launch readiness audit: DONE.** Eval repeat-3 confirm, checklist
   vs this plan, release-notes draft brought current to ADR-126.
 - **Waves 42–44 — DONE (ADR-127…129):** declared scope survives the
   patch (parallel fixture 3/3 at repeat 3), slice-coverage aborts
@@ -218,6 +218,12 @@ sync stays labelled beta and the bundle moves as a file.
   compares binary --version to the workspace version,
   re-publish ends published, parity guard covers the v3.0.0
   draft. Release notes and this plan current to ADR-182.
+- **Wave 98, DONE (ADR-183):** malformed patch shapes (unknown
+  block hash, unreadable patch file) earn one corrective
+  re-prompt instead of aborting the run at parse time (ADR-180
+  limitation); repeat aborts, anchored unknown hashes still
+  resolve by anchor. Release notes and this plan current to
+  ADR-183.
 - **Wave 99, DONE (ADR-184):** hostile hunt round 3 (eval
   inputs, tournament/parallel edges, graph on hostile repos,
   doctor/up vs hostile endpoints): fixture shapes that loaded
@@ -230,17 +236,20 @@ sync stays labelled beta and the bundle moves as a file.
   responses capped, chunked/content-length framing strict,
   duplicate assignment roles refuse, proxy credentials
   redacted. Release notes and this plan current to ADR-184.
+- **Wave 100, DONE (ADR-185):** launch-readiness sweep — README
+  demo rehearsal verbatim, scope-freeze/beta-label audit against
+  this plan, release-notes accuracy pass, hostile hunt on the
+  surfaces not yet covered (desktop CLI parsing, computer-use
+  dry-run, local-node discovery): invalid desktop selectors and
+  conflicting surfaces refuse, computer-use plans refuse unknown
+  fields and over-budget waits, audit log redacts typed text, the
+  local token no longer travels to unauthenticated LAN
+  announcements, IPv6 endpoints bracket, chunked local catalogues
+  decode. Release notes and this plan current to ADR-185.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
-  the DRAFT marker from `.ai/release-notes-v3.0.0.md`
-  (verify refuses it), dispatch the
-- **Wave 98, DONE (ADR-183):** malformed patch shapes (unknown
-  block hash, unreadable patch file) earn one corrective
-  re-prompt instead of aborting the run at parse time (ADR-180
-  limitation); repeat aborts, anchored unknown hashes still
-  resolve by anchor. Release notes and this plan current to
-  ADR-183.
-- **Launch day (owner):** version bump 2.9.0 → 3.0.0, dispatch the
-  Release workflow once as a dry run and inspect the
+  the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
+  verify job refuses it), dispatch the Release workflow once as a
+  dry run and inspect the
   `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0
   (release workflow verify job requires tag == workspace version ==
   notes file), CI + release workflow green, 6 assets verified.

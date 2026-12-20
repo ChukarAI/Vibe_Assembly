@@ -110,3 +110,83 @@ fn computer_use_dry_run_bare_array_denied_for_unknown_app() {
     assert_eq!(value["verdict"], "denied");
     let _ = std::fs::remove_file(plan);
 }
+
+#[test]
+fn computer_use_dry_run_refuses_unknown_plan_fields() {
+    // ADR-185: typo'd fields used to simulate with silent defaults.
+    for (tag, plan) in [
+        (
+            "typo-approved",
+            serde_json::json!({
+                "target": target(),
+                "policy": { "allowed_apps": ["TestApp"] },
+                "approvd": true,
+                "actions": [{ "type": "screenshot" }]
+            }),
+        ),
+        (
+            "typo-policy",
+            serde_json::json!({
+                "target": target(),
+                "policy": { "allowed_apps": ["TestApp"], "app_modez": {} },
+                "actions": [{ "type": "screenshot" }]
+            }),
+        ),
+        (
+            "typo-action",
+            serde_json::json!({
+                "target": target(),
+                "policy": { "allowed_apps": ["TestApp"] },
+                "actions": [{ "type": "click", "button": "left", "x": 1, "y": 2, "buton": "right" }]
+            }),
+        ),
+        (
+            "approved-string",
+            serde_json::json!({
+                "target": target(),
+                "policy": { "allowed_apps": ["TestApp"] },
+                "approved": "true",
+                "actions": [{ "type": "screenshot" }]
+            }),
+        ),
+    ] {
+        let path = write_plan(tag, plan);
+        let (ok, stdout) = run_cli(&["computer-use", "dry-run", path.to_str().unwrap(), "--json"]);
+        assert!(!ok, "{tag} must refuse: {stdout}");
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn computer_use_dry_run_over_budget_wait_and_empty_batch_fail() {
+    // An over-budget wait used to execute, count, and exit 0 with
+    // verdict allowed; an empty batch was allowed too.
+    let plan = write_plan(
+        "wait-budget",
+        serde_json::json!({
+            "target": target(),
+            "policy": { "allowed_apps": ["TestApp"] },
+            "actions": [{ "type": "wait", "ms": 999999999 }]
+        }),
+    );
+    let (ok, stdout) = run_cli(&["computer-use", "dry-run", plan.to_str().unwrap(), "--json"]);
+    assert!(!ok, "over-budget wait must fail the exit code: {stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["executed"], 0);
+    assert_eq!(value["stopped_reason"], "duration_limit");
+    let _ = std::fs::remove_file(plan);
+
+    let plan = write_plan(
+        "empty",
+        serde_json::json!({
+            "target": target(),
+            "policy": { "allowed_apps": ["TestApp"] },
+            "actions": []
+        }),
+    );
+    let (ok, stdout) = run_cli(&["computer-use", "dry-run", plan.to_str().unwrap(), "--json"]);
+    assert!(!ok, "empty batch must fail: {stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["verdict"], "denied");
+    let _ = std::fs::remove_file(plan);
+}

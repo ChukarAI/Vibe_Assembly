@@ -21,7 +21,8 @@ use va_core::agent_roles::{
 use va_core::bootstrap;
 use va_core::knowledge::Role;
 use va_core::local_node::{
-    discover_lan_workers, discovery_port, local_endpoint, probe_vibe_local, LocalNodeStatus,
+    discover_lan_workers, discovery_port, host_port_authority, local_endpoint, probe_vibe_local,
+    LocalNodeStatus,
 };
 use va_core::model_recommend::{metadata_for, recommend};
 use va_core::modes::{ExecutionMode, ReasoningEffort};
@@ -3490,7 +3491,10 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
                 "spawned": spawned_local,
             })).unwrap_or_else(|| serde_json::json!({
                 "status": "offline",
-                "endpoint": format!("http://{}:{}", local_endpoint().0, local_endpoint().1),
+                "endpoint": format!(
+                    "http://{}",
+                    host_port_authority(&local_endpoint().0, local_endpoint().1)
+                ),
                 "spawned": spawned_local,
             })),
             "lan_workers": lan_workers.iter().map(|w| serde_json::json!({

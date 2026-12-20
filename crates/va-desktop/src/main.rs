@@ -43,8 +43,8 @@ struct DesktopArgs {
     sample: Option<Sample>,
     workbench: bool,
     overlay_demo: bool,
-    mode: Option<String>,
-    lang: Option<String>,
+    mode: Option<ExecutionMode>,
+    lang: Option<LanguageLens>,
     model: Option<String>,
 }
 
@@ -73,54 +73,169 @@ Options:
       --lang <LANG>                Initial language: auto, rust, c, python, ts, go
       --model <MODEL>              Initial router model or combo
   -h, --help                       Print this help and exit
-  -V, --version                    Print version and exit";
+  -V, --version                    Print version and exit
 
-fn option_value(args: &mut impl Iterator<Item = String>, option: &str) -> Result<String, String> {
+Value options also accept --option=value. Use -- before a root path
+that starts with a dash. One surface flag at a time: design previews,
+--workbench, and --overlay-demo do not combine, and each option may
+be given once.";
+
+fn option_value(
+    args: &mut (impl Iterator<Item = std::ffi::OsString> + ?Sized),
+    option: &str,
+) -> Result<std::ffi::OsString, String> {
     let Some(value) = args.next() else {
         return Err(format!("{option} requires a value"));
     };
-    if value.starts_with('-') || value.is_empty() {
+    // A following flag is a missing value, not a value: `--mode
+    // --help` must not launch in a mode named "--help". Dash-leading
+    // values stay available through the --option=value form.
+    if value.is_empty() || value.to_str().is_some_and(|v| v.starts_with('-')) {
         return Err(format!("{option} requires a value"));
     }
     Ok(value)
 }
 
-fn parse_desktop_args(args: impl IntoIterator<Item = String>) -> Result<DesktopAction, String> {
+fn text_value(value: std::ffi::OsString, option: &str) -> Result<String, String> {
+    let text = value
+        .into_string()
+        .map_err(|_| format!("{option} value is not valid UTF-8"))?;
+    if text.trim().is_empty() {
+        return Err(format!("{option} requires a value"));
+    }
+    Ok(text)
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, option: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("{option} given more than once"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+/// Parse desktop arguments fail-closed (ADR-185). The old parser
+/// silently defaulted an invalid `--mode`/`--lang` to Code/Auto,
+/// let a second root or repeated option overwrite the first, let
+/// conflicting surface flags shadow each other by position in
+/// `main`, and panicked on a non-UTF-8 argument via `env::args`.
+/// Every one of those now refuses with the fix named; root paths
+/// stay `OsString` so a non-UTF-8 workspace path still launches.
+fn parse_desktop_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<DesktopAction, String> {
     let mut parsed = DesktopArgs::default();
     let mut args = args.into_iter();
+    let mut positional_only = false;
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        if positional_only {
+            set_once(&mut parsed.start, PathBuf::from(arg), "root")?;
+            continue;
+        }
+        let Some(text) = arg.to_str() else {
+            // A non-UTF-8 argument can only be a root path.
+            set_once(&mut parsed.start, PathBuf::from(arg), "root")?;
+            continue;
+        };
+        // --option=value form for the four value options.
+        let (flag, inline_value) = match text.split_once('=') {
+            Some((flag, value)) if matches!(flag, "--root" | "--mode" | "--lang" | "--model") => {
+                (flag, Some(std::ffi::OsString::from(value)))
+            }
+            _ => (text, None),
+        };
+        let take_value =
+            |args: &mut dyn Iterator<Item = std::ffi::OsString>| match inline_value.clone() {
+                Some(value) if !value.is_empty() => Ok(value),
+                Some(_) => Err(format!("{flag} requires a value")),
+                None => option_value(args, flag),
+            };
+        match flag {
             "-V" | "--version" => return Ok(DesktopAction::Version),
             "-h" | "--help" => return Ok(DesktopAction::Help),
-            "--design-preview" => parsed.sample = Some(Sample::Obsidian),
-            "--design-preview-friendly" => parsed.sample = Some(Sample::Paper),
-            "--design-preview-midnight" => parsed.sample = Some(Sample::Midnight),
-            "--design-preview-studio" => parsed.sample = Some(Sample::Studio),
-            "--design-preview-glass" => parsed.sample = Some(Sample::Glass),
-            "--workbench" => parsed.workbench = true,
-            "--overlay-demo" => parsed.overlay_demo = true,
+            "--" => positional_only = true,
+            "--design-preview"
+            | "--design-preview-friendly"
+            | "--design-preview-midnight"
+            | "--design-preview-studio"
+            | "--design-preview-glass" => {
+                let sample = match flag {
+                    "--design-preview" => Sample::Obsidian,
+                    "--design-preview-friendly" => Sample::Paper,
+                    "--design-preview-midnight" => Sample::Midnight,
+                    "--design-preview-studio" => Sample::Studio,
+                    _ => Sample::Glass,
+                };
+                set_once(&mut parsed.sample, sample, "design preview")?;
+            }
+            "--workbench" => {
+                if parsed.workbench {
+                    return Err("--workbench given more than once".to_string());
+                }
+                parsed.workbench = true;
+            }
+            "--overlay-demo" => {
+                if parsed.overlay_demo {
+                    return Err("--overlay-demo given more than once".to_string());
+                }
+                parsed.overlay_demo = true;
+            }
             "--root" => {
-                let value = option_value(&mut args, "--root")?;
-                parsed.start = Some(PathBuf::from(value));
+                let value = take_value(&mut args)?;
+                set_once(&mut parsed.start, PathBuf::from(value), "--root")?;
             }
             "--mode" => {
-                parsed.mode = Some(option_value(&mut args, "--mode")?);
+                let value = text_value(take_value(&mut args)?, "--mode")?;
+                let mode = value
+                    .parse::<ExecutionMode>()
+                    .map_err(|e| format!("--mode: {e}"))?;
+                set_once(&mut parsed.mode, mode, "--mode")?;
             }
             "--lang" => {
-                parsed.lang = Some(option_value(&mut args, "--lang")?);
+                let value = text_value(take_value(&mut args)?, "--lang")?;
+                let lang = value
+                    .parse::<LanguageLens>()
+                    .map_err(|e| format!("--lang: {e}"))?;
+                set_once(&mut parsed.lang, lang, "--lang")?;
             }
             "--model" => {
-                parsed.model = Some(option_value(&mut args, "--model")?);
+                let value = text_value(take_value(&mut args)?, "--model")?;
+                set_once(&mut parsed.model, value, "--model")?;
             }
-            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
-            other => parsed.start = Some(PathBuf::from(other)),
+            other if other.starts_with('-') && other != "-" => {
+                return Err(format!("unknown option '{other}'"))
+            }
+            other => {
+                if other.is_empty() {
+                    return Err("root path must not be empty".to_string());
+                }
+                set_once(&mut parsed.start, PathBuf::from(other), "root")?;
+            }
         }
+    }
+    // One surface at a time: main() used to pick by branch order and
+    // silently ignore the rest of the command line.
+    let surfaces = usize::from(parsed.sample.is_some())
+        + usize::from(parsed.workbench)
+        + usize::from(parsed.overlay_demo);
+    if surfaces > 1 {
+        return Err(
+            "choose one surface: a design preview, --workbench, or --overlay-demo".to_string(),
+        );
+    }
+    if parsed.overlay_demo
+        && (parsed.start.is_some()
+            || parsed.mode.is_some()
+            || parsed.lang.is_some()
+            || parsed.model.is_some())
+    {
+        return Err("--overlay-demo takes no root, --mode, --lang, or --model".to_string());
     }
     Ok(DesktopAction::Launch(parsed))
 }
 
 fn main() {
-    let args = parse_desktop_args(std::env::args().skip(1)).unwrap_or_else(|error| {
+    let args = parse_desktop_args(std::env::args_os().skip(1)).unwrap_or_else(|error| {
         eprintln!("vibe-assembly-desktop: {error}\nTry '--help' for usage.");
         std::process::exit(2);
     });
@@ -144,20 +259,38 @@ fn main() {
         return;
     }
 
-    if let Some(mode) = args.mode {
-        std::env::set_var("VIBE_MODE", mode);
-    }
-    if let Some(lang) = args.lang {
-        std::env::set_var("VIBE_LANG", lang);
-    }
-    if let Some(model) = args.model {
+    // Flag values were validated by the parser; the environment
+    // fallbacks get the same treatment (ADR-185): a set-but-invalid
+    // VIBE_MODE/VIBE_LANG is an error naming the variable, never a
+    // silent default to Code/Auto. Empty counts as unset.
+    let env_selector = |name: &str| -> Option<String> {
+        std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    };
+    let mode = match args.mode {
+        Some(mode) => mode,
+        None => match env_selector("VIBE_MODE") {
+            Some(value) => value.parse::<ExecutionMode>().unwrap_or_else(|e| {
+                eprintln!("vibe-assembly-desktop: VIBE_MODE: {e}\nTry '--help' for usage.");
+                std::process::exit(2);
+            }),
+            None => ExecutionMode::Code,
+        },
+    };
+    let language = match args.lang {
+        Some(lang) => lang,
+        None => match env_selector("VIBE_LANG") {
+            Some(value) => value.parse::<LanguageLens>().unwrap_or_else(|e| {
+                eprintln!("vibe-assembly-desktop: VIBE_LANG: {e}\nTry '--help' for usage.");
+                std::process::exit(2);
+            }),
+            None => LanguageLens::Auto,
+        },
+    };
+    if let Some(model) = &args.model {
         std::env::set_var("VIBE_MODEL", model);
     }
-
-    let mode = std::env::var("VIBE_MODE")
-        .ok()
-        .and_then(|value| value.parse::<ExecutionMode>().ok())
-        .unwrap_or(ExecutionMode::Code);
+    std::env::set_var("VIBE_MODE", mode.as_str());
+    std::env::set_var("VIBE_LANG", language.as_str());
 
     if let Some(sample) = args.sample {
         run_preview(mode, sample);
@@ -171,11 +304,11 @@ fn main() {
         return;
     }
 
-    let language = std::env::var("VIBE_LANG")
-        .ok()
-        .and_then(|value| value.parse::<LanguageLens>().ok())
-        .unwrap_or(LanguageLens::Auto);
-    let model = std::env::var("VIBE_MODEL").unwrap_or_else(|_| "auto-combo".to_string());
+    let model = args
+        .model
+        .clone()
+        .or_else(|| env_selector("VIBE_MODEL"))
+        .unwrap_or_else(|| "auto-combo".to_string());
 
     let start = args
         .start
@@ -318,8 +451,8 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_string()).collect()
+    fn args(values: &[&str]) -> Vec<std::ffi::OsString> {
+        values.iter().map(std::ffi::OsString::from).collect()
     }
 
     #[test]
@@ -383,8 +516,8 @@ mod tests {
         ])) else {
             panic!("selectors must launch");
         };
-        assert_eq!(parsed.mode.as_deref(), Some("debug"));
-        assert_eq!(parsed.lang.as_deref(), Some("rust"));
+        assert_eq!(parsed.mode, Some(ExecutionMode::Debug));
+        assert_eq!(parsed.lang, Some(LanguageLens::Rust));
         assert_eq!(parsed.model.as_deref(), Some("daily-free"));
     }
 
@@ -411,5 +544,49 @@ mod tests {
                 Err(format!("{flag} requires a value"))
             );
         }
+    }
+
+    #[test]
+    fn desktop_rejects_invalid_selectors_duplicates_and_conflicting_surfaces() {
+        // ADR-185: invalid selectors refuse instead of silently
+        // defaulting to Code/Auto.
+        for bad in [
+            vec!["--mode", "bogus"],
+            vec!["--lang", "cobol"],
+            vec!["--mode="],
+            vec!["--model", "  "],
+            vec![""],
+            // Duplicates used to overwrite silently.
+            vec!["one", "two"],
+            vec!["--root", "one", "two"],
+            vec!["two", "--root", "one"],
+            vec!["--mode", "code", "--mode", "chat"],
+            vec!["--workbench", "--workbench"],
+            // Conflicting surfaces used to shadow by branch order.
+            vec!["--workbench", "--overlay-demo"],
+            vec!["--design-preview", "--design-preview-glass"],
+            vec!["--design-preview-glass", "--workbench"],
+            vec!["--overlay-demo", "--mode", "code"],
+            vec!["--overlay-demo", "some-root"],
+            vec!["--mode", "--help"],
+        ] {
+            assert!(
+                parse_desktop_args(args(&bad)).is_err(),
+                "{bad:?} must refuse"
+            );
+        }
+        // --option=value and -- separator forms launch.
+        let Ok(DesktopAction::Launch(parsed)) =
+            parse_desktop_args(args(&["--mode=chat", "--lang=ts", "--model=daily-free"]))
+        else {
+            panic!("equals form must launch");
+        };
+        assert_eq!(parsed.mode, Some(ExecutionMode::Chat));
+        assert_eq!(parsed.lang, Some(LanguageLens::TypeScript));
+        let Ok(DesktopAction::Launch(parsed)) = parse_desktop_args(args(&["--", "-dash-root"]))
+        else {
+            panic!("dash root after -- must launch");
+        };
+        assert_eq!(parsed.start.as_deref(), Some(Path::new("-dash-root")));
     }
 }

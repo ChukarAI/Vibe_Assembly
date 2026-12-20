@@ -119,3 +119,27 @@ fn announced_worker_with_dead_http_is_marked_unreachable() {
     );
     assert!(workers[0].models.is_empty());
 }
+
+#[test]
+fn probe_decodes_chunked_catalogue_and_refuses_truncated_body() {
+    // ADR-185: chunked framing used to reach the JSON parser raw,
+    // reading a live node as offline.
+    let body = r#"{"data":[{"id":"qwen3-8b"}]}"#;
+    let chunked: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        )
+        .into_boxed_str(),
+    );
+    let port = spawn_models_server(chunked);
+    let node = probe_vibe_local("127.0.0.1", port, 2_000).expect("chunked node must probe");
+    assert_eq!(node.models, vec!["qwen3-8b"]);
+
+    // A content-length promise the body breaks is malformed, even
+    // when the prefix parses.
+    let port = spawn_models_server(
+        "HTTP/1.1 200 OK\r\nContent-Length: 9999\r\nConnection: close\r\n\r\n{\"data\":[]}",
+    );
+    assert!(probe_vibe_local("127.0.0.1", port, 2_000).is_none());
+}

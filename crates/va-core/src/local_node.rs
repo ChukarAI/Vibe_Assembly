@@ -55,12 +55,62 @@ pub struct LocalNodeStatus {
     pub latency_ms: Option<u64>,
 }
 
-/// Resolve the local node endpoint from the environment.
+/// `host:port` authority with IPv6 literals bracketed, usable in a
+/// URL, a `Host:` header, and a socket-address string alike
+/// (ADR-185: a bare `::1` produced `http://::1:20129`, which
+/// neither parses nor dials).
+pub fn host_port_authority(host: &str, port: u16) -> String {
+    let host = host.trim();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+/// Whether a host string is dialable/displayable: an IP literal or a
+/// plain hostname. Anything with whitespace, controls, or URL
+/// structure is refused before it reaches a socket or a header.
+pub fn usable_host(host: &str) -> bool {
+    let host = host.trim();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().is_ok()
+        || (!bare.is_empty()
+            && bare.len() <= 253
+            && !bare.starts_with(['.', '-'])
+            && !bare.ends_with(['.', '-'])
+            && !bare.contains("..")
+            && bare
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+}
+
+/// Resolve the local node endpoint from the environment. Empty or
+/// whitespace counts as unset; a bracketed IPv6 host is unbracketed
+/// for storage ([`host_port_authority`] re-brackets on use).
 pub fn local_endpoint() -> (String, u16) {
-    let host = std::env::var("VIBE_LOCAL_HOST").unwrap_or_else(|_| DEFAULT_LOCAL_HOST.to_string());
+    let host = std::env::var("VIBE_LOCAL_HOST")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            h.strip_prefix('[')
+                .and_then(|x| x.strip_suffix(']'))
+                .unwrap_or(&h)
+                .to_string()
+        })
+        .unwrap_or_else(|| DEFAULT_LOCAL_HOST.to_string());
     let port = std::env::var("VIBE_LOCAL_PORT")
         .ok()
-        .and_then(|p| p.parse().ok())
+        .and_then(|p| p.trim().parse().ok())
+        .filter(|p| *p != 0)
         .unwrap_or(DEFAULT_LOCAL_PORT);
     (host, port)
 }
@@ -69,16 +119,19 @@ pub fn local_endpoint() -> (String, u16) {
 pub fn discovery_port() -> u16 {
     std::env::var("VIBE_LOCAL_DISCOVERY_PORT")
         .ok()
-        .and_then(|p| p.parse().ok())
+        .and_then(|p| p.trim().parse().ok())
+        .filter(|p| *p != 0)
         .unwrap_or(DEFAULT_DISCOVERY_PORT)
 }
 
 /// Optional shared token for the local node, never logged.
 pub fn local_token() -> Option<String> {
+    // A token carrying whitespace or controls would inject header
+    // lines into the raw HTTP request; refuse it whole (ADR-185).
     std::env::var("VIBE_LOCAL_TOKEN")
         .ok()
         .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
+        .filter(|t| !t.is_empty() && !t.chars().any(|c| c.is_whitespace() || c.is_control()))
 }
 
 /// Auth headers for local requests: the token travels both as
@@ -108,9 +161,29 @@ pub fn normalize_backend(raw: &str) -> Option<String> {
 /// Returns `None` when the node is unreachable, answers non-2xx, or returns
 /// a body that is not a valid OpenAI-style model catalogue.
 pub fn probe_vibe_local(host: &str, port: u16, timeout_ms: u64) -> Option<LocalNodeStatus> {
+    probe_vibe_local_inner(host, port, timeout_ms, true)
+}
+
+/// Probe without the local token. LAN discovery enrichment uses this:
+/// an announcement is unauthenticated, so sending the bearer token
+/// to whatever address announced itself would hand it to any LAN
+/// spoofer (ADR-185). The token only travels to the configured or
+/// user-accepted endpoint via [`probe_vibe_local`].
+fn probe_vibe_local_inner(
+    host: &str,
+    port: u16,
+    timeout_ms: u64,
+    send_auth: bool,
+) -> Option<LocalNodeStatus> {
     let started = Instant::now();
-    let (status, headers, body) =
-        http_get_local(host, port, "/v1/models", Duration::from_millis(timeout_ms)).ok()?;
+    let (status, headers, body) = http_get_local(
+        host,
+        port,
+        "/v1/models",
+        Duration::from_millis(timeout_ms),
+        send_auth,
+    )
+    .ok()?;
     let latency_ms = started.elapsed().as_millis() as u64;
     if !(200..300).contains(&status) {
         return None;
@@ -126,7 +199,7 @@ pub fn probe_vibe_local(host: &str, port: u16, timeout_ms: u64) -> Option<LocalN
     Some(LocalNodeStatus {
         host: host.to_string(),
         port,
-        endpoint: format!("http://{host}:{port}"),
+        endpoint: format!("http://{}", host_port_authority(host, port)),
         reachable: true,
         models,
         backend: headers
@@ -192,8 +265,20 @@ pub fn discover_lan_workers(discovery_port: u16, timeout_ms: u64) -> Vec<LocalNo
     }
     // Vibe Local announcements carry no model list; fill models/backend/device
     // from the node's own catalogue so discovered workers are actually usable.
+    // Enrichment is bounded as a whole, not per worker: 64 hostile
+    // announcements at 300 ms each used to hold doctor/up for ~19 s
+    // past the discovery window (ADR-185). Workers past the budget
+    // stay unprobed (reachable=false, no invented latency).
+    let enrich_deadline = Instant::now() + Duration::from_millis(2_000);
     for worker in &mut workers {
-        match probe_vibe_local(&worker.host, worker.port, 300) {
+        let remaining = enrich_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            worker.reachable = false;
+            worker.latency_ms = None;
+            continue;
+        }
+        let budget_ms = remaining.as_millis().min(300) as u64;
+        match probe_vibe_local_inner(&worker.host, worker.port, budget_ms, false) {
             Some(probed) => {
                 if worker.models.is_empty() {
                     worker.models = probed.models;
@@ -283,20 +368,17 @@ pub fn parse_worker_announcement(
     // dialled and displayed), model ids must be usable and
     // are deduped/capped, and display strings carry no
     // control characters into doctor/up output.
-    let host_ok = host.parse::<IpAddr>().is_ok()
-        || (!host.is_empty()
-            && host.len() <= 253
-            && host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')));
-    if !host_ok {
+    if !usable_host(&host) {
         return None;
+    }
+    for model in &mut models {
+        *model = model.trim().to_string();
     }
     let mut seen_models: std::collections::HashSet<String> = std::collections::HashSet::new();
     models.retain(|m| {
-        !m.trim().is_empty()
+        !m.is_empty()
             && m.len() <= 512
-            && !m.chars().any(|c| c.is_control())
+            && !m.chars().any(|c| c.is_control() || c.is_whitespace())
             && seen_models.insert(m.clone())
     });
     models.truncate(256);
@@ -304,7 +386,7 @@ pub fn parse_worker_announcement(
     Some(LocalNodeStatus {
         host: host.clone(),
         port,
-        endpoint: format!("http://{host}:{port}"),
+        endpoint: format!("http://{}", host_port_authority(&host, port)),
         reachable: true,
         models,
         backend: fields.get("backend").and_then(|b| normalize_backend(b)),
@@ -344,7 +426,10 @@ pub const LOCAL_MODEL_PREFIX: &str = "local:";
 /// `local:` alone can never reach a completion call.
 pub fn local_model_id(model: &str) -> Option<&str> {
     let inner = model.strip_prefix(LOCAL_MODEL_PREFIX)?;
-    if inner.is_empty() || inner.chars().any(char::is_whitespace) {
+    if inner.is_empty()
+        || inner.len() > 512
+        || inner.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
     Some(inner)
@@ -404,7 +489,7 @@ impl LocalOfferRecord {
 
     /// Base URL of the endpoint this answer was given for.
     pub fn endpoint(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
+        format!("http://{}", host_port_authority(&self.host, self.port))
     }
 }
 
@@ -418,6 +503,16 @@ fn local_offer_path(root: &Path) -> PathBuf {
 /// local routing — and surface the reason instead of guessing.
 pub fn load_local_offer(root: &Path) -> Result<Option<LocalOfferRecord>, String> {
     let path = local_offer_path(root);
+    // The offer record is a few hundred bytes; a huge file is
+    // corrupt, not a record to slurp (ADR-185).
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 64 * 1024 {
+            return Err(format!(
+                "invalid {LOCAL_OFFER_FILE}: {} bytes exceeds the 64 KiB cap",
+                meta.len()
+            ));
+        }
+    }
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -466,7 +561,7 @@ pub fn parse_local_offer(text: &str) -> Result<LocalOfferRecord, String> {
         .get("host")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|h| !h.is_empty() && !h.chars().any(char::is_whitespace))
+        .filter(|h| usable_host(h))
         .ok_or_else(|| {
             format!("invalid {LOCAL_OFFER_FILE}: `host` must be a non-empty host name or address")
         })?
@@ -482,7 +577,11 @@ pub fn parse_local_offer(text: &str) -> Result<LocalOfferRecord, String> {
         Some(v) => Some(
             v.as_str()
                 .map(str::trim)
-                .filter(|m| !m.is_empty() && !m.chars().any(char::is_whitespace))
+                .filter(|m| {
+                    !m.is_empty()
+                        && m.len() <= 512
+                        && !m.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
                 .ok_or_else(|| {
                     format!("invalid {LOCAL_OFFER_FILE}: `model` must be a model id string")
                 })?
@@ -665,7 +764,11 @@ fn http_get_local(
     port: u16,
     path: &str,
     timeout: Duration,
+    send_auth: bool,
 ) -> Result<(u16, BTreeMap<String, String>, String), String> {
+    if !usable_host(host) || port == 0 {
+        return Err(format!("unusable local endpoint host/port: {host}:{port}"));
+    }
     // ADR-184: same hostile-endpoint bounds as the Router
     // client — one total deadline (not a per-read idle bound
     // a slow drip resets forever) and a capped response, so
@@ -682,11 +785,12 @@ fn http_get_local(
             .filter(|d| !d.is_zero())
             .ok_or_else(|| "read: timed out (total exchange budget exhausted)".to_string())
     };
-    let addr = format!("{host}:{port}")
+    let authority = host_port_authority(host, port);
+    let addr = authority
         .to_socket_addrs()
-        .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+        .map_err(|e| format!("resolve {authority}: {e}"))?
         .next()
-        .ok_or_else(|| format!("no address for {host}:{port}"))?;
+        .ok_or_else(|| format!("no address for {authority}"))?;
     let mut stream = TcpStream::connect_timeout(&addr, remaining(deadline)?)
         .map_err(|e| format!("connect: {e}"))?;
     stream
@@ -694,8 +798,13 @@ fn http_get_local(
         .map_err(|e| e.to_string())?;
 
     let mut req =
-        format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\n");
-    for (k, v) in local_auth_headers() {
+        format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/json\r\n");
+    let auth_headers = if send_auth {
+        local_auth_headers()
+    } else {
+        Vec::new()
+    };
+    for (k, v) in auth_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("Connection: close\r\n\r\n");
@@ -726,7 +835,7 @@ fn http_get_local(
         return Err("malformed HTTP response: head over 64 KiB".to_string());
     }
     let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-    let body = String::from_utf8_lossy(&buf[head_end + 4..]).into_owned();
+    let raw_body = &buf[head_end + 4..];
     let mut status_parts = head.lines().next().unwrap_or("").split_whitespace();
     if !status_parts.next().unwrap_or("").starts_with("HTTP/") {
         return Err("malformed HTTP response: no HTTP status line".to_string());
@@ -742,6 +851,31 @@ fn http_get_local(
             headers.insert(k.trim().to_lowercase(), v.trim().to_string());
         }
     }
+    // ADR-185: same framing strictness as the Router client — a
+    // chunked catalogue used to reach the JSON parser with chunk
+    // framing still attached (probe read a live node as offline),
+    // and a content-length truncation parsed as a short catalogue.
+    let chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let body_bytes = if chunked {
+        crate::router_client::decode_chunked(raw_body)?
+    } else if let Some(declared) = headers.get("content-length") {
+        let declared: usize = declared
+            .trim()
+            .parse()
+            .map_err(|_| "malformed HTTP response: bad content-length".to_string())?;
+        if raw_body.len() < declared {
+            return Err(format!(
+                "malformed HTTP response: body truncated ({} of {declared} bytes)",
+                raw_body.len()
+            ));
+        }
+        raw_body[..declared].to_vec()
+    } else {
+        raw_body.to_vec()
+    };
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
     Ok((status, headers, body))
 }
 
@@ -980,5 +1114,54 @@ mod tests {
         assert_eq!(local_model_id("local:"), None);
         assert_eq!(local_model_id("local:two words"), None);
         assert_eq!(local_model_id("Local:qwen3-1.7b"), None);
+    }
+
+    #[test]
+    fn ipv6_authority_and_host_validation() {
+        assert_eq!(host_port_authority("::1", 20129), "[::1]:20129");
+        assert_eq!(host_port_authority("[::1]", 20129), "[::1]:20129");
+        assert_eq!(host_port_authority("127.0.0.1", 20129), "127.0.0.1:20129");
+        assert_eq!(host_port_authority("node.local", 20129), "node.local:20129");
+        assert!(usable_host("::1"));
+        assert!(usable_host("192.168.1.40"));
+        assert!(usable_host("DESKTOP-ABC123"));
+        for bad in [
+            "",
+            "a b",
+            "evil.com/path",
+            "user@host",
+            "..",
+            "-bad",
+            "a..b",
+            "ho\rst",
+        ] {
+            assert!(!usable_host(bad), "{bad:?} must refuse");
+        }
+        // An IPv6 announcement endpoint is a parseable URL authority.
+        let ip: IpAddr = "::1".parse().unwrap();
+        let node = parse_worker_announcement("port=20129", Some(ip)).unwrap();
+        assert_eq!(node.endpoint, "http://[::1]:20129");
+        // Padded/whitespace model ids are trimmed or dropped.
+        let node = parse_worker_announcement(
+            r#"{"host":"h","port":20129,"models":[" qwen3-8b ","two words","qwen3-8b"]}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(node.models, vec!["qwen3-8b"]);
+    }
+
+    #[test]
+    fn offer_record_rejects_unusable_hosts_and_models() {
+        for bad in [
+            r#"{"version":1,"state":"accepted","host":"evil.com/path","port":20129}"#,
+            r#"{"version":1,"state":"accepted","host":"a b","port":20129}"#,
+            "{\"version\":1,\"state\":\"accepted\",\"host\":\"127.0.0.1\",\"port\":20129,\"model\":\"a\\u0001b\"}",
+        ] {
+            assert!(parse_local_offer(bad).is_err(), "{bad}");
+        }
+        let ok = parse_local_offer(r#"{"version":1,"state":"accepted","host":"::1","port":20129}"#)
+            .unwrap();
+        assert_eq!(ok.endpoint(), "http://[::1]:20129");
+        assert_eq!(local_model_id("local:a\u{1}b"), None);
     }
 }

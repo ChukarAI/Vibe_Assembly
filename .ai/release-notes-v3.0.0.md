@@ -87,7 +87,8 @@ and the MCP-first agent binary.
   (ambiguous edges stay serial, with the reason stated); patches are
   conflict-checked and queued serially, the gate runs once after the
   batch, and partial failure keeps the successful patches.
-- **MCP surface completed (ADR-120)** — 25 tools: chat list/show/ask,
+- **MCP surface completed (ADR-120)** — 25 tools then (26 now, with
+  `vibe_assembly_tool_detail` from ADR-166): chat list/show/ask,
   sync export/inspect/import (import requires explicit `confirm: true`
   before the bundle is read), and graph health (import cycles +
   dead-code candidates, labelled candidates, never claimed dead) join
@@ -418,6 +419,26 @@ and the MCP-first agent binary.
   response cap, strict chunked/content-length framing,
   duplicate assignment roles refused, and proxy credentials
   redacted from diagnostics.
+- **Launch-readiness sweep (ADR-185):** the README demo sequence
+  rehearsed verbatim in a fresh workspace (init, status, models,
+  doctor, profile, offline-mock run, chat list, sync
+  export/inspect, computer-use policy — all exit 0 with no Router),
+  beta/coming-soon labels audited against the scope freeze, and
+  the last unhunted surfaces hardened: desktop CLI parsing
+  (invalid `--mode`/`--lang` refuse instead of silently
+  defaulting, duplicate/conflicting surface flags refuse,
+  `--option=value` and `--` forms, non-UTF-8 root paths launch
+  instead of panicking), computer-use dry-run (unknown plan,
+  policy, target, and action fields refuse; empty batches deny;
+  an over-budget wait is gated before execution and fails the
+  exit code; typed text and key sequences are redacted in the
+  audit log; case-variant app modes resolve most-restrictive;
+  passcode/banking-app/checkout-domain targets require takeover
+  while "Pinterest"/"shipping" no longer false-positive), and
+  local-node discovery (the local token is never sent to an
+  unauthenticated LAN announcement, enrichment probing is
+  budget-bounded as a whole, IPv6 endpoints bracket correctly,
+  chunked model catalogues decode, truncated bodies refuse).
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
@@ -439,8 +460,11 @@ and the MCP-first agent binary.
   repeat 3 ranged 6/9–9/9 as envelope/gate losses were closed;
   wave 70: 9/9 at 25,754 B/pass. Small-n variance applies
   throughout.
-  Wave 92 full repeat 3 over all 24 fixtures (first full-suite
-  baseline at 24): **59/72 (81.9%)**, 52,284 B/pass, 418 calls;
+  Wave 73 full repeat 3 over all 24 fixtures: **71/72**,
+  37,330 B/pass (ADR-158). Wave 92 full repeat 3 over the same
+  24 fixtures: **59/72 (81.9%)**, 52,284 B/pass, 418 calls —
+  the drop is upstream transport health between the two runs,
+  not a harness regression claim either way;
   failures transport 8, unclassified 4 (three unoffered-rewrite
   step-1 aborts and one malformed HTTP response, both fixed in
   ADR-177), criterion_unmet 1. Gateway health dominates the

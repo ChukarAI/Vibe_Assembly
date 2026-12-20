@@ -1951,7 +1951,7 @@ pub fn chat_completion_streaming(
 /// silently returned the decoded prefix of a truncated or
 /// malformed body, which could parse as a live assignment.
 /// A body without its terminal chunk is malformed, full stop.
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut decoder = ChunkedDecoder::new();
     let decoded = decoder.feed(body)?;
     if !decoder.finished {

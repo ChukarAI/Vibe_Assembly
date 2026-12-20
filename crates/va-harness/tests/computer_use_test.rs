@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use va_harness::computer_use::{
-    append_audit_jsonl, from_jsonl, is_sensitive_target, to_jsonl, to_physical, ActionTier,
-    AppApprovalMode, AuditEntry, ComputerAction, ComputerUseError, ComputerUseRunner,
-    DesktopDriver, DryRunDriver, MouseButton, PhysicalPoint, PolicyDecision, SafetyPolicy,
-    ScreenPoint, ScreenRect, ScreenshotFrame, ScreenshotScale, TargetContext,
+    append_audit_jsonl, from_jsonl, is_sensitive_target, parse_actions_value, parse_target_value,
+    to_jsonl, to_physical, ActionTier, AppApprovalMode, AuditEntry, ComputerAction,
+    ComputerUseError, ComputerUseRunner, DesktopDriver, DryRunDriver, MouseButton, PhysicalPoint,
+    PolicyDecision, SafetyPolicy, ScreenPoint, ScreenRect, ScreenshotFrame, ScreenshotScale,
+    TargetContext,
 };
 
 fn bounds() -> ScreenRect {
@@ -565,9 +566,10 @@ fn virtual_wait_duration_limit_stops_batch() {
     let report = run(&mut driver, &p, &actions, &target(), false).unwrap();
     assert_eq!(report.stopped_reason.as_deref(), Some("duration_limit"));
     assert_eq!(
-        report.executed, 1,
-        "the move after the long wait must not run"
+        report.executed, 0,
+        "ADR-185: an over-budget wait is gated before execution, not counted"
     );
+    assert!(driver.executed.is_empty());
 }
 
 #[test]
@@ -646,4 +648,140 @@ fn audit_jsonl_round_trip_and_append() {
     let read = std::fs::read_to_string(&path).unwrap();
     assert_eq!(from_jsonl(&read).unwrap(), entries);
     let _ = std::fs::remove_file(&path);
+}
+
+// ---------- (k) ADR-185 hostile dry-run shapes ----------
+
+#[test]
+fn strict_plan_shapes_refuse_unknown_fields() {
+    // A typo'd/extra action field simulates a different batch than
+    // stated; serde alone would ignore it.
+    let err = parse_actions_value(&serde_json::json!([
+        { "type": "click", "button": "left", "x": 1, "y": 2, "buton": "right" }
+    ]))
+    .unwrap_err();
+    assert!(err.contains("buton"), "{err}");
+    assert!(parse_actions_value(&serde_json::json!([{ "type": "screenshot", "x": 1 }])).is_err());
+    assert!(parse_actions_value(&serde_json::json!([{ "type": "teleport" }])).is_err());
+    assert!(parse_actions_value(&serde_json::json!({ "type": "screenshot" })).is_err());
+    // A typo'd sensitive flag beside the real one is refused, never
+    // silently dropped.
+    assert!(parse_target_value(&serde_json::json!({
+        "app_name": "TestApp", "window_title": "Doc", "domain": null,
+        "field_hint": null, "is_password_or_payment": false,
+        "is_password_or_paymentt": true
+    }))
+    .is_err());
+    let ok = parse_actions_value(&serde_json::json!([{ "type": "wait", "ms": 5 }])).unwrap();
+    assert_eq!(ok, vec![ComputerAction::Wait { ms: 5 }]);
+}
+
+#[test]
+fn sensitive_markers_cover_passcode_app_and_domain_without_substring_false_positives() {
+    let mut t = target();
+    t.field_hint = Some("enter your passcode".to_string());
+    assert!(is_sensitive_target(&t));
+    let mut t = target();
+    t.app_name = "Example Bank".to_string();
+    assert!(is_sensitive_target(&t), "app name is target evidence");
+    let mut t = target();
+    t.domain = Some("checkout.example.com".to_string());
+    assert!(is_sensitive_target(&t), "domain is target evidence");
+    let mut t = target();
+    t.field_hint = Some("enter PIN".to_string());
+    assert!(is_sensitive_target(&t));
+    // Short markers must not hide inside ordinary words.
+    let mut t = target();
+    t.window_title = "Pinterest - shipping labels".to_string();
+    assert!(!is_sensitive_target(&t));
+}
+
+#[test]
+fn case_variant_mode_duplicates_resolve_most_restrictive() {
+    let mut p = policy();
+    p.app_modes
+        .insert("TestApp".to_string(), AppApprovalMode::AutoRun);
+    p.app_modes
+        .insert("testapp".to_string(), AppApprovalMode::Disabled);
+    assert_eq!(p.mode_for("TESTAPP"), AppApprovalMode::Disabled);
+    assert_eq!(
+        p.evaluate(&click(), &target()),
+        PolicyDecision::Denied,
+        "the permissive spelling must not win by map order"
+    );
+    // Empty names are never allowlisted, even by empty entries.
+    let mut p = SafetyPolicy {
+        allowed_apps: vec![String::new()],
+        allowed_domains: vec![String::new()],
+        ..SafetyPolicy::default()
+    };
+    assert!(!p.app_allowed(""));
+    assert!(!p.domain_allowed(Some("")));
+    assert!(!p.app_allowed(" TestApp "));
+    p.allowed_apps = vec![" TestApp ".to_string()];
+    assert!(p.app_allowed("testapp"), "trimmed case-insensitive match");
+}
+
+#[test]
+fn empty_batch_and_unbounded_magnitudes_fail_closed() {
+    let mut driver = DryRunDriver::new(target());
+    assert!(run(&mut driver, &policy(), &[], &target(), true).is_err());
+    assert_eq!(
+        policy().preflight(&[], &target()).decision,
+        PolicyDecision::Denied
+    );
+    for action in [
+        ComputerAction::Scroll {
+            x: 1.0,
+            y: 1.0,
+            dx: 1e308,
+            dy: 0.0,
+        },
+        ComputerAction::Keypress {
+            keys: vec!["a".to_string(); 17],
+        },
+        ComputerAction::Keypress {
+            keys: vec!["ctrl\n".to_string()],
+        },
+        ComputerAction::Type {
+            text: "x".repeat(100_001),
+        },
+        ComputerAction::Takeover {
+            reason: "  ".to_string(),
+        },
+    ] {
+        assert!(
+            action.validate(&scale(), &bounds()).is_err(),
+            "{action:?} must refuse"
+        );
+    }
+    // Cost arithmetic must not overflow-wrap into the budget.
+    let mut p = policy();
+    p.cost_per_action_micros = u64::MAX;
+    p.max_cost_micros = u64::MAX;
+    let mut driver = DryRunDriver::new(target());
+    let report = run(&mut driver, &p, &[click(), click()], &target(), true).unwrap();
+    assert_eq!(report.executed, 1);
+    assert_eq!(report.stopped_reason.as_deref(), Some("cost_limit"));
+}
+
+#[test]
+fn audit_log_redacts_typed_text_and_keys() {
+    let mut driver = DryRunDriver::new(target());
+    let actions = vec![
+        ComputerAction::Type {
+            text: "hunter2-secret".to_string(),
+        },
+        ComputerAction::Keypress {
+            keys: vec!["h".to_string(), "u".to_string()],
+        },
+    ];
+    let report = run(&mut driver, &policy(), &actions, &target(), true).unwrap();
+    assert_eq!(report.executed, 2);
+    let log = to_jsonl(&report.audit);
+    assert!(!log.contains("hunter2"), "typed text leaked: {log}");
+    assert!(log.contains("<redacted 14 chars>"), "{log}");
+    assert!(log.contains("<redacted 2 keys>"), "{log}");
+    // The driver still received the real actions.
+    assert_eq!(driver.executed, actions);
 }

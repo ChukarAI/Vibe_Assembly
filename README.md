@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1198 tests in the workspace (1196 passing locally; the 2
+**Current status:** 1209 tests in the workspace (1207 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -394,10 +394,12 @@ Chat / Architect remains a hard read-only boundary.
 | `reset` | Reset volatile `.ai/` state to pristine template defaults |
 | `up` | Ensure Vibe Router + Vibe Local readiness, report authentication status, and discover LAN workers |
 | `repomap` | Print the token-budgeted, hash-anchored repository symbol map |
+| `graph` | Dependency graph: import/call edges, cycles, dead-code candidates, symbol path |
+| `sync export\|import\|inspect` | Local-first sync bundle (beta): conversations, run metadata, workspace manifest in one checksummed file |
 | `diagnose` | Run compiler checks and pinpoint errors to block hashes |
 | `run` | Run the harness execution loop |
 | `prompt <text>` | Run one task in a chosen mode and print the result |
-| `chat` | Start an interactive read-only architect chat |
+| `chat` | Interactive read-only architect chat (beta); `chat list\|show\|handoff` inspect persisted conversations |
 | `tui` / `top` | Launch the terminal dashboard with mode, language, and model selectors |
 | `profile` | Display detected hardware capabilities and storage strategy |
 | `session` | Inspect or mutate the transactional session DAG |
@@ -1001,7 +1003,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1198 tests (1196 passing locally; 2 pre-existing sandbox
+Current workspace: **1209 tests (1207 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

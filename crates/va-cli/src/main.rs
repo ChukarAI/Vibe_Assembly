@@ -30,8 +30,9 @@ use va_harness::chat_store::{
     new_conversation_id, ChatMessage, ChatRole, Conversation, HANDOFF_MAX_BYTES,
 };
 use va_harness::computer_use::{
-    AppApprovalMode, ComputerAction, ComputerUseRunner, DryRunDriver, PolicyDecision, SafetyPolicy,
-    ScreenRect, ScreenshotScale, TargetContext, SENSITIVE_MARKERS,
+    parse_actions_value, parse_target_value, AppApprovalMode, ComputerAction, ComputerUseRunner,
+    DryRunDriver, PolicyDecision, SafetyPolicy, ScreenRect, ScreenshotScale, TargetContext,
+    SENSITIVE_MARKERS,
 };
 use va_harness::engine::{Engine, EngineError, StagnationPolicy};
 use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
@@ -3316,23 +3317,39 @@ fn parse_cu_plan(text: &str) -> Result<CuPlan, String> {
     };
     if value.is_array() {
         plan.actions =
-            serde_json::from_value(value).map_err(|e| format!("invalid action batch: {e}"))?;
+            parse_actions_value(&value).map_err(|e| format!("invalid action batch: {e}"))?;
         return Ok(plan);
+    }
+    // ADR-185: strict plan shape. An unknown top-level or policy key
+    // is a typo that used to simulate with silent defaults (a
+    // mistyped `approved`/`policy`/`target` changed the verdict
+    // without a word); `approved` must be a boolean, not truthy.
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "plan must be an action array or a plan object".to_string())?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "target" | "actions" | "approved" | "scale" | "bounds" | "policy"
+        ) {
+            return Err(format!("unknown plan field `{key}`"));
+        }
     }
     let actions = value
         .get("actions")
         .cloned()
         .ok_or_else(|| "plan object requires an `actions` array".to_string())?;
     plan.actions =
-        serde_json::from_value(actions).map_err(|e| format!("invalid action batch: {e}"))?;
+        parse_actions_value(&actions).map_err(|e| format!("invalid action batch: {e}"))?;
     if let Some(target) = value.get("target") {
-        plan.target =
-            serde_json::from_value(target.clone()).map_err(|e| format!("invalid target: {e}"))?;
+        plan.target = parse_target_value(target).map_err(|e| format!("invalid target: {e}"))?;
     }
-    plan.approved = value
-        .get("approved")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    plan.approved = match value.get("approved") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "`approved` must be a boolean".to_string())?,
+    };
     if let Some(scale) = value.get("scale") {
         plan.scale =
             serde_json::from_value(scale.clone()).map_err(|e| format!("invalid scale: {e}"))?;
@@ -3342,6 +3359,17 @@ fn parse_cu_plan(text: &str) -> Result<CuPlan, String> {
             serde_json::from_value(bounds.clone()).map_err(|e| format!("invalid bounds: {e}"))?;
     }
     if let Some(overrides) = value.get("policy") {
+        let overrides_obj = overrides
+            .as_object()
+            .ok_or_else(|| "`policy` must be an object".to_string())?;
+        for key in overrides_obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "allowed_apps" | "allowed_domains" | "app_modes"
+            ) {
+                return Err(format!("unknown policy field `{key}`"));
+            }
+        }
         if let Some(apps) = overrides.get("allowed_apps") {
             plan.policy.allowed_apps = serde_json::from_value(apps.clone())
                 .map_err(|e| format!("invalid allowed_apps: {e}"))?;
@@ -3361,6 +3389,19 @@ fn parse_cu_plan(text: &str) -> Result<CuPlan, String> {
 }
 
 fn run_computer_use_dry_run(plan_path: &Path, json: bool) -> ExitCode {
+    // ADR-185: a plan is a small JSON document; refuse an unbounded
+    // read (a multi-GB file used to be slurped whole before parsing).
+    const MAX_PLAN_BYTES: u64 = 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(plan_path) {
+        if meta.len() > MAX_PLAN_BYTES {
+            eprintln!(
+                "❌ Plan {} is {} bytes; the cap is {MAX_PLAN_BYTES}",
+                plan_path.display(),
+                meta.len()
+            );
+            return ExitCode::from(1);
+        }
+    }
     let text = match std::fs::read_to_string(plan_path) {
         Ok(t) => t,
         Err(e) => {
@@ -3418,8 +3459,15 @@ fn run_computer_use_dry_run(plan_path: &Path, json: bool) -> ExitCode {
             ),
         };
     let mut reasons = preflight.reasons.clone();
+    if plan.approved {
+        // The preflight needs-approval reason is answered by the
+        // approval; reporting it beside an executed batch is stale.
+        reasons.retain(|r| !r.contains("require approval"));
+    }
     if let Some(e) = &error {
-        reasons.push(e.clone());
+        if !reasons.contains(e) {
+            reasons.push(e.clone());
+        }
     }
     if json {
         println!(
@@ -3450,7 +3498,17 @@ fn run_computer_use_dry_run(plan_path: &Path, json: bool) -> ExitCode {
             println!("  Stopped: {reason}");
         }
     }
-    if verdict == PolicyDecision::Denied.as_str() {
+    // ADR-185: a batch that stopped early (budget, driver,
+    // verification, abort) is not a success exit even though the
+    // policy verdict was allowed; needs_approval/takeover_required
+    // are verdicts, not failures, and keep exit 0.
+    let stopped_early = matches!(
+        stopped_reason.as_deref(),
+        Some("duration_limit" | "cost_limit" | "verification_failed" | "aborted")
+    ) || stopped_reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with("driver_failed"));
+    if verdict == PolicyDecision::Denied.as_str() || stopped_early {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
