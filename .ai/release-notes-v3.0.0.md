@@ -212,6 +212,12 @@ and the MCP-first agent binary.
   absent deterministically rejects completion with the fix named,
   instead of the review accepting `30.0` it never saw printed.
   Empty `runs` lists carry a derived `next_action`.
+- **Deterministic rejection feedback (ADR-161)** — deterministic
+  missing items (task literals, unapplied flags, exact-output
+  format) now reach the coder verbatim, bounded, with the exact
+  suspect line and a worked fix shape, instead of only the Boss
+  planner whose replan consumed them; wave 75's coder was
+  rejected three times on a criterion it never saw.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

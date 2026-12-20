@@ -750,6 +750,16 @@ pub struct LiveRouterPlanner {
     /// appended to the task text itself, so the code prompt's TASK
     /// section and `task_inlined()` are untouched.
     pending_completion_missing: Vec<String>,
+    /// ADR-161: the deterministic subset of the latest
+    /// rejecting review's missing items (ADR-126/134/160),
+    /// kept after `boss_plan` consumes the planner-only list
+    /// so the coder prompt carries the rejection verbatim —
+    /// wave 75's coder was rejected three times on the format
+    /// criterion without ever seeing it: the Boss was the only
+    /// reader, and its paraphrase lost the fix shape. Cleared
+    /// when patches land (the next review recomputes it) and
+    /// on an accepting review.
+    pending_deterministic_missing: Vec<String>,
     /// ADR-126: planning-scope aborts converted into a bounded
     /// Boss replan in this segment. A coder/debug abort that
     /// proves the root cause lives in an existing file outside
@@ -1343,6 +1353,7 @@ impl LiveRouterPlanner {
             completion_reviews: 0,
             completion_review_rejections: 0,
             pending_completion_missing: Vec::new(),
+            pending_deterministic_missing: Vec::new(),
             scope_replans: 0,
             slice_expansion_identifiers: Vec::new(),
             pending_actions: VecDeque::new(),
@@ -1991,6 +2002,7 @@ impl LiveRouterPlanner {
         self.completion_reviews = 0;
         self.completion_review_rejections = 0;
         self.pending_completion_missing.clear();
+        self.pending_deterministic_missing.clear();
         self.scope_replans = 0;
         self.slice_expansion_identifiers.clear();
         self.pending_actions.clear();
@@ -4183,7 +4195,10 @@ impl LiveRouterPlanner {
                 "COMPLETION REVIEW — still missing:\n{items}\n\
                  A completion review judged the TASK incomplete for the items above. \
                  Plan the next step to implement exactly those missing items; do not \
-                 reply done:true while any of them is still missing.\n\n"
+                 reply done:true while any of them is still missing. When an item \
+                 names a file/line and a fix shape, target that file and keep the \
+                 fix shape verbatim in the step — the coder also receives these \
+                 items unchanged, so paraphrasing them away only loses the fix.\n\n"
             )
         };
         // The Boss plans with the workspace inventory in view
@@ -5842,6 +5857,42 @@ impl LiveRouterPlanner {
         }
     }
 
+    /// ADR-161: the deterministic rejection items as the
+    /// coder sees them — exact failing line and worked fix
+    /// shape included, hard-bounded (<=1536 chars, truncation
+    /// stated). The Boss-only delivery lost wave 75's format
+    /// fix three times; the coder is the one who must land it.
+    fn deterministic_rejection_section(&self) -> String {
+        if self.pending_deterministic_missing.is_empty() {
+            return String::new();
+        }
+        let items = self
+            .pending_deterministic_missing
+            .iter()
+            .take(4)
+            .map(|item| format!("- {item}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let extra = if self.pending_deterministic_missing.len() > 4 {
+            format!(
+                "\n- (+{} more deterministic item(s))",
+                self.pending_deterministic_missing.len() - 4
+            )
+        } else {
+            String::new()
+        };
+        let section = format!(
+            "\nDETERMINISTIC REJECTION (a completion review already rejected this work on the item(s) below, checked in source, not by opinion — apply the named fix shape in place, adapting names to this code; do not add an unused specifier/literal/read elsewhere just to satisfy the check, and do not reply done:true while an item is unaddressed)\n{items}{extra}\n"
+        );
+        if section.chars().count() > 1536 {
+            let mut cut: String = section.chars().take(1490).collect();
+            cut.push_str("\n[deterministic rejection truncated]\n");
+            cut
+        } else {
+            section
+        }
+    }
+
     fn code_prompt(&mut self, session: &Session) -> Result<String, EngineError> {
         // ADR-076: one content form per file, never both. When the
         // whole file is shown (reference inline or rewrite offer)
@@ -6488,6 +6539,13 @@ impl LiveRouterPlanner {
         // Empty otherwise, so first-pass and stagnation prompts
         // stay byte-identical; appended after the volatile
         // tail, so the ADR-107 stable prefix is untouched.
+        // ADR-161: deterministic rejection feedback reaches
+        // the coder verbatim (bounded), after the failure
+        // evidence, before the repair reminder's recency.
+        // Empty unless a review just rejected on a
+        // deterministic criterion, so ordinary prompts are
+        // byte-identical.
+        diagnostics.push_str(&self.deterministic_rejection_section());
         diagnostics.push_str(&self.repair_reminder_section());
         let test_section = if adds_tests {
             test_guidance_section(
@@ -7647,6 +7705,11 @@ impl LiveRouterPlanner {
                 })
             }
             CodeOutcome::Actions(patches) => {
+                // ADR-161: patches landed against the rejection;
+                // the next review recomputes the deterministic
+                // items, so the stale feedback must not ride
+                // later steps.
+                self.pending_deterministic_missing.clear();
                 self.verification_emitted = false;
                 self.canonical_verification_emitted = false;
                 self.canonical_test_emitted = false;
@@ -9313,7 +9376,13 @@ impl LiveRouterPlanner {
             missing_task_literal_criteria(&self.task_text(), &self.config.repo_root)
                 .into_iter()
                 .map(|criterion| {
-                    format!("task literal `{criterion}` is absent from the workspace source")
+                    // ADR-161: teach the fix shape, bounded —
+                    // absence alone did not tell the coder where
+                    // the literal must live to count.
+                    format!(
+                        "task literal `{}` is absent from the workspace source — fix shape: add non-test code that actually constructs/uses it exactly, e.g. the demanded line itself in the entry point or implementation (a comment, README, or test-only mention does not count)",
+                        truncate_chars(&criterion, 160)
+                    )
                 })
                 .collect();
         deterministic_missing.extend(missing_task_flag_criteria(&flag_evidence));
@@ -9439,6 +9508,7 @@ impl LiveRouterPlanner {
             expanded = true;
         };
         if complete {
+            self.pending_deterministic_missing.clear();
             return Ok(Action::Done);
         }
         self.completion_review_rejections += 1;
@@ -9455,6 +9525,9 @@ impl LiveRouterPlanner {
         // check runs; the canonical check/test flags stand until
         // patches land, at which point `code_action` resets all
         // three and the whole gate re-runs before the next review.
+        // ADR-161: the deterministic subset survives the Boss
+        // replan and rides the coder prompt verbatim.
+        self.pending_deterministic_missing = deterministic_missing;
         self.pending_completion_missing = missing;
         self.boss_done = false;
         self.plan_targets.clear();
@@ -11479,7 +11552,7 @@ fn missing_task_literal_criteria(task: &str, root: &Path) -> Vec<String> {
     if remaining.is_empty() {
         return Vec::new();
     }
-    scan_workspace_source(root, &mut |content| {
+    scan_workspace_source(root, &mut |_rel, content| {
         let normalized = normalize_literal(content);
         remaining.retain(|criterion| !literal_present(criterion, &normalized));
         remaining.is_empty()
@@ -11493,7 +11566,7 @@ fn missing_task_literal_criteria(task: &str, root: &Path) -> Vec<String> {
 /// symlinks, prose excluded so a README quoting the task
 /// cannot satisfy a code criterion). The visitor returns
 /// true when it needs no more files.
-fn scan_workspace_source(root: &Path, visit: &mut dyn FnMut(&str) -> bool) {
+fn scan_workspace_source(root: &Path, visit: &mut dyn FnMut(&Path, &str) -> bool) {
     let mut visited = 0usize;
     let mut read_total = 0u64;
     let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
@@ -11530,7 +11603,7 @@ fn scan_workspace_source(root: &Path, visit: &mut dyn FnMut(&str) -> bool) {
                 }
                 read_total += meta.len();
                 if let Ok(content) = std::fs::read_to_string(root.join(&rel)) {
-                    if visit(&content) {
+                    if visit(&rel, &content) {
                         return;
                     }
                 }
@@ -11690,25 +11763,80 @@ fn contains_standalone(haystack: &str, needle: &str) -> bool {
     })
 }
 
-/// ADR-160: exact-output format criteria with no formatting
-/// machinery anywhere in workspace source, phrased as the
-/// fix (ADR-133) for the Boss replan the rejection triggers.
+/// ADR-161: the first source line that plausibly prints the
+/// demanded decimal plainly — a print/format line carrying a
+/// bare `{}` (the `{}.{}"` cents shape first). Deterministic
+/// and labelled a suspect, never claimed as proof: naming
+/// the exact line is what the wave-75 feedback lacked, so
+/// the coder re-printed plainly three times.
+fn plain_print_suspect(content: &str) -> Option<(usize, String)> {
+    let mut fallback: Option<(usize, String)> = None;
+    for (index, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        let prints = [
+            "println!",
+            "print!",
+            "format!",
+            "print(",
+            "printf",
+            "console.log",
+        ]
+        .iter()
+        .any(|token| line.contains(token));
+        if !prints || !line.contains("{}") {
+            continue;
+        }
+        let found = (index + 1, truncate_chars(line, 140));
+        if line.contains("{}.") {
+            return Some(found);
+        }
+        if fallback.is_none() {
+            fallback = Some(found);
+        }
+    }
+    fallback
+}
+
+/// ADR-160/161: exact-output format criteria with no
+/// formatting machinery anywhere in workspace source,
+/// phrased as the fix (ADR-133) with the exact suspect line
+/// and a worked before/after shape, bounded — absence plus
+/// a specifier name was not enough for the coder to land it
+/// in three rejections (wave 75).
 fn missing_task_format_criteria(task: &str, root: &Path) -> Vec<String> {
     let mut remaining = task_format_criteria(task);
     if remaining.is_empty() {
         return Vec::new();
     }
-    scan_workspace_source(root, &mut |content| {
+    let mut suspect: Option<String> = None;
+    scan_workspace_source(root, &mut |rel, content| {
+        if suspect.is_none() {
+            if let Some((line_no, line)) = plain_print_suspect(content) {
+                suspect = Some(format!("{}:{line_no}: `{line}`", display_rel_path(rel)));
+            }
+        }
         remaining.retain(|criterion| !format_precision_present(criterion, content));
         remaining.is_empty()
     });
     remaining
         .iter()
         .map(|criterion| {
-            format!(
-                "exact output `{}` needs fixed {}-decimal formatting (e.g. `{{:.{}}}` or a zero-padded fraction `{{:0{}}}`); no such format specifier exists in the workspace source, so a plain print drops trailing zeros",
-                criterion.example, criterion.precision, criterion.precision, criterion.precision
-            )
+            let p = criterion.precision;
+            // Label of the demanded line (`travel: ` in
+            // `travel: 30.00`) so the example snippet prints
+            // the demanded shape, not an abstract one.
+            let label_end = criterion
+                .example
+                .find(|c: char| c.is_ascii_digit())
+                .unwrap_or(0);
+            let label = &criterion.example[..label_end];
+            let suspect_note = match &suspect {
+                Some(found) => format!(" suspect plain-print line {found};"),
+                None => String::new(),
+            };
+            let float_snippet = format!("println!(\"{label}{{:.{p}}}\", value)");
+            let cents_snippet = format!("format!(\"{{}}.{{:0{p}}}\", cents / {}, cents % {})", 10usize.pow(p as u32), 10usize.pow(p as u32));
+            format!("exact output `{}` needs fixed {p}-decimal formatting;{suspect_note} fix shape: change that print in place to `{float_snippet}` (float), or for integer cents `{cents_snippet}` — every line printing this value, not an unused specifier elsewhere; a plain print drops trailing zeros (30.0 for 30.00)", criterion.example)
         })
         .collect()
 }
@@ -12476,9 +12604,13 @@ fn missing_task_flag_criteria(evidence: &[TaskFlagEvidence]) -> Vec<String> {
         .map(|item| {
             format!(
                 "task flag `--{}` is parsed but its value is never read in \
-                 non-test code ({}) — apply the parsed value in the code path \
-                 it controls, not only in the parser or its tests",
-                item.flag, item.detail
+                 non-test code ({}) — fix shape: read the field where the \
+                 behaviour happens, e.g. `if let Some(n) = {} {{ /* apply n: \
+                 truncate/filter/limit the output */ }}` in the dispatch/listing \
+                 path, not only in the parser or its tests",
+                item.flag,
+                item.detail,
+                item.flag.replace('-', "_")
             )
         })
         .collect()
@@ -23726,6 +23858,48 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_rejection_reaches_the_coder_verbatim_bounded() {
+        // ADR-161, the wave-75 loss: deterministic missing
+        // items reached only the Boss and were consumed by
+        // its replan, so the coder was rejected three times
+        // on a criterion it never saw. The coder prompt now
+        // carries them verbatim (exact line + fix shape),
+        // hard-bounded; no rejection = byte-identical prompt.
+        let root = broken_lib_root("deterministic-rejection");
+        let (port, server, _bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        let session = Session::new();
+        let clean = planner.code_prompt(&session).expect("code prompt");
+        assert!(
+            !clean.contains("DETERMINISTIC REJECTION"),
+            "no rejection, no section: {clean}"
+        );
+        planner.pending_deterministic_missing = vec![
+            "exact output `travel: 30.00` needs fixed 2-decimal formatting; suspect plain-print line src/report.rs:7: `format!(\"{}.{}\", c / 100, c % 100)`; fix shape: `format!(\"{}.{:02}\", cents / 100, cents % 100)`"
+                .to_string(),
+        ];
+        let prompt = planner.code_prompt(&session).expect("code prompt");
+        for needle in [
+            "DETERMINISTIC REJECTION",
+            "src/report.rs:7",
+            "{}.{:02}",
+            "do not reply done:true while an item is unaddressed",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
+        }
+        // Bounded even with many huge items; truncation stated.
+        planner.pending_deterministic_missing = (0..9)
+            .map(|i| format!("item {i} {}", "x".repeat(900)))
+            .collect();
+        let section = planner.deterministic_rejection_section();
+        assert!(section.chars().count() <= 1536, "{}", section.len());
+        assert!(section.contains("truncated"), "{section}");
+        let _ = server;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn repair_reminder_is_hard_capped() {
         // ADR-137: a huge task and many changed files cannot
         // grow the reminder into a second prompt; truncation
@@ -27593,6 +27767,20 @@ mod tests {
         assert_eq!(missing.len(), 1, "{missing:?}");
         assert!(missing[0].contains("food: 12.50"), "{missing:?}");
         assert!(missing[0].contains("{:.2}"), "{missing:?}");
+        // ADR-161: exact suspect line + worked fix shape.
+        assert!(
+            missing[0].contains("src/report.rs:1:"),
+            "suspect line named: {missing:?}"
+        );
+        assert!(
+            missing[0].contains("{}.{:02}") && missing[0].contains("cents / 100"),
+            "cents fix shape: {missing:?}"
+        );
+        assert!(
+            missing[0].contains("food: {:.2}"),
+            "labelled snippet: {missing:?}"
+        );
+        assert!(missing[0].chars().count() <= 560, "bounded: {missing:?}");
         for ok in [
             "pub fn f(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
             "pub fn f(c: i64) -> String { format!(\"{}.{:02}\", c / 100, c % 100) }",
@@ -27645,6 +27833,11 @@ mod tests {
         let missing = missing_task_flag_criteria(&task_flag_evidence(task, &root));
         assert_eq!(missing.len(), 1, "{missing:?}");
         assert!(missing[0].contains("--limit"), "{missing:?}");
+        // ADR-161: worked read-the-field fix shape.
+        assert!(
+            missing[0].contains("if let Some(n) = limit"),
+            "flag fix shape: {missing:?}"
+        );
 
         // Destructured but unused: still absent.
         write_main(
