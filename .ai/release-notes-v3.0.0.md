@@ -199,6 +199,13 @@ and the MCP-first agent binary.
   now requires the identical captured failure fingerprint. Eval
   `--out` checkpoints the partial report after every attempt, and plan
   results (CLI and MCP) carry a derived `next_action`.
+- **Prompt-byte diet (ADR-159)** — Boss planning rules were 71% of
+  every Boss prompt and sat behind volatile evidence where prefix
+  caching cannot hit; the stable head (TASK + schema + compressed
+  rules) now leads at 2,778 B vs 4,240 B deterministic, conditional
+  rules ride only with their section, and doctor carries a derived
+  `next_action`. Expensive-fixture A/B repeat 3: 69,814 vs 70,903
+  prompt bytes per pass (14/15 vs 15/15; sample noise stated).
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

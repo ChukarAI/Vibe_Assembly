@@ -2849,10 +2849,18 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             };
             let failed = checks.iter().any(|c| c.status == "fail")
                 || probe_report.as_ref().is_some_and(|p| p.failed);
+            // ADR-159 cold-drive: doctor was the one surface in
+            // the init -> doctor -> run flow with no next_action;
+            // a passing doctor left the caller guessing the run
+            // command from help.
+            let (next_action, next_detail) =
+                doctor_next_action(&checks, probe_report.as_ref().is_some_and(|p| p.failed));
             if *json {
                 let mut doc = serde_json::json!({
                     "checks": checks,
                     "failed": failed,
+                    "next_action": next_action,
+                    "next_action_detail": next_detail,
                 });
                 if let Some(message) = &offer_message {
                     doc["local_offer"] = serde_json::Value::String(message.clone());
@@ -2927,6 +2935,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     }
                 }
                 println!();
+                println!("   next action: {next_action} — {next_detail}");
             }
             if failed {
                 ExitCode::from(1)
@@ -3039,6 +3048,38 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             ExitCode::SUCCESS
         }
     }
+}
+
+/// What `doctor` tells its caller to do next (ADR-159): the
+/// first failing check's fix when one failed, the exact first
+/// run command when every check passed. A probe failure with
+/// passing checks names the probe, not a guessed check.
+pub fn doctor_next_action(
+    checks: &[crate::doctor::DoctorCheck],
+    probe_failed: bool,
+) -> (String, String) {
+    if let Some(check) = checks.iter().find(|c| c.status == "fail") {
+        let fix = check.fix.clone().unwrap_or_else(|| check.detail.clone());
+        return (
+            "fix_doctor_check".to_string(),
+            format!(
+                "check `{}` failed: {fix}; then re-run `vibe-assembly-agent doctor --json`",
+                check.name
+            ),
+        );
+    }
+    if probe_failed {
+        return (
+            "fix_doctor_probe".to_string(),
+            "checks pass but a role probe completion failed; see the probe report above, fix that model/endpoint, then re-run `vibe-assembly-agent doctor --probe --json`"
+                .to_string(),
+        );
+    }
+    (
+        "run_task".to_string(),
+        "workspace is ready: `vibe-assembly-agent run --task \"<task>\"` runs one task through the loop; `vibe-assembly-agent plan-create --help` starts a multi-step plan instead"
+            .to_string(),
+    )
 }
 
 /// What `up` tells a first-time caller to do next (ADR-152).
@@ -4128,5 +4169,32 @@ mod tests {
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
         assert!(detail.contains("only probes"), "{detail}");
+    }
+
+    #[test]
+    fn doctor_next_action_names_fix_or_first_run() {
+        // ADR-159 cold-drive: init -> doctor -> run had no
+        // next_action at the doctor step.
+        let pass = crate::doctor::DoctorCheck {
+            name: "workspace_initialised",
+            status: "pass",
+            detail: "ok".to_string(),
+            fix: None,
+        };
+        let (action, detail) = doctor_next_action(std::slice::from_ref(&pass), false);
+        assert_eq!(action, "run_task");
+        assert!(detail.contains("run --task"), "{detail}");
+        let fail = crate::doctor::DoctorCheck {
+            name: "router_reachable",
+            status: "fail",
+            detail: "no answer".to_string(),
+            fix: Some("start the Router".to_string()),
+        };
+        let (action, detail) = doctor_next_action(&[pass, fail], false);
+        assert_eq!(action, "fix_doctor_check");
+        assert!(detail.contains("router_reachable"), "{detail}");
+        assert!(detail.contains("start the Router"), "{detail}");
+        let (action, _) = doctor_next_action(&[], true);
+        assert_eq!(action, "fix_doctor_probe");
     }
 }

@@ -4254,28 +4254,27 @@ impl LiveRouterPlanner {
         let recipes = discover_recipes(&self.config.repo_root)
             .map_err(|e| EngineError::Aborted(format!("recipe catalog refused: {e}")))?;
         let catalog_section = render_catalog(&recipes);
+        // ADR-159: stable head first (TASK + schema + compressed
+        // rules, prefix-cacheable across rounds), volatile
+        // evidence after. The blast-radius instruction rides
+        // only with a present BLAST RADIUS section.
+        let blast_rule = if edge_section.is_empty() {
+            ""
+        } else {
+            "Keep BLAST RADIUS must-consider files in one step when the cap allows; follow its ATOMIC SUGGESTION when present; never guess an ambiguous target.\n"
+        };
         let prompt = format!(
-            "TASK\n{}\n\n{}{}{}{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
-             REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n{}\
-             SESSION CONTEXT\n{}\n\n{}\n\
-             Your job: identify the files and exact blocks needed for the next step of the task.\n\
-             Reply with JSON only, no prose, using this schema:\n\
-             {}\n\
-             Rules:\n\
-             - `block_hash` is the 4-hex short hash from the repository map.\n\
-             - Never invent a hash; copy it from the map.\n\
-             - Plan steps only for work the WORKSPACE FILES inventory shows is missing or stub-sized. Do not plan steps for a file that already looks complete unless the TASK demands changing it.\n\
-             - If a still-missing section is present above, the plan must target exactly those items.\n\
-             - Step size: at most {max_targets} targets across at most {max_files} file(s) in one step (coder tier: {code_tier}). Plan finer steps than that when the work allows; targets past the cap are deferred to later steps, not executed now.\n\
-             - When BLAST RADIUS is present, its must-consider files are the graph-decided scope: keep them in the same step when the cap allows, follow its ATOMIC SUGGESTION when present, and never guess an ambiguous target.\n\
-             - Orient via graph first: reply {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries); plan from the bounded answer. Ambiguous claims no target. For flow questions (how A reaches B) use {{\"kind\":\"path\",\"target\":\"A\",\"to\":\"B\",\"depth\":4}} (exact/resolved hops only).\n\
-             - Finder (search-only, last resort): when the graph cannot answer where something lives — a string literal, config key, error message, comment, or which same-named definition the task means — reply {{\"finder\":{{\"question\":\"one narrow location question\",\"terms\":[\"literal search term\"]}}}} with no targets. A deterministic sweep finds candidates, a cheap finder model ranks them, and only workspace-verified file:line locations come back. At most one dispatch per planning round, {MAX_FINDER_CALLS_PER_RUN} dispatches per run; never dispatch for a symbol the graph can resolve.\n\
-             - Atomic change: if the TASK changes a function signature, an enum variant, or renames a symbol used in other files (definition + sites must compile together; a split rename leaves stale imports), declare \"atomic\":{{\"symbol\":\"<defined function/type name>\",\"files\":[definition file + EVERY caller/match-site file]}} and target every atomic file in this one plan; caps raise for this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Every atomic file must be linked to the symbol (graph edge or reference); an unrelated or over-cap atomic declaration is rejected. Otherwise reply \"atomic\":null. Graph_query first only if you do not know the sites. A partial signature/variant change does not compile, so never plan only some of the sites.\n\
-             - Parallel independent step: when this step's targets sit in different files that do not depend on each other (no shared symbols, neither file uses the other), reply \"parallel\":true and the coder calls run concurrently, one per file; the graph verifies independence and an unproven mark simply stays serial. Otherwise reply \"parallel\":false. Never mark an atomic step parallel.\n\
-             - Slice spec: declare this step's terms as \"spec\":{{\"success\":\"<one command that must pass for this slice, or null>\",\"retry\":\"standard|escalate_early|persist|abort_on_failure\"}} or \"spec\":null for the standing terms (canonical gate, standard retry: escalate at 3 consecutive gate failures, stop at 5). escalate_early escalates at 2 and stops at 4 (risky slice); persist escalates at 4 and stops at 7 (slow-converging mechanical change); abort_on_failure stops at the first gate failure with no repair round (probe slice). The harness stamps the wire/termination contract refs itself; never invent them. Leave the legacy \"verify\" null always — spec.success is the only success-check field; never declare both.\n\
-             - If the task is already complete, reply {{\"done\":true}}.\n\
-             - If the ticket requires no code change, reply {{\"done\":true}}.\n",
-            self.task_text(),
+            "{}\n{}{}{}{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
+             REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n{}{}\
+             SESSION CONTEXT\n{}\n\n{}\n",
+            boss_plan_head(
+                &self.task_text(),
+                max_targets,
+                max_files,
+                code_tier,
+                atomic_max_targets,
+                atomic_max_files,
+            ),
             completion_missing_section,
             atomic_failure_section,
             checkpoint_restore_section,
@@ -4285,10 +4284,10 @@ impl LiveRouterPlanner {
             self.workspace_inventory(session, InventoryEvidence::Lean),
             self.repomap_rendered.as_deref().unwrap_or(""),
             edge_section,
+            blast_rule,
             // ADR-053: write prompts omit recorded abort thoughts.
             surface.render_for_write_prompt(&working_set),
             catalog_section,
-            BOSS_PLAN_SCHEMA,
         );
 
         // ADR-058: the plan reply goes through the same
@@ -13160,6 +13159,50 @@ fn malformed_read_detail(value: &Value) -> String {
             Some(_) => "the read request's \"file\" was whitespace only".to_string(),
         },
     }
+}
+
+/// ADR-159: the Boss plan prompt's stable head — TASK, schema
+/// and rules, byte-identical across every planning round and
+/// follow-up of a run (caps and tier are run-constant), so it
+/// leads the prompt for provider prefix caching exactly like
+/// the code prompt's ADR-107 head; volatile evidence
+/// (inventory, map, session) follows. Wave-73 eval accounting
+/// (206 Boss calls, 5,484 user B/call) decomposed to ~3.9 KB
+/// of rules repeated per call against ~1.1 KB of evidence:
+/// the rules were 71% of the Boss user prompt and ~30% of all
+/// prompt bytes in the run. The rules below keep every
+/// load-bearing semantic (hash addressing, caps, each optional
+/// declaration's trigger, shape, budget and rejection terms)
+/// at ~2.3 KB; mechanism explanations the Boss cannot act on
+/// (sweep/rank internals, repeated compile rationale) are
+/// gone. Two rules left the head entirely: the still-missing
+/// rule duplicated its own section's instruction, and the
+/// blast-radius rule now rides only with a present BLAST
+/// RADIUS section instead of taxing every call.
+fn boss_plan_head(
+    task: &str,
+    max_targets: usize,
+    max_files: usize,
+    code_tier: StrengthTier,
+    atomic_max_targets: usize,
+    atomic_max_files: usize,
+) -> String {
+    format!(
+        "TASK\n{task}\n\n\
+         Your job: identify the files and exact blocks needed for the next step of the task.\n\
+         Reply with JSON only, no prose, using this schema:\n\
+         {BOSS_PLAN_SCHEMA}\n\
+         Rules:\n\
+         - `block_hash` is the 4-hex hash from the repository map below; copy it, never invent one.\n\
+         - Plan steps only for work the WORKSPACE FILES inventory shows is missing or stub-sized; skip complete-looking files unless the TASK demands changing them.\n\
+         - Step size: at most {max_targets} targets across at most {max_files} file(s) (coder tier: {code_tier}); plan finer when possible, excess targets defer to later steps.\n\
+         - Orient via graph first: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries). Ambiguous claims no target. Flow: {{\"kind\":\"path\",\"target\":\"A\",\"to\":\"B\",\"depth\":4}}, exact/resolved hops only.\n\
+         - Finder (search-only, last resort; never for a graph-resolvable symbol): for a string literal, config key, error message, comment, or same-named definition the graph cannot place, {{\"finder\":{{\"question\":\"one narrow location question\",\"terms\":[\"literal search term\"]}}}} with no targets; verified file:line locations only come back. One dispatch per planning round, {MAX_FINDER_CALLS_PER_RUN} per run.\n\
+         - Atomic: a signature/variant change or cross-file rename (definition + sites compile together or not at all) declares \"atomic\":{{\"symbol\":\"<defined name>\",\"files\":[definition + EVERY caller/match-site file]}} and targets every atomic file in this plan; caps raise this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Each atomic file must link to the symbol (graph edge/reference) or the declaration is rejected. Otherwise \"atomic\":null. Graph first only if sites are unknown; never plan some sites only.\n\
+         - Parallel: targets in different, mutually independent files (no shared symbols, neither uses the other) may reply \"parallel\":true (concurrent coder calls, one per file; graph verifies, unproven stays serial). Otherwise \"parallel\":false; never parallel an atomic step.\n\
+         - Slice spec: \"spec\":{{\"success\":\"<command that must pass for this slice, or null>\",\"retry\":\"standard|escalate_early|persist|abort_on_failure\"}}, or \"spec\":null for standing terms (canonical gate; standard escalates at 3 gate failures, stops at 5; escalate_early 2/4; persist 4/7; abort_on_failure stops at the first). Harness stamps contract refs itself, never invent them. Legacy \"verify\" always null, never declare both.\n\
+         - Task complete or no code change required: {{\"done\":true}}.\n"
+    )
 }
 
 /// Truncate to at most `max` chars, with an ellipsis when cut —
@@ -24299,6 +24342,47 @@ mod tests {
     }
 
     #[test]
+    fn boss_plan_head_stays_within_diet_budget_and_keeps_rules() {
+        // ADR-159: the stable Boss head (TASK excluded) was
+        // ~4.16 KB of job/schema/rules repeated on every one of
+        // wave 73's 206 Boss calls; the compressed head must
+        // stay under budget and keep every load-bearing rule.
+        let head = boss_plan_head("", 3, 1, StrengthTier::Weak, 8, 4);
+        assert!(
+            head.len() <= 2_800,
+            "boss head {} bytes exceeds ADR-159 diet budget 2800",
+            head.len()
+        );
+        for kept in [
+            "never invent one",
+            "missing or stub-sized",
+            "at most 3 targets across at most 1 file(s)",
+            "graph_query",
+            "max 4 queries",
+            "Ambiguous claims no target",
+            "Finder (search-only, last resort",
+            "One dispatch per planning round, 3 per run",
+            "EVERY caller/match-site file",
+            "at most 8 targets across at most 4 files",
+            "\"atomic\":null",
+            "never plan some sites only",
+            "\"parallel\":true",
+            "never parallel an atomic step",
+            "Slice spec:",
+            "escalates at 3 gate failures, stops at 5",
+            "Legacy \"verify\" always null, never declare both",
+            "{\"done\":true}",
+        ] {
+            assert!(head.contains(kept), "boss head lost `{kept}`: {head}");
+        }
+        // Conditional rules do not tax the stable head.
+        assert!(!head.contains("BLAST RADIUS"), "{head}");
+        assert!(!head.contains("still-missing"), "{head}");
+        // Run-constant inputs render byte-identically (prefix cache).
+        assert_eq!(head, boss_plan_head("", 3, 1, StrengthTier::Weak, 8, 4));
+    }
+
+    #[test]
     fn system_prompt_sizes_stay_within_diet_budgets() {
         // ADR-078: per-role system-prompt byte budgets so the diet
         // cannot silently regress. Measured at the diet commit:
@@ -27806,6 +27890,16 @@ mod tests {
         assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
         let prompt = user_prompt_of(&bodies[0]);
         assert!(prompt.contains("WORKSPACE FILES"), "plan prompt: {prompt}");
+        // ADR-159: the stable head (TASK + schema + rules) leads;
+        // volatile inventory follows, for prefix caching.
+        let rules_at = prompt.find("Rules:").expect("rules in head");
+        let inventory_at = prompt
+            .find("WORKSPACE FILES (source")
+            .expect("inventory header");
+        assert!(
+            rules_at < inventory_at,
+            "stable head before volatile inventory: {prompt}"
+        );
         assert!(
             prompt.contains("src/main.rs — 13 bytes, 1 lines"),
             "inventory must expose the stub size: {prompt}"
@@ -27908,7 +28002,9 @@ mod tests {
         let experience_at = prompt
             .find("EXPERIENCE — previous runs in this workspace")
             .expect("experience section present");
-        let inventory_at = prompt.find("WORKSPACE FILES").expect("inventory");
+        let inventory_at = prompt
+            .find("WORKSPACE FILES (source")
+            .expect("inventory header");
         assert!(
             experience_at < inventory_at,
             "experience before inventory: {prompt}"
