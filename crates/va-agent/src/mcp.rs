@@ -41,6 +41,12 @@
 //! import-edge cycles + dead-code candidates, bounded, candidates
 //! never claimed dead).
 //!
+//! ADR-166: progressive disclosure. `tools/list` is a slim
+//! catalog (name, one-line summary, schema shape; property
+//! descriptions stripped) derived from the same full catalog that
+//! `vibe_assembly_tool_detail` serves verbatim on demand, so an
+//! agent pays for detail only for the tools it actually uses.
+//!
 //! ADR-165: workspace parity with the CLI (ADR-163). The server
 //! takes the launch directory and discovers the workspace on every
 //! call, so `init .` while it runs is picked up with no restart.
@@ -154,6 +160,569 @@ pub fn run_mcp_server(start: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The full tool catalog: every tool's complete description and
+/// argument semantics (ADR-166). This is the single source both
+/// surfaces derive from — `tools/list` serves a slim projection of
+/// it and `vibe_assembly_tool_detail` serves entries verbatim, so
+/// the two can never drift.
+fn tool_catalog() -> Value {
+    json!([
+        {
+            "name": "vibe_assembly_list_blocks",
+            "description": "List hash-anchored indentation-scoped code blocks for a file. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "Path to the file to inspect"
+                    }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "vibe_assembly_patch_block",
+            "description": "Apply a deterministic hash-anchored patch to a file block with 1-hop recovery. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Target file path" },
+                    "target_hash": { "type": "string", "description": "Block hash in hex (e.g. '3A7F' or 64-bit)" },
+                    "replacement": { "type": "string", "description": "Replacement source text" },
+                    "expected_file_hash": { "type": "integer", "description": "Optional whole-file staleness hash" }
+                },
+                "required": ["file", "target_hash", "replacement"]
+            }
+        },
+        {
+            "name": "vibe_assembly_judge_diff",
+            "description": "Evaluate a unified diff against anti-slop and minimalism rules (blocks unwrap in production, comments, churn).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "diff": { "type": "string", "description": "Unified diff text" }
+                },
+                "required": ["diff"]
+            }
+        },
+        {
+            "name": "vibe_assembly_session_dag",
+            "description": "Inspect or mutate the transactional session trajectory DAG (status, fork, rollback, compact). Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "fork", "rollback", "compact"] },
+                    "node_id": { "type": "integer", "description": "Target node ID for fork or rollback" },
+                    "reason": { "type": "string", "description": "Reason for fork" },
+                    "from_id": { "type": "integer", "description": "Start node ID for compaction" },
+                    "to_id": { "type": "integer", "description": "End node ID for compaction" },
+                    "summary": { "type": "string", "description": "Summary payload for compaction" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "vibe_assembly_auto_combo",
+            "description": "Compute optimal 6-role model allocation for Boss, Code, Debug, Judge, Chat, Agent. The model pool is the live Router's models when reachable, else .ai/model_combo.txt plus Vibe Local; the result names its source and never invents models.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "models": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of model IDs; if omitted uses the real available pool (live router, else combo file)"
+                    }
+                }
+            }
+        },
+        {
+            "name": "vibe_assembly_agent_roles",
+            "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat, finder) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth, transport_retry_budget_ms: per-step wall-clock budget for transport retries/fallbacks, 10000..=600000, default 180000; gate_exclude_packages: array of cargo workspace package names the canonical gate may skip while untouched, e.g. a heavy GUI crate — touching an excluded package or any Cargo manifest expands the terminal gate to the full workspace; absent from get output means the default). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error, a role may declare an optional \"max_tokens\" output cap (1..=131072) that wins over the 16384 default for that role, and a role may declare an optional \"call_timeout_ms\" per-call completion timeout (10000..=600000) that wins over the 180000 default for that role. get and validate work anywhere (defaults outside a workspace); set is workspace-bound and refuses outside one with next_action init_workspace. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["get", "validate", "set"], "description": "get: show the effective map; validate: check it against the live Router list; set: persist roles/limits" },
+                    "roles": { "type": "object", "description": "For set: {role: {model, effort?}} — only the given roles change" },
+                    "limits": { "type": "object", "description": "For set: {max_steps?, max_cost_micros?, run_timeout_ms?, max_depth?, transport_retry_budget_ms? (10000..=600000), gate_exclude_packages? (array of cargo package names)}" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "vibe_assembly_router_models",
+            "description": "List the models the configured Vibe Router advertises right now (GET /v1/models) with effort_levels, combo members, and free flags (a model is free when its id ends in :free or it is a member of the daily-free/free combo). Use this to choose per-role models before writing the role map. When the Router is unreachable the error is structured (code router_unreachable, with a fix in data) — follow the fix instead of guessing an endpoint.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "free_only": { "type": "boolean", "description": "Only list free models (default false)" },
+                    "models_timeout_ms": { "type": "integer", "description": "Timeout in milliseconds for the GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router." }
+                }
+            }
+        },
+        {
+            "name": "vibe_assembly_run_task",
+            "description": "Run one task through Assembly's Observe -> Think -> Patch -> Verify -> Debug -> Judge loop in the given mode (code, web, chat, debug), with the agent role map applied. Chat mode is a single read-only ask. The run enforces the recursion guard, a cost cap, and a wall-clock deadline, pre-flights the Router, and returns a structured result (status, stop_reason, resumable, next_action + next_action_detail naming the exact next command, models used, steps, patches, cost, duration, files touched). On a non-ok result switch on next_action (resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete) — do not parse the error prose. This call blocks until the run finishes; set max_steps / run_timeout_ms to bound it. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "Task text (required)" },
+                    "mode": { "type": "string", "enum": ["code", "web", "chat", "debug"], "description": "Execution mode (default code)" },
+                    "max_steps": { "type": "integer", "description": "Step cap for this run (overrides the role-map limit)" },
+                    "run_timeout_ms": { "type": "integer", "description": "Wall-clock deadline for this run in milliseconds" },
+                    "max_cost_micros": { "type": "integer", "description": "Spend cap in micro-dollars for this run (0 = no cap)" },
+                    "max_tokens": { "type": "integer", "description": "Per-call output cap in tokens for every model call in this run (1..=131072). Wins over the role map's per-role value, which wins over the 16384 default" },
+                    "call_timeout_ms": { "type": "integer", "description": "Per-call completion timeout in milliseconds for every model call in this run (10000..=600000). Wins over the role map's per-role value, which wins over the 180000 default; near the run deadline each attempt is clamped to the time left minus a 5 s finalization reserve" },
+                    "offline_mock": { "type": "boolean", "description": "Deterministic offline no-op smoke run (does NOT implement the task); never calls the Router (default false)" },
+                    "role_models": { "type": "object", "description": "Ephemeral per-role overrides for this run only: {role: model-id}" },
+                    "role_effort": { "type": "object", "description": "Ephemeral per-role reasoning effort for this run only: {role: auto|minimal|low|medium|high|xhigh}" },
+                    "run_id": { "type": "string", "description": "Caller-supplied run id (refused when it already exists; otherwise one is assigned and returned)" },
+                    "stream_events": { "type": "boolean", "description": "Stream run events as notifications/message lines while the run executes (default false; without it the full event log is returned in the result)" },
+                    "dry_run": { "type": "boolean", "description": "Preview only: return what the run WOULD do (roles, models incl. fallbacks, cost estimate, files) without executing anything, writing anything, or calling any model (default false)" },
+                    "router_token": { "type": "string", "description": "Router bearer token for THIS call only (sent as Authorization: Bearer). Overrides the environment-discovered auth; never written to disk, logs, or the registry" },
+                    "router_api_key": { "type": "string", "description": "Router API key for THIS call only (sent as X-API-Key). Same handling as router_token" },
+                    "wait_ms": { "type": "integer", "description": "How long to wait in milliseconds (0..=3600000) for the workspace run lock when another agent run is active, before refusing with workspace_busy (default 0: refuse at once)" }
+                },
+                "required": ["task"]
+            }
+        },
+        {
+            "name": "vibe_assembly_plan",
+            "description": "Drive a plan step by step for an external Boss. create: persist an ordered list of steps ({role, task} each) and get a plan id. run: execute the plan's steps one by one (each model step is its own run); a step whose role is external pauses the plan as needs-caller instead of failing it. step: submit the caller's outcome for the needs-caller step (status ok|failed, summary, files_touched, cost_micros) and continue with run. status: the plan's state and per-step results. cancel: stop the plan (remaining steps become skipped). preview: per-step dry-run previews (external steps preview as needs-caller) without executing anything. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "run", "step", "status", "cancel", "preview"], "description": "What to do with the plan" },
+                    "plan_id": { "type": "string", "description": "Plan id (plan-...) — not needed for create or for preview with inline steps" },
+                    "steps": { "type": "array", "description": "For create / preview: the plan's steps, each {\"role\": \"code|boss|debug|judge|agent|chat\", \"task\": \"...\", \"id\"?: \"...\", \"mode\"?: \"code|web|chat|debug\"}" },
+                    "only_next": { "type": "boolean", "description": "For run: execute exactly one step, then pause (default false)" },
+                    "stream_events": { "type": "boolean", "description": "For run: stream plan events as notifications/message lines while the plan executes (default false)" },
+                    "max_steps": { "type": "integer", "description": "For run: step cap for each model step" },
+                    "run_timeout_ms": { "type": "integer", "description": "For run: wall-clock deadline in milliseconds for each model step" },
+                    "max_cost_micros": { "type": "integer", "description": "For run: spend cap in micro-dollars for each model step" },
+                    "max_tokens": { "type": "integer", "description": "For run/preview: per-call output cap in tokens for each model step (1..=131072; same precedence as run_task max_tokens)" },
+                    "call_timeout_ms": { "type": "integer", "description": "For run/preview: per-call completion timeout in milliseconds for each model step (10000..=600000; same precedence as run_task call_timeout_ms)" },
+                    "offline_mock": { "type": "boolean", "description": "For run: deterministic offline no-op smoke steps (do NOT implement the task); never calls the Router (default false)" },
+                    "role_models": { "type": "object", "description": "For run: ephemeral per-role overrides for the plan's model steps: {role: model-id}" },
+                    "role_effort": { "type": "object", "description": "For run: ephemeral per-role reasoning effort for the plan's model steps: {role: auto|minimal|low|medium|high|xhigh}" },
+                    "router_token": { "type": "string", "description": "For run: Router bearer token for THIS plan's model steps only (same handling as run_task router_token)" },
+                    "router_api_key": { "type": "string", "description": "For run: Router API key for THIS plan's model steps only (same handling as run_task router_api_key)" },
+                    "wait_ms": { "type": "integer", "description": "For run: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
+                    "status": { "type": "string", "enum": ["ok", "failed"], "description": "For step: the outcome status (default ok)" },
+                    "summary": { "type": "string", "description": "For step: one line saying what the caller did" },
+                    "files_touched": { "type": "array", "description": "For step: files the caller touched while performing the step" },
+                    "cost_micros": { "type": "integer", "description": "For step: what the step cost the caller, in micro-dollars, when known" },
+                    "reason": { "type": "string", "description": "For cancel: why the plan is being cancelled" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "vibe_assembly_agent_runs",
+            "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "status", "logs", "summary", "diff", "cancel", "resume"], "description": "What to do with the run" },
+                    "run_id": { "type": "string", "description": "Run id (run-...) — not needed for list" },
+                    "failure_category": { "type": "string", "enum": ["transport", "envelope", "protocol", "stagnation_identical", "gate_pressure", "gate_failure", "scope", "slice_coverage", "budget", "review_reject", "criterion_unmet", "cancelled", "unclassified"], "description": "For list: only failed runs in this deterministic failure category (ADR-157)" },
+                    "tail": { "type": "integer", "description": "For logs: only the last N events" },
+                    "max_steps": { "type": "integer", "description": "For resume: step cap for the resumed segment" },
+                    "run_timeout_ms": { "type": "integer", "description": "For resume: wall-clock deadline in milliseconds" },
+                    "max_cost_micros": { "type": "integer", "description": "For resume: spend cap in micro-dollars" },
+                    "max_tokens": { "type": "integer", "description": "For resume: per-call output cap in tokens for the resumed segment (1..=131072; same precedence as run_task max_tokens)" },
+                    "call_timeout_ms": { "type": "integer", "description": "For resume: per-call completion timeout in milliseconds for the resumed segment (10000..=600000; same precedence as run_task call_timeout_ms)" },
+                    "router_token": { "type": "string", "description": "For resume: Router bearer token for THIS resume only (same handling as run_task router_token)" },
+                    "router_api_key": { "type": "string", "description": "For resume: Router API key for THIS resume only (same handling as run_task router_api_key)" },
+                    "wait_ms": { "type": "integer", "description": "For resume: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "vibe_assembly_agent_doctor",
+            "description": "Pre-flight check for the agent surface (works outside a workspace too: the missing .ai/ is a failed check with next_action init_workspace; a local_offer answer is workspace-bound): workspace initialised, role map parses, caps set, depth sane, Router reachable, mapped models resolvable against the live pool, Vibe Local health and offer state (reachable/latency/model/tier; detected-but-unaccepted is an offer, never a silent provider; absence is a pass — Assembly runs fully without local models), local role targets resolvable against the accepted catalogue. Each check reports pass/warn/fail with a fix. With probe: true, also prove each mapped role's primary and first fallback model actually answer in the exact JSON envelope shape on the wire a run sends (resolved temperature/effort per the per-model wire-contract registry, ADR-141; one tiny completion per model, sequential, external roles skipped; per-role pass/warn/fail/skipped with latency, error class, temperature/source, contract-known, effort wire value and shape verdict; failed when any role's primary and fallback both fail). Plain doctor makes no completion calls.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "probe": { "type": "boolean", "description": "Also probe each mapped role's primary and first fallback model with one tiny completion (default false)" },
+                    "probe_timeout_ms": { "type": "integer", "description": "Per-call probe timeout in milliseconds (100..=300000, default 30000); only valid together with probe" },
+                    "models_timeout_ms": { "type": "integer", "description": "Timeout in milliseconds for the plain checks' GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router. Does not bound probe completions." },
+                    "local_offer": { "type": "string", "enum": ["accept", "decline", "reset"], "description": "Explicit answer to the Vibe Local offer (ADR-113), applied before the checks report: accept adds the detected node as a provider (fails closed when none is detected), decline remembers the no, reset forgets the answer so the next detection offers again. Omit to only report." }
+                }
+            }
+        },
+        {
+            "name": "vibe_assembly_recommend_models",
+            "description": "Recommend models for one planner role from the live Router pool, best first, with the reason stated for each pick. Ranking is ordinal and transparent (capability, then free, then context for boss/code/agent; free first for debug/judge/chat/finder). No prices are invented: the Router publishes none, so price is always reported unknown.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "role": { "type": "string", "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"], "description": "Planner role to recommend for" },
+                    "top_n": { "type": "integer", "description": "How many recommendations (default 5)" }
+                },
+                "required": ["role"]
+            }
+        },
+        {
+            "name": "vibe_assembly_repomap",
+            "description": "Generate a compact, hash-anchored repository symbol map within a token budget. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_tokens": {
+                        "type": "integer",
+                        "description": "Maximum token budget for repomap (default 2048)"
+                    },
+                    "priority": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Priority file paths to render first"
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["text", "json"],
+                        "description": "text (default): human rendering; json: the structured map, same shape as `vibe-assembly repomap --json`"
+                    }
+                }
+            }
+        },
+        {
+            "name": "vibe_assembly_diagnose_blocks",
+            "description": "Parse compiler errors (JSON or text) and pinpoint exact hash-anchored code blocks and snippets. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Optional compiler command (default: `cargo check --message-format=json`)"
+                    },
+                    "output": {
+                        "type": "string",
+                        "description": "Optional raw compiler output to pin directly"
+                    }
+                }
+            }
+        },
+        {
+            "name": "vibe_assembly_tournament_step",
+            "description": "Run a speculative multi-branch tournament evaluating competing candidate patches and merge winner. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "candidates": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "description": { "type": "string" },
+                                "patches": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "file": { "type": "string" },
+                                            "target_hash": { "type": "string" },
+                                            "replacement": { "type": "string" }
+                                        },
+                                        "required": ["file", "target_hash", "replacement"]
+                                    }
+                                },
+                                "cost_micros": { "type": "integer" },
+                                "latency_ms": { "type": "integer" }
+                            },
+                            "required": ["id", "description", "patches"]
+                        }
+                    },
+                    "verification_command": {
+                        "type": "string",
+                        "description": "Optional verification command (e.g. `cargo check`)"
+                    }
+                },
+                "required": ["candidates"]
+            }
+        },
+        {
+            "name": "vibe_assembly_propose_probe_compose",
+            "description": "Run the Harness² Propose -> Probe -> Compose contrastive loop: fast path on first-try success, else fork invariant/domain branches, probe with sandbox+judge, and merge the winner. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "verification_command": {
+                        "type": "string",
+                        "description": "Verification command (default: language lens command)"
+                    },
+                    "k": {
+                        "type": "integer",
+                        "description": "Opt-in probing rounds (0 = fast path only)"
+                    }
+                }
+            }
+        },
+        {
+            "name": "vibe_assembly_query_experience",
+            "description": "Query durable .ai/EXPERIENCE.md lessons, optionally filtered by language/domain. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "language": { "type": "string" },
+                    "domain": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "vibe_assembly_computer_use_dry_run",
+            "description": "Read-only: validate a proposed Computer Use action batch against the default fail-closed SafetyPolicy and simulate it with the DryRunDriver (never touches the OS). Returns verdict allowed | needs_approval | takeover_required | denied with reasons.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "description": "Ordered action batch, e.g. [{\"type\":\"screenshot\"},{\"type\":\"click\",\"button\":\"left\",\"x\":10,\"y\":20}]"
+                    },
+                    "target": {
+                        "type": "object",
+                        "description": "Optional TargetContext {app_name, window_title, domain, field_hint, is_password_or_payment}"
+                    },
+                    "approved": {
+                        "type": "boolean",
+                        "description": "Whether a human approved this mutating batch (default false)"
+                    },
+                    "allowed_apps": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional app allowlist for this dry-run simulation only"
+                    }
+                },
+                "required": ["actions"]
+            }
+        },
+        {
+            "name": "vibe_assembly_chat_list",
+            "description": "List persisted chat conversations (.ai/chats/, ADR-112), newest activity first: id, title, created/updated ms, user turns, message count. Corrupt conversation files are named in `errors`, never silently dropped. Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "Max conversations returned (1..=500, default 50); the total and any omission are stated" }
+                }
+            }
+        },
+        {
+            "name": "vibe_assembly_chat_show",
+            "description": "Show one persisted conversation by id: header plus messages in append order, each assistant reply carrying its model/latency/prompt-bytes call record when one was measured. Unknown or corrupt ids fail closed with a structured error. Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chat_id": { "type": "string", "description": "Conversation id from vibe_assembly_chat_list" },
+                    "tail": { "type": "integer", "description": "Only the last N messages (1..=1000); totals are stated either way" }
+                },
+                "required": ["chat_id"]
+            }
+        },
+        {
+            "name": "vibe_assembly_chat_ask",
+            "description": "Ask one read-only chat question (ADR-112): appends the question and the answer to a conversation (a new one, or `chat_id` to continue an existing thread with its turns as context) and returns the answer with the model/latency/prompt-bytes call record when measured (null for the offline mock — unknown, never invented). Chat never writes workspace files; the only write is the conversation file. The role map's chat model/fallbacks/effort apply; an external chat role is refused (the caller does that role itself). A failed query persists a system notice in the thread, like the CLI, and returns a structured error naming the conversation. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "description": "The question (required, non-empty)" },
+                    "chat_id": { "type": "string", "description": "Continue this existing conversation instead of starting a new one (unknown/corrupt ids refuse before any model call)" },
+                    "offline_mock": { "type": "boolean", "description": "Deterministic offline answer; never calls the Router (default false)" },
+                    "max_tokens": { "type": "integer", "description": "Output cap in tokens for this call (1..=131072; wins over the role map's chat value)" },
+                    "call_timeout_ms": { "type": "integer", "description": "Completion timeout in milliseconds for this call (10000..=600000; wins over the role map's chat value)" },
+                    "router_token": { "type": "string", "description": "Router bearer <redacted> for THIS call only (same handling as run_task router_token)" },
+                    "router_api_key": { "type": "string", "description": "Router API key for THIS call only (same handling as run_task router_api_key)" }
+                },
+                "required": ["question"]
+            }
+        },
+        {
+            "name": "vibe_assembly_sync_export",
+            "description": "Export a sync bundle (ADR-114, beta): conversations, run records (metadata only), and a workspace manifest (paths/sizes/SHA-256) in one checksummed JSONL file at `path` (workspace-relative, confined to the workspace; secret-denied paths are never read or listed, and the bundle target itself may not be a secret path or inside .ai/). File contents travel only with include_contents: true (per-file/total caps stated in the report). Refuses to overwrite an existing bundle without force: true. Returns the export report. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Bundle path inside the workspace (suggested suffix .va-sync.jsonl)" },
+                    "include_contents": { "type": "boolean", "description": "Carry workspace file contents, not just the manifest (default false)" },
+                    "force": { "type": "boolean", "description": "Overwrite an existing bundle file at `path` (default false)" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "vibe_assembly_sync_inspect",
+            "description": "Verify a sync bundle (ADR-114) without importing: schema version and every entry + trailer checksum are checked, and the report states origin, section counts, and whether contents are carried. Imports nothing. A corrupt, truncated, edited, or wrong-schema bundle fails closed with a structured error naming the line or entry. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Bundle path inside the workspace" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "vibe_assembly_sync_import",
+            "description": "Import a sync bundle (ADR-114, beta) into this workspace: append-only merge — new chats/runs are added, existing chats gain only messages they lack, conflicts are stated with the local side kept, nothing is ever overwritten, and re-importing the same bundle is a stated no-change. Workspace files are written only when the bundle carries contents AND apply_contents: true, and then only to paths that do not exist yet. Secret-denied or escaping manifest paths reject the whole bundle before any write. REQUIRES confirm: true — without it the call is refused and nothing is read or written; inspect first with vibe_assembly_sync_inspect. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Bundle path inside the workspace" },
+                    "confirm": { "type": "boolean", "description": "Must be exactly true to import; anything else is a structured refusal" },
+                    "apply_contents": { "type": "boolean", "description": "Also write carried file contents to missing paths (default false; never overwrites)" }
+                },
+                "required": ["path", "confirm"]
+            }
+        },
+        {
+            "name": "vibe_assembly_graph_health",
+            "description": "Graph health (ADR-100) over text edges: dependency cycles (strongly connected file sets over exact/resolved import edges) and dead-code CANDIDATES (zero exact/resolved inbound, not an entry point — candidates only, never claimed dead; macros, reflection, FFI, trait dispatch, and external callers are invisible to text edges). Ambiguous edges are counted, never given a target; per-candidate ambiguous inbound is stated. Output is bounded with totals and omissions stated. SCIP-resolved edges are not consulted. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_cycles": { "type": "integer", "description": "Max cycles returned (1..=200, default 20)" },
+                    "max_candidates": { "type": "integer", "description": "Max dead-code candidates returned (1..=500, default 50)" }
+                }
+            }
+        },
+        {
+            "name": "vibe_assembly_tool_detail",
+            "description": "Load the full description and argument semantics for one or more tools by name (progressive disclosure, ADR-166): tools/list is a slim catalog (name, one-line summary, schema shape with property descriptions stripped), so call this before the first use of a tool, or whenever the summary leaves any doubt, instead of guessing argument meaning, ranges, defaults, or side effects. Pass `tool` (one name) or `tools` (array of names); returns the full catalog entries. An unknown name fails closed and lists every valid name. Works anywhere, inside or outside a workspace, and reads/writes nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string", "description": "One tool name, e.g. vibe_assembly_run_task" },
+                    "tools": { "type": "array", "items": { "type": "string" }, "description": "Several tool names to load in one call" }
+                }
+            }
+        }
+    ])
+}
+
+/// One-line catalog summary per tool (ADR-166): what it does, the
+/// trap a caller must not fall into, and `[workspace]` when the
+/// tool refuses outside a workspace (the initialize instructions
+/// define the marker). Anything longer belongs in the full
+/// description, loaded on demand via `vibe_assembly_tool_detail`.
+fn tool_summary(name: &str) -> &'static str {
+    match name {
+        "vibe_assembly_list_blocks" => {
+            "List hash-anchored code blocks of a file. [workspace]"
+        }
+        "vibe_assembly_patch_block" => {
+            "Patch one hash-anchored block (hash from list_blocks). [workspace]"
+        }
+        "vibe_assembly_judge_diff" => {
+            "Judge a unified diff against anti-slop/minimalism rules."
+        }
+        "vibe_assembly_session_dag" => {
+            "Session DAG: status|fork|rollback|compact. [workspace]"
+        }
+        "vibe_assembly_auto_combo" => {
+            "Optimal 6-role model allocation from the real available pool."
+        }
+        "vibe_assembly_agent_roles" => {
+            "Get/validate/set the role map and run limits; set is [workspace]. Load detail before set."
+        }
+        "vibe_assembly_router_models" => {
+            "Live Router model list with free flags; pick role models from this."
+        }
+        "vibe_assembly_run_task" => {
+            "Run a task through the full loop; blocks until done; switch on result next_action. [workspace] Load detail first."
+        }
+        "vibe_assembly_plan" => {
+            "External-Boss plan: create|run|step|status|cancel|preview. [workspace]"
+        }
+        "vibe_assembly_agent_runs" => {
+            "Runs: list|status|logs|summary|diff|cancel|resume; switch on next_action. [workspace]"
+        }
+        "vibe_assembly_agent_doctor" => {
+            "Pre-flight checks with fixes; probe:true also tests models with completions."
+        }
+        "vibe_assembly_recommend_models" => {
+            "Ranked model picks for one role from the live pool, reasons stated."
+        }
+        "vibe_assembly_repomap" => {
+            "Compact hash-anchored repo symbol map within a token budget. [workspace]"
+        }
+        "vibe_assembly_diagnose_blocks" => {
+            "Pinpoint compiler errors to hash-anchored blocks. [workspace]"
+        }
+        "vibe_assembly_tournament_step" => {
+            "Tournament over candidate patches; merges the winner. [workspace]"
+        }
+        "vibe_assembly_propose_probe_compose" => {
+            "Propose-Probe-Compose loop over invariant/domain branches. [workspace]"
+        }
+        "vibe_assembly_query_experience" => {
+            "Query durable .ai/EXPERIENCE.md lessons. [workspace]"
+        }
+        "vibe_assembly_computer_use_dry_run" => {
+            "Dry-run a Computer Use batch against the fail-closed safety policy; never touches the OS."
+        }
+        "vibe_assembly_chat_list" => "List persisted chats, newest first. [workspace]",
+        "vibe_assembly_chat_show" => "Show one persisted chat by id. [workspace]",
+        "vibe_assembly_chat_ask" => {
+            "Ask one read-only chat question; appends to the conversation, never writes workspace files. [workspace]"
+        }
+        "vibe_assembly_sync_export" => {
+            "Export a checksummed sync bundle inside the workspace. [workspace]"
+        }
+        "vibe_assembly_sync_inspect" => {
+            "Verify a sync bundle without importing. [workspace]"
+        }
+        "vibe_assembly_sync_import" => {
+            "Import a sync bundle; requires confirm:true, inspect first. [workspace]"
+        }
+        "vibe_assembly_graph_health" => {
+            "Import-edge cycles and dead-code candidates (never claimed dead). [workspace]"
+        }
+        "vibe_assembly_tool_detail" => {
+            "Full description and argument semantics for named tool(s); tools/list is slim, load detail before first use."
+        }
+        _ => "Load detail via vibe_assembly_tool_detail before use.",
+    }
+}
+
+/// Strip every nested `description` from a schema value (ADR-166):
+/// the slim catalog keeps names, types, enums, and required — the
+/// shape a caller needs to form a call — while argument semantics
+/// load on demand through `vibe_assembly_tool_detail`.
+fn strip_schema_descriptions(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("description");
+            for child in map.values_mut() {
+                strip_schema_descriptions(child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                strip_schema_descriptions(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The slim `tools/list` projection (ADR-166): name, one-line
+/// summary, schema shape. The full catalog taxed every agent
+/// session ~29 KB before its first call; detail now loads only
+/// for the tools actually used.
+fn slim_tool_catalog() -> Value {
+    let mut tools = tool_catalog();
+    if let Some(entries) = tools.as_array_mut() {
+        for entry in entries {
+            let name = entry["name"].as_str().unwrap_or("").to_string();
+            entry["description"] = json!(tool_summary(&name));
+            if let Some(schema) = entry.get_mut("inputSchema") {
+                strip_schema_descriptions(schema);
+            }
+        }
+    }
+    tools
+}
+
 /// Process a single JSON-RPC string, returning the serialized response (if not a notification).
 /// `start` is the launch directory the workspace is discovered from.
 pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
@@ -190,431 +759,10 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
                 "name": "vibe-assembly",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Workspace-bound tools (every vibe_assembly_* tool except the discovery ones below, plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Discovery tools work anywhere: vibe_assembly_judge_diff, vibe_assembly_auto_combo, vibe_assembly_router_models, vibe_assembly_recommend_models, vibe_assembly_computer_use_dry_run, vibe_assembly_agent_doctor, vibe_assembly_agent_roles get/validate. On any error, switch on data.next_action when present instead of parsing prose."
+            "instructions": "tools/list is a slim catalog (name, one-line summary, schema shape only): before the first use of a tool, or whenever a summary leaves any doubt about arguments, ranges, defaults, or side effects, call vibe_assembly_tool_detail with its name for the full description instead of guessing. Tools whose summary ends in [workspace] (plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Unmarked tools work anywhere. On any error, switch on data.next_action when present instead of parsing prose."
         })),
         "notifications/initialized" => return None,
-        "tools/list" => Ok(json!({
-            "tools": [
-                {
-                    "name": "vibe_assembly_list_blocks",
-                    "description": "List hash-anchored indentation-scoped code blocks for a file. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "file": {
-                                "type": "string",
-                                "description": "Path to the file to inspect"
-                            }
-                        },
-                        "required": ["file"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_patch_block",
-                    "description": "Apply a deterministic hash-anchored patch to a file block with 1-hop recovery. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "file": { "type": "string", "description": "Target file path" },
-                            "target_hash": { "type": "string", "description": "Block hash in hex (e.g. '3A7F' or 64-bit)" },
-                            "replacement": { "type": "string", "description": "Replacement source text" },
-                            "expected_file_hash": { "type": "integer", "description": "Optional whole-file staleness hash" }
-                        },
-                        "required": ["file", "target_hash", "replacement"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_judge_diff",
-                    "description": "Evaluate a unified diff against anti-slop and minimalism rules (blocks unwrap in production, comments, churn).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "diff": { "type": "string", "description": "Unified diff text" }
-                        },
-                        "required": ["diff"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_session_dag",
-                    "description": "Inspect or mutate the transactional session trajectory DAG (status, fork, rollback, compact). Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "action": { "type": "string", "enum": ["status", "fork", "rollback", "compact"] },
-                            "node_id": { "type": "integer", "description": "Target node ID for fork or rollback" },
-                            "reason": { "type": "string", "description": "Reason for fork" },
-                            "from_id": { "type": "integer", "description": "Start node ID for compaction" },
-                            "to_id": { "type": "integer", "description": "End node ID for compaction" },
-                            "summary": { "type": "string", "description": "Summary payload for compaction" }
-                        },
-                        "required": ["action"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_auto_combo",
-                    "description": "Compute optimal 6-role model allocation for Boss, Code, Debug, Judge, Chat, Agent. The model pool is the live Router's models when reachable, else .ai/model_combo.txt plus Vibe Local; the result names its source and never invents models.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "models": {
-                                "type": "array",
-                                "items": { "type": "string" },
-                                "description": "Optional list of model IDs; if omitted uses the real available pool (live router, else combo file)"
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "vibe_assembly_agent_roles",
-                    "description": "Read, validate, or write the agent role map (.ai/agent_roles.json): which model and reasoning effort drives each planner role (boss, code, debug, judge, agent, chat, finder) plus run limits (max_steps, max_cost_micros, run_timeout_ms, max_depth, transport_retry_budget_ms: per-step wall-clock budget for transport retries/fallbacks, 10000..=600000, default 180000; gate_exclude_packages: array of cargo workspace package names the canonical gate may skip while untouched, e.g. a heavy GUI crate — touching an excluded package or any Cargo manifest expands the terminal gate to the full workspace; absent from get output means the default). A role's model may be the literal \"external\" (the caller does that role itself — Assembly never calls a model for it), a role may declare an ordered \"fallbacks\" list tried when the primary fails with a rate-limit / unreachable / 5xx-class error, a role may declare an optional \"max_tokens\" output cap (1..=131072) that wins over the 16384 default for that role, and a role may declare an optional \"call_timeout_ms\" per-call completion timeout (10000..=600000) that wins over the 180000 default for that role. get and validate work anywhere (defaults outside a workspace); set is workspace-bound and refuses outside one with next_action init_workspace. `validate` also checks every mapped model and fallback against the Router's live advertised list when reachable.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "action": { "type": "string", "enum": ["get", "validate", "set"], "description": "get: show the effective map; validate: check it against the live Router list; set: persist roles/limits" },
-                            "roles": { "type": "object", "description": "For set: {role: {model, effort?}} — only the given roles change" },
-                            "limits": { "type": "object", "description": "For set: {max_steps?, max_cost_micros?, run_timeout_ms?, max_depth?, transport_retry_budget_ms? (10000..=600000), gate_exclude_packages? (array of cargo package names)}" }
-                        },
-                        "required": ["action"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_router_models",
-                    "description": "List the models the configured Vibe Router advertises right now (GET /v1/models) with effort_levels, combo members, and free flags (a model is free when its id ends in :free or it is a member of the daily-free/free combo). Use this to choose per-role models before writing the role map. When the Router is unreachable the error is structured (code router_unreachable, with a fix in data) — follow the fix instead of guessing an endpoint.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "free_only": { "type": "boolean", "description": "Only list free models (default false)" },
-                            "models_timeout_ms": { "type": "integer", "description": "Timeout in milliseconds for the GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router." }
-                        }
-                    }
-                },
-                {
-                    "name": "vibe_assembly_run_task",
-                    "description": "Run one task through Assembly's Observe -> Think -> Patch -> Verify -> Debug -> Judge loop in the given mode (code, web, chat, debug), with the agent role map applied. Chat mode is a single read-only ask. The run enforces the recursion guard, a cost cap, and a wall-clock deadline, pre-flights the Router, and returns a structured result (status, stop_reason, resumable, next_action + next_action_detail naming the exact next command, models used, steps, patches, cost, duration, files touched). On a non-ok result switch on next_action (resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete) — do not parse the error prose. This call blocks until the run finishes; set max_steps / run_timeout_ms to bound it. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "task": { "type": "string", "description": "Task text (required)" },
-                            "mode": { "type": "string", "enum": ["code", "web", "chat", "debug"], "description": "Execution mode (default code)" },
-                            "max_steps": { "type": "integer", "description": "Step cap for this run (overrides the role-map limit)" },
-                            "run_timeout_ms": { "type": "integer", "description": "Wall-clock deadline for this run in milliseconds" },
-                            "max_cost_micros": { "type": "integer", "description": "Spend cap in micro-dollars for this run (0 = no cap)" },
-                            "max_tokens": { "type": "integer", "description": "Per-call output cap in tokens for every model call in this run (1..=131072). Wins over the role map's per-role value, which wins over the 16384 default" },
-                            "call_timeout_ms": { "type": "integer", "description": "Per-call completion timeout in milliseconds for every model call in this run (10000..=600000). Wins over the role map's per-role value, which wins over the 180000 default; near the run deadline each attempt is clamped to the time left minus a 5 s finalization reserve" },
-                            "offline_mock": { "type": "boolean", "description": "Deterministic offline no-op smoke run (does NOT implement the task); never calls the Router (default false)" },
-                            "role_models": { "type": "object", "description": "Ephemeral per-role overrides for this run only: {role: model-id}" },
-                            "role_effort": { "type": "object", "description": "Ephemeral per-role reasoning effort for this run only: {role: auto|minimal|low|medium|high|xhigh}" },
-                            "run_id": { "type": "string", "description": "Caller-supplied run id (refused when it already exists; otherwise one is assigned and returned)" },
-                            "stream_events": { "type": "boolean", "description": "Stream run events as notifications/message lines while the run executes (default false; without it the full event log is returned in the result)" },
-                            "dry_run": { "type": "boolean", "description": "Preview only: return what the run WOULD do (roles, models incl. fallbacks, cost estimate, files) without executing anything, writing anything, or calling any model (default false)" },
-                            "router_token": { "type": "string", "description": "Router bearer token for THIS call only (sent as Authorization: Bearer). Overrides the environment-discovered auth; never written to disk, logs, or the registry" },
-                            "router_api_key": { "type": "string", "description": "Router API key for THIS call only (sent as X-API-Key). Same handling as router_token" },
-                            "wait_ms": { "type": "integer", "description": "How long to wait in milliseconds (0..=3600000) for the workspace run lock when another agent run is active, before refusing with workspace_busy (default 0: refuse at once)" }
-                        },
-                        "required": ["task"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_plan",
-                    "description": "Drive a plan step by step for an external Boss. create: persist an ordered list of steps ({role, task} each) and get a plan id. run: execute the plan's steps one by one (each model step is its own run); a step whose role is external pauses the plan as needs-caller instead of failing it. step: submit the caller's outcome for the needs-caller step (status ok|failed, summary, files_touched, cost_micros) and continue with run. status: the plan's state and per-step results. cancel: stop the plan (remaining steps become skipped). preview: per-step dry-run previews (external steps preview as needs-caller) without executing anything. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "action": { "type": "string", "enum": ["create", "run", "step", "status", "cancel", "preview"], "description": "What to do with the plan" },
-                            "plan_id": { "type": "string", "description": "Plan id (plan-...) — not needed for create or for preview with inline steps" },
-                            "steps": { "type": "array", "description": "For create / preview: the plan's steps, each {\"role\": \"code|boss|debug|judge|agent|chat\", \"task\": \"...\", \"id\"?: \"...\", \"mode\"?: \"code|web|chat|debug\"}" },
-                            "only_next": { "type": "boolean", "description": "For run: execute exactly one step, then pause (default false)" },
-                            "stream_events": { "type": "boolean", "description": "For run: stream plan events as notifications/message lines while the plan executes (default false)" },
-                            "max_steps": { "type": "integer", "description": "For run: step cap for each model step" },
-                            "run_timeout_ms": { "type": "integer", "description": "For run: wall-clock deadline in milliseconds for each model step" },
-                            "max_cost_micros": { "type": "integer", "description": "For run: spend cap in micro-dollars for each model step" },
-                            "max_tokens": { "type": "integer", "description": "For run/preview: per-call output cap in tokens for each model step (1..=131072; same precedence as run_task max_tokens)" },
-                            "call_timeout_ms": { "type": "integer", "description": "For run/preview: per-call completion timeout in milliseconds for each model step (10000..=600000; same precedence as run_task call_timeout_ms)" },
-                            "offline_mock": { "type": "boolean", "description": "For run: deterministic offline no-op smoke steps (do NOT implement the task); never calls the Router (default false)" },
-                            "role_models": { "type": "object", "description": "For run: ephemeral per-role overrides for the plan's model steps: {role: model-id}" },
-                            "role_effort": { "type": "object", "description": "For run: ephemeral per-role reasoning effort for the plan's model steps: {role: auto|minimal|low|medium|high|xhigh}" },
-                            "router_token": { "type": "string", "description": "For run: Router bearer token for THIS plan's model steps only (same handling as run_task router_token)" },
-                            "router_api_key": { "type": "string", "description": "For run: Router API key for THIS plan's model steps only (same handling as run_task router_api_key)" },
-                            "wait_ms": { "type": "integer", "description": "For run: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
-                            "status": { "type": "string", "enum": ["ok", "failed"], "description": "For step: the outcome status (default ok)" },
-                            "summary": { "type": "string", "description": "For step: one line saying what the caller did" },
-                            "files_touched": { "type": "array", "description": "For step: files the caller touched while performing the step" },
-                            "cost_micros": { "type": "integer", "description": "For step: what the step cost the caller, in micro-dollars, when known" },
-                            "reason": { "type": "string", "description": "For cancel: why the plan is being cancelled" }
-                        },
-                        "required": ["action"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_agent_runs",
-                    "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "action": { "type": "string", "enum": ["list", "status", "logs", "summary", "diff", "cancel", "resume"], "description": "What to do with the run" },
-                            "run_id": { "type": "string", "description": "Run id (run-...) — not needed for list" },
-                            "failure_category": { "type": "string", "enum": ["transport", "envelope", "protocol", "stagnation_identical", "gate_pressure", "gate_failure", "scope", "slice_coverage", "budget", "review_reject", "criterion_unmet", "cancelled", "unclassified"], "description": "For list: only failed runs in this deterministic failure category (ADR-157)" },
-                            "tail": { "type": "integer", "description": "For logs: only the last N events" },
-                            "max_steps": { "type": "integer", "description": "For resume: step cap for the resumed segment" },
-                            "run_timeout_ms": { "type": "integer", "description": "For resume: wall-clock deadline in milliseconds" },
-                            "max_cost_micros": { "type": "integer", "description": "For resume: spend cap in micro-dollars" },
-                            "max_tokens": { "type": "integer", "description": "For resume: per-call output cap in tokens for the resumed segment (1..=131072; same precedence as run_task max_tokens)" },
-                            "call_timeout_ms": { "type": "integer", "description": "For resume: per-call completion timeout in milliseconds for the resumed segment (10000..=600000; same precedence as run_task call_timeout_ms)" },
-                            "router_token": { "type": "string", "description": "For resume: Router bearer token for THIS resume only (same handling as run_task router_token)" },
-                            "router_api_key": { "type": "string", "description": "For resume: Router API key for THIS resume only (same handling as run_task router_api_key)" },
-                            "wait_ms": { "type": "integer", "description": "For resume: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" }
-                        },
-                        "required": ["action"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_agent_doctor",
-                    "description": "Pre-flight check for the agent surface (works outside a workspace too: the missing .ai/ is a failed check with next_action init_workspace; a local_offer answer is workspace-bound): workspace initialised, role map parses, caps set, depth sane, Router reachable, mapped models resolvable against the live pool, Vibe Local health and offer state (reachable/latency/model/tier; detected-but-unaccepted is an offer, never a silent provider; absence is a pass — Assembly runs fully without local models), local role targets resolvable against the accepted catalogue. Each check reports pass/warn/fail with a fix. With probe: true, also prove each mapped role's primary and first fallback model actually answer in the exact JSON envelope shape on the wire a run sends (resolved temperature/effort per the per-model wire-contract registry, ADR-141; one tiny completion per model, sequential, external roles skipped; per-role pass/warn/fail/skipped with latency, error class, temperature/source, contract-known, effort wire value and shape verdict; failed when any role's primary and fallback both fail). Plain doctor makes no completion calls.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "probe": { "type": "boolean", "description": "Also probe each mapped role's primary and first fallback model with one tiny completion (default false)" },
-                            "probe_timeout_ms": { "type": "integer", "description": "Per-call probe timeout in milliseconds (100..=300000, default 30000); only valid together with probe" },
-                            "models_timeout_ms": { "type": "integer", "description": "Timeout in milliseconds for the plain checks' GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router. Does not bound probe completions." },
-                            "local_offer": { "type": "string", "enum": ["accept", "decline", "reset"], "description": "Explicit answer to the Vibe Local offer (ADR-113), applied before the checks report: accept adds the detected node as a provider (fails closed when none is detected), decline remembers the no, reset forgets the answer so the next detection offers again. Omit to only report." }
-                        }
-                    }
-                },
-                {
-                    "name": "vibe_assembly_recommend_models",
-                    "description": "Recommend models for one planner role from the live Router pool, best first, with the reason stated for each pick. Ranking is ordinal and transparent (capability, then free, then context for boss/code/agent; free first for debug/judge/chat/finder). No prices are invented: the Router publishes none, so price is always reported unknown.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "role": { "type": "string", "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"], "description": "Planner role to recommend for" },
-                            "top_n": { "type": "integer", "description": "How many recommendations (default 5)" }
-                        },
-                        "required": ["role"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_repomap",
-                    "description": "Generate a compact, hash-anchored repository symbol map within a token budget. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "max_tokens": {
-                                "type": "integer",
-                                "description": "Maximum token budget for repomap (default 2048)"
-                            },
-                            "priority": {
-                                "type": "array",
-                                "items": { "type": "string" },
-                                "description": "Priority file paths to render first"
-                            },
-                            "format": {
-                                "type": "string",
-                                "enum": ["text", "json"],
-                                "description": "text (default): human rendering; json: the structured map, same shape as `vibe-assembly repomap --json`"
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "vibe_assembly_diagnose_blocks",
-                    "description": "Parse compiler errors (JSON or text) and pinpoint exact hash-anchored code blocks and snippets. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "command": {
-                                "type": "string",
-                                "description": "Optional compiler command (default: `cargo check --message-format=json`)"
-                            },
-                            "output": {
-                                "type": "string",
-                                "description": "Optional raw compiler output to pin directly"
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "vibe_assembly_tournament_step",
-                    "description": "Run a speculative multi-branch tournament evaluating competing candidate patches and merge winner. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "candidates": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "id": { "type": "string" },
-                                        "description": { "type": "string" },
-                                        "patches": {
-                                            "type": "array",
-                                            "items": {
-                                                "type": "object",
-                                                "properties": {
-                                                    "file": { "type": "string" },
-                                                    "target_hash": { "type": "string" },
-                                                    "replacement": { "type": "string" }
-                                                },
-                                                "required": ["file", "target_hash", "replacement"]
-                                            }
-                                        },
-                                        "cost_micros": { "type": "integer" },
-                                        "latency_ms": { "type": "integer" }
-                                    },
-                                    "required": ["id", "description", "patches"]
-                                }
-                            },
-                            "verification_command": {
-                                "type": "string",
-                                "description": "Optional verification command (e.g. `cargo check`)"
-                            }
-                        },
-                        "required": ["candidates"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_propose_probe_compose",
-                    "description": "Run the Harness² Propose -> Probe -> Compose contrastive loop: fast path on first-try success, else fork invariant/domain branches, probe with sandbox+judge, and merge the winner. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "verification_command": {
-                                "type": "string",
-                                "description": "Verification command (default: language lens command)"
-                            },
-                            "k": {
-                                "type": "integer",
-                                "description": "Opt-in probing rounds (0 = fast path only)"
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "vibe_assembly_query_experience",
-                    "description": "Query durable .ai/EXPERIENCE.md lessons, optionally filtered by language/domain. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "language": { "type": "string" },
-                            "domain": { "type": "string" }
-                        }
-                    }
-                },
-                {
-                    "name": "vibe_assembly_computer_use_dry_run",
-                    "description": "Read-only: validate a proposed Computer Use action batch against the default fail-closed SafetyPolicy and simulate it with the DryRunDriver (never touches the OS). Returns verdict allowed | needs_approval | takeover_required | denied with reasons.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "actions": {
-                                "type": "array",
-                                "description": "Ordered action batch, e.g. [{\"type\":\"screenshot\"},{\"type\":\"click\",\"button\":\"left\",\"x\":10,\"y\":20}]"
-                            },
-                            "target": {
-                                "type": "object",
-                                "description": "Optional TargetContext {app_name, window_title, domain, field_hint, is_password_or_payment}"
-                            },
-                            "approved": {
-                                "type": "boolean",
-                                "description": "Whether a human approved this mutating batch (default false)"
-                            },
-                            "allowed_apps": {
-                                "type": "array",
-                                "items": { "type": "string" },
-                                "description": "Optional app allowlist for this dry-run simulation only"
-                            }
-                        },
-                        "required": ["actions"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_chat_list",
-                    "description": "List persisted chat conversations (.ai/chats/, ADR-112), newest activity first: id, title, created/updated ms, user turns, message count. Corrupt conversation files are named in `errors`, never silently dropped. Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "limit": { "type": "integer", "description": "Max conversations returned (1..=500, default 50); the total and any omission are stated" }
-                        }
-                    }
-                },
-                {
-                    "name": "vibe_assembly_chat_show",
-                    "description": "Show one persisted conversation by id: header plus messages in append order, each assistant reply carrying its model/latency/prompt-bytes call record when one was measured. Unknown or corrupt ids fail closed with a structured error. Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "chat_id": { "type": "string", "description": "Conversation id from vibe_assembly_chat_list" },
-                            "tail": { "type": "integer", "description": "Only the last N messages (1..=1000); totals are stated either way" }
-                        },
-                        "required": ["chat_id"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_chat_ask",
-                    "description": "Ask one read-only chat question (ADR-112): appends the question and the answer to a conversation (a new one, or `chat_id` to continue an existing thread with its turns as context) and returns the answer with the model/latency/prompt-bytes call record when measured (null for the offline mock — unknown, never invented). Chat never writes workspace files; the only write is the conversation file. The role map's chat model/fallbacks/effort apply; an external chat role is refused (the caller does that role itself). A failed query persists a system notice in the thread, like the CLI, and returns a structured error naming the conversation. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "question": { "type": "string", "description": "The question (required, non-empty)" },
-                            "chat_id": { "type": "string", "description": "Continue this existing conversation instead of starting a new one (unknown/corrupt ids refuse before any model call)" },
-                            "offline_mock": { "type": "boolean", "description": "Deterministic offline answer; never calls the Router (default false)" },
-                            "max_tokens": { "type": "integer", "description": "Output cap in tokens for this call (1..=131072; wins over the role map's chat value)" },
-                            "call_timeout_ms": { "type": "integer", "description": "Completion timeout in milliseconds for this call (10000..=600000; wins over the role map's chat value)" },
-                            "router_token": { "type": "string", "description": "Router bearer <redacted> for THIS call only (same handling as run_task router_token)" },
-                            "router_api_key": { "type": "string", "description": "Router API key for THIS call only (same handling as run_task router_api_key)" }
-                        },
-                        "required": ["question"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_sync_export",
-                    "description": "Export a sync bundle (ADR-114, beta): conversations, run records (metadata only), and a workspace manifest (paths/sizes/SHA-256) in one checksummed JSONL file at `path` (workspace-relative, confined to the workspace; secret-denied paths are never read or listed, and the bundle target itself may not be a secret path or inside .ai/). File contents travel only with include_contents: true (per-file/total caps stated in the report). Refuses to overwrite an existing bundle without force: true. Returns the export report. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string", "description": "Bundle path inside the workspace (suggested suffix .va-sync.jsonl)" },
-                            "include_contents": { "type": "boolean", "description": "Carry workspace file contents, not just the manifest (default false)" },
-                            "force": { "type": "boolean", "description": "Overwrite an existing bundle file at `path` (default false)" }
-                        },
-                        "required": ["path"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_sync_inspect",
-                    "description": "Verify a sync bundle (ADR-114) without importing: schema version and every entry + trailer checksum are checked, and the report states origin, section counts, and whether contents are carried. Imports nothing. A corrupt, truncated, edited, or wrong-schema bundle fails closed with a structured error naming the line or entry. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string", "description": "Bundle path inside the workspace" }
-                        },
-                        "required": ["path"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_sync_import",
-                    "description": "Import a sync bundle (ADR-114, beta) into this workspace: append-only merge — new chats/runs are added, existing chats gain only messages they lack, conflicts are stated with the local side kept, nothing is ever overwritten, and re-importing the same bundle is a stated no-change. Workspace files are written only when the bundle carries contents AND apply_contents: true, and then only to paths that do not exist yet. Secret-denied or escaping manifest paths reject the whole bundle before any write. REQUIRES confirm: true — without it the call is refused and nothing is read or written; inspect first with vibe_assembly_sync_inspect. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string", "description": "Bundle path inside the workspace" },
-                            "confirm": { "type": "boolean", "description": "Must be exactly true to import; anything else is a structured refusal" },
-                            "apply_contents": { "type": "boolean", "description": "Also write carried file contents to missing paths (default false; never overwrites)" }
-                        },
-                        "required": ["path", "confirm"]
-                    }
-                },
-                {
-                    "name": "vibe_assembly_graph_health",
-                    "description": "Graph health (ADR-100) over text edges: dependency cycles (strongly connected file sets over exact/resolved import edges) and dead-code CANDIDATES (zero exact/resolved inbound, not an entry point — candidates only, never claimed dead; macros, reflection, FFI, trait dispatch, and external callers are invisible to text edges). Ambiguous edges are counted, never given a target; per-candidate ambiguous inbound is stated. Output is bounded with totals and omissions stated. SCIP-resolved edges are not consulted. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "max_cycles": { "type": "integer", "description": "Max cycles returned (1..=200, default 20)" },
-                            "max_candidates": { "type": "integer", "description": "Max dead-code candidates returned (1..=500, default 50)" }
-                        }
-                    }
-                }
-            ]
-        })),
+        "tools/list" => Ok(json!({ "tools": slim_tool_catalog() })),
         "tools/call" => {
             let params = req.params.unwrap_or(Value::Null);
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -1067,6 +1215,65 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
         return Err(no_workspace_error(start, name));
     }
     match name {
+        "vibe_assembly_tool_detail" => {
+            // ADR-166 progressive disclosure: serve full catalog
+            // entries verbatim; unknown names fail closed with the
+            // valid list so the caller never guesses a name.
+            let mut wanted: Vec<String> = Vec::new();
+            if let Some(tool) = args.get("tool") {
+                let tool = tool.as_str().ok_or_else(
+                    || json!({"code": -32602, "message": "`tool` must be a tool name string"}),
+                )?;
+                wanted.push(tool.to_string());
+            }
+            if let Some(tools) = args.get("tools") {
+                let tools = tools.as_array().ok_or_else(|| {
+                    json!({"code": -32602, "message": "`tools` must be an array of tool name strings"})
+                })?;
+                for tool in tools {
+                    let tool = tool.as_str().ok_or_else(|| {
+                        json!({"code": -32602, "message": "`tools` must be an array of tool name strings"})
+                    })?;
+                    wanted.push(tool.to_string());
+                }
+            }
+            if wanted.is_empty() {
+                return Err(structured_error(
+                    "missing_tool_name",
+                    "pass `tool` (one name) or `tools` (array of names)".to_string(),
+                    Some("e.g. {\"tool\": \"vibe_assembly_run_task\"}; names come from tools/list"),
+                ));
+            }
+            let catalog = tool_catalog();
+            let entries = catalog.as_array().cloned().unwrap_or_default();
+            let valid: Vec<&str> = entries.iter().filter_map(|e| e["name"].as_str()).collect();
+            let mut loaded: Vec<Value> = Vec::new();
+            for name in &wanted {
+                match entries
+                    .iter()
+                    .find(|e| e["name"].as_str() == Some(name.as_str()))
+                {
+                    Some(entry) => loaded.push(entry.clone()),
+                    None => {
+                        return Err(structured_error(
+                            "unknown_tool",
+                            format!("no tool named `{name}`"),
+                            Some(&format!(
+                                "valid names: {}; copy one exactly from tools/list",
+                                valid.join(", ")
+                            )),
+                        ));
+                    }
+                }
+            }
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string(&json!({ "tools": loaded })).unwrap_or_default()
+                }],
+                "isError": false
+            }))
+        }
         "vibe_assembly_list_blocks" => {
             let file_str = args.get("file").and_then(|v| v.as_str()).ok_or_else(
                 || json!({"code": -32602, "message": "Missing required argument `file`"}),
@@ -3036,6 +3243,108 @@ mod tests {
         assert!(names.contains(&"vibe_assembly_sync_inspect"));
         assert!(names.contains(&"vibe_assembly_sync_import"));
         assert!(names.contains(&"vibe_assembly_graph_health"));
+    }
+
+    /// ADR-166: `tools/list` is a slim catalog under a byte
+    /// budget, and the detail it strips loads verbatim on demand
+    /// through `vibe_assembly_tool_detail` — outside a workspace
+    /// too, with unknown names failing closed.
+    #[test]
+    fn mcp_tools_list_slim_and_detail_loads_on_demand() {
+        let bare = mcp_bare_root("slim-catalog");
+        let req = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}
+        })
+        .to_string();
+        let resp_str = handle_mcp_request(&req, &bare).expect("tools/list response");
+        // The full catalog taxed ~29 KB per session; the slim
+        // projection must stay under half of that.
+        assert!(
+            resp_str.len() < 14_000,
+            "slim tools/list is {} bytes, budget 14000",
+            resp_str.len()
+        );
+        let resp: Value = serde_json::from_str(&resp_str).unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 26, "25 tools plus tool_detail");
+        fn assert_no_property_descriptions(value: &Value) {
+            match value {
+                Value::Object(map) => {
+                    assert!(
+                        !map.contains_key("description"),
+                        "slim schema still carries a description: {value}"
+                    );
+                    for child in map.values() {
+                        assert_no_property_descriptions(child);
+                    }
+                }
+                Value::Array(items) => {
+                    for child in items {
+                        assert_no_property_descriptions(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for tool in tools {
+            let summary = tool["description"].as_str().unwrap();
+            assert!(
+                summary.len() <= 160,
+                "{} summary is {} bytes",
+                tool["name"],
+                summary.len()
+            );
+            assert_no_property_descriptions(&tool["inputSchema"]);
+            // Shape survives: a caller can still form the call.
+            assert_eq!(tool["inputSchema"]["type"], "object");
+        }
+        // Detail loads verbatim, outside a workspace, batch included.
+        let resp = call_tool(
+            &bare,
+            "vibe_assembly_tool_detail",
+            json!({ "tools": ["vibe_assembly_agent_roles", "vibe_assembly_run_task"] }),
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let loaded: Value = serde_json::from_str(text).unwrap();
+        let entries = loaded["tools"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let roles = &entries[0];
+        assert!(
+            roles["description"]
+                .as_str()
+                .unwrap()
+                .contains("transport_retry_budget_ms"),
+            "full semantics must survive in detail: {roles}"
+        );
+        assert!(
+            roles["inputSchema"]["properties"]["limits"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("gate_exclude_packages")),
+            "property semantics must survive in detail: {roles}"
+        );
+        // Unknown name fails closed and names the valid set.
+        let resp = call_tool(
+            &bare,
+            "vibe_assembly_tool_detail",
+            json!({ "tool": "vibe_assembly_nope" }),
+        );
+        assert_eq!(
+            resp["error"]["data"]["kind"], "unknown_tool",
+            "resp: {resp}"
+        );
+        assert!(
+            resp["error"]["data"]["fix"]
+                .as_str()
+                .unwrap()
+                .contains("vibe_assembly_run_task"),
+            "fix must list valid names: {resp}"
+        );
+        // No name at all is a structured refusal, not a guess.
+        let resp = call_tool(&bare, "vibe_assembly_tool_detail", json!({}));
+        assert_eq!(
+            resp["error"]["data"]["kind"], "missing_tool_name",
+            "resp: {resp}"
+        );
     }
 
     #[test]
