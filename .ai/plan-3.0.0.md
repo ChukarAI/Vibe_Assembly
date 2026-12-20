@@ -190,6 +190,11 @@ sync stays labelled beta and the bundle moves as a file.
   refusals printed prose, bogus template left a partial workspace.
   All fixed fail-closed with regression tests. Release notes and
   this plan current to ADR-179.
+- **Wave 95, DONE (ADR-180):** malformed hashline anchor earns
+  one corrective re-prompt instead of aborting the run at parse
+  time (ADR-177 limitation); repeat aborts, stale anchors keep
+  the engine write-failure round. Release notes and this plan
+  current to ADR-180.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, dispatch the
   Release workflow once as a dry run and inspect the
   `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0

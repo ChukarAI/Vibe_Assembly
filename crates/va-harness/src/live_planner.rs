@@ -1219,9 +1219,11 @@ enum CodeOutcome {
     /// A well-formed reply whose return breaks a stated
     /// capability: the slice capability (ADR-136, a patch/rewrite
     /// aimed at a file outside this step's allowlist, or more
-    /// patches than the return cap) or the rewrite offer
+    /// patches than the return cap), the rewrite offer
     /// (ADR-177, a rewrite that was not offered, is over the cap,
-    /// is empty, or names an unreadable file). Nothing from the
+    /// is empty, or names an unreadable file), or the hashline
+    /// anchor shape (ADR-180, a start/end anchor that is not
+    /// `line#4-hex-hash`). Nothing from the
     /// reply is applied. One
     /// corrective re-prompt names the bound; a repeat becomes an
     /// abort carrying `abort_reason` — for a scope escape that
@@ -7630,9 +7632,11 @@ impl LiveRouterPlanner {
             if matches!(outcome, CodeOutcome::ReturnViolation { .. })
                 && !return_violation_reprompt_used
             {
-                // ADR-136: the reply broke the slice capability
-                // (patch outside the allowlist, or over the return
-                // cap) and nothing from it was applied. One
+                // ADR-136/177/180: the reply broke a stated
+                // capability (patch outside the allowlist, over
+                // the return cap, a refused rewrite, or a
+                // malformed hashline anchor) and nothing from it
+                // was applied. One
                 // corrective re-prompt names the bound — the coder
                 // re-issues inside scope, or aborts naming the
                 // outside file, which the ADR-126 arm converts to
@@ -7653,13 +7657,13 @@ impl LiveRouterPlanner {
                     session,
                 );
                 let mut follow_up = format!(
-                    "Your previous reply was rejected: {detail}. Patch only the files this step shows, in at most the stated number of patches. If the root cause genuinely lives in a file outside this step's scope, reply with an \\\"abort\\\" string naming that file instead of patching it — the Boss will replan around it. "
+                    "Your previous reply was rejected: {detail}. Correct exactly that and re-issue inside the stated bound: patch only the files this step shows, in at most the stated number of patches, copy every hash and anchor exactly as shown (never invent or adjust one), and use only the edit shapes this step offered. If the root cause genuinely lives in a file outside this step's scope, reply with an \\\"abort\\\" string naming that file instead of patching it — the Boss will replan around it. "
                 );
                 follow_up.push_str(&reads_reminder(&orientation.sections));
                 follow_up.push_str(&format!(
                     "Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
-                     Return either one or more patches (or a whole-file rewrite where one was offered), a \\\"read\\\" request naming a non-empty \\\"file\\\", or {{\\\"done\\\":true}} if the ticket is already complete, or an \\\"abort\\\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
+                     Return either one or more edits in exactly the schema shape above (or a whole-file rewrite where one was offered), a \\\"read\\\" request naming a non-empty \\\"file\\\", or {{\\\"done\\\":true}} if the ticket is already complete, or an \\\"abort\\\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
                     self.patch_schema(),
                 ));
                 let reprompt = follow_up_prompt(&prompt, &follow_up);
@@ -8492,10 +8496,29 @@ impl LiveRouterPlanner {
         // coder that emits anchored edits unprompted still
         // gets them verified anchor-by-anchor, and the
         // format mix counter records what actually landed.
+        // ADR-180: a malformed anchor (not `line#4-hex-hash`)
+        // is a reply breaking a stated shape, exactly like a
+        // refused rewrite (ADR-177): nothing from the reply is
+        // applied and the coder gets one corrective re-prompt
+        // naming the anchor and the sanctioned shape, instead
+        // of the whole run aborting on a typo'd anchor. A
+        // repeat aborts with the same reason through the
+        // ordinary arm. A well-formed but stale/drifted anchor
+        // is a different path: it reaches the engine, whose
+        // write-failure round carries the nearest current
+        // anchors (ADR-145).
         if let Some(list) = value.get("hashline").and_then(Value::as_array) {
             for item in list {
-                if let Some(action) = self.parse_hashline(item)? {
-                    patches.push(action);
+                match self.parse_hashline(item) {
+                    Ok(Some(action)) => patches.push(action),
+                    Ok(None) => {}
+                    Err(EngineError::Aborted(detail)) => {
+                        return Ok(CodeOutcome::ReturnViolation {
+                            detail: format!("{detail}. Nothing from that reply was applied"),
+                            abort_reason: detail,
+                        });
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -9425,8 +9448,10 @@ impl LiveRouterPlanner {
     /// Parse one hashline edit (`{"file": ..., "start":
     /// "12#AB34", "end": "15#CD56", "replacement": ...}`,
     /// ADR-145) into an `Action::Hashline`. Fail-closed: a
-    /// malformed anchor aborts naming the exact anchor text
-    /// (never a guessed line), while a missing field simply
+    /// malformed anchor is refused naming the exact anchor
+    /// text (never a guessed line); the caller turns that
+    /// refusal into one corrective re-prompt (ADR-180), and
+    /// only a repeat aborts. A missing field simply
     /// means "no edit", like `parse_patch`. Anchor-vs-file
     /// verification happens in the engine at apply time, so
     /// the remediation error carries the live file's nearest
@@ -26269,8 +26294,9 @@ mod tests {
     #[test]
     fn hashline_edits_parse_scope_check_and_refuse_malformed_anchors() {
         // ADR-145: hashline replies ride the same action list
-        // and slice allowlist as block patches; a malformed
-        // anchor aborts naming it, never a guessed line.
+        // and slice allowlist as block patches; ADR-180: a
+        // malformed anchor violates naming it, never a guessed
+        // line, so the caller re-prompts once.
         let root = temp_root("hashline-parse");
         std::fs::create_dir_all(root.join("src")).unwrap();
         let source = "pub fn alpha() -> u64 {\n    1\n}\n";
@@ -26314,14 +26340,29 @@ mod tests {
             matches!(outcome, CodeOutcome::ReturnViolation { .. }),
             "out-of-scope hashline edit must violate like a patch"
         );
-        let err = match planner.interpret_code_value(&edit("src/lib.rs", "line-two"), &session) {
-            Ok(_) => panic!("malformed anchor refuses"),
-            Err(e) => e,
-        };
-        assert!(
-            err.to_string().contains("line-two"),
-            "refusal names the anchor: {err}"
-        );
+        match planner
+            .interpret_code_value(&edit("src/lib.rs", "line-two"), &session)
+            .expect("interpret")
+        {
+            CodeOutcome::ReturnViolation {
+                detail,
+                abort_reason,
+            } => {
+                assert!(
+                    detail.contains("line-two") && detail.contains("malformed"),
+                    "violation names the anchor: {detail}"
+                );
+                assert!(
+                    detail.contains("Nothing from that reply was applied"),
+                    "violation states nothing applied: {detail}"
+                );
+                assert!(
+                    abort_reason.contains("line-two"),
+                    "repeat abort names the anchor: {abort_reason}"
+                );
+            }
+            _ => panic!("malformed anchor must violate, not abort"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -26922,6 +26963,105 @@ mod tests {
             "expected the block patch, got {action:?}"
         );
         assert_eq!(bodies.lock().unwrap().len(), 2, "one refusal, one recovery");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_hashline_anchor_recovers_after_reprompt() {
+        // ADR-180: a typo'd hashline anchor used to abort the
+        // whole run at parse time. Now the corrective re-prompt
+        // names the anchor and the sanctioned shape, and the
+        // same coder's well-formed anchored edit proceeds.
+        let root = broken_lib_root("hashline-anchor-recover");
+        let bad = serde_json::json!({
+            "hashline": [{
+                "file": "src/lib.rs",
+                "start": "line-two",
+                "replacement": "    left + right"
+            }],
+            "done": false,
+            "abort": null
+        })
+        .to_string();
+        let good_anchor = crate::patcher::line_anchor(BROKEN_LIB, 2)
+            .expect("line 2 anchor")
+            .render();
+        let good = serde_json::json!({
+            "hashline": [{
+                "file": "src/lib.rs",
+                "start": good_anchor,
+                "replacement": "    left + right"
+            }],
+            "done": false,
+            "abort": null
+        })
+        .to_string();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&bad)), (200, chat_body(&good))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        let session = Session::new();
+        let action = planner
+            .code_action(&session)
+            .expect("the re-prompted hashline edit proceeds");
+        server.join().expect("fake Router thread");
+        assert!(
+            matches!(action, Action::Hashline { .. }),
+            "expected the hashline edit, got {action:?}"
+        );
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "one refusal, one recovery");
+        let reprompt = user_prompt_of(&bodies[1]);
+        assert!(
+            reprompt.contains("line-two")
+                && reprompt.contains("malformed")
+                && reprompt.contains("12#AB34")
+                && reprompt.contains("never invent or adjust one"),
+            "re-prompt names the anchor, shape and fix: {reprompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_hashline_anchor_repeat_aborts_file_untouched() {
+        // ADR-180: the re-prompt is spent once; a second
+        // malformed anchor in the same code call aborts with
+        // the same reason and nothing is ever applied.
+        let root = broken_lib_root("hashline-anchor-repeat");
+        let bad = serde_json::json!({
+            "hashline": [{
+                "file": "src/lib.rs",
+                "start": "2#XYZ",
+                "end": "also-bad",
+                "replacement": "    left + right"
+            }],
+            "done": false,
+            "abort": null
+        })
+        .to_string();
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(&bad)), (200, chat_body(&bad))]);
+        let (mut planner, _events) = broken_lib_planner(&root, port);
+        let session = Session::new();
+        match planner.code_action(&session) {
+            Ok(Action::Abort { reason, .. }) => {
+                assert!(
+                    reason.contains("2#XYZ") && reason.contains("malformed"),
+                    "reason: {reason}"
+                );
+            }
+            other => panic!("expected Abort(malformed anchor), got {other:?}"),
+        }
+        server.join().expect("fake Router thread");
+        assert_eq!(
+            bodies.lock().unwrap().len(),
+            2,
+            "exactly one corrective re-prompt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            BROKEN_LIB,
+            "the refused hashline edit never lands"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -355,6 +355,13 @@ and the MCP-first agent binary.
   instead of being ignored, `--json` refusals outside a workspace
   are JSON with `next_action: init_workspace`, and a bogus
   `init --template` writes nothing.
+- **Malformed hashline anchor re-prompts (ADR-180):** a hashline
+  start/end anchor that is not `line#4-hex-hash` no longer aborts
+  the whole run at parse time: nothing from the reply is applied,
+  the coder gets one corrective re-prompt naming the anchor and
+  the sanctioned shape, and only a repeat aborts. A malformed
+  anchor is still never guessed into a line, and stale anchors
+  keep the nearest-current-anchors write-failure round.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
