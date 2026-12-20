@@ -23,8 +23,10 @@
 //!   a stringified JSON object/array where the schema expects
 //!   the object/array, a numeric string where it expects a
 //!   number, a boolean string (`"true"`/`"false"`) where it
-//!   expects a bool, and an empty object/array/string where an
-//!   optional field expects null-or-omitted. Every repair
+//!   expects a bool, an empty object/array/string where an
+//!   optional field expects null-or-omitted, and (ADR-172) a
+//!   single item where a one-element array is expected
+//!   (`"patches":{…}`, `"files":"src/a.rs"`). Every repair
 //!   is returned as an [`InputRepair`] note so the caller can log
 //!   exactly what field was coerced and how. Nothing else is
 //!   repaired: missing fields are never invented, wrong types
@@ -686,8 +688,44 @@ fn repair_value(slot: &mut Value, spec: &FieldSpec, path: &str, repairs: &mut Ve
                             field: path.to_string(),
                             coercion: "stringified_json",
                         });
+                    } else if parsed.is_object() && !spec.children.is_empty() {
+                        // ADR-172: a stringified single item
+                        // where an array of items is expected.
+                        *slot = Value::Array(vec![parsed]);
+                        repairs.push(InputRepair {
+                            field: path.to_string(),
+                            coercion: "stringified_single_object_as_array",
+                        });
                     }
                 }
+            }
+            // ADR-172: the single-item shapes weak models emit
+            // instead of a one-element array — `"patches":{…}`
+            // / `"targets":{…}` for object arrays, and
+            // `"files":"src/a.rs"` / `"missing":"…"` for string
+            // arrays. Wrapping is semantics-preserving and
+            // unambiguous (the item is fully present; nothing
+            // is invented), and strict decoding still judges
+            // the wrapped item's keys. A non-empty object for a
+            // string array, or a plain string for an object
+            // array, carries no such reading and stays for
+            // rejection.
+            let single_coercion = match &*slot {
+                Value::Object(map) if !map.is_empty() && !spec.children.is_empty() => {
+                    Some("single_object_as_array")
+                }
+                Value::String(text) if !text.trim().is_empty() && spec.children.is_empty() => {
+                    Some("single_string_as_array")
+                }
+                _ => None,
+            };
+            if let Some(coercion) = single_coercion {
+                let item = std::mem::replace(slot, Value::Null);
+                *slot = Value::Array(vec![item]);
+                repairs.push(InputRepair {
+                    field: path.to_string(),
+                    coercion,
+                });
             }
             if let Value::Array(items) = slot {
                 for (index, item) in items.iter_mut().enumerate() {
@@ -1108,6 +1146,68 @@ mod tests {
     }
 
     #[test]
+    fn single_item_shapes_wrap_where_array_expected() {
+        // ADR-172: `"patches":{…}` (and its stringified twin),
+        // `"targets":{…}`, `"files":"src/a.rs"`, and a review's
+        // `"missing":"…"` are one fully-present item missing
+        // only its brackets. Wrapping repairs them; strict
+        // decoding still judges the wrapped item, and shapes
+        // with no such reading stay untouched for rejection.
+        let mut value = json!({
+            "patches": {"file": "src/lib.rs", "target_hash": "1A2B", "replacement": "x"},
+            "done": false
+        });
+        let repairs = repair_envelope(EnvelopeKind::CodePatch, &mut value);
+        assert_eq!(value["patches"][0]["file"], json!("src/lib.rs"));
+        assert_eq!(repairs[0].coercion, "single_object_as_array");
+        assert!(check_envelope(EnvelopeKind::CodePatch, &value).is_ok());
+
+        let mut value = json!({
+            "patches": "{\"file\":\"src/lib.rs\",\"target_hash\":\"1A2B\",\"replacement\":\"x\"}",
+            "done": false
+        });
+        let repairs = repair_envelope(EnvelopeKind::CodePatch, &mut value);
+        assert_eq!(value["patches"][0]["file"], json!("src/lib.rs"));
+        assert_eq!(repairs[0].coercion, "stringified_single_object_as_array");
+
+        let mut value = json!({
+            "files": "src/a.rs",
+            "targets": {"file": "src/a.rs", "block_hash": "1A2B"},
+            "done": false
+        });
+        let repairs = repair_envelope(EnvelopeKind::BossPlan, &mut value);
+        assert_eq!(value["files"], json!(["src/a.rs"]));
+        assert_eq!(value["targets"][0]["file"], json!("src/a.rs"));
+        assert!(repairs
+            .iter()
+            .any(|r| r.field == "files" && r.coercion == "single_string_as_array"));
+        assert!(check_envelope(EnvelopeKind::BossPlan, &value).is_ok());
+
+        let mut value = json!({"complete": false, "missing": "the total line"});
+        repair_envelope(EnvelopeKind::CompletionReview, &mut value);
+        assert_eq!(value["missing"], json!(["the total line"]));
+
+        // An unknown key inside a wrapped item still rejects by
+        // name: wrapping never launders strict decoding.
+        let mut value = json!({
+            "patches": {"file": "a.rs", "target_hash": "1A2B", "replacement": "x", "force": true},
+            "done": false
+        });
+        repair_envelope(EnvelopeKind::CodePatch, &mut value);
+        let rejection = check_envelope(EnvelopeKind::CodePatch, &value).unwrap_err();
+        assert_eq!(rejection.field, "patches[0].force");
+
+        // No-reading shapes stay exactly as sent: a plain string
+        // for an object array, an object for a string array.
+        let mut value = json!({"patches": "src/lib.rs", "done": false});
+        assert!(repair_envelope(EnvelopeKind::CodePatch, &mut value).is_empty());
+        assert_eq!(value["patches"], json!("src/lib.rs"));
+        let mut value = json!({"files": {"src/a.rs": true}, "done": false});
+        assert!(repair_envelope(EnvelopeKind::BossPlan, &mut value).is_empty());
+        assert!(value["files"].is_object());
+    }
+
+    #[test]
     fn stringified_root_and_items_parse() {
         let inner =
             json!({"targets": ["{\"file\":\"a.rs\",\"block_hash\":\"1A2B\"}"], "done": false});
@@ -1273,13 +1373,15 @@ mod tests {
     #[test]
     fn shapes_outside_the_coercions_are_left_for_rejection() {
         // "yes" is not a boolean string; 1 is not a bool; a
-        // stringified object is not an array; a missing field is
-        // never invented; a number is never coerced to text.
+        // missing field is never invented; a number is never
+        // coerced to text. (A stringified single object where
+        // an array is expected wraps since ADR-172.)
         let mut value = json!({"done": "yes", "patches": "{\"file\":\"a.rs\"}"});
         let repairs = repair_envelope(EnvelopeKind::CodePatch, &mut value);
-        assert!(repairs.is_empty(), "repairs: {repairs:?}");
         assert_eq!(value["done"], json!("yes"));
-        assert!(value["patches"].is_string());
+        assert_eq!(value["patches"][0]["file"], json!("a.rs"));
+        assert_eq!(repairs.len(), 1, "repairs: {repairs:?}");
+        assert_eq!(repairs[0].coercion, "stringified_single_object_as_array");
 
         let mut value = json!({"done": 1});
         assert!(repair_envelope(EnvelopeKind::CodePatch, &mut value).is_empty());

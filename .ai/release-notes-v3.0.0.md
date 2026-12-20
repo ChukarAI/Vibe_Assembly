@@ -274,6 +274,13 @@ and the MCP-first agent binary.
   interpreter fails `doctor` with the exact remediation instead
   of killing the first gate command mid-run. The probe never
   installs anything (`RUSTUP_AUTO_INSTALL=0` for the probe only).
+- **Bare decimal pair + single-item envelopes (ADR-172)** — a bare
+  `{}.{} ` print fed by `cents / 100` + `cents % 100` no longer hides
+  behind correct fixed-precision formatting elsewhere in the
+  workspace: it is the deterministic missing item, named by exact
+  file:line with the fix shape. Model envelopes carrying one item
+  without its array brackets (`"patches":{…}`, `"files":"src/a.rs"`)
+  are repaired by wrapping; strict key decoding still applies.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

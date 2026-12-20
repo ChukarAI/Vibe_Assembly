@@ -12175,9 +12175,172 @@ fn whole_part_pad_suspect(
     None
 }
 
-/// ADR-160/161/162: exact-output format criteria the
+/// ADR-172: the first source line that prints the demanded
+/// decimal as a bare pair — `{}.{} ` fed by `cents / 100` and
+/// `cents % 100` (or named `{dollars}.{cents}`) — printing
+/// `30.0` for 30.00 and `30.5` for 30.05. Machinery presence
+/// is workspace-wide (ADR-160), so a correct `{:.2}` on the
+/// total line, in a helper, or in a test used to mask this
+/// line and the run finished Done over wrong stdout
+/// (`criterion_unmet`, check exit 0). Evidence stays narrow:
+/// a print/format line, both placeholders bare and adjacent
+/// across the decimal point, and the argument pair proving
+/// whole/fraction of the demanded scale — a version pair, a
+/// date, comment/assert lines, and a padded fraction
+/// (`{}.{:02}`) never match.
+fn plain_decimal_pair_suspect(
+    criterion: &TaskFormatCriterion,
+    content: &str,
+) -> Option<(usize, String)> {
+    let scale = 10usize.pow(criterion.precision as u32);
+    let divide = format!("/{scale}");
+    let modulo = format!("%{scale}");
+    for (index, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.starts_with("//") || line.starts_with('#') || line.contains("assert") {
+            continue;
+        }
+        let prints = [
+            "format!",
+            "println!",
+            "print!",
+            "write!",
+            "writeln!",
+            "eprintln!",
+            "print(",
+            ".format(",
+            "return f\"",
+            "return f'",
+        ]
+        .iter()
+        .any(|token| line.contains(token));
+        if !prints {
+            continue;
+        }
+        // Every double-quoted literal on the line, with the
+        // text after it for argument mapping.
+        let bytes = line.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] != b'"' {
+                at += 1;
+                continue;
+            }
+            let mut end = at + 1;
+            let mut literal = String::new();
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'\\' if end + 1 < bytes.len() => {
+                        literal.push(bytes[end + 1] as char);
+                        end += 2;
+                    }
+                    b'"' => break,
+                    byte => {
+                        literal.push(byte as char);
+                        end += 1;
+                    }
+                }
+            }
+            let after = &line[end.saturating_add(1).min(line.len())..];
+            at = end + 1;
+            if !literal.contains('{') {
+                continue;
+            }
+            // Python `"{}".format(a, b)`: the argument list
+            // follows `.format(`, not a comma.
+            let args = match after.trim_start().strip_prefix(".format(") {
+                Some(rest) => format_args(&format!(",{rest}")),
+                None => format_args(after),
+            };
+            let placeholders = format_placeholders(&literal);
+            let mut sequential = 0usize;
+            for placeholder in &placeholders {
+                let slot = sequential;
+                if placeholder.arg_ref.is_empty() {
+                    sequential += 1;
+                }
+                // Bare pair across the decimal point: this
+                // placeholder has no spec and the next one's
+                // inside text is a bare reference too.
+                let Some(fraction_ref) = &placeholder.dot_next else {
+                    continue;
+                };
+                if !placeholder.spec.is_empty() || fraction_ref.contains(':') {
+                    continue;
+                }
+                let whole_named = ["dollar", "whole", "int_part", "integer_part"]
+                    .iter()
+                    .any(|hint| placeholder.arg_ref.to_lowercase().contains(hint));
+                let fraction_named = ["cent", "fraction", "frac"]
+                    .iter()
+                    .any(|hint| fraction_ref.to_lowercase().contains(hint));
+                if whole_named && fraction_named {
+                    return Some((index + 1, truncate_chars(line, 140)));
+                }
+                // Argument pair: sequential slots, or the
+                // positional indices both placeholders name.
+                let pair = if placeholder.arg_ref.is_empty() && fraction_ref.is_empty() {
+                    Some((slot, slot + 1))
+                } else if let (Ok(whole), Ok(fraction)) = (
+                    placeholder.arg_ref.parse::<usize>(),
+                    fraction_ref.parse::<usize>(),
+                ) {
+                    Some((whole, fraction))
+                } else {
+                    None
+                };
+                let Some((whole_at, fraction_at)) = pair else {
+                    continue;
+                };
+                let compact = |arg: Option<&String>| {
+                    arg.map(|text| {
+                        text.chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default()
+                };
+                // The fraction argument must end at the modulo:
+                // `c % 100 / 10` with a following `c % 10`
+                // placeholder is manual digit work printing
+                // both fraction digits (ADR-160), not a bare
+                // fraction.
+                let fraction = compact(args.get(fraction_at));
+                // A nested zero-pad on the fraction argument
+                // itself (`format!("{:02}", total % 100)` inside
+                // a bare pair — the live wave-87 eval shape,
+                // stdout already exact) is padded, not bare.
+                let p = criterion.precision;
+                let fraction_padded = [
+                    format!(":0{p}}}"),
+                    format!(":0>{p}}}"),
+                    format!(":0<{p}}}"),
+                    format!(":0^{p}}}"),
+                    format!("zfill({p})"),
+                    format!("padStart({p}"),
+                ]
+                .iter()
+                .any(|needle| fraction.contains(needle.as_str()));
+                let bare_modulo = !fraction_padded
+                    && fraction.match_indices(&modulo).any(|(at, _)| {
+                        fraction[at + modulo.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !c.is_ascii_digit() && c != '/')
+                    });
+                if contains_standalone(&compact(args.get(whole_at)), &divide) && bare_modulo {
+                    return Some((index + 1, truncate_chars(line, 140)));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// ADR-160/161/162/171: exact-output format criteria the
 /// workspace source does not satisfy — no formatting
-/// machinery anywhere, or (ADR-162) machinery that
+/// machinery anywhere, a bare decimal pair printing the
+/// fraction unpadded (ADR-172), or (ADR-162) machinery that
 /// zero-pads the whole part the TASK shows unpadded —
 /// phrased as the fix (ADR-133) with the exact suspect line
 /// and a worked before/after shape, bounded — absence plus
@@ -12191,6 +12354,7 @@ fn missing_task_format_criteria(task: &str, root: &Path) -> Vec<String> {
     let mut machinery = vec![false; criteria.len()];
     let mut plain_suspect: Option<String> = None;
     let mut pad_suspects: Vec<Option<String>> = vec![None; criteria.len()];
+    let mut pair_suspects: Vec<Option<String>> = vec![None; criteria.len()];
     scan_workspace_source(root, &mut |rel, content| {
         if plain_suspect.is_none() {
             if let Some((line_no, line)) = plain_print_suspect(content) {
@@ -12209,12 +12373,20 @@ fn missing_task_format_criteria(task: &str, root: &Path) -> Vec<String> {
                     ));
                 }
             }
+            if pair_suspects[slot].is_none() {
+                if let Some((line_no, line)) = plain_decimal_pair_suspect(criterion, content) {
+                    pair_suspects[slot] =
+                        Some(format!("{}:{line_no}: `{line}`", display_rel_path(rel)));
+                }
+            }
         }
-        // Absence of a pad suspect is only proven by the
-        // full bounded scan, so stop early only once every
+        // Absence of a suspect is only proven by the full
+        // bounded scan, so stop early only once every
         // criterion is already decided against.
         criteria.iter().enumerate().all(|(slot, criterion)| {
-            pad_suspects[slot].is_some() || (!criterion.integer_unpadded && machinery[slot])
+            pair_suspects[slot].is_some()
+                || pad_suspects[slot].is_some()
+                || (!criterion.integer_unpadded && machinery[slot])
         })
     });
     criteria
@@ -12236,6 +12408,12 @@ fn missing_task_format_criteria(task: &str, root: &Path) -> Vec<String> {
                 10usize.pow(p as u32),
                 10usize.pow(p as u32)
             );
+            if let Some(suspect) = &pair_suspects[slot] {
+                return Some(format!(
+                    "exact output `{}` needs a zero-padded {p}-digit fraction, but {suspect} prints it bare, dropping trailing zeros (`30.0` for 30.00 at 2 decimals) — fix shape: change that print in place to `{cents_snippet}` (keep the whole part unpadded) or `{float_snippet}`; formatting machinery elsewhere does not fix this line",
+                    criterion.example
+                ));
+            }
             if let Some(suspect) = &pad_suspects[slot] {
                 return Some(format!(
                     "exact output `{}` shows an unpadded integer part, but {suspect} zero-pads it, printing `00.05` for 0.05 — fix shape: drop the pad from the whole part only, `{cents_snippet}` (keep `{{:0{p}}}` on the fraction) or `{float_snippet}`; every line printing this value",
@@ -28354,6 +28532,69 @@ mod tests {
         )
         .unwrap();
         assert!(missing_task_format_criteria(padded_task, &root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_output_bare_decimal_pair_never_hides_behind_machinery() {
+        // ADR-172: machinery presence is workspace-wide, so a
+        // correct `{:.2}` total line used to mask a bare
+        // `{}.{} ` per-expense line printing `travel: 30.0`;
+        // the run finished Done over wrong stdout
+        // (criterion_unmet, check exit 0). The bare pair with
+        // whole/fraction argument evidence is now the missing
+        // item itself, machinery elsewhere notwithstanding.
+        let task = "Implement the report so src/main.rs prints exactly:\n\
+                    food: 12.50\ntravel: 30.00\ntotal: 42.50\n\
+                    `format_report` prints one line per expense.";
+        let root = temp_root("format-bare-pair");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let report = root.join("src/report.rs");
+        for bad in [
+            // Bare pair beside a correct total line.
+            "pub fn f(c: i64) -> String { format!(\"{}.{}\", c / 100, c % 100) }\n\
+             pub fn t(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
+            // Labelled line, spaced division.
+            "pub fn f(c: i64) -> String { format!(\"travel: {}.{}\", c / 100, c % 100) }\n\
+             pub fn t(c: i64) -> String { format!(\"{}.{:02}\", c / 100, c % 100) }",
+            // Named capture pair.
+            "pub fn f(dollars: i64, cents: i64) -> String { format!(\"{dollars}.{cents}\") }\n\
+             pub fn t(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
+            // Python .format pair.
+            "def f(c):\n    return \"{}.{}\".format(c / 100, c % 100)\n\
+             def t(c):\n    return \"{:.2f}\".format(c / 100)",
+        ] {
+            std::fs::write(&report, bad).unwrap();
+            let missing = missing_task_format_criteria(task, &root);
+            assert_eq!(missing.len(), 1, "{bad}: {missing:?}");
+            assert!(missing[0].contains("src/report.rs:"), "{bad}: {missing:?}");
+            assert!(
+                missing[0].contains("{}.{:02}"),
+                "fix shape pads fraction: {bad}: {missing:?}"
+            );
+            assert!(missing[0].chars().count() <= 560, "bounded: {missing:?}");
+        }
+        for ok in [
+            // The correct cents shape alone.
+            "pub fn f(c: i64) -> String { format!(\"{}.{:02}\", c / 100, c % 100) }",
+            // A version pair is not whole/fraction of cents.
+            "pub fn v(major: i64, minor: i64) -> String { format!(\"{}.{}\", major, minor) }\n\
+             pub fn f(c: i64) -> String { format!(\"{}.{:02}\", c / 100, c % 100) }",
+            // Bare pair without scale evidence stays judged by
+            // the reviewer, not deterministically rejected.
+            "pub fn f(a: i64, b: i64) -> String { format!(\"{}.{}\", a / 10, b % 10) }\n\
+             pub fn g(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
+            // Comment / assert mentions do not count.
+            "// format!(\"{}.{}\", c / 100, c % 100)\n\
+             pub fn f(c: i64) -> String { format!(\"{}.{:02}\", c / 100, c % 100) }",
+            // Live false-ABSENT shape (wave-87 eval attempt 1,
+            // stdout already exact): the bare pair's fraction
+            // argument is itself a nested zero-pad format.
+            "pub fn f(total: i64) -> String { format!(\"total: {}.{}\", total / 100, format!(\"{:02}\", total % 100)) }",
+        ] {
+            std::fs::write(&report, ok).unwrap();
+            assert!(missing_task_format_criteria(task, &root).is_empty(), "{ok}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

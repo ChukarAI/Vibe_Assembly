@@ -149,6 +149,9 @@ sync stays labelled beta and the bundle moves as a file.
   version probe (bounded, gate-child environment); a broken
   rustup shim fails pre-flight with its remediation.
   Release notes and this plan current to ADR-171.
+- **Wave 87, DONE (ADR-172):** bare decimal pair never hides
+  behind format machinery elsewhere; single-item envelope
+  shapes wrap. Release notes and this plan current to ADR-172.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.
