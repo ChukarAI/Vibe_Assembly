@@ -206,6 +206,12 @@ and the MCP-first agent binary.
   rules ride only with their section, and doctor carries a derived
   `next_action`. Expensive-fixture A/B repeat 3: 69,814 vs 70,903
   prompt bytes per pass (14/15 vs 15/15; sample noise stated).
+- **Exact-output format criterion (ADR-160)** — a `prints exactly:`
+  block whose decimals carry trailing zeros (`travel: 30.00`) now
+  requires fixed-precision/zero-pad formatting machinery in source;
+  absent deterministically rejects completion with the fix named,
+  instead of the review accepting `30.0` it never saw printed.
+  Empty `runs` lists carry a derived `next_action`.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

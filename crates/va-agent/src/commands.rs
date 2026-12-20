@@ -2572,10 +2572,20 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             // lock per workspace, so it is a list-level field, not a
             // per-row one).
             let locked_by = read_run_lock(root).map(|info| info.run_id);
+            // ADR-160 cold-drive: an empty list carried no
+            // next move, so a fresh agent had to guess between
+            // doctor/run/plan. The list itself now says it.
+            let (list_next_action, list_next_detail) =
+                runs_list_next_action(rows.is_empty(), category_filter.is_some());
             if *json {
                 println!(
                     "{}",
-                    serde_json::json!({ "runs": rows, "locked_by": locked_by })
+                    serde_json::json!({
+                        "runs": rows,
+                        "locked_by": locked_by,
+                        "next_action": list_next_action,
+                        "next_action_detail": list_next_detail,
+                    })
                 );
             } else if rows.is_empty() {
                 match category_filter {
@@ -2587,6 +2597,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 if let Some(holder) = &locked_by {
                     println!("  (workspace locked by run {holder})");
                 }
+                println!("   next action: {list_next_action} — {list_next_detail}");
             } else {
                 println!();
                 for row in &rows {
@@ -3054,6 +3065,26 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
 /// first failing check's fix when one failed, the exact first
 /// run command when every check passed. A probe failure with
 /// passing checks names the probe, not a guessed check.
+/// ADR-160: the list-level next move for `runs` (cold-drive:
+/// init -> doctor said run_task, then an empty `runs --json`
+/// said nothing and the agent had to guess).
+pub fn runs_list_next_action(empty: bool, filtered: bool) -> (&'static str, &'static str) {
+    match (empty, filtered) {
+        (true, false) => (
+            "run_task",
+            "no runs yet: `vibe-assembly-agent run --task \"<task>\"` runs one task through the loop; `vibe-assembly-agent doctor --json` pre-flights the workspace first",
+        ),
+        (true, true) => (
+            "list_runs",
+            "no failed runs in that category: `vibe-assembly-agent runs --json` lists every run with its failure_category",
+        ),
+        (false, _) => (
+            "inspect_run",
+            "`vibe-assembly-agent runs summary <run-id> --json` digests one run; each row's next_action names its own next move",
+        ),
+    }
+}
+
 pub fn doctor_next_action(
     checks: &[crate::doctor::DoctorCheck],
     probe_failed: bool,
@@ -4169,6 +4200,14 @@ mod tests {
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
         assert!(detail.contains("only probes"), "{detail}");
+    }
+
+    #[test]
+    fn runs_list_next_action_names_first_run() {
+        // ADR-160 cold-drive guess: empty runs list, no move.
+        assert_eq!(runs_list_next_action(true, false).0, "run_task");
+        assert_eq!(runs_list_next_action(true, true).0, "list_runs");
+        assert_eq!(runs_list_next_action(false, false).0, "inspect_run");
     }
 
     #[test]

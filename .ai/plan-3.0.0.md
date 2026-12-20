@@ -107,7 +107,10 @@ sync stays labelled beta and the bundle moves as a file.
 - **Wave 74, DONE (ADR-159):** prompt-byte diet: Boss rules
   4,240 -> 2,778 B deterministic, stable head first; expensive-fixture
   A/B 70,903 -> 69,814 B/pass (14/15 vs 15/15, noisy, stated);
-  doctor `next_action`. Release notes and this plan current to ADR-159.
+  doctor `next_action`. Release notes and this plan current to ADR-160.
+- **Wave 75, DONE (ADR-160):** exact-output format criterion
+  (trailing-zero decimals need format machinery; false-ABSENT
+  `{:0>2}` caught live and fixed); empty-runs `next_action`.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.

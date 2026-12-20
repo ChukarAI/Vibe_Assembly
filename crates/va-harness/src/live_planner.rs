@@ -9317,6 +9317,15 @@ impl LiveRouterPlanner {
                 })
                 .collect();
         deterministic_missing.extend(missing_task_flag_criteria(&flag_evidence));
+        // ADR-160: exact-output trailing-zero decimals need a
+        // fixed-precision/zero-pad format specifier in source;
+        // the review sees the TASK text but never the program's
+        // actual stdout, so it accepted `travel: 30.0` for the
+        // demanded `travel: 30.00` (recurring criterion_unmet).
+        deterministic_missing.extend(missing_task_format_criteria(
+            &self.task_text(),
+            &self.config.repo_root,
+        ));
         let mut expanded = false;
         let (complete, missing) = loop {
             self.completion_reviews += 1;
@@ -9523,7 +9532,34 @@ impl LiveRouterPlanner {
                 "DETERMINISTIC TASK FLAGS (checked in workspace source; ABSENT means the flag is parsed but its value is never read in non-test code, so the task is incomplete; unknown means the flag-to-field mapping could not be determined deterministically — judge it from the evidence):\n{lines}\n\n"
             )
         };
-        let deterministic_sections = format!("{criteria_section}{flag_section}");
+        // ADR-160: the exact-output format evidence the
+        // override enforces, naming the demanded lines so the
+        // reviewer compares digit-for-digit, not by gist.
+        let format_criteria = task_format_criteria(&self.task_text());
+        let format_section = if format_criteria.is_empty() {
+            String::new()
+        } else {
+            let missing = missing_task_format_criteria(&self.task_text(), &self.config.repo_root);
+            let lines = format_criteria
+                .iter()
+                .map(|criterion| {
+                    let state = if missing.iter().any(|m| m.contains(&criterion.example)) {
+                        "ABSENT"
+                    } else {
+                        "present"
+                    };
+                    format!(
+                        "- exact output `{}`: fixed {}-decimal formatting {state} in workspace source",
+                        criterion.example, criterion.precision
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "DETERMINISTIC TASK FORMAT (the TASK demands exact output lines whose decimals carry trailing zeros; a plain print drops them, e.g. 30.0 for 30.00, so ABSENT fixed-precision/zero-pad formatting means the task is incomplete):\n{lines}\n\n"
+            )
+        };
+        let deterministic_sections = format!("{criteria_section}{flag_section}{format_section}");
         format!(
             "COMPLETION REVIEW — judge whether the TASK below is complete in the workspace as it stands now.\n\n\
              TASK\n{}\n\n\
@@ -11439,18 +11475,29 @@ fn literal_present(criterion: &str, normalized_file: &str) -> bool {
 /// excluded so a README quoting the task cannot satisfy a
 /// code criterion).
 fn missing_task_literal_criteria(task: &str, root: &Path) -> Vec<String> {
-    let criteria = task_literal_criteria(task);
-    if criteria.is_empty() {
+    let mut remaining = task_literal_criteria(task);
+    if remaining.is_empty() {
         return Vec::new();
     }
-    let mut remaining: Vec<String> = criteria;
+    scan_workspace_source(root, &mut |content| {
+        let normalized = normalize_literal(content);
+        remaining.retain(|criterion| !literal_present(criterion, &normalized));
+        remaining.is_empty()
+    });
+    remaining
+}
+
+/// Bounded workspace source walk shared by the deterministic
+/// completion criteria (ADR-126 literals, ADR-160 format):
+/// inventory rules (excluded trees, secret denylist, no
+/// symlinks, prose excluded so a README quoting the task
+/// cannot satisfy a code criterion). The visitor returns
+/// true when it needs no more files.
+fn scan_workspace_source(root: &Path, visit: &mut dyn FnMut(&str) -> bool) {
     let mut visited = 0usize;
     let mut read_total = 0u64;
     let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
     while let Some(dir) = stack.pop() {
-        if remaining.is_empty() {
-            break;
-        }
         let Ok(entries) = std::fs::read_dir(root.join(&dir)) else {
             continue;
         };
@@ -11459,7 +11506,7 @@ fn missing_task_literal_criteria(task: &str, root: &Path) -> Vec<String> {
         for entry in entries {
             visited += 1;
             if visited > MAX_INVENTORY_ENTRIES_VISITED || read_total > 4 * 1024 * 1024 {
-                return remaining;
+                return;
             }
             let rel = dir.join(entry.file_name());
             let Ok(file_type) = entry.file_type() else {
@@ -11483,16 +11530,187 @@ fn missing_task_literal_criteria(task: &str, root: &Path) -> Vec<String> {
                 }
                 read_total += meta.len();
                 if let Ok(content) = std::fs::read_to_string(root.join(&rel)) {
-                    let normalized = normalize_literal(&content);
-                    remaining.retain(|criterion| !literal_present(criterion, &normalized));
-                    if remaining.is_empty() {
-                        break;
+                    if visit(&content) {
+                        return;
                     }
                 }
             }
         }
     }
+}
+
+/// ADR-160: one exact-output format criterion — a demanded
+/// output line whose decimal carries trailing zeros, and the
+/// fixed precision that line requires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskFormatCriterion {
+    example: String,
+    precision: usize,
+}
+
+/// Lines of the TASK's exact-output block: the lines after a
+/// `prints exactly:` / `print exactly:` line, until a blank
+/// line, a prose line (backticks, a sentence, over-long), or
+/// 12 lines. The expense task's block is plain text, not a
+/// code span, so ADR-126 literal extraction never saw it —
+/// and a correct program never contains `travel: 30.00` as a
+/// source literal anyway; it computes it. What is checkable
+/// is the formatting machinery, below.
+fn task_exact_output_lines(task: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut in_block = false;
+    for raw in task.lines() {
+        let line = raw.trim();
+        if !in_block {
+            let lower = line.to_lowercase();
+            if lower.ends_with("prints exactly:") || lower.ends_with("print exactly:") {
+                in_block = true;
+            }
+            continue;
+        }
+        if line.is_empty()
+            || line.len() > 72
+            || line.contains('`')
+            || line.contains(". ")
+            || lines.len() >= 12
+        {
+            break;
+        }
+        lines.push(line.to_string());
+    }
+    lines
+}
+
+/// ADR-160: fixed-decimal criteria from the exact-output
+/// block. Only a decimal whose fraction ends in `0` is a
+/// criterion: a plain `{}` print drops trailing zeros
+/// (`30.0` for the demanded `30.00`, the recurring expense
+/// `criterion_unmet`), while `12.57` can survive a default
+/// print, so demanding a specifier for it would risk the
+/// ADR-129 false-ABSENT trap. One criterion per precision,
+/// exemplified by its first demanded line.
+fn task_format_criteria(task: &str) -> Vec<TaskFormatCriterion> {
+    let mut criteria: Vec<TaskFormatCriterion> = Vec::new();
+    for line in task_exact_output_lines(task) {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i < bytes.len()
+                    && bytes[i] == b'.'
+                    && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit())
+                {
+                    let frac_start = i + 1;
+                    let mut end = frac_start;
+                    while end < bytes.len() && bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    let precision = end - frac_start;
+                    if bytes[end - 1] == b'0' && !criteria.iter().any(|c| c.precision == precision)
+                    {
+                        criteria.push(TaskFormatCriterion {
+                            example: line.clone(),
+                            precision,
+                        });
+                    }
+                    i = end;
+                    continue;
+                }
+                let _ = start;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    criteria
+}
+
+/// Whether one file's source carries formatting machinery
+/// that can emit `precision` fixed decimals: a precision
+/// specifier (`{:.2}`, Python `{:.2f}`, C/Go `%.2f`, JS
+/// `toFixed(2)`), a zero-pad specifier for the fraction
+/// (`{:02}`, `zfill(2)`, `padStart(2`), the demanded line
+/// verbatim (hardcoded output), or manual digit work
+/// (`/ 10` with `% 10`, or a `< 10` guard beside a `"0"`
+/// pad) — the manual shapes are correct code and must not
+/// be deterministically rejected (ADR-129).
+fn format_precision_present(criterion: &TaskFormatCriterion, content: &str) -> bool {
+    let p = criterion.precision;
+    if content.contains(&criterion.example) {
+        return true;
+    }
+    let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
+    let precision_spec = format!(":.{p}");
+    if compact.match_indices(&precision_spec).any(|(at, _)| {
+        compact[at + precision_spec.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_digit())
+    }) {
+        return true;
+    }
+    [
+        format!("%.{p}f"),
+        format!("toFixed({p})"),
+        format!(":0{p}}}"),
+        // Zero-pad with explicit alignment (`{:0>2}`): the
+        // live expense attempt that produced exactly
+        // `travel: 30.00` this way was deterministically
+        // rejected as ABSENT before this shape was accepted.
+        format!(":0>{p}}}"),
+        format!(":0<{p}}}"),
+        format!(":0^{p}}}"),
+        format!("zfill({p})"),
+        format!("padStart({p}"),
+    ]
+    .iter()
+    .any(|needle| compact.contains(needle.as_str()))
+        // `/ 10` / `% 10` digit work, not `/ 100` / `% 100`
+        // dollars-and-cents splitting (the failing shape
+        // itself contains both of those).
+        || (contains_standalone(&compact, "/10") && contains_standalone(&compact, "%10"))
+        || (contains_standalone(&compact, "<10")
+            && (compact.contains("\"0\"")
+                || compact.contains("\"0{")
+                || compact.contains("'0'")))
+}
+
+/// `needle` present with no digit right after it, so `/10`
+/// does not match inside `/100`.
+fn contains_standalone(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(at, _)| {
+        haystack[at + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_digit())
+    })
+}
+
+/// ADR-160: exact-output format criteria with no formatting
+/// machinery anywhere in workspace source, phrased as the
+/// fix (ADR-133) for the Boss replan the rejection triggers.
+fn missing_task_format_criteria(task: &str, root: &Path) -> Vec<String> {
+    let mut remaining = task_format_criteria(task);
+    if remaining.is_empty() {
+        return Vec::new();
+    }
+    scan_workspace_source(root, &mut |content| {
+        remaining.retain(|criterion| !format_precision_present(criterion, content));
+        remaining.is_empty()
+    });
     remaining
+        .iter()
+        .map(|criterion| {
+            format!(
+                "exact output `{}` needs fixed {}-decimal formatting (e.g. `{{:.{}}}` or a zero-padded fraction `{{:0{}}}`); no such format specifier exists in the workspace source, so a plain print drops trailing zeros",
+                criterion.example, criterion.precision, criterion.precision, criterion.precision
+            )
+        })
+        .collect()
 }
 
 /// ADR-134: deterministic applied-flag evidence for flags the
@@ -27337,6 +27555,55 @@ mod tests {
         )
         .unwrap();
         assert!(missing_task_literal_criteria(task, &root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_output_trailing_zero_decimals_need_format_machinery() {
+        // ADR-160, the expense shape: the exact-output block
+        // is plain text (ADR-126 extraction never saw it) and
+        // the demanded lines are computed, not source
+        // literals. `format!("{}.{}", cents / 100, cents % 100)`
+        // prints `travel: 30.0`; with no fixed-precision or
+        // zero-pad specifier anywhere that is deterministically
+        // missing. `{:.2}`, `{:02}`, and manual digit work all
+        // satisfy it; a non-trailing-zero decimal alone is not
+        // a criterion.
+        let task = "Implement the report so src/main.rs prints exactly:\n\
+                    food: 12.50\ntravel: 30.00\ntotal: 42.50\n\
+                    `format_report` prints one line per expense.";
+        assert_eq!(
+            task_format_criteria(task),
+            vec![TaskFormatCriterion {
+                example: "food: 12.50".to_string(),
+                precision: 2,
+            }]
+        );
+        assert!(task_format_criteria("prints exactly:\ncat 2\nthe 2").is_empty());
+        assert!(task_format_criteria("prints exactly:\narea 12.57 kind circle").is_empty());
+        let root = temp_root("format-criteria");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let report = root.join("src/report.rs");
+        std::fs::write(
+            &report,
+            "pub fn f(c: i64) -> String { format!(\"{}.{}\", c / 100, c % 100) }",
+        )
+        .unwrap();
+        let missing = missing_task_format_criteria(task, &root);
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].contains("food: 12.50"), "{missing:?}");
+        assert!(missing[0].contains("{:.2}"), "{missing:?}");
+        for ok in [
+            "pub fn f(c: i64) -> String { format!(\"{:.2}\", c as f64 / 100.0) }",
+            "pub fn f(c: i64) -> String { format!(\"{}.{:02}\", c / 100, c % 100) }",
+            "pub fn f(c: i64) -> String { format!(\"{}.{}{}\", c / 100, c % 100 / 10, c % 10) }",
+            // Live false-ABSENT shape (wave-75 eval): correct
+            // output via explicit-alignment zero-pad.
+            "pub fn f(c: i64) -> String { format!(\"{}.{:0>2}\", c / 100, c % 100) }",
+        ] {
+            std::fs::write(&report, ok).unwrap();
+            assert!(missing_task_format_criteria(task, &root).is_empty(), "{ok}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
