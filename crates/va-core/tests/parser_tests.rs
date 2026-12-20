@@ -328,3 +328,196 @@ fn legacy_t_prefix_still_parses() {
     assert_eq!(p.queue.len(), 1);
     assert_eq!(validate_contract(&p), None);
 }
+
+#[test]
+fn fields_after_prose_lines_still_parse() {
+    // A prose or plain-bullet line before the first `- **field:**`
+    // line must not abort the field search for the whole section.
+    let raw = r#"
+## Wave
+Some prose about the wave.
+- a plain bullet
+- **Name:** Prose First
+
+## Status Snapshot
+Notes before the fields.
+- **current_ticket:** T-500
+
+## Active Ticket
+- **id:** T-500
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-500 | Prose | pending | S | none |
+
+## Ticket T-500
+### Meta
+Meta prose line.
+- **status:** pending
+### Steps
+1. Do it.
+"#;
+    let p = parse_active_task(raw);
+    assert_eq!(p.wave_name.as_deref(), Some("Prose First"));
+    assert_eq!(p.snapshot.current_ticket.as_deref(), Some("T-500"));
+    assert_eq!(
+        p.active.as_ref().and_then(|t| t.status.as_deref()),
+        Some("pending")
+    );
+    assert_eq!(validate_contract(&p), None);
+}
+
+#[test]
+fn ticket_section_heading_must_match_the_whole_id() {
+    // `## Ticket T-10` appearing first must not be read as the
+    // section for active ticket T-1.
+    let raw = r#"
+## Active Ticket
+- **id:** T-1
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-1 | One | pending | S | none |
+| 2 | T-10 | Ten | pending | S | none |
+
+## Ticket T-10
+### Meta
+- **status:** pending
+### Steps
+1. Ten step.
+
+## Ticket T-1
+### Meta
+- **status:** pending
+### Steps
+1. One step.
+"#;
+    let p = parse_active_task(raw);
+    let t = p.active.as_ref().expect("active ticket parsed");
+    assert_eq!(t.steps.len(), 1);
+    assert_eq!(t.steps[0].text, "One step.");
+    assert_eq!(validate_contract(&p), None);
+}
+
+#[test]
+fn missing_ticket_section_and_meta_status_fail_closed() {
+    let no_section = r#"
+## Active Ticket
+- **id:** T-500
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-500 | Ghost | pending | S | none |
+"#;
+    let v = validate_contract(&parse_active_task(no_section)).expect("must fail closed");
+    assert!(v.contains("T-500") && v.contains("section"), "got: {v}");
+
+    let no_meta_status = r#"
+## Active Ticket
+- **id:** T-500
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-500 | Ghost | pending | S | none |
+
+## Ticket T-500
+### Meta
+- **effort:** S
+### Steps
+1. Do it.
+"#;
+    let v = validate_contract(&parse_active_task(no_meta_status)).expect("must fail closed");
+    assert!(v.contains("status"), "got: {v}");
+}
+
+#[test]
+fn unknown_queue_status_and_duplicate_steps_fail_closed() {
+    let bad_status = QUIESCENT.replace("| done |", "| Done |");
+    let v = validate_contract(&parse_active_task(&bad_status)).expect("must fail closed");
+    assert!(v.contains("Done"), "got: {v}");
+
+    let dup_steps = r#"
+## Active Ticket
+- **id:** T-500
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-500 | Dup | pending | S | none |
+
+## Ticket T-500
+### Meta
+- **status:** pending
+### Steps
+1. First.
+1. Again.
+"#;
+    let v = validate_contract(&parse_active_task(dup_steps)).expect("must fail closed");
+    assert!(v.contains("step 1"), "got: {v}");
+}
+
+#[test]
+fn negated_or_expected_evidence_never_verifies_a_step() {
+    let steps = vec![step(1), step(2), step(3), step(4)];
+    let notes = vec![
+        "Step 1: did not pass; exit 1".to_string(),
+        "Step 2: expected exit 0, got exit 1".to_string(),
+        "Step 3: PASS, exit 0".to_string(),
+        "Step 4: no pass yet".to_string(),
+    ];
+    assert_eq!(verified_steps(&steps, &notes), vec![3]);
+}
+
+#[test]
+fn relay_notes_do_not_absorb_later_subsections() {
+    let raw = r#"
+## Active Ticket
+- **id:** T-500
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-500 | Relay | in_progress | S | none |
+
+## Ticket T-500
+### Meta
+- **status:** in_progress
+### Steps
+1. Do it.
+### relay_notes
+- (empty until Code runs)
+### appendix
+- Step 1: PASS, exit 0 (example only)
+"#;
+    let p = parse_active_task(raw);
+    assert!(p.verified_steps().is_empty(), "appendix forged evidence");
+    assert_eq!(p.resume_step(), Some(1));
+}
+
+#[test]
+fn resume_step_uses_actual_step_numbers() {
+    let task = ActiveTask {
+        active: Some(Ticket {
+            steps: vec![step(5), step(6)],
+            relay_notes: vec!["Step 5: PASS, exit 0".to_string()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(task.resume_step(), Some(6));
+}
+
+#[test]
+fn bom_and_inline_files_allowed_parse() {
+    let raw = "\u{feff}## Active Ticket\n- **id:** T-500\n\n## Queue\n| order | id | title | status | effort | depends_on |\n|------:|----|-------|--------|--------|------------|\n| 1 | T-500 | Bom | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n- **files_allowed:** src/lib.rs\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    let t = p.active.as_ref().expect("active ticket parsed");
+    assert_eq!(t.files_allowed, vec!["src/lib.rs".to_string()]);
+    assert_eq!(validate_contract(&p), None);
+    let state = parse_state_file("\u{feff}# Title\n- **Blockers:** None.\n");
+    assert_eq!(state.title, "Title");
+}

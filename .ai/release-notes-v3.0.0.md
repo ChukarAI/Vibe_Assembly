@@ -462,6 +462,26 @@ and the MCP-first agent binary.
   replies cannot forge Boss-prompt lines with control
   characters and its sweep storage is bounded, and plan/session
   cost totals saturate instead of overflow-panicking.
+- **Ticket-contract parser + overlay + recipe/rule hunt
+  (ADR-188):** the state files a stranger repo hands the harness
+  fail closed instead of misreading. In `active_task.md`, prose
+  before a field no longer hides the section, ticket `T-1` never
+  reads the `T-10` section, a missing ticket section or Meta
+  status, an unknown queue status, and duplicate step numbers
+  are named contract violations, negated or merely expected
+  relay evidence ("did not pass", "expected exit 0") never
+  verifies a step, an appendix after relay_notes cannot forge
+  evidence, and resume uses the ticket's real step numbers.
+  Harness overlays: a task id cannot escape the workspace
+  (`--task ../escape` exits 1 naming the rule), symlinked or
+  unreadable overlays refuse instead of silently reporting the
+  pristine base, and overlays are size-capped and saved
+  atomically. Recipes and rules authored on Windows (CRLF, BOM)
+  parse with exact bodies; discovery reads bounded regular
+  files only, refuses symlinks and control-character forgeries,
+  malformed globs name the fix instead of silently never
+  matching, and repeated `**` globs match in bounded time
+  instead of hanging slice rendering.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

@@ -46,6 +46,13 @@ pub const RULE_MAX_FILES: usize = 16;
 /// rule. A slice whose matched rules exceed it refuses naming the
 /// bound instead of silently dropping guidance.
 pub const RULE_SECTION_MAX_BYTES: usize = 3072;
+/// One rule file's byte cap (frontmatter + body), checked
+/// before the file is read into memory.
+pub const RULE_FILE_MAX_BYTES: u64 = 16_384;
+/// Globs one rule may declare, and one glob's length cap: the
+/// matcher runs per slice file, so both stay bounded.
+pub const RULE_MAX_GLOBS: usize = 32;
+pub const RULE_GLOB_MAX_CHARS: usize = 256;
 
 /// One workspace rule: the globs that trigger it and the guidance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +67,13 @@ pub struct Rule {
 /// the source and the fault.
 pub fn parse_rule(text: &str, source: &str) -> Result<Rule, String> {
     let fail = |reason: &str| format!("rule {source}: {reason}");
+    // Windows editors: a BOM must not hide the frontmatter and
+    // CRLF must not shift the body offset into the closing `---`.
+    let normalized = text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let text = normalized.as_str();
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("---") {
         return Err(fail("missing frontmatter (file must start with ---)"));
@@ -93,10 +107,33 @@ pub fn parse_rule(text: &str, source: &str) -> Result<Rule, String> {
                 if parsed.is_empty() {
                     return Err(fail("`globs` names no pattern"));
                 }
+                if parsed.len() > RULE_MAX_GLOBS {
+                    return Err(fail(&format!(
+                        "`globs` names {} patterns, over the {RULE_MAX_GLOBS}-pattern cap",
+                        parsed.len()
+                    )));
+                }
                 for glob in &parsed {
                     if glob.starts_with('/') || glob.split('/').any(|seg| seg == "..") {
                         return Err(fail(&format!(
                             "glob `{glob}` must be workspace-relative without `..`"
+                        )));
+                    }
+                    // `./src/*.rs`, `src//*.rs`, and `src/` used to
+                    // parse and then silently never match (or match
+                    // a bare file name): name the fix instead.
+                    if glob.split('/').any(|seg| seg.is_empty() || seg == ".") {
+                        return Err(fail(&format!(
+                            "glob `{glob}` has an empty or `.` segment; write it workspace-relative like `src/**/*.rs`"
+                        )));
+                    }
+                    if glob.chars().count() > RULE_GLOB_MAX_CHARS
+                        || glob
+                            .chars()
+                            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                    {
+                        return Err(fail(&format!(
+                            "glob is over the {RULE_GLOB_MAX_CHARS}-character cap or contains control characters"
                         )));
                     }
                 }
@@ -116,6 +153,12 @@ pub fn parse_rule(text: &str, source: &str) -> Result<Rule, String> {
     let body = text[body_start..].trim().to_string();
     if body.is_empty() {
         return Err(fail("empty body"));
+    }
+    if body
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(fail("body contains control characters"));
     }
     if body.len() > RULE_BODY_MAX_BYTES {
         return Err(fail(&format!(
@@ -137,6 +180,19 @@ pub fn discover_rules(repo_root: &Path) -> Result<Vec<Rule>, String> {
     let dir = repo_root.join(".ai").join("rules");
     if !dir.is_dir() {
         return Ok(Vec::new());
+    }
+    // A symlinked .ai or rules dir would read rule text from
+    // outside the workspace into coder prompts.
+    for part in [repo_root.join(".ai"), dir.clone()] {
+        if std::fs::symlink_metadata(&part)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "{} is a symlink; rules must live inside the workspace - replace it with a real directory",
+                part.display()
+            ));
+        }
     }
     let mut files: Vec<PathBuf> = Vec::new();
     let entries =
@@ -161,6 +217,22 @@ pub fn discover_rules(repo_root: &Path) -> Result<Vec<Rule>, String> {
             ".ai/rules/{}",
             path.file_name().unwrap_or_default().to_string_lossy()
         );
+        // Regular files only, size-checked before reading: a
+        // symlink, FIFO, or device named *.md must not pull
+        // outside content (or block forever) into discovery.
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("rule {label}: cannot read: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "rule {label}: not a regular file inside the workspace; replace the link or special file with a real rule file"
+            ));
+        }
+        if meta.len() > RULE_FILE_MAX_BYTES {
+            return Err(format!(
+                "rule {label}: {} bytes, over the {RULE_FILE_MAX_BYTES}-byte file cap",
+                meta.len()
+            ));
+        }
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("rule {label}: cannot read: {e}"))?;
         rules.push(parse_rule(&text, &label)?);
@@ -227,18 +299,36 @@ pub fn glob_matches(glob: &str, path: &str) -> bool {
 }
 
 fn match_segments(pattern: &[&str], path: &[&str]) -> bool {
-    match pattern.first() {
-        None => path.is_empty(),
-        Some(&"**") => {
-            // Zero or more whole segments.
-            (0..=path.len()).any(|skip| match_segments(&pattern[1..], &path[skip..]))
+    // Memoised on (pattern index, path index): the naive `**`
+    // recursion is exponential in repeated `**` segments, so a
+    // hostile glob (`**/**/**/x.rs` against a deep path) hung
+    // slice rendering. The table is pattern x path, both bounded.
+    fn go(
+        pattern: &[&str],
+        path: &[&str],
+        pi: usize,
+        si: usize,
+        memo: &mut std::collections::HashMap<(usize, usize), bool>,
+    ) -> bool {
+        if let Some(hit) = memo.get(&(pi, si)) {
+            return *hit;
         }
-        Some(head) => {
-            !path.is_empty()
-                && segment_matches(head, path[0])
-                && match_segments(&pattern[1..], &path[1..])
-        }
+        let result = match pattern.get(pi) {
+            None => si == path.len(),
+            Some(&"**") => {
+                // Zero or more whole segments.
+                (si..=path.len()).any(|skip| go(pattern, path, pi + 1, skip, memo))
+            }
+            Some(head) => {
+                si < path.len()
+                    && segment_matches(head, path[si])
+                    && go(pattern, path, pi + 1, si + 1, memo)
+            }
+        };
+        memo.insert((pi, si), result);
+        result
     }
+    go(pattern, path, 0, 0, &mut std::collections::HashMap::new())
 }
 
 /// `*`/`?` matching inside one path segment (no `/` in either).
@@ -346,5 +436,55 @@ mod tests {
         let slice = vec![PathBuf::from("src/lib.rs")];
         assert_eq!(render_rules_section(&dir, &slice).unwrap(), "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crlf_and_bom_rules_parse_with_exact_body() {
+        let text = "\u{feff}---\r\nglobs: src/**/*.rs\r\n---\r\nRule body.\r\nSecond line.\r\n";
+        let rule = parse_rule(text, "test").expect("CRLF rule parses");
+        assert_eq!(rule.body, "Rule body.\nSecond line.");
+        assert_eq!(rule.globs, vec!["src/**/*.rs".to_string()]);
+    }
+
+    #[test]
+    fn malformed_globs_refuse_instead_of_silently_never_matching() {
+        for glob in ["./src/*.rs", "src//*.rs", "src/", "src/./lib.rs"] {
+            let text = format!("---\nglobs: {glob}\n---\nBody.\n");
+            assert!(parse_rule(&text, "test").is_err(), "glob {glob} accepted");
+        }
+        let many = (0..100)
+            .map(|i| format!("src{i}/*.rs"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!("---\nglobs: {many}\n---\nBody.\n");
+        assert!(parse_rule(&text, "test").is_err(), "100 globs accepted");
+        assert!(parse_rule("---\nglobs: src/*.rs\u{1b}[2J\n---\nBody.\n", "test").is_err());
+    }
+
+    #[test]
+    fn repeated_double_star_glob_matches_in_bounded_time() {
+        let glob = format!("{}/x.rs", ["**"; 12].join("/"));
+        let path = format!("{}/y.rs", ["seg"; 24].join("/"));
+        assert!(!glob_matches(&glob, &path));
+        let hit = format!("{}/x.rs", ["seg"; 24].join("/"));
+        assert!(glob_matches(&glob, &hit));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_and_oversize_rule_files_refuse() {
+        let root = temp_root("symlink");
+        let outside = root.join("outside.md");
+        std::fs::write(&outside, "---\nglobs: src/*.rs\n---\nOutside.\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".ai/rules/linked.md")).unwrap();
+        let err = discover_rules(&root).unwrap_err();
+        assert!(err.contains("linked.md"), "error: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let root = temp_root("oversize");
+        std::fs::write(root.join(".ai/rules/big.md"), "x".repeat(1_000_000)).unwrap();
+        let err = discover_rules(&root).unwrap_err();
+        assert!(err.contains("big.md"), "error: {err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

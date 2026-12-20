@@ -264,6 +264,21 @@ sync stays labelled beta and the bundle moves as a file.
   restore preflights, finder control characters refuse and
   sweep storage bounds, cost totals saturate. Release notes
   and this plan current to ADR-187.
+- **Wave 103, DONE (ADR-188):** hostile hunt on the least-covered
+  .ai text surfaces (ticket-contract parser, harness overlays,
+  recipe/rule frontmatter): prose before a field no longer hides
+  the section, `## Ticket T-1` never reads the T-10 section,
+  missing ticket section/Meta status, unknown queue status, and
+  duplicate steps fail closed, negated/expected relay evidence
+  never verifies a step, relay_notes cannot absorb an appendix,
+  resume uses real step numbers, BOM/inline files_allowed parse;
+  overlay task ids cannot escape the workspace, symlinked or
+  unreadable overlays refuse named instead of reporting pristine,
+  overlays cap at 32 KiB and save atomically; CRLF/BOM recipes
+  and rules parse with exact bodies, discovery reads bounded
+  regular files only and refuses symlinks, malformed globs name
+  the fix, and the glob matcher is memoised (repeated `**` was
+  exponential). Release notes and this plan current to ADR-188.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

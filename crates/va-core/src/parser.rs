@@ -73,8 +73,14 @@ impl ActiveTask {
 
     pub fn resume_step(&self) -> Option<i64> {
         let verified = self.verified_steps();
-        let total = self.active.as_ref()?.steps.len() as i64;
-        (1..=total).find(|n| !verified.contains(n))
+        // Step numbers are the author's, not 1..=len: a ticket whose
+        // steps are numbered 5, 6 resumes at 6, never at a phantom 1.
+        self.active
+            .as_ref()?
+            .steps
+            .iter()
+            .map(|s| s.n)
+            .find(|n| !verified.contains(n))
     }
 
     pub fn steps_total(&self) -> usize {
@@ -87,8 +93,24 @@ impl ActiveTask {
 }
 
 /// Text between `start_marker` and the first `end_marker` after it.
+/// The marker must start a line and end at a heading boundary
+/// (end of text, whitespace, or newline): `## Ticket T-1` must
+/// never match the `## Ticket T-10` section, `## Queue` must
+/// never match `## Queueing`, and a marker mentioned inline in
+/// prose is not a section.
 fn between<'a>(text: &'a str, start_marker: &str, end_marker: Option<&str>) -> Option<&'a str> {
-    let i = text.find(start_marker)?;
+    let mut search_from = 0usize;
+    let i = loop {
+        let found = text[search_from..].find(start_marker)? + search_from;
+        let at_line_start = found == 0 || text.as_bytes()[found - 1] == b'\n';
+        let after = found + start_marker.len();
+        let at_boundary =
+            after >= text.len() || matches!(text.as_bytes()[after], b'\n' | b' ' | b'\t' | b'\r');
+        if at_line_start && at_boundary {
+            break found;
+        }
+        search_from = found + start_marker.len();
+    };
     let rest = &text[i + start_marker.len()..];
     match end_marker {
         None => Some(rest.trim()),
@@ -103,10 +125,19 @@ fn between<'a>(text: &'a str, start_marker: &str, end_marker: Option<&str>) -> O
 fn field(text: &str, name: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim_start();
-        let rest = line.strip_prefix("- ")?;
-        let rest = rest.strip_prefix("**")?;
+        // Prose and plain bullets before the field are skipped,
+        // never an abort: one note line used to hide every field
+        // in the section.
+        let Some(rest) = line.strip_prefix("- ") else {
+            continue;
+        };
+        let Some(rest) = rest.strip_prefix("**") else {
+            continue;
+        };
         // Split at the first `:**` so field names may contain ':'.
-        let end = rest.find(":**")?;
+        let Some(end) = rest.find(":**") else {
+            continue;
+        };
         if !rest[..end].eq_ignore_ascii_case(name) {
             continue;
         }
@@ -118,7 +149,10 @@ fn field(text: &str, name: &str) -> Option<String> {
 /// Windows checkouts produce CRLF; strip it so captures never carry a
 /// trailing `\r` and silently fail status comparisons.
 fn normalize(raw: &str) -> String {
-    raw.replace("\r\n", "\n").replace('\r', "\n")
+    // A UTF-8 BOM (Windows editors) must not hide the first heading.
+    raw.trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
 }
 
 /// A ticket id is `PREFIX-NNN` - an uppercase alphanumeric/hyphen prefix ending
@@ -252,9 +286,8 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
     // The Active Ticket pointer is the sole execution pointer. The literal
     // value "none" is meaningful (no work assigned) and must survive here -
     // dropping it would turn a quiescent workspace into a false violation.
-    let active_id = text
-        .split_once("## Active Ticket")
-        .and_then(|(_, rest)| {
+    let active_id = between(&text, "## Active Ticket", Some("\n## "))
+        .and_then(|rest| {
             rest.lines()
                 .map(str::trim)
                 .find_map(|l| l.strip_prefix("- **id:**"))
@@ -282,11 +315,31 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
                     for line in meta.lines() {
                         let t = line.trim();
                         // The key line itself opens the block, then continues.
-                        if t.starts_with("- **files_allowed:**") {
+                        if let Some(value) = t.strip_prefix("- **files_allowed:**") {
                             in_block = true;
+                            // An inline value (`- **files_allowed:** src/lib.rs`)
+                            // is an allowlist too; dropping it silently
+                            // would empty the hard allowlist.
+                            let value = value.trim();
+                            if !value.is_empty()
+                                && !value.eq_ignore_ascii_case("none")
+                                && !value.starts_with('(')
+                            {
+                                for path in value.split(',').map(str::trim) {
+                                    if !path.is_empty() {
+                                        out.push(path.to_string());
+                                    }
+                                }
+                            }
                             continue;
                         }
                         if !t.starts_with("- ") {
+                            // Prose closes the block: a plain bullet
+                            // after it belongs to whatever follows,
+                            // never to the allowlist.
+                            if !t.is_empty() {
+                                in_block = false;
+                            }
                             continue;
                         }
                         // Any other `- **key:**` line closes it.
@@ -306,7 +359,9 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
                     out
                 };
 
-                let relay = sec.find("### relay_notes").map(|i| &sec[i..]);
+                // Bounded by the next subsection: an appendix after
+                // relay_notes must not forge verification evidence.
+                let relay = between(sec, "### relay_notes", Some("\n### "));
 
                 active = Some(Ticket {
                     id: id.to_string(),
@@ -452,6 +507,21 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
         }
     }
 
+    // Status vocabulary is the contract's; a typo or capitalised
+    // `Done` is named here instead of reading as unfinished work
+    // forever with no explanation.
+    for r in q {
+        if !matches!(
+            r.status.as_str(),
+            "pending" | "in_progress" | "blocked" | "done" | "failed"
+        ) {
+            return Some(format!(
+                "Queue row {} has status \"{}\" - expected pending/in_progress/blocked/done/failed.",
+                r.id, r.status
+            ));
+        }
+    }
+
     let work_remains = q.iter().any(|r| !r.is_done());
 
     let id = match id {
@@ -488,14 +558,36 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
             row.status
         ));
     }
-    if let Some(ticket) = &parsed.active {
-        if let Some(status) = &ticket.status {
-            if status != &row.status {
-                return Some(format!(
-                    "Status mismatch: Meta \"{status}\" vs Queue \"{}\" for {id}.",
-                    row.status
-                ));
-            }
+    // The contract: the pointed ticket Meta must exist exactly
+    // once. A pointer at a queue row with no ticket section is
+    // contradictory state, not a coherent workspace.
+    let Some(ticket) = &parsed.active else {
+        return Some(format!(
+            "Active Ticket {id} has no `## Ticket {id}` section - the pointed Meta must exist."
+        ));
+    };
+    match &ticket.status {
+        None => {
+            return Some(format!(
+                "Ticket {id} Meta has no status - expected \"{}\" to match the Queue.",
+                row.status
+            ));
+        }
+        Some(status) if status != &row.status => {
+            return Some(format!(
+                "Status mismatch: Meta \"{status}\" vs Queue \"{}\" for {id}.",
+                row.status
+            ));
+        }
+        Some(_) => {}
+    }
+    // Duplicate step numbers make the resume point ambiguous.
+    for (i, step) in ticket.steps.iter().enumerate() {
+        if ticket.steps.iter().skip(i + 1).any(|o| o.n == step.n) {
+            return Some(format!(
+                "Ticket {id} declares step {} more than once - step numbers must be unique.",
+                step.n
+            ));
         }
     }
 
@@ -564,45 +656,99 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// Words that turn nearby success evidence into its opposite or
+/// into a hope: "did not pass", "no pass yet", "expected exit 0,
+/// got 1" must never verify a step. Only the same clause counts
+/// (a `;`/`.` boundary resets), so "did not pass; reran: PASS"
+/// still verifies on the second, unnegated evidence.
+const EVIDENCE_NEGATORS: &[&str] = &[
+    "not",
+    "no",
+    "never",
+    "didn't",
+    "didnt",
+    "don't",
+    "dont",
+    "cannot",
+    "can't",
+    "cant",
+    "without",
+    "expected",
+    "expect",
+    "expecting",
+    "should",
+    "want",
+    "wanted",
+    "hoping",
+    "hope",
+    "failed",
+    "failure",
+];
+
+fn evidence_negated(chars: &[char], evidence_start: usize) -> bool {
+    let clause_start = chars[..evidence_start]
+        .iter()
+        .rposition(|c| matches!(c, ';' | '.' | '!' | '?' | '\n'))
+        .map_or(0, |i| i + 1);
+    let before: String = chars[clause_start..evidence_start].iter().collect();
+    let words: Vec<&str> = before
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .iter()
+        .rev()
+        .take(4)
+        .any(|w| EVIDENCE_NEGATORS.contains(w))
+}
+
 fn has_success_evidence(note: &str) -> bool {
-    // \bpass\b
-    if word_occurrences(note, "pass") {
-        return true;
-    }
-    // \bexit(\s*code)?\s*[:=]?\s*0\b
-    let bytes: Vec<char> = note.chars().collect();
-    for i in 0..bytes.len() {
-        if !bytes[i..].starts_with(&['e', 'x', 'i', 't']) {
+    let chars: Vec<char> = note.chars().collect();
+    // \bpass\b, unnegated and not immediately failed.
+    for start in word_occurrence_starts(&chars, "pass") {
+        if evidence_negated(&chars, start) {
             continue;
         }
-        if i > 0 && is_word_char(bytes[i - 1]) {
+        let after: String = chars[start + 4..].iter().collect();
+        let next_word = after
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+            .find(|w| !w.is_empty());
+        if matches!(next_word, Some("failed" | "failure")) {
+            continue;
+        }
+        return true;
+    }
+    // \bexit(\s*code)?\s*[:=]?\s*0\b, unnegated/unexpected.
+    for i in 0..chars.len() {
+        if !chars[i..].starts_with(&['e', 'x', 'i', 't']) {
+            continue;
+        }
+        if i > 0 && is_word_char(chars[i - 1]) {
+            continue;
+        }
+        if evidence_negated(&chars, i) {
             continue;
         }
         let mut j = i + 4;
-        let mut saw_code = false;
         // optional whitespace then "code"
-        let ws: String = bytes[j..]
-            .iter()
-            .take_while(|c| c.is_whitespace())
-            .collect();
-        let rest_start = j + ws.chars().count();
-        if note[byte_index(&bytes, rest_start)..].starts_with("code") {
-            saw_code = true;
-            j = rest_start + 4;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
         }
-        let _ = saw_code;
+        if chars[j..].starts_with(&['c', 'o', 'd', 'e']) {
+            j += 4;
+        }
         // optional whitespace, optional :/=, optional whitespace, then '0'
-        while j < bytes.len() && bytes[j].is_whitespace() {
+        while j < chars.len() && chars[j].is_whitespace() {
             j += 1;
         }
-        if j < bytes.len() && (bytes[j] == ':' || bytes[j] == '=') {
+        if j < chars.len() && (chars[j] == ':' || chars[j] == '=') {
             j += 1;
         }
-        while j < bytes.len() && bytes[j].is_whitespace() {
+        while j < chars.len() && chars[j].is_whitespace() {
             j += 1;
         }
-        if j < bytes.len() && bytes[j] == '0' {
-            let after_ok = j + 1 >= bytes.len() || !is_word_char(bytes[j + 1]);
+        if j < chars.len() && chars[j] == '0' {
+            let after_ok = j + 1 >= chars.len() || !is_word_char(chars[j + 1]);
             if after_ok {
                 return true;
             }
@@ -611,14 +757,13 @@ fn has_success_evidence(note: &str) -> bool {
     false
 }
 
-fn byte_index(chars: &[char], char_idx: usize) -> usize {
-    chars[..char_idx].iter().map(|c| c.len_utf8()).sum()
-}
-
-fn word_occurrences(hay: &str, needle: &str) -> bool {
-    let chars: Vec<char> = hay.chars().collect();
+fn word_occurrence_starts(chars: &[char], needle: &str) -> Vec<usize> {
     let nd: Vec<char> = needle.chars().collect();
-    for start in 0..=chars.len().saturating_sub(nd.len()) {
+    let mut out = Vec::new();
+    if chars.len() < nd.len() {
+        return out;
+    }
+    for start in 0..=chars.len() - nd.len() {
         if chars[start..start + nd.len()] != nd[..] {
             continue;
         }
@@ -626,8 +771,8 @@ fn word_occurrences(hay: &str, needle: &str) -> bool {
         let after = start + nd.len();
         let after_ok = after >= chars.len() || !is_word_char(chars[after]);
         if before_ok && after_ok {
-            return true;
+            out.push(start);
         }
     }
-    false
+    out
 }

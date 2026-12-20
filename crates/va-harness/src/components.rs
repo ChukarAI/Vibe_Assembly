@@ -30,6 +30,52 @@ pub const SURFACE_IDS: [&str; 6] = [
     "c7_scripts",
 ];
 
+/// One overlay surface's byte cap. An overlay rides every
+/// prompt for its task, so an unbounded file is a prompt tax
+/// and a memory hazard; over the cap refuses naming the bound.
+pub const OVERLAY_MAX_BYTES: usize = 32_768;
+
+/// A task id becomes a directory name under
+/// `.ai/harness_overlays/`: one plain segment, never a path.
+/// `../escape`, `a/b`, and friends refuse instead of reading
+/// or writing overlay files outside the workspace.
+fn validate_task_id(task_id: &str) -> Result<(), String> {
+    let ok = !task_id.is_empty()
+        && task_id.len() <= 64
+        && !task_id.starts_with('.')
+        && task_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid task id `{task_id}`: use 1-64 letters, digits, `-`, `_`, or `.`, not starting with `.`"
+        ))
+    }
+}
+
+/// Refuse a symlinked link in the overlay directory chain
+/// (`.ai`, `harness_overlays`, the task dir): following one
+/// would read prompt text from, or write it to, outside the
+/// workspace. Missing links are fine (no overlays yet).
+fn refuse_symlinked_overlay_chain(root: &Path, task_id: &str) -> Result<PathBuf, String> {
+    let mut dir = root.to_path_buf();
+    for part in [".ai", "harness_overlays", task_id] {
+        dir.push(part);
+        if std::fs::symlink_metadata(&dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "{} is a symlink; overlays must live inside the workspace - replace it with a real directory",
+                dir.display()
+            ));
+        }
+    }
+    Ok(dir)
+}
+
 /// One modular harness surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessSurface {
@@ -105,7 +151,14 @@ impl HarnessLayers {
         if !SURFACE_IDS.contains(&id) {
             return Err(format!("unknown harness surface `{id}`"));
         }
-        self.surfaces.insert(id.to_string(), content.into());
+        let content = content.into();
+        if content.len() > OVERLAY_MAX_BYTES {
+            return Err(format!(
+                "overlay `{id}` is {} bytes, over the {OVERLAY_MAX_BYTES}-byte cap",
+                content.len()
+            ));
+        }
+        self.surfaces.insert(id.to_string(), content);
         Ok(())
     }
 
@@ -238,28 +291,69 @@ impl HarnessLayers {
     }
 
     /// Persist one surface overlay for a task. Creates the task directory.
+    /// Atomic write; a symlinked chain or target refuses instead
+    /// of writing outside the workspace.
     pub fn save_overlay(root: &Path, task_id: &str, id: &str, content: &str) -> Result<(), String> {
         if !SURFACE_IDS.contains(&id) {
             return Err(format!("unknown harness surface `{id}`"));
         }
-        let dir = Self::overlay_dir(root, task_id);
+        validate_task_id(task_id)?;
+        if content.len() > OVERLAY_MAX_BYTES {
+            return Err(format!(
+                "overlay `{id}` is {} bytes, over the {OVERLAY_MAX_BYTES}-byte cap",
+                content.len()
+            ));
+        }
+        let dir = refuse_symlinked_overlay_chain(root, task_id)?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join(format!("{id}.md")), content).map_err(|e| e.to_string())
+        let dir = refuse_symlinked_overlay_chain(root, task_id)?;
+        let path = dir.join(format!("{id}.md"));
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "overlay {} is not a regular file inside the workspace; replace the link or special file with a real overlay file",
+                    path.display()
+                ));
+            }
+        }
+        va_core::runtime::AtomicStateSync::write_atomic(&path, content.as_bytes())
+            .map_err(|e| e.to_string())
     }
 
     /// Load base plus any overlays stored for this task. A missing directory
-    /// yields the pristine base.
+    /// yields the pristine base. A present overlay that is a
+    /// symlink, not a regular file, oversize, or unreadable
+    /// refuses naming it: silently falling back to pristine
+    /// would lie about which prompt the model receives.
     pub fn load_with_overlays(root: &Path, task_id: &str) -> Result<Self, String> {
+        validate_task_id(task_id)?;
         let mut layers = Self::base();
-        let dir = Self::overlay_dir(root, task_id);
+        let dir = refuse_symlinked_overlay_chain(root, task_id)?;
         if !dir.exists() {
             return Ok(layers);
         }
         for id in SURFACE_IDS {
             let path = dir.join(format!("{id}.md"));
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                layers.set(id, content)?;
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("overlay `{id}` ({}): {e}", path.display())),
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "overlay `{id}` ({}) is not a regular file inside the workspace; replace the link or special file with a real overlay file",
+                    path.display()
+                ));
             }
+            if meta.len() > OVERLAY_MAX_BYTES as u64 {
+                return Err(format!(
+                    "overlay `{id}` is {} bytes, over the {OVERLAY_MAX_BYTES}-byte cap",
+                    meta.len()
+                ));
+            }
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| format!("overlay `{id}` ({}): cannot read: {e}", path.display()))?;
+            layers.set(id, content)?;
         }
         Ok(layers)
     }
@@ -645,6 +739,60 @@ mod tests {
         tree.set_overlay("c5_subagents", "ram only").unwrap();
         assert!(!HarnessLayers::overlay_dir(&root, "t1").exists());
         assert_eq!(tree.layers().get("c5_subagents").unwrap(), "ram only");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_id_cannot_escape_the_overlay_tree() {
+        let root = temp_root("traversal");
+        for bad in ["../escape", "..", "a/b", "a\\b", "", ".hidden", "a b"] {
+            assert!(
+                HarnessLayers::save_overlay(&root, bad, "c1_system_prompt", "x").is_err(),
+                "save accepted task id {bad:?}"
+            );
+            assert!(
+                HarnessLayers::load_with_overlays(&root, bad).is_err(),
+                "load accepted task id {bad:?}"
+            );
+        }
+        assert!(!root.join("escape").exists());
+        assert!(!root.join(".ai").join("escape").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn present_but_unreadable_or_oversize_overlay_refuses() {
+        let root = temp_root("bad-overlay");
+        let dir = HarnessLayers::overlay_dir(&root, "task-a");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Invalid UTF-8: silently falling back to pristine would lie
+        // about which prompt the model receives.
+        std::fs::write(dir.join("c1_system_prompt.md"), [0xff, 0xfe, 0x00]).unwrap();
+        let err = HarnessLayers::load_with_overlays(&root, "task-a").unwrap_err();
+        assert!(err.contains("c1_system_prompt"), "error: {err}");
+        // Oversize overlay refuses by bound.
+        std::fs::write(dir.join("c1_system_prompt.md"), "x".repeat(1_000_000)).unwrap();
+        assert!(HarnessLayers::load_with_overlays(&root, "task-a").is_err());
+        // In-memory set enforces the same bound.
+        let mut layers = HarnessLayers::base();
+        assert!(layers
+            .set("c1_system_prompt", "x".repeat(1_000_000))
+            .is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_overlay_never_reads_or_writes_outside() {
+        let root = temp_root("symlink-overlay");
+        let outside = root.join("outside.md");
+        std::fs::write(&outside, "outside secret").unwrap();
+        let dir = HarnessLayers::overlay_dir(&root, "task-a");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("c1_system_prompt.md")).unwrap();
+        assert!(HarnessLayers::load_with_overlays(&root, "task-a").is_err());
+        assert!(HarnessLayers::save_overlay(&root, "task-a", "c1_system_prompt", "new").is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside secret");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

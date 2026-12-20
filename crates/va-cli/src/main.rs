@@ -3520,8 +3520,16 @@ fn run_harness(root: &Path, command: &HarnessCommand) -> ExitCode {
         HarnessCommand::Inspect { task, json } => {
             let experience = va_harness::experience::ExperienceStore::load(root);
             let layers = match task {
-                Some(t) => va_harness::components::HarnessLayers::load_with_overlays(root, t)
-                    .unwrap_or_default(),
+                Some(t) => match va_harness::components::HarnessLayers::load_with_overlays(root, t)
+                {
+                    Ok(layers) => layers,
+                    Err(e) => {
+                        // Never report a pristine base when the
+                        // stored overlay refused to load.
+                        eprintln!("❌ {e}");
+                        return ExitCode::from(1);
+                    }
+                },
                 None => va_harness::components::HarnessLayers::base(),
             };
             if *json {

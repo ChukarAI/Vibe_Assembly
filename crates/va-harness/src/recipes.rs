@@ -40,6 +40,13 @@ pub const RECIPE_BODY_MAX_BYTES: usize = 4096;
 /// a catalog that would exceed it, naming the bound, instead of
 /// silently dropping recipes the Boss might name.
 pub const RECIPE_CATALOG_MAX_BYTES: usize = 6144;
+/// Workspace recipe files considered. More than this is an
+/// operator error, refused rather than read whole and dropped
+/// by the catalog cap after the fact.
+pub const RECIPE_MAX_FILES: usize = 64;
+/// One recipe file's byte cap (frontmatter + body). A larger
+/// file refuses by bound before it is read into memory.
+pub const RECIPE_FILE_MAX_BYTES: u64 = 16_384;
 
 /// One recipe: catalog identity plus slice guidance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +82,13 @@ const BUILTIN_RECIPES: &[(&str, &str)] = &[
 /// naming the source and the fault.
 pub fn parse_recipe(text: &str, source: &str) -> Result<Recipe, String> {
     let fail = |reason: &str| format!("recipe {source}: {reason}");
+    // Windows editors: a BOM must not hide the frontmatter and
+    // CRLF must not shift the body offset into the closing `---`.
+    let normalized = text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let text = normalized.as_str();
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("---") {
         return Err(fail("missing frontmatter (file must start with ---)"));
@@ -129,6 +143,15 @@ pub fn parse_recipe(text: &str, source: &str) -> Result<Recipe, String> {
     let description = description
         .filter(|d| !d.is_empty())
         .ok_or_else(|| fail("missing `description`"))?;
+    // The description rides one catalog line in the Boss prompt:
+    // control characters or Unicode line separators could forge
+    // extra catalog lines or escape sequences.
+    if description
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(fail("description contains control characters"));
+    }
     if description.chars().count() > RECIPE_DESCRIPTION_MAX_CHARS {
         return Err(fail(&format!(
             "description is {} characters, over the {RECIPE_DESCRIPTION_MAX_CHARS}-character cap",
@@ -138,6 +161,12 @@ pub fn parse_recipe(text: &str, source: &str) -> Result<Recipe, String> {
     let body = text[body_start..].trim().to_string();
     if body.is_empty() {
         return Err(fail("empty body"));
+    }
+    if body
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(fail("body contains control characters"));
     }
     if body.len() > RECIPE_BODY_MAX_BYTES {
         return Err(fail(&format!(
@@ -179,6 +208,19 @@ pub fn discover_recipes(repo_root: &Path) -> Result<Vec<Recipe>, String> {
     }
     let dir = repo_root.join(".ai").join("recipes");
     if dir.is_dir() {
+        // A symlinked .ai or recipes dir would read recipe text
+        // from outside the workspace into the Boss prompt.
+        for part in [repo_root.join(".ai"), dir.clone()] {
+            if std::fs::symlink_metadata(&part)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "{} is a symlink; recipes must live inside the workspace - replace it with a real directory",
+                    part.display()
+                ));
+            }
+        }
         let mut files: Vec<std::path::PathBuf> = Vec::new();
         let entries =
             std::fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
@@ -190,12 +232,34 @@ pub fn discover_recipes(repo_root: &Path) -> Result<Vec<Recipe>, String> {
             }
         }
         files.sort();
+        if files.len() > RECIPE_MAX_FILES {
+            return Err(format!(
+                ".ai/recipes holds {} recipe files, over the {RECIPE_MAX_FILES}-file cap; merge or remove recipes",
+                files.len()
+            ));
+        }
         let mut workspace_names: Vec<String> = Vec::new();
         for path in files {
             let label = format!(
                 ".ai/recipes/{}",
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
+            // Regular files only, size-checked before reading: a
+            // symlink, FIFO, or device named *.md must not pull
+            // outside content (or block forever) into discovery.
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("recipe {label}: cannot read: {e}"))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "recipe {label}: not a regular file inside the workspace; replace the link or special file with a real recipe file"
+                ));
+            }
+            if meta.len() > RECIPE_FILE_MAX_BYTES {
+                return Err(format!(
+                    "recipe {label}: {} bytes, over the {RECIPE_FILE_MAX_BYTES}-byte file cap",
+                    meta.len()
+                ));
+            }
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| format!("recipe {label}: cannot read: {e}"))?;
             let recipe = parse_recipe(&text, &label)?;
@@ -354,6 +418,69 @@ mod tests {
         std::fs::write(dir.join("bad.md"), "not a recipe\n").unwrap();
         let err = discover_recipes(&root).unwrap_err();
         assert!(err.contains(".ai/recipes/bad.md"), "error: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crlf_and_bom_recipes_parse_with_exact_body() {
+        let text = "\u{feff}---\r\nname: win-recipe\r\ndescription: Windows line endings.\r\n---\r\nBody line one.\r\nBody line two.\r\n";
+        let recipe = parse_recipe(text, "test").expect("CRLF recipe parses");
+        assert_eq!(recipe.body, "Body line one.\nBody line two.");
+        assert_eq!(recipe.description, "Windows line endings.");
+    }
+
+    #[test]
+    fn control_characters_and_hostile_files_refuse() {
+        // ESC / line-separator in a description could forge catalog lines.
+        assert!(parse_recipe(
+            "---\nname: x\ndescription: ok\u{1b}[2Jforged\n---\nBody.\n",
+            "test"
+        )
+        .is_err());
+        assert!(parse_recipe(
+            "---\nname: x\ndescription: ok\u{2028}- forged: line\n---\nBody.\n",
+            "test"
+        )
+        .is_err());
+        // Oversize workspace file refuses by bound, not by reading it whole.
+        let root = temp_root("oversize");
+        let dir = root.join(".ai/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("big.md"), "x".repeat(1_000_000)).unwrap();
+        let err = discover_recipes(&root).unwrap_err();
+        assert!(err.contains("big.md"), "error: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+        // Too many workspace recipe files refuse by count.
+        let root = temp_root("many");
+        let dir = root.join(".ai/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..200 {
+            std::fs::write(
+                dir.join(format!("r{i}.md")),
+                format!("---\nname: r{i}\ndescription: d\n---\nBody.\n"),
+            )
+            .unwrap();
+        }
+        let err = discover_recipes(&root).unwrap_err();
+        assert!(err.contains("recipe files"), "error: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_recipe_file_refuses() {
+        let root = temp_root("symlink");
+        let dir = root.join(".ai/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = root.join("outside.md");
+        std::fs::write(
+            &outside,
+            "---\nname: outside\ndescription: d\n---\nOutside body.\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("linked.md")).unwrap();
+        let err = discover_recipes(&root).unwrap_err();
+        assert!(err.contains("linked.md"), "error: {err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
