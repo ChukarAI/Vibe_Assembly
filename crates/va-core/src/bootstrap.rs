@@ -413,32 +413,92 @@ pub fn init_metadata(project_name: &str, project_dir: &Path) {
     }
 }
 
+/// `init .` (or `init ./`): initialise the current directory in
+/// place instead of creating a new one (ADR-163). Cold-drive
+/// agents guessed this twice (waves 76-77): a stranger standing
+/// in an existing project directory reaches for `init .` first,
+/// the way `git init` works.
+pub fn is_current_dir_init(name: &str) -> bool {
+    name == "." || name == "./"
+}
+
+/// Project name for an in-place init: the directory's own name,
+/// reduced to the safe-name alphabet; `workspace` when nothing
+/// usable remains (filesystem root, punctuation-only names).
+fn derived_project_name(project_dir: &Path) -> String {
+    let base = fs::canonicalize(project_dir)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches(|c| c == '.' || c == '-');
+    if is_safe_project_name(cleaned) {
+        cleaned.to_string()
+    } else {
+        "workspace".to_string()
+    }
+}
+
 pub fn init_workspace(
     project_dir: &Path,
     project_name: &str,
     template: Option<&str>,
     templates_dir: Option<&Path>,
 ) -> Result<(), String> {
-    if !is_safe_project_name(project_name) {
-        // ADR-162 cold-drive: `init .` was rejected naming
-        // allowed characters (dots among them) with no next
-        // step, so the agent had to guess that init creates a
-        // new directory and never initialises the current one.
+    let in_place = is_current_dir_init(project_name);
+    if !in_place && !is_safe_project_name(project_name) {
         return Err(format!(
-            "Invalid project name '{}'. Allowed: letters, numbers, dots, underscores, hyphens (not '.' or '..'). next_action: retry as `init <name>` with a new directory name like `my-project`; init creates that directory, it does not initialise the current one.",
+            "Invalid project name '{}'. Allowed: letters, numbers, dots, underscores, hyphens (not '..'). next_action: retry as `init <name>` with a new directory name like `my-project`, or `init .` to initialise the current directory in place.",
             project_name
         ));
     }
 
-    if project_dir.exists() {
+    if in_place {
+        // Fail closed: in-place init seeds `.ai/` into a directory
+        // the user already has, so it must never clobber an
+        // existing `.ai/` (workspace or not), and a bad template
+        // must refuse before anything is written.
+        if !project_dir.is_dir() {
+            return Err(format!(
+                "Current directory '{}' does not exist. next_action: cd into an existing directory and retry `init .`, or use `init <name>` to create a new one.",
+                project_dir.display()
+            ));
+        }
+        if project_dir.join(".ai").exists() {
+            return Err(format!(
+                "'{}' already has a .ai/ directory; refusing to overwrite it. next_action: run `doctor` here if it is already a workspace, or move the existing .ai/ aside and retry `init .`.",
+                project_dir.display()
+            ));
+        }
+        if let (Some(t_name), Some(t_dir)) = (template, templates_dir) {
+            let src = t_dir.join(t_name);
+            if !src.is_dir() {
+                return Err(format!(
+                    "Template '{}' not found at {}. next_action: retry `init .` without --template, or point --templates-dir at the directory holding it; nothing was written.",
+                    t_name,
+                    src.display()
+                ));
+            }
+        }
+    } else if project_dir.exists() {
         return Err(format!(
-            "Directory '{}' already exists. next_action: choose another name, or `cd {}` and run `doctor` if it is already a workspace.",
+            "Directory '{}' already exists. next_action: choose another name, run `init .` inside it to initialise it in place, or `cd {}` and run `doctor` if it is already a workspace.",
             project_dir.display(),
             project_name
         ));
+    } else {
+        fs::create_dir_all(project_dir)
+            .map_err(|e| format!("Could not create directory: {}", e))?;
     }
-
-    fs::create_dir_all(project_dir).map_err(|e| format!("Could not create directory: {}", e))?;
 
     let ai_dir = project_dir.join(".ai");
     fs::create_dir_all(&ai_dir).map_err(|e| format!("Could not create .ai directory: {}", e))?;
@@ -455,7 +515,12 @@ pub fn init_workspace(
         apply_project_template(t_name, t_dir, project_dir)?;
     }
 
-    init_metadata(project_name, project_dir);
+    let effective_name = if in_place {
+        derived_project_name(project_dir)
+    } else {
+        project_name.to_string()
+    };
+    init_metadata(&effective_name, project_dir);
 
     Ok(())
 }
@@ -473,9 +538,69 @@ mod tests {
         assert!(!is_safe_project_name(".."));
         assert!(!is_safe_project_name("foo/bar"));
         assert!(!is_safe_project_name("foo\\bar"));
-        // ADR-162: the rejection itself carries the next step.
-        let err = init_workspace(Path::new("."), ".", None, None).unwrap_err();
+        // ADR-163: the rejection itself carries both next steps.
+        let err = init_workspace(Path::new("no-such-dir-xyz"), "..", None, None).unwrap_err();
         assert!(err.contains("next_action: retry as `init <name>`"), "{err}");
+        assert!(err.contains("`init .`"), "{err}");
+        assert!(is_current_dir_init("."));
+        assert!(is_current_dir_init("./"));
+        assert!(!is_current_dir_init(".."));
+    }
+
+    #[test]
+    fn init_current_dir_seeds_in_place_and_never_clobbers() {
+        // ADR-163: `init .` in an existing project directory seeds
+        // .ai/ in place, keeps the user's files, names the project
+        // after the directory, and a second run refuses instead of
+        // overwriting the workspace it just made.
+        let temp_dir =
+            std::env::temp_dir().join(format!("va-bootstrap-test-init-dot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let project_dir = temp_dir.join("my existing project");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(project_dir.join("main.rs"), "fn main() {}\n").unwrap();
+
+        init_workspace(&project_dir, ".", None, None).expect("init . must succeed");
+        assert_eq!(
+            fs::read_to_string(project_dir.join("main.rs")).unwrap(),
+            "fn main() {}\n",
+            "existing files are untouched"
+        );
+        let ai = project_dir.join(".ai");
+        for f in ["active_task.md", "current_state.md", "project_config.md"] {
+            assert!(ai.join(f).is_file(), "init . must seed {f}");
+        }
+        let config = fs::read_to_string(ai.join("project_config.md")).unwrap();
+        assert!(
+            config.contains("my-existing-project"),
+            "project name derives from the directory: {config}"
+        );
+        assert!(!config.contains("CHANGE_ME_"));
+
+        fs::write(ai.join("active_task.md"), "hand edited\n").unwrap();
+        let err = init_workspace(&project_dir, ".", None, None).unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert!(err.contains("next_action"), "{err}");
+        assert_eq!(
+            fs::read_to_string(ai.join("active_task.md")).unwrap(),
+            "hand edited\n",
+            "refused re-init must not clobber"
+        );
+
+        // A bad template refuses before anything is written.
+        let other = temp_dir.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let err = init_workspace(
+            &other,
+            ".",
+            Some("nope"),
+            Some(Path::new("no-such-templates")),
+        )
+        .unwrap_err();
+        assert!(err.contains("nothing was written"), "{err}");
+        assert!(!other.join(".ai").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

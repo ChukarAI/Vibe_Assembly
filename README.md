@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1138 tests in the workspace (1136 passing locally; the 2
+**Current status:** 1140 tests in the workspace (1138 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -115,7 +115,7 @@ computer-use overlay are Windows-only today; Linux ships the headless CLI
 and agent binary (chat included via `chat list|show|handoff`); macOS has
 no signed/notarized assets yet, so source build only. Every release also
 carries a `SHA256SUMS` checksum file. First run on any platform:
-`vibe-assembly-agent up --json`, `init <name>`, `doctor --json` — doctor
+`vibe-assembly-agent up --json`, `init <name>` (or `init .` inside an existing project), `doctor --json` — doctor
 states the next step for every check that is not green, including when
 no Router and no local node exist yet; a local model is optional and is
 offered, never silently added.
@@ -131,6 +131,8 @@ all launch and design-preview flags in its help output.
 # (With the binaries on PATH, plain `vibe-assembly` works anywhere.)
 ./target/release/vibe-assembly init my-project
 cd my-project
+# Already standing in your project? `vibe-assembly init .` seeds .ai/ in place
+# (refuses if .ai/ already exists; your files are untouched).
 
 # Inspect the workspace
 vibe-assembly status          # ticket queue + resume point
@@ -377,8 +379,8 @@ Chat / Architect remains a hard read-only boundary.
 |---|---|
 | `status` | Show the ticket queue and resume point (default command) |
 | `models` | Resolve model allocations for the five model roles (judge is deterministic; finder is agent-surface only) |
-| `doctor` | Run a workspace health check |
-| `init <name>` | Create a workspace, optionally with `--template <name>` |
+| `doctor [--json]` | Run a workspace health check (`--json`: checks, failures, router_live, next_action) |
+| `init <name>` / `init .` | Create a workspace, or initialise the current directory in place; optionally with `--template <name>` |
 | `reset` | Reset volatile `.ai/` state to pristine template defaults |
 | `up` | Ensure Vibe Router + Vibe Local readiness, report authentication status, and discover LAN workers |
 | `repomap` | Print the token-budgeted, hash-anchored repository symbol map |

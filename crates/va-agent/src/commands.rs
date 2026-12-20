@@ -920,7 +920,13 @@ fn strip_auto_resume_flag(args: impl IntoIterator<Item = String>) -> Vec<String>
 /// workspace check — the `cd` is part of the instruction, not a guess
 /// left to a first-time user (ADR-152).
 pub fn init_next_command(name: &str, doctor_command: &str) -> String {
-    format!("cd {name} && {doctor_command}")
+    // ADR-163: `init .` already stands in the workspace, so the
+    // next command is doctor alone — a `cd .` would be noise.
+    if bootstrap::is_current_dir_init(name) {
+        doctor_command.to_string()
+    } else {
+        format!("cd {name} && {doctor_command}")
+    }
 }
 
 pub fn run_init(
@@ -936,7 +942,14 @@ pub fn run_init(
     match bootstrap::init_workspace(target, name, template, Some(&tdir)) {
         Ok(()) => {
             seed_model_combo(target);
-            println!("✅ Created Vibe Assembly workspace at {}", target.display());
+            if bootstrap::is_current_dir_init(name) {
+                println!(
+                    "✅ Initialised Vibe Assembly workspace in {}",
+                    target.display()
+                );
+            } else {
+                println!("✅ Created Vibe Assembly workspace at {}", target.display());
+            }
             println!(
                 "   Next: `{}` to pre-flight it.",
                 init_next_command(name, doctor_command)
@@ -948,6 +961,146 @@ pub fn run_init(
             ExitCode::from(1)
         }
     }
+}
+
+/// Whether an agent command needs an existing workspace (ADR-163).
+/// Workspace-bound commands run against `.ai/` state; run outside
+/// a workspace they used to silently create `.ai/agent_runs` in
+/// whatever directory the caller stood in (wave-67 rehearsal).
+/// Discovery commands stay usable anywhere: doctor reports the
+/// missing workspace as a check, roles/models/recommend read
+/// defaults or the Router, eval builds its own attempt workspaces.
+pub fn agent_command_requires_workspace(action: &AgentCommand) -> bool {
+    match action {
+        AgentCommand::Roles { .. }
+        | AgentCommand::RolesValidate { .. }
+        | AgentCommand::Models { .. }
+        | AgentCommand::Doctor { .. }
+        | AgentCommand::Eval { .. }
+        | AgentCommand::Recommend { .. } => false,
+        AgentCommand::RolesSet { .. }
+        | AgentCommand::Run { .. }
+        | AgentCommand::PlanCreate { .. }
+        | AgentCommand::PlanPreview { .. }
+        | AgentCommand::PlanRun { .. }
+        | AgentCommand::PlanStep { .. }
+        | AgentCommand::PlanStatus { .. }
+        | AgentCommand::PlanCancel { .. }
+        | AgentCommand::Runs { .. }
+        | AgentCommand::Status { .. }
+        | AgentCommand::Logs { .. }
+        | AgentCommand::Resume { .. }
+        | AgentCommand::Cancel { .. } => true,
+    }
+}
+
+/// The `--json` flag of an agent command, for refusal rendering.
+pub fn agent_command_json(action: &AgentCommand) -> bool {
+    match action {
+        AgentCommand::Roles { json }
+        | AgentCommand::RolesSet { json, .. }
+        | AgentCommand::RolesValidate { json }
+        | AgentCommand::Models { json, .. }
+        | AgentCommand::Run { json, .. }
+        | AgentCommand::PlanCreate { json, .. }
+        | AgentCommand::PlanPreview { json, .. }
+        | AgentCommand::PlanRun { json, .. }
+        | AgentCommand::PlanStep { json, .. }
+        | AgentCommand::PlanStatus { json, .. }
+        | AgentCommand::PlanCancel { json, .. }
+        | AgentCommand::Status { json, .. }
+        | AgentCommand::Logs { json, .. }
+        | AgentCommand::Resume { json, .. }
+        | AgentCommand::Cancel { json, .. }
+        | AgentCommand::Doctor { json, .. }
+        | AgentCommand::Eval { json, .. }
+        | AgentCommand::Recommend { json, .. } => *json,
+        AgentCommand::Runs { action, json, .. } => {
+            *json
+                || matches!(
+                    action,
+                    Some(RunsCommand::Summary { json: true, .. })
+                        | Some(RunsCommand::Diff { json: true, .. })
+                )
+        }
+    }
+}
+
+/// Refusal for a workspace-bound agent command outside a workspace
+/// (ADR-163): creates nothing, names the exact fix.
+pub fn no_workspace_refusal(start: &Path, action: &AgentCommand) -> ExitCode {
+    let detail = format!(
+        "run `vibe-assembly-agent init .` in {} to initialise it in place, or `init <name>` for a new directory, then retry; nothing was created",
+        start.display()
+    );
+    if agent_command_json(action) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "error",
+                "error": format!("no .ai/ directory found at or above {}; not a Vibe Assembly workspace", start.display()),
+                "next_action": "init_workspace",
+                "next_action_detail": detail,
+            })
+        );
+    } else {
+        eprintln!(
+            "❌ No .ai/ directory found at or above {}. Not a Vibe Assembly workspace?",
+            start.display()
+        );
+        eprintln!("   Fix: {detail}.");
+    }
+    ExitCode::from(1)
+}
+
+/// Machine-readable form of the human CLI's `doctor` (ADR-163):
+/// the human surface was the one doctor with no `--json`, so a
+/// script or agent driving it had to parse ✔/✘ prose. Same
+/// next_action vocabulary as the agent doctor.
+pub fn human_doctor_report(
+    root: &Path,
+    checks: &[(bool, String, String)],
+    router_live: bool,
+    offer_message: Option<&str>,
+) -> serde_json::Value {
+    let failures = checks.iter().filter(|(ok, _, _)| !ok).count();
+    let (next_action, next_action_detail) = if failures > 0 {
+        (
+            "fix_doctor_checks",
+            format!(
+                "{failures} check(s) failed; fix the ok:false items above, then re-run `vibe-assembly doctor --json`"
+            ),
+        )
+    } else if !router_live {
+        (
+            "start_router",
+            "workspace files are healthy but no Router answered: start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly doctor --json`; `vibe-assembly run --offline-mock` works now"
+                .to_string(),
+        )
+    } else {
+        (
+            "run_task",
+            "workspace is healthy and a Router answered: `vibe-assembly prompt \"<task>\"` runs one task"
+                .to_string(),
+        )
+    };
+    let mut doc = serde_json::json!({
+        "root": root.display().to_string(),
+        "checks": checks.iter().map(|(ok, name, detail)| serde_json::json!({
+            "name": name,
+            "ok": ok,
+            "detail": detail,
+        })).collect::<Vec<_>>(),
+        "failures": failures,
+        "failed": failures > 0,
+        "router_live": router_live,
+        "next_action": next_action,
+        "next_action_detail": next_action_detail,
+    });
+    if let Some(message) = offer_message {
+        doc["local_offer"] = serde_json::Value::String(message.to_string());
+    }
+    doc
 }
 
 /// Subcommands of `agent runs`.
@@ -4191,6 +4344,11 @@ mod tests {
             init_next_command("demo", "vibe-assembly-agent doctor --json"),
             "cd demo && vibe-assembly-agent doctor --json"
         );
+        // ADR-163: `init .` already stands in the workspace.
+        assert_eq!(
+            init_next_command(".", "vibe-assembly-agent doctor --json"),
+            "vibe-assembly-agent doctor --json"
+        );
         assert_eq!(up_next_action(true, false).0, "none_live");
         assert_eq!(
             up_next_action(false, true).0,
@@ -4200,6 +4358,62 @@ mod tests {
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
         assert!(detail.contains("only probes"), "{detail}");
+    }
+
+    #[test]
+    fn stranger_first_run_workspace_guard_and_human_doctor_json() {
+        // ADR-163: workspace-bound agent commands refuse outside a
+        // workspace (they used to create .ai/agent_runs wherever
+        // the caller stood); discovery commands stay usable.
+        #[derive(clap::Parser)]
+        struct Wrap {
+            #[command(subcommand)]
+            action: AgentCommand,
+        }
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["agent"];
+            argv.extend_from_slice(args);
+            Wrap::try_parse_from(argv).expect("parse").action
+        };
+        for args in [
+            &["run", "--task", "x", "--json"][..],
+            &["roles-set", "--json"][..],
+            &["runs", "--json"][..],
+            &["status", "run-1", "--json"][..],
+            &["resume", "run-1", "--json"][..],
+        ] {
+            let action = parse(args);
+            assert!(agent_command_requires_workspace(&action), "{args:?}");
+            assert!(agent_command_json(&action), "{args:?}");
+        }
+        for args in [
+            &["doctor", "--json"][..],
+            &["roles", "--json"][..],
+            &["models", "--json"][..],
+            &["eval", "--json"][..],
+            &["recommend", "boss", "--json"][..],
+        ] {
+            let action = parse(args);
+            assert!(!agent_command_requires_workspace(&action), "{args:?}");
+        }
+        // Human doctor --json: same checks, honest next_action.
+        let ok = vec![(true, "a".to_string(), String::new())];
+        let doc = human_doctor_report(Path::new("/ws"), &ok, true, None);
+        assert_eq!(doc["failed"], false);
+        assert_eq!(doc["next_action"], "run_task");
+        let doc = human_doctor_report(Path::new("/ws"), &ok, false, None);
+        assert_eq!(doc["next_action"], "start_router");
+        assert_eq!(doc["router_live"], false);
+        let bad = vec![
+            (true, "a".to_string(), String::new()),
+            (false, "b".to_string(), "missing".to_string()),
+        ];
+        let doc = human_doctor_report(Path::new("/ws"), &bad, true, Some("accepted"));
+        assert_eq!(doc["failed"], true);
+        assert_eq!(doc["failures"], 1);
+        assert_eq!(doc["checks"][1]["ok"], false);
+        assert_eq!(doc["next_action"], "fix_doctor_checks");
+        assert_eq!(doc["local_offer"], "accepted");
     }
 
     #[test]

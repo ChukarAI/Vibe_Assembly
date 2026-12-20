@@ -187,10 +187,16 @@ enum Command {
         /// Forget the recorded local-node answer (ADR-113)
         #[arg(long, conflicts_with_all = ["accept_local", "decline_local"])]
         reset_local_offer: bool,
+        /// Emit machine-readable JSON (checks, failures, router_live,
+        /// next_action) instead of the human report (ADR-163)
+        #[arg(long)]
+        json: bool,
     },
-    /// Create a new Vibe Assembly workspace
+    /// Create a new Vibe Assembly workspace, or initialise the
+    /// current directory in place with `init .`
     Init {
-        /// Directory name for the new project
+        /// Directory name for the new project, or `.` to initialise
+        /// the current directory in place (refuses if .ai/ exists)
         name: String,
         /// Standard project template to apply
         #[arg(short, long)]
@@ -821,10 +827,12 @@ fn real_main() -> ExitCode {
             accept_local,
             decline_local,
             reset_local_offer,
+            json,
         }) => {
             return run_doctor(
                 &root,
                 &p,
+                *json,
                 if *accept_local {
                     Some(va_agent::LocalOfferAction::Accept)
                 } else if *decline_local {
@@ -997,7 +1005,7 @@ fn no_workspace_error(start: &Path) -> ExitCode {
         start.display()
     );
     eprintln!(
-        "   Fix: `vibe-assembly init <name>` here, then `cd <name>` — or cd into an existing workspace."
+        "   Fix: `vibe-assembly init .` to initialise this directory, or `vibe-assembly init <name>` then `cd <name>` — or cd into an existing workspace."
     );
     ExitCode::from(1)
 }
@@ -1247,16 +1255,35 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
 fn run_doctor(
     root: &Path,
     p: &Palette,
+    json: bool,
     offer_action: Option<va_agent::LocalOfferAction>,
 ) -> ExitCode {
     // ADR-113: an explicit offer answer applies first; a failed
     // apply (accept with no node detected) refuses and records
     // nothing.
+    let mut offer_message: Option<String> = None;
     if let Some(action) = offer_action {
         match va_agent::apply_local_offer_action(root, action) {
-            Ok(message) => println!("✅ {message}"),
+            Ok(message) => {
+                if !json {
+                    println!("✅ {message}");
+                }
+                offer_message = Some(message);
+            }
             Err(e) => {
-                eprintln!("❌ {e}");
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error",
+                            "error": e,
+                            "next_action": "fix_doctor_checks",
+                            "next_action_detail": "the local-offer answer was refused and nothing was recorded; re-run `vibe-assembly doctor --json` for the current checks",
+                        })
+                    );
+                } else {
+                    eprintln!("❌ {e}");
+                }
                 return ExitCode::from(1);
             }
         }
@@ -1406,6 +1433,26 @@ fn run_doctor(
             ".ai/project_config.md present".to_string(),
             "missing".to_string(),
         )),
+    }
+
+    if json {
+        // ADR-163: same checks, machine-readable, exit code unchanged.
+        let failures = checks.iter().filter(|(ok, _, _)| !ok).count();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&va_agent::commands::human_doctor_report(
+                root,
+                &checks,
+                router_live,
+                offer_message.as_deref(),
+            ))
+            .unwrap_or_default()
+        );
+        return if failures == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(2)
+        };
     }
 
     println!();

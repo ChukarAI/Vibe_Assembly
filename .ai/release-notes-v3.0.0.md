@@ -225,6 +225,12 @@ and the MCP-first agent binary.
   drop-the-pad fix shape; a demanded leading-zero integer (`05.00`)
   disables the check, and times/dates/fraction pads never count.
   `init` errors carry a `next_action`.
+- **Stranger first run (ADR-163)** — `init .` initialises the
+  current directory in place (existing files untouched, refuses if
+  `.ai/` already exists), the human `doctor` gains `--json` with
+  `next_action`, and workspace-bound agent commands outside a
+  workspace refuse with the exact `init .` fix instead of silently
+  creating `.ai/` wherever the caller stood.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
@@ -288,6 +294,6 @@ source (`cargo build --release`, Rust stable, edition 2021):
 - macOS: coming soon (no signed assets yet; source build only)
 - `vibe-assembly-v3.0.0-SHA256SUMS.txt` — SHA-256 checksums for all assets
 
-First run: `vibe-assembly-agent up --json`, `init <name>`, then
+First run: `vibe-assembly-agent up --json`, `init <name>` (or `init .` in an existing project), then
 `doctor --json` — doctor states the next step for every check that is
 not green, including when no Router and no local node exist yet.

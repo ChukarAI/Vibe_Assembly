@@ -238,7 +238,7 @@ fn run_doctor_checks_with(
         checks.push(DoctorCheck::fail(
             "workspace_initialised",
             format!("no .ai/ directory under {}", root.display()),
-            "run `vibe-assembly-agent init <name>` in the parent directory, or start the agent inside a Vibe Assembly workspace",
+            "run `vibe-assembly-agent init .` here to initialise this directory, or `init <name>` in the parent directory, or start the agent inside a Vibe Assembly workspace",
         ));
         // Without .ai/ the role-map check reads defaults; the rest still
         // runs so the operator gets the full picture in one pass.

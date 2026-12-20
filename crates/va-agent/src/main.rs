@@ -11,7 +11,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use va_agent::commands::{run_agent, run_init, run_up, AgentCommand, Style};
+use va_agent::commands::{
+    agent_command_requires_workspace, no_workspace_refusal, run_agent, run_init, run_up,
+    AgentCommand, Style,
+};
 use va_agent::mcp::run_mcp_server;
 use va_core::state::Workspace;
 
@@ -36,9 +39,11 @@ enum Command {
     /// resume, cancel, doctor
     #[command(flatten)]
     Agent(AgentCommand),
-    /// Create a new Vibe Assembly workspace
+    /// Create a new Vibe Assembly workspace, or initialise the
+    /// current directory in place with `init .`
     Init {
-        /// Directory name for the new project
+        /// Directory name for the new project, or `.` to initialise
+        /// the current directory in place (refuses if .ai/ exists)
         name: String,
         /// Standard project template to apply
         #[arg(short, long)]
@@ -116,8 +121,16 @@ fn real_main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Command::Agent(action)) => {
-            let root = Workspace::discover(&start).unwrap_or(start);
-            run_agent(&root, action, &style)
+            // ADR-163: a workspace-bound command outside a workspace
+            // refuses instead of silently creating `.ai/` here.
+            // Discovery commands (doctor, models, ...) still run.
+            match Workspace::discover(&start) {
+                Some(root) => run_agent(&root, action, &style),
+                None if agent_command_requires_workspace(action) => {
+                    no_workspace_refusal(&start, action)
+                }
+                None => run_agent(&start, action, &style),
+            }
         }
     }
 }
