@@ -936,15 +936,31 @@ pub fn run_init(
     template: Option<&str>,
     templates_dir: Option<&Path>,
     doctor_command: &str,
+    json: bool,
 ) -> ExitCode {
     // ADR-179: an explicit `--templates-dir` that does not exist
     // refuses instead of being silently ignored.
     if let Some(dir) = templates_dir {
         if !dir.is_dir() {
-            eprintln!(
-                "❌ --templates-dir '{}' is not an existing directory. next_action: point it at the directory holding your templates, or omit it to use ./templates; nothing was written.",
+            let message = format!(
+                "--templates-dir '{}' is not an existing directory",
                 dir.display()
             );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "error": message,
+                        "next_action": "inspect",
+                        "next_action_detail": "point --templates-dir at the directory holding your templates, or omit it to use ./templates; nothing was written",
+                    })
+                );
+            } else {
+                eprintln!(
+                    "❌ {message}. next_action: point it at the directory holding your templates, or omit it to use ./templates; nothing was written."
+                );
+            }
             return ExitCode::from(1);
         }
     }
@@ -954,6 +970,24 @@ pub fn run_init(
     match bootstrap::init_workspace(target, name, template, Some(&tdir)) {
         Ok(()) => {
             seed_model_combo(target);
+            if json {
+                // Cold-drive: init was the one agent subcommand
+                // without --json, so the structured flow broke at
+                // step one with a clap error and no next_action.
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "ok",
+                        "workspace": target.display().to_string(),
+                        "next_action": "doctor",
+                        "next_action_detail": format!(
+                            "pre-flight it: {}",
+                            init_next_command(name, doctor_command)
+                        ),
+                    })
+                );
+                return ExitCode::SUCCESS;
+            }
             if bootstrap::is_current_dir_init(name) {
                 println!(
                     "✅ Initialised Vibe Assembly workspace in {}",
@@ -969,7 +1003,19 @@ pub fn run_init(
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("❌ {e}");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "error": e.to_string(),
+                        "next_action": "inspect",
+                        "next_action_detail": "fix the cause above, then re-run init",
+                    })
+                );
+            } else {
+                eprintln!("❌ {e}");
+            }
             ExitCode::from(1)
         }
     }

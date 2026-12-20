@@ -51,6 +51,9 @@ enum Command {
         /// Directory holding templates (defaults to ./templates)
         #[arg(long)]
         templates_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Ensure Vibe Router and workspace readiness and report authentication status
     Up {
@@ -97,6 +100,7 @@ fn real_main() -> ExitCode {
             name,
             template,
             templates_dir,
+            json,
         }) => {
             let target = start.join(name);
             run_init(
@@ -105,6 +109,7 @@ fn real_main() -> ExitCode {
                 template.as_deref(),
                 templates_dir.as_deref(),
                 "vibe-assembly-agent doctor --json",
+                *json,
             )
         }
         Some(Command::Up { profile, json }) => {

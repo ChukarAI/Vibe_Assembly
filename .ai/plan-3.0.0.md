@@ -279,6 +279,16 @@ sync stays labelled beta and the bundle moves as a file.
   regular files only and refuses symlinks, malformed globs name
   the fix, and the glob matcher is memoised (repeated `**` was
   exponential). Release notes and this plan current to ADR-188.
+- **Wave 104, DONE (ADR-189):** semantics guard: next_action
+  vocabularies for run/doctor/up/runs-list/plan/init derived
+  from their producer functions and asserted exact against the
+  README table and MCP descriptions in both directions; doctor
+  description names all 11 checks (gate checks were missing),
+  [workspace] marker agrees with the workspace guard, README
+  doctor exit rule covers a failed --probe, and cold-drive
+  found init was the one subcommand without --json, now
+  structured with next_action on both binaries. Release notes
+  and this plan current to ADR-189.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

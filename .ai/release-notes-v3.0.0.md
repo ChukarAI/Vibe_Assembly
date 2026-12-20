@@ -482,6 +482,16 @@ and the MCP-first agent binary.
   malformed globs name the fix instead of silently never
   matching, and repeated `**` globs match in bounded time
   instead of hanging slice rendering.
+- **Semantics guard (ADR-189):** the values an agent switches on
+  are derived from the code that produces them, not paraphrased.
+  The README carries a `next_action` vocabulary table for every
+  surface (run, doctor, up, runs list, plan, init) and a guard
+  test asserts exact agreement with the producer functions and
+  the MCP tool descriptions in both directions; the doctor tool
+  names all 11 checks by exact name, the `[workspace]` summary
+  marker matches the workspace guard that enforces it, and
+  `init --json` joins the structured flow with a `next_action`
+  naming the exact doctor command.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

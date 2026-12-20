@@ -924,7 +924,23 @@ probe), `router_reachable`, `router_assignment` (assigned
 roles/classes, warning when a `ready` role has never been observed
 completing), `models_resolvable`, `vibe_local_reachable`, and
 `local_models_resolvable` (when a local node is in play) — each check
-`{name, status pass|warn|fail, detail, fix}`. Exit 0 unless any check fails.
+`{name, status pass|warn|fail, detail, fix}`. Exit 0 unless any check fails or a `--probe` completion proof fails.
+
+**`next_action` vocabulary.** Every agent surface names its next move
+the same way: a `next_action` value to switch on plus a
+`next_action_detail` naming the exact command, so no caller parses
+prose or guesses. The values per surface, derived from the code that
+produces them:
+
+| Surface | `next_action` values |
+| --- | --- |
+| run result, `runs` rows, `status`, run summary | `resume`, `resume_with_different_model`, `fix_task_then_resume`, `raise_budget_then_resume`, `inspect`, `none_complete` |
+| `doctor` | `init_workspace`, `fix_doctor_check`, `fix_doctor_probe`, `doctor_probe`, `run_task` |
+| `up` | `none_live`, `fix_router_endpoint`, `accept_local_or_start_router`, `start_router_or_offline_mock` |
+| `runs` list | `run_task`, `list_runs`, `inspect_run` |
+| plan create/run/step/status/cancel | `run_plan`, `wait`, `submit_step`, `inspect`, `none` |
+| `init --json` | `doctor`, `inspect` |
+
 Every failure on the agent surface reports a structured error
 `{"error": {"code", "message", "fix", "suggestions", "alternatives"}}`,
 with did-you-mean suggestions for close model/role/run names.
@@ -1015,7 +1031,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1233 tests (1231 passing locally; 2 pre-existing sandbox
+Current workspace: **1238 tests (1236 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
