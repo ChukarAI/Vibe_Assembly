@@ -535,6 +535,21 @@ and the MCP-first agent binary.
   are now stated where the call is formed. A crafted lock pid,
   sync-bundle count, SCIP field/length, or WinHTTP status can no
   longer wrap into a plausible small value.
+- **Free-form argument schema (ADR-193):** `role_models` and
+  `role_effort` (on `run_task` and the plan tool) and the role
+  map itself now state their exact role keys and value shapes
+  in the slim `tools/list`, and plan `steps` states its item
+  shape (required `role`/`task`, the six step roles, the four
+  modes, 1..=50 steps, no other keys). A typo'd role key
+  (`role_models.cod`) or step field (`steps[0].bogus`) refuses
+  with its exact path instead of being silently dropped while
+  the run proceeds on the mapped model. An empty model id and
+  a role written twice under two spellings refuse, a `finder`
+  plan step refuses (it is a role-map role, not a step), and
+  the hidden semantics are stated where the call is formed: a
+  `role_models` override without `role_effort` resets that
+  role's effort to `auto` for the run, and an effort-only
+  override keeps the mapped model.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

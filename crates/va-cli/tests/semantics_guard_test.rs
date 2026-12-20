@@ -762,6 +762,10 @@ fn catalog_schema_and_prose_state_the_same_ranges_and_defaults() {
             vec!["50", "1000000", "900000", "1", "180000"],
         ),
         ("vibe_assembly_run_task", "run_id", vec![(1, 80)], vec![]),
+        // Plan steps: the 1..=50 prose range is the array's
+        // minItems/maxItems (ADR-193), pinned to MAX_PLAN_STEPS
+        // below, not a numeric minimum/maximum.
+        ("vibe_assembly_plan", "steps", vec![(1, 50)], vec![]),
     ];
     // Conditional defaults: the schema default would be a lie
     // because an environment variable or the role map decides
@@ -1201,16 +1205,79 @@ fn catalog_ranges_and_defaults_match_their_producers() {
         "gate_exclude_packages maxItems must equal the producer cap"
     );
     // Unknown nested keys refuse: role entry, its tools object,
-    // and limits each close their key set in the schema (the
-    // top level is closed programmatically for every tool).
+    // limits, and a plan step each close their key set in the
+    // schema (the top level is closed programmatically for
+    // every tool).
     assert_eq!(
         mcp.matches("\"additionalProperties\": false").count(),
-        3,
-        "nested roles/tools/limits schemas must each state additionalProperties false"
+        4,
+        "nested roles/tools/limits/steps schemas must each state additionalProperties false"
     );
     assert!(
         mcp.contains("\"required\": [\"model\"]"),
         "a nested role entry must require model in the schema"
+    );
+
+    // Free-form maps and plan steps (ADR-193): every map
+    // argument closes its key set with a propertyNames enum
+    // (roles set, run_task and plan role_models/role_effort),
+    // pinned to the Role producer vocabulary; plan steps state
+    // their cap from MAX_PLAN_STEPS and their six-role enum
+    // from the plan producer, which refuses finder.
+    assert_eq!(
+        mcp.matches("\"propertyNames\": {").count(),
+        5,
+        "roles/role_models/role_effort maps must each state propertyNames"
+    );
+    let knowledge = read("crates/va-core/src/knowledge.rs");
+    for role in ["boss", "code", "debug", "judge", "agent", "chat", "finder"] {
+        assert!(
+            knowledge.contains(&format!("\"{role}\" => Some(Role::")),
+            "knowledge.rs producer must parse role {role}"
+        );
+    }
+    assert!(
+        mcp.contains(
+            "\"propertyNames\": { \"enum\": [\"boss\", \"code\", \"debug\", \"judge\", \"agent\", \"chat\", \"finder\"] }"
+        ),
+        "propertyNames enum must carry the producer role set"
+    );
+    assert_eq!(
+        arg(&specs, "vibe_assembly_plan", "steps").max_items,
+        Some(const_value(
+            "crates/va-harness/src/agent_plan.rs",
+            "MAX_PLAN_STEPS"
+        )),
+        "steps maxItems must equal MAX_PLAN_STEPS"
+    );
+    assert!(
+        mcp.contains("\"minItems\": 1"),
+        "steps must state minItems 1 (the empty_plan producer)"
+    );
+    let plan_src = read("crates/va-harness/src/agent_plan.rs");
+    assert!(
+        plan_src.contains("finder is not a plan step")
+            || plan_src.contains("Finder is a role-map role, not a plan step"),
+        "plan producer must refuse a finder step"
+    );
+    let step_role = arg(&specs, "vibe_assembly_plan", "role");
+    let step_role_enum = step_role
+        .enum_raw
+        .clone()
+        .expect("a plan step role states its enum");
+    for role in ["boss", "code", "debug", "judge", "agent", "chat"] {
+        assert!(
+            step_role_enum.contains(&format!("\"{role}\"")),
+            "plan step role enum must carry {role}: {step_role_enum}"
+        );
+    }
+    assert!(
+        !step_role_enum.contains("\"finder\""),
+        "plan step role enum must not carry finder: {step_role_enum}"
+    );
+    assert!(
+        mcp.contains("\"required\": [\"role\", \"task\"]"),
+        "a plan step must require role and task in the schema"
     );
 }
 

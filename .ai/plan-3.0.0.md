@@ -325,6 +325,22 @@ sync stays labelled beta and the bundle moves as a file.
   (pid 1 / kill(-1, 0)), sync-bundle counts, SCIP field/length,
   WinHTTP body/status fail closed; diagnostic/SCIP lines
   saturate. Release notes and this plan current to ADR-192.
+- **Wave 108, DONE (ADR-193):** free-form map/array argument
+  schema closing the ADR-192 limit: `role_models`/`role_effort`
+  (run_task and plan) and the roles map close their key set
+  with a `propertyNames` role enum and state value types (the
+  effort enum with producer aliases); plan `steps` states its
+  item shape (required role/task, six-role and mode enums,
+  closed key set, minItems 1 / maxItems 50 from
+  MAX_PLAN_STEPS) and `files_touched` its string items.
+  Validation refuses an unknown role key or step field with
+  the exact path (`role_models.cod`, `steps[0].bogus`).
+  Handler parity: an empty/whitespace model id and a canonical
+  duplicate (`agent` beside `hermes`) refuse instead of
+  silently keeping/winning, and a finder plan step refuses on
+  every surface (it used to run a full code-mode run). Slim
+  tools/list 13,676 B, budget 14,000. Release notes and this
+  plan current to ADR-193.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

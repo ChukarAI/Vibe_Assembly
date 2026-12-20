@@ -404,15 +404,31 @@ pub fn parse_plan_steps(inputs: Vec<PlanStepInput>) -> Result<Vec<PlanStepRecord
     }
     let mut steps: Vec<PlanStepRecord> = Vec::with_capacity(inputs.len());
     for (i, input) in inputs.into_iter().enumerate() {
-        let Some(role) = Role::parse(&input.role) else {
-            return Err(AgentError::new(
-                "unknown_role",
-                format!(
-                    "unknown role `{}` (expected boss|code|debug|judge|agent|chat)",
-                    input.role
-                ),
-                "use one of boss, code, debug, judge, agent, chat",
-            ));
+        // Finder is a role-map role, not a plan step: a finder
+        // step used to parse and then run a full code-mode run
+        // under the finder label, which is not the search-only
+        // semantics the name promises (ADR-193). The documented
+        // six are the contract on every surface.
+        let role = match Role::parse(&input.role) {
+            Some(
+                role @ (Role::Boss
+                | Role::Code
+                | Role::Debug
+                | Role::Judge
+                | Role::Agent
+                | Role::Chat),
+            ) => role,
+            _ => {
+                return Err(AgentError::new(
+                    "unknown_role",
+                    format!(
+                        "step {}: unknown role `{}` (expected boss|code|debug|judge|agent|chat)",
+                        i + 1,
+                        input.role
+                    ),
+                    "use one of boss, code, debug, judge, agent, chat",
+                ));
+            }
         };
         if input.task.trim().is_empty() {
             return Err(AgentError::new(
@@ -1084,6 +1100,11 @@ mod tests {
         bad_mode.mode = Some("teleport".to_string());
         let err = parse_plan_steps(vec![bad_mode]).unwrap_err();
         assert_eq!(err.code, "unknown_mode");
+        // ADR-193: finder is a role-map role, not a plan step;
+        // it used to parse and run a full code-mode run.
+        let err = parse_plan_steps(vec![step("finder", "search")]).unwrap_err();
+        assert_eq!(err.code, "unknown_role");
+        assert!(err.message.contains("step 1"), "{}", err.message);
     }
 
     #[test]

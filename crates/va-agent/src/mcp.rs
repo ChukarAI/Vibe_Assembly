@@ -246,6 +246,7 @@ fn tool_catalog() -> Value {
                     "roles": {
                         "type": "object",
                         "description": "For set: {role: {model, effort?, max_cost_micros? (minimum 0), max_tokens? (1..=131072), call_timeout_ms? (10000..=600000), tools?, fallbacks?}} keyed by boss|code|debug|judge|agent|chat|finder — only the given roles change; omitted optional fields keep their existing values, except effort, which resets to auto when omitted",
+                        "propertyNames": { "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"] },
                         "additionalProperties": {
                             "type": "object",
                             "properties": {
@@ -311,8 +312,18 @@ fn tool_catalog() -> Value {
                     "max_tokens": { "type": "integer", "minimum": 1, "maximum": 131072, "description": "Per-call output cap in tokens for every model call in this run (1..=131072). Wins over the role map's per-role value, which wins over the 16384 default" },
                     "call_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "Per-call completion timeout in milliseconds for every model call in this run (10000..=600000). Wins over the role map's per-role value, which wins over the 180000 default; near the run deadline each attempt is clamped to the time left minus a 5 s finalization reserve" },
                     "offline_mock": { "type": "boolean", "default": false, "description": "Deterministic offline no-op smoke run (does NOT implement the task); never calls the Router (default false)" },
-                    "role_models": { "type": "object", "description": "Ephemeral per-role overrides for this run only: {role: model-id}" },
-                    "role_effort": { "type": "object", "description": "Ephemeral per-role reasoning effort for this run only: {role: auto|minimal|low|medium|high|xhigh}" },
+                    "role_models": {
+                        "type": "object",
+                        "description": "Ephemeral per-role model overrides for this run only: {role: model-id} keyed by boss|code|debug|judge|agent|chat|finder; values are model ids (non-empty, no internal whitespace, surrounding whitespace trimmed) or the literal external (the caller does that role itself); omitted roles keep the role map, and a role given here without a matching role_effort resets its effort to auto for this run",
+                        "propertyNames": { "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"] },
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "role_effort": {
+                        "type": "object",
+                        "description": "Ephemeral per-role reasoning effort for this run only: {role: auto|minimal|low|medium|high|xhigh} keyed by boss|code|debug|judge|agent|chat|finder (fast|balanced|deep|x-high|max are accepted aliases); a role given here without role_models keeps its mapped model (refused when the map has none for it), and omitted roles keep their mapped effort",
+                        "propertyNames": { "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"] },
+                        "additionalProperties": { "type": "string", "enum": ["auto", "minimal", "low", "fast", "medium", "balanced", "high", "deep", "xhigh", "x-high", "max"] }
+                    },
                     "run_id": { "type": "string", "description": "Caller-supplied run id: 1..=80 letters, digits, `-` or `_` (refused when invalid or already exists; otherwise one is assigned and returned)" },
                     "stream_events": { "type": "boolean", "default": false, "description": "Stream run events as notifications/message lines while the run executes (default false; without it the full event log is returned in the result)" },
                     "dry_run": { "type": "boolean", "default": false, "description": "Preview only: return what the run WOULD do (roles, models incl. fallbacks, cost estimate, files) without executing anything, writing anything, or calling any model (default false)" },
@@ -331,7 +342,23 @@ fn tool_catalog() -> Value {
                 "properties": {
                     "action": { "type": "string", "enum": ["create", "run", "step", "status", "cancel", "preview"], "description": "What to do with the plan" },
                     "plan_id": { "type": "string", "description": "Plan id (plan-...) — not needed for create or for preview with inline steps" },
-                    "steps": { "type": "array", "description": "For create / preview: the plan's steps, each {\"role\": \"code|boss|debug|judge|agent|chat\", \"task\": \"...\", \"id\"?: \"...\", \"mode\"?: \"code|web|chat|debug\"}" },
+                    "steps": {
+                        "type": "array",
+                        "description": "For create / preview: the plan's steps (1..=50), each {role, task, id?, mode?} with no other keys; role is boss|code|debug|judge|agent|chat (finder is not a plan step), task is required and non-empty, id is optional and unique within the plan (omitted or blank generates step-<n>), and mode is code|web|chat|debug (omitted derives from the role: chat -> chat, debug -> debug, everything else -> code)",
+                        "minItems": 1,
+                        "maxItems": 50,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Caller-chosen step id, unique within the plan (omitted or blank generates step-<n>)" },
+                                "role": { "type": "string", "enum": ["boss", "code", "debug", "judge", "agent", "chat"], "description": "Role that performs the step (required; finder is not a plan step)" },
+                                "task": { "type": "string", "description": "The step's task (required, non-empty)" },
+                                "mode": { "type": "string", "enum": ["code", "web", "chat", "debug"], "description": "Execution mode for a model step (omitted derives from the role: chat -> chat, debug -> debug, everything else -> code)" }
+                            },
+                            "required": ["role", "task"],
+                            "additionalProperties": false
+                        }
+                    },
                     "only_next": { "type": "boolean", "default": false, "description": "For run: execute exactly one step, then pause (default false)" },
                     "stream_events": { "type": "boolean", "default": false, "description": "For run: stream plan events as notifications/message lines while the plan executes (default false)" },
                     "max_steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "For run: step cap for each model step (1..=1000; overrides the role-map limit, whose default is 50)" },
@@ -340,14 +367,24 @@ fn tool_catalog() -> Value {
                     "max_tokens": { "type": "integer", "minimum": 1, "maximum": 131072, "description": "For run/preview: per-call output cap in tokens for each model step (1..=131072; same precedence as run_task max_tokens)" },
                     "call_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "For run/preview: per-call completion timeout in milliseconds for each model step (10000..=600000; same precedence as run_task call_timeout_ms)" },
                     "offline_mock": { "type": "boolean", "default": false, "description": "For run: deterministic offline no-op smoke steps (do NOT implement the task); never calls the Router (default false)" },
-                    "role_models": { "type": "object", "description": "For run: ephemeral per-role overrides for the plan's model steps: {role: model-id}" },
-                    "role_effort": { "type": "object", "description": "For run: ephemeral per-role reasoning effort for the plan's model steps: {role: auto|minimal|low|medium|high|xhigh}" },
+                    "role_models": {
+                        "type": "object",
+                        "description": "For run/preview: ephemeral per-role model overrides for the plan's model steps: {role: model-id} keyed by boss|code|debug|judge|agent|chat|finder; values are model ids (non-empty, no internal whitespace, surrounding whitespace trimmed) or the literal external (that step pauses as needs-caller); omitted roles keep the role map, and a role given here without a matching role_effort resets its effort to auto for these steps",
+                        "propertyNames": { "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"] },
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "role_effort": {
+                        "type": "object",
+                        "description": "For run/preview: ephemeral per-role reasoning effort for the plan's model steps: {role: auto|minimal|low|medium|high|xhigh} keyed by boss|code|debug|judge|agent|chat|finder (fast|balanced|deep|x-high|max are accepted aliases); a role given here without role_models keeps its mapped model (refused when the map has none for it), and omitted roles keep their mapped effort",
+                        "propertyNames": { "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"] },
+                        "additionalProperties": { "type": "string", "enum": ["auto", "minimal", "low", "fast", "medium", "balanced", "high", "deep", "xhigh", "x-high", "max"] }
+                    },
                     "router_token": { "type": "string", "description": "For run: Router bearer token for THIS plan's model steps only (same handling as run_task router_token)" },
                     "router_api_key": { "type": "string", "description": "For run: Router API key for THIS plan's model steps only (same handling as run_task router_api_key)" },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "For run: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
                     "status": { "type": "string", "enum": ["ok", "failed"], "default": "ok", "description": "For step: the outcome status (default ok)" },
                     "summary": { "type": "string", "description": "For step: one line saying what the caller did" },
-                    "files_touched": { "type": "array", "description": "For step: files the caller touched while performing the step" },
+                    "files_touched": { "type": "array", "items": { "type": "string" }, "description": "For step: files the caller touched while performing the step" },
                     "cost_micros": { "type": "integer", "minimum": 0, "description": "For step: what the step cost the caller, in micro-dollars, when known (minimum 0; omitted records 0)" },
                     "reason": { "type": "string", "description": "For cancel: why the plan is being cancelled" }
                 },
@@ -657,14 +694,17 @@ fn tool_catalog() -> Value {
 }
 
 /// Fail-closed argument validation against the catalog schema
-/// (ADR-179, nested since ADR-192): an unknown key, a wrong-typed
-/// value, an out-of-enum string, or a number outside its stated
-/// minimum/maximum refuses with `-32602` instead of being silently
-/// ignored while the tool runs with defaults — a caller who typo'd
-/// `offline_mok` or passed `max_steps: "5"` must not get a live run
-/// they did not ask for. Validation recurses into nested object
-/// and array-item schemas (`roles.<role>.max_tokens`,
-/// `limits.max_steps`, `candidates[0].cost_micros`), so the
+/// (ADR-179, nested since ADR-192, map keys since ADR-193): an
+/// unknown key, a wrong-typed value, an out-of-enum string, or a
+/// number outside its stated minimum/maximum refuses with
+/// `-32602` instead of being silently ignored while the tool runs
+/// with defaults — a caller who typo'd `offline_mok` or passed
+/// `max_steps: "5"` must not get a live run they did not ask for.
+/// Validation recurses into nested object and array-item schemas
+/// (`roles.<role>.max_tokens`, `limits.max_steps`,
+/// `candidates[0].cost_micros`, `steps[0].role`), and a
+/// `propertyNames` enum closes a map argument's key set
+/// (`role_models.cod`, `role_effort.wizard`), so the
 /// machine-readable ranges the slim catalog advertises are the
 /// ranges enforced at nested depth, where no handler structured
 /// error exists to preempt: top-level ranges and required keys
@@ -822,6 +862,21 @@ fn validate_arg_value(
             } else {
                 format!("{path}.{key}")
             };
+            // ADR-193: a map argument (`role_models`,
+            // `role_effort`, `roles`) closes its key set with a
+            // `propertyNames` enum; an unknown role key refuses
+            // here with its exact path instead of reaching a
+            // handler that would run without the override the
+            // caller thought they had set.
+            if let Some(allowed) = spec["propertyNames"]["enum"].as_array() {
+                if !allowed.iter().any(|v| v.as_str() == Some(key.as_str())) {
+                    let known: Vec<&str> = allowed.iter().filter_map(|v| v.as_str()).collect();
+                    return Err(refuse(format!(
+                        "unknown argument `{child_path}` for {name} (known: {})",
+                        known.join(", ")
+                    )));
+                }
+            }
             if let Some(child_spec) = properties.and_then(|props| props.get(key)) {
                 validate_arg_value(name, &child_path, child_spec, child, depth + 1)?;
             } else if spec["additionalProperties"].is_object() {
@@ -852,8 +907,8 @@ fn validate_arg_value(
                 }));
             }
             // No properties and no additionalProperties rule: a
-            // free-form object argument (`role_models`), whose
-            // handler owns its validation.
+            // free-form object argument (the computer-use
+            // `target`), whose handler owns its validation.
         }
     }
     Ok(())
@@ -1133,29 +1188,72 @@ fn mcp_router_auth(args: &Value) -> Option<RouterAuth> {
 }
 
 /// Parse `role_models` / `role_effort` MCP params into per-call role
-/// overrides, shared by `run_task` and the plan tool's `run` action.
+/// overrides, shared by `run_task` and the plan tool's `run` /
+/// `preview` actions. The catalog validator (ADR-193) already
+/// refuses an unknown role key or a wrong-typed value with its
+/// exact path; this handler re-checks fail-closed so the two
+/// cannot drift, and owns what a schema cannot state: keys
+/// canonicalise through `Role::parse` (so `agent` beside its
+/// legacy `hermes` alias is one role written twice, refused
+/// instead of one silently winning), and a model id must be
+/// non-empty with no internal whitespace (an empty string used
+/// to leak the effort-only sentinel and silently keep the mapped
+/// model). Surrounding whitespace is trimmed, like the CLI
+/// `--role-model` flag and the roles `set` handler.
 fn mcp_role_overrides(args: &Value) -> Result<BTreeMap<String, RoleModel>, Value> {
+    let refuse = |message: String| json!({ "code": -32602, "message": message });
     let mut overrides: BTreeMap<String, RoleModel> = BTreeMap::new();
-    if let Some(obj) = args.get("role_models").and_then(|v| v.as_object()) {
+    for param in ["role_models", "role_effort"] {
+        let Some(value) = args.get(param).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let obj = value.as_object().ok_or_else(|| {
+            refuse(format!(
+                "argument `{param}` must be an object keyed by role"
+            ))
+        })?;
+        // Canonical role -> the raw key that first claimed it in
+        // this param, so a duplicate names both spellings.
+        let mut seen: BTreeMap<&'static str, &str> = BTreeMap::new();
         for (key, v) in obj {
-            let model = v.as_str().ok_or_else(|| {
-                json!({"code": -32602, "message": format!("role_models `{key}` must be a model id string")})
+            let role = Role::parse(key).ok_or_else(|| {
+                refuse(format!(
+                    "unknown argument `{param}.{key}` (known: boss, code, debug, judge, agent, chat, finder)"
+                ))
             })?;
-            overrides.insert(key.clone(), RoleModel::new(model));
-        }
-    }
-    if let Some(obj) = args.get("role_effort").and_then(|v| v.as_object()) {
-        for (key, v) in obj {
-            let s = v.as_str().ok_or_else(|| {
-                json!({"code": -32602, "message": format!("role_effort `{key}` must be an effort string")})
-            })?;
-            let effort = s.parse::<ReasoningEffort>().map_err(
-                |e| json!({"code": -32602, "message": format!("role_effort `{key}`: {e}")}),
-            )?;
-            overrides
-                .entry(key.clone())
-                .or_insert_with(|| RoleModel::new(""))
-                .effort = effort;
+            if let Some(first) = seen.insert(role.as_str(), key.as_str()) {
+                return Err(refuse(format!(
+                    "argument `{param}.{key}` duplicates `{param}.{first}` (both name role `{}`)",
+                    role.as_str()
+                )));
+            }
+            if param == "role_models" {
+                let model = v.as_str().ok_or_else(|| {
+                    refuse(format!(
+                        "argument `role_models.{key}` must be a model id string"
+                    ))
+                })?;
+                let model = model.trim();
+                if model.is_empty() || model.chars().any(char::is_whitespace) {
+                    return Err(refuse(format!(
+                        "argument `role_models.{key}` must be a model id (non-empty, no internal whitespace) or the literal external"
+                    )));
+                }
+                overrides.insert(role.as_str().to_string(), RoleModel::new(model));
+            } else {
+                let s = v.as_str().ok_or_else(|| {
+                    refuse(format!(
+                        "argument `role_effort.{key}` must be an effort string"
+                    ))
+                })?;
+                let effort = s
+                    .parse::<ReasoningEffort>()
+                    .map_err(|e| refuse(format!("argument `role_effort.{key}`: {e}")))?;
+                overrides
+                    .entry(role.as_str().to_string())
+                    .or_insert_with(|| RoleModel::new(""))
+                    .effort = effort;
+            }
         }
     }
     Ok(overrides)
@@ -1950,10 +2048,22 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         .map_err(|e| json!({"code": -32000, "message": e}))?
                         .unwrap_or_default();
                     if let Some(obj) = args.get("roles").and_then(|v| v.as_object()) {
+                        // Keys canonicalise through `Role::parse`,
+                        // so `agent` beside its legacy `hermes`
+                        // alias is one role written twice; refuse
+                        // instead of the second silently winning
+                        // (the file parser's ADR-182 rule, ADR-193
+                        // on this surface).
+                        let mut seen: BTreeMap<&'static str, &str> = BTreeMap::new();
                         for (key, entry) in obj {
                             let role = Role::parse(key).ok_or_else(|| {
-                                json!({"code": -32602, "message": format!("Unknown role `{key}` (expected boss|code|debug|judge|agent|chat|finder)")})
+                                json!({"code": -32602, "message": format!("unknown argument `roles.{key}` (known: boss, code, debug, judge, agent, chat, finder)")})
                             })?;
+                            if let Some(first) = seen.insert(role.as_str(), key.as_str()) {
+                                return Err(
+                                    json!({"code": -32602, "message": format!("argument `roles.{key}` duplicates `roles.{first}` (both name role `{}`)", role.as_str())}),
+                                );
+                            }
                             let entry_obj = entry.as_object().ok_or_else(|| {
                                 json!({"code": -32602, "message": format!("Role `{key}` must be an object with a `model` string")})
                             })?;
@@ -4707,7 +4817,15 @@ mod tests {
             json!({"action": "create", "steps": [{"role": "wizard", "task": "do magic"}]}),
         );
         assert_eq!(bad["error"]["code"], -32602);
-        assert_eq!(bad["error"]["data"]["code"], "unknown_role");
+        // ADR-193: the schema enum refuses before the handler,
+        // naming the exact step field.
+        assert!(
+            bad["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("steps[0].role"),
+            "{bad}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5531,6 +5649,39 @@ mod tests {
         // Omitted limits keep current values: no schema default
         // may claim a fresh-map value resets an existing map.
         assert!(limits["max_steps"].get("default").is_none(), "{limits}");
+        // ADR-193: the free-form maps state their key set and
+        // value shape in the slim catalog, and plan steps state
+        // their item shape and cap.
+        let role_keys = json!(["boss", "code", "debug", "judge", "agent", "chat", "finder"]);
+        assert_eq!(props["role_models"]["propertyNames"]["enum"], role_keys);
+        assert_eq!(
+            props["role_models"]["additionalProperties"]["type"],
+            "string"
+        );
+        assert_eq!(props["role_effort"]["propertyNames"]["enum"], role_keys);
+        assert!(
+            props["role_effort"]["additionalProperties"]["enum"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|v| v == "deep")),
+            "role_effort values state the effort enum with aliases: {props}"
+        );
+        let plan = tools
+            .iter()
+            .find(|t| t["name"] == "vibe_assembly_plan")
+            .unwrap();
+        let pprops = &plan["inputSchema"]["properties"];
+        assert_eq!(pprops["steps"]["minItems"], 1);
+        assert_eq!(pprops["steps"]["maxItems"], 50);
+        assert_eq!(
+            pprops["steps"]["items"]["required"],
+            json!(["role", "task"])
+        );
+        assert_eq!(pprops["steps"]["items"]["additionalProperties"], false);
+        assert_eq!(
+            pprops["steps"]["items"]["properties"]["role"]["enum"],
+            json!(["boss", "code", "debug", "judge", "agent", "chat"])
+        );
+        assert_eq!(pprops["files_touched"]["items"]["type"], "string");
         let _ = std::fs::remove_dir_all(&bare);
     }
 
@@ -5604,6 +5755,126 @@ mod tests {
         let doc = tool_doc(&resp);
         assert_eq!(doc["roles"]["code"]["effort"], "high", "{doc}");
         assert_eq!(doc["limits"]["max_steps"], 25, "{doc}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ADR-193: the free-form map/array arguments
+    /// (`role_models`, `role_effort`, plan `steps`) state their
+    /// key sets and value shapes in the schema, and a mistake
+    /// refuses with its exact path before any handler runs —
+    /// an unknown role key used to be silently dropped while
+    /// the run proceeded on the mapped model.
+    #[test]
+    fn mcp_free_form_role_and_plan_arguments_fail_closed() {
+        let root = mcp_temp_root("free-form-args");
+        let cases: Vec<(&str, Value, &str)> = vec![
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "t", "role_models": {"cod": "m"}}),
+                "role_models.cod",
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "t", "role_effort": {"wizard": "high"}}),
+                "role_effort.wizard",
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "t", "role_models": {"code": 42}}),
+                "role_models.code",
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "t", "role_effort": {"code": "ludicrous"}}),
+                "role_effort.code",
+            ),
+            // Handler-owned: a schema cannot state non-empty /
+            // no-internal-whitespace model ids.
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "t", "role_models": {"code": ""}}),
+                "role_models.code",
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "t", "role_models": {"code": "a b"}}),
+                "role_models.code",
+            ),
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "roles": {"cod": {"model": "m"}}}),
+                "roles.cod",
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "create", "steps": [{"role": "code", "task": "t", "bogus": 1}]}),
+                "steps[0].bogus",
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "create", "steps": [{"role": "finder", "task": "t"}]}),
+                "steps[0].role",
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "create", "steps": [{"role": "code"}]}),
+                "steps[0].task",
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "create", "steps": [{"role": "code", "task": "t", "mode": "teleport"}]}),
+                "steps[0].mode",
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "run", "plan_id": "plan-x", "role_models": {"cod": "m"}}),
+                "role_models.cod",
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "step", "plan_id": "plan-x", "files_touched": [42]}),
+                "files_touched",
+            ),
+        ];
+        for (tool, args, path) in cases {
+            let resp = call_tool(&root, tool, args);
+            assert_eq!(resp["error"]["code"], -32602, "{path}: {resp}");
+            let message = resp["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(path),
+                "refusal must name {path}: {message}"
+            );
+        }
+        // The handler itself refuses a canonical duplicate the
+        // schema cannot see (`agent` beside its `hermes` alias).
+        let err = mcp_role_overrides(&json!({
+            "role_models": {"agent": "m", "hermes": "n"}
+        }))
+        .unwrap_err();
+        assert!(
+            err["message"].as_str().unwrap_or("").contains("duplicates"),
+            "{err}"
+        );
+        // Valid shapes still land: a plan with id/mode steps,
+        // previewed with an external boss and an effort alias.
+        let created = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "create", "steps": [
+                {"id": "decide", "role": "boss", "task": "decide", "mode": "chat"},
+                {"role": "code", "task": "implement"}
+            ]}),
+        );
+        assert_eq!(created["result"]["isError"], false, "{created}");
+        let preview = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "preview",
+                   "steps": [{"role": "boss", "task": "decide"}],
+                   "role_models": {"boss": "external"},
+                   "role_effort": {"boss": "deep"}}),
+        );
+        assert_eq!(preview["result"]["isError"], false, "{preview}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
