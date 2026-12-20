@@ -50,30 +50,21 @@ impl Role {
         }
     }
 
+    /// Exact names, slugs, and numbers only (ADR-192): substring
+    /// matching read `encode` as Code, `chatbot` as Chat, and
+    /// `agentless` as Agent, with precedence by check order.
     pub fn parse(s: &str) -> Option<Role> {
-        let norm = s.trim().to_lowercase();
-        if norm.contains("boss") || norm == "1" || norm == "1-boss" {
-            Some(Role::Boss)
-        } else if norm.contains("chat") || norm == "2" || norm == "2-chat" {
-            Some(Role::Chat)
-        } else if norm.contains("code") || norm == "3" || norm == "3-code" {
-            Some(Role::Code)
-        } else if norm.contains("debug") || norm == "4" || norm == "4-debug" {
-            Some(Role::Debug)
-        } else if norm.contains("agent")
-            || norm == "5"
-            || norm == "5-agent"
+        match s.trim().to_ascii_lowercase().as_str() {
+            "boss" | "1" | "1-boss" => Some(Role::Boss),
+            "chat" | "2" | "2-chat" => Some(Role::Chat),
+            "code" | "3" | "3-code" => Some(Role::Code),
+            "debug" | "4" | "4-debug" => Some(Role::Debug),
             // Legacy aliases: the mode was called Hermes before the rename.
-            || norm.contains("hermes")
-            || norm == "5-hermes"
-        {
-            Some(Role::Agent)
-        } else {
-            None
+            "agent" | "5" | "5-agent" | "hermes" | "5-hermes" => Some(Role::Agent),
+            _ => None,
         }
     }
 }
-
 pub const MASTER_CONSTITUTION: &str = r#"# 🌍 Master Workspace Constitution
 
 1. The English Anchor
@@ -115,3 +106,26 @@ pub const DEBUG_INSTRUCTIONS: &str = r#"1. Failure Traversal: You are invoked ex
 3. Memory Loop: You directly own and update .ai/known_bugs.md to document the forensic root cause of complex anomalies you repair. Do not perform global refactors while fixing bugs.
 4. Safety Net First: Before any fix, capture the failing output verbatim into known_bugs.md (symptom, exact error, reproduction command). Surgery without a recorded baseline is forbidden.
 5. Attempt Cap: Two failed fix approaches on the same failure means the diagnosis is wrong - STOP, record findings, escalate to Boss with your evidence. Never brute-force a third time."#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_parse_is_exact() {
+        assert_eq!(Role::parse("boss"), Some(Role::Boss));
+        assert_eq!(Role::parse(" 3-Code "), Some(Role::Code));
+        assert_eq!(Role::parse("5-hermes"), Some(Role::Agent));
+        for glued in [
+            "encode",
+            "chatbot",
+            "agentless",
+            "bossy",
+            "debugger",
+            "code chat",
+            "",
+        ] {
+            assert_eq!(Role::parse(glued), None, "{glued}");
+        }
+    }
+}

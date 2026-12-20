@@ -1,12 +1,10 @@
 //! Vibe Router assignment client with offline fallback.
-//! Queries http://127.0.0.1:20128/v1/assignment (public) or falls back to
+//! Queries the resolved Router assignment endpoint (public) or falls back to
 //! .ai/model_knowledge.json and .ai/model_combo.txt.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
@@ -43,45 +41,69 @@ impl Default for RouterAssignment {
     }
 }
 
+/// Modes the legacy assignment view can name (the Router
+/// client's six; `hermes` canonicalizes to `agent`).
+const KNOWN_MODES: &[&str] = &["boss", "code", "debug", "judge", "agent", "chat"];
+/// Modes a combo lock / knowledge requirement may name (the
+/// allocator's five planner modes).
+const PLANNER_MODES: &[&str] = &["boss", "chat", "code", "debug", "agent"];
+pub const MAX_COMBO_BYTES: u64 = 256 * 1024;
+const MAX_COMBO_ENTRIES: usize = 512;
+
+fn usable_model_id(model: &str) -> bool {
+    !model.trim().is_empty() && model.len() <= 512 && !model.chars().any(|c| c.is_control())
+}
+
+fn usable_label(text: &str) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= 64 && !text.chars().any(|c| c.is_control())
+}
+
 /// Attempt to fetch dynamic role allocations from Vibe Router via HTTP 1.1 GET.
-/// Uses standard library TcpStream for zero extra dependencies and fast timeout.
 /// Non-2xx answers on a custom path fall back to the public `/v1/assignment`
 /// before giving up (the `/api` alias is admin-key guarded).
+///
+/// ADR-192: the exchange itself is the hardened Router-client
+/// transport (one total deadline across the fallback ladder,
+/// capped response, strict chunked/content-length framing) with
+/// no credentials — this legacy client used to read unbounded
+/// with a per-read timeout and no chunked decoding, so a
+/// hostile or broken endpoint could hang or OOM `models` /
+/// doctor while the main client refused the same bytes. The
+/// payload is validated like `parse_assignment`: unknown modes
+/// are skipped, a canonical mode stated twice, a blank /
+/// control-bearing / oversize model id, or a malformed class
+/// or ticket size refuses the payload instead of inventing an
+/// `unknown` model.
 pub fn fetch_live_assignment(
     host: &str,
     port: u16,
     path: &str,
     timeout: Duration,
 ) -> Option<RouterAssignment> {
-    let addrs: Vec<SocketAddr> = format!("{}:{}", host, port)
-        .to_socket_addrs()
-        .ok()?
-        .collect();
-    if addrs.is_empty() {
+    if host.chars().any(|c| c.is_whitespace() || c.is_control())
+        || path.chars().any(|c| c.is_whitespace() || c.is_control())
+        || timeout.is_zero()
+    {
         return None;
     }
-
+    let deadline = std::time::Instant::now().checked_add(timeout)?;
     let get = |req_path: &str| -> Option<(u16, String)> {
-        let mut stream = TcpStream::connect_timeout(&addrs[0], timeout).ok()?;
-        stream.set_read_timeout(Some(timeout)).ok()?;
-        stream.set_write_timeout(Some(timeout)).ok()?;
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: vibe-assembly-control/1.2.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-            req_path, host, port
-        );
-        stream.write_all(request.as_bytes()).ok()?;
-        let mut response = Vec::new();
-        let _ = stream.read_to_end(&mut response);
-        let text = String::from_utf8_lossy(&response);
-        let (header_part, body_part) = text.split_once("\r\n\r\n")?;
-        let status = header_part
-            .lines()
-            .next()?
-            .split_whitespace()
-            .nth(1)?
-            .parse::<u16>()
-            .ok()?;
-        Some((status, body_part.to_string()))
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let (status, _headers, body) = crate::router_client::http_request(
+            "GET",
+            host,
+            port,
+            req_path,
+            &crate::router_client::RouterAuth::default(),
+            &crate::router_client::RequestContext::default(),
+            None,
+            remaining,
+        )
+        .ok()?;
+        Some((status, body))
     };
 
     let (status, body) = get(path)?;
@@ -93,7 +115,10 @@ pub fn fetch_live_assignment(
     if !(200..300).contains(&status) {
         return None;
     }
+    parse_live_assignment(host, port, &body)
+}
 
+fn parse_live_assignment(host: &str, port: u16, body: &str) -> Option<RouterAssignment> {
     let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
 
     // If router advises offline fallback, honor it immediately
@@ -114,46 +139,80 @@ pub fn fetch_live_assignment(
     let raw_sizes = val
         .get("recommended_ticket_sizes")
         .or_else(|| val.get("ticket_sizes"));
-    let mut sizes = BTreeMap::new();
+    let mut sizes: BTreeMap<String, String> = BTreeMap::new();
+    let insert_size =
+        |sizes: &mut BTreeMap<String, String>, mode: &str, size: &str| -> Option<()> {
+            let size = size.trim().to_ascii_uppercase();
+            if !["S", "M", "L"].contains(&size.as_str()) {
+                return None;
+            }
+            match sizes.get(mode) {
+                Some(existing) if *existing != size => None,
+                _ => {
+                    sizes.insert(mode.to_string(), size);
+                    Some(())
+                }
+            }
+        };
     if let Some(s_obj) = raw_sizes.and_then(|v| v.as_object()) {
         for (k, v) in s_obj {
-            if let Some(s) = v.as_str() {
-                sizes.insert(canonical_mode(k), s.to_string());
+            let mode = canonical_mode(k);
+            if !KNOWN_MODES.contains(&mode.as_str()) {
+                continue;
             }
+            insert_size(&mut sizes, &mode, v.as_str()?)?;
         }
     } else if let Some(s_str) = raw_sizes.and_then(|v| v.as_str()) {
-        for m in &["boss", "code", "debug", "chat", "agent"] {
-            sizes.insert((*m).to_string(), s_str.to_string());
+        for m in PLANNER_MODES {
+            insert_size(&mut sizes, m, s_str)?;
         }
+    } else if raw_sizes.is_some() {
+        return None;
     }
 
     let mut roles = Vec::new();
     for (mode, r_val) in raw_roles_obj {
-        let (model, class) = if let Some(s) = r_val.as_str() {
-            (s.to_string(), "router".to_string())
-        } else if let Some(obj) = r_val.as_object() {
+        let mode_norm = canonical_mode(mode);
+        if !KNOWN_MODES.contains(&mode_norm.as_str()) {
+            continue;
+        }
+        if roles.iter().any(|r: &RoleAllocation| r.mode == mode_norm) {
+            return None;
+        }
+        let (model, class, role_size) = if let Some(s) = r_val.as_str() {
+            (s.trim().to_string(), "router".to_string(), None)
+        } else {
+            let obj = r_val.as_object()?;
             let m = obj
                 .get("model")
                 .or_else(|| obj.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
+                .or_else(|| obj.get("id"))
+                .and_then(|v| v.as_str())?
+                .trim()
                 .to_string();
-            let c = obj
-                .get("class")
-                .and_then(|v| v.as_str())
-                .unwrap_or("router")
-                .to_string();
-            (m, c)
-        } else {
-            continue;
+            let c = match obj.get("class") {
+                None => "router".to_string(),
+                Some(v) => v.as_str()?.trim().to_string(),
+            };
+            let size = match obj
+                .get("recommended_ticket_size")
+                .or_else(|| obj.get("ticket_size"))
+            {
+                None => None,
+                Some(v) => Some(v.as_str()?.to_string()),
+            };
+            (m, c, size)
         };
-
-        let mode_norm = canonical_mode(mode);
+        if !usable_model_id(&model) || !usable_label(&class) {
+            return None;
+        }
+        if let Some(size) = &role_size {
+            insert_size(&mut sizes, &mode_norm, size)?;
+        }
         let size = sizes
             .get(&mode_norm)
             .cloned()
             .unwrap_or_else(|| "S".to_string());
-
         roles.push(RoleAllocation {
             mode: mode_norm,
             model,
@@ -165,6 +224,7 @@ pub fn fetch_live_assignment(
     if roles.is_empty() {
         return None;
     }
+    roles.sort_by(|a, b| a.mode.cmp(&b.mode));
 
     Some(RouterAssignment {
         is_live: true,
@@ -178,7 +238,7 @@ pub fn fetch_live_assignment(
 /// to `agent`; legacy router payloads, combo files, and knowledge bases
 /// that still use the old name are normalized to the new one on ingest.
 fn canonical_mode(mode: &str) -> String {
-    let m = mode.to_lowercase();
+    let m = mode.trim().to_ascii_lowercase();
     if m == "hermes" {
         "agent".to_string()
     } else {
@@ -186,8 +246,101 @@ fn canonical_mode(mode: &str) -> String {
     }
 }
 
+/// Read a small `.ai` text file bounded, regular-file only, with
+/// a symlinked `.ai` or file refused. `Ok(None)` is absence.
+pub fn read_ai_text(root: &Path, name: &str, cap: u64) -> Result<Option<String>, String> {
+    let ai = root.join(".ai");
+    if let Ok(meta) = fs::symlink_metadata(&ai) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("{} is a symlink", ai.display()));
+        }
+    }
+    let path = ai.join(name);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "{} is a symlink or special file, not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > cap {
+        return Err(format!(
+            "{} is {} bytes, over the {cap}-byte cap",
+            path.display(),
+            meta.len()
+        ));
+    }
+    fs::read_to_string(&path)
+        .map(Some)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+/// Parse `.ai/model_combo.txt`: plain model ids plus
+/// `mode=model` locks. Fail-closed (ADR-192): a blank lock
+/// model, an unknown lock mode, a duplicate lock (including
+/// `hermes` beside `agent`), or an unusable model id makes the
+/// whole file invalid instead of applying the readable half —
+/// the old parser silently dropped or overwrote those lines.
+pub fn parse_combo(text: &str) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
+    let mut combo: Vec<String> = Vec::new();
+    let mut locks: BTreeMap<String, String> = BTreeMap::new();
+    for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let clean = match t.find('#') {
+            Some(h) => t[..h].trim(),
+            None => t,
+        };
+        if clean.is_empty() {
+            continue;
+        }
+        if combo.len() + locks.len() >= MAX_COMBO_ENTRIES {
+            return Err(format!(
+                "more than {MAX_COMBO_ENTRIES} combo entries (line {})",
+                index + 1
+            ));
+        }
+        if let Some((mode, model)) = clean.split_once('=') {
+            let mode = canonical_mode(mode);
+            let model = model.trim();
+            if !PLANNER_MODES.contains(&mode.as_str()) {
+                return Err(format!(
+                    "line {}: unknown lock mode `{mode}` (known: {})",
+                    index + 1,
+                    PLANNER_MODES.join(", ")
+                ));
+            }
+            if !usable_model_id(model) {
+                return Err(format!(
+                    "line {}: lock for {mode} has no usable model id",
+                    index + 1
+                ));
+            }
+            if locks.insert(mode.clone(), model.to_string()).is_some() {
+                return Err(format!("line {}: duplicate lock for {mode}", index + 1));
+            }
+        } else {
+            if !usable_model_id(clean) {
+                return Err(format!("line {}: no usable model id", index + 1));
+            }
+            if !combo.iter().any(|m| m == clean) {
+                combo.push(clean.to_string());
+            }
+        }
+    }
+    Ok((combo, locks))
+}
+
 /// Resolve role allocations, first querying Vibe Router, and gracefully falling
 /// back to .ai/model_knowledge.json and .ai/model_combo.txt on failure.
+/// An invalid combo or knowledge file is named in the source and
+/// contributes nothing — never a silently partial application.
 pub fn resolve_assignment(root: &Path) -> RouterAssignment {
     // The one resolved endpoint (ADR-057). A malformed override is
     // never silently replaced by the default Router: no probe is
@@ -207,89 +360,77 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
         }
         Err(e) => Some(e),
     };
-    let offline_source = |base: &str| -> String {
-        match &endpoint_error {
-            Some(e) => format!("{base}; invalid router endpoint: {e}"),
-            None => base.to_string(),
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(e) = &endpoint_error {
+        notes.push(format!("invalid router endpoint: {e}"));
+    }
+    let offline_source = |base: &str, notes: &[String]| -> String {
+        if notes.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}; {}", notes.join("; "))
         }
     };
 
-    // Offline fallback using local knowledge base and combo
-    let ai_dir = root.join(".ai");
-    let kb_path = ai_dir.join("model_knowledge.json");
-    let combo_path = ai_dir.join("model_combo.txt");
-
-    let mut combo = Vec::new();
-    let mut locks: BTreeMap<String, String> = BTreeMap::new();
-
-    if let Ok(combo_text) = fs::read_to_string(&combo_path) {
-        for line in combo_text.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
+    let (combo, locks) = match read_ai_text(root, "model_combo.txt", MAX_COMBO_BYTES) {
+        Ok(None) => (Vec::new(), BTreeMap::new()),
+        Ok(Some(text)) => match parse_combo(&text) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                notes.push(format!("invalid .ai/model_combo.txt: {reason}"));
+                (Vec::new(), BTreeMap::new())
             }
-            let clean = if let Some(h) = t.find('#') {
-                t[..h].trim()
-            } else {
-                t
-            };
-            if clean.is_empty() {
-                continue;
-            }
-            if let Some((mode, model)) = clean.split_once('=') {
-                locks.insert(canonical_mode(mode.trim()), model.trim().to_string());
-            } else {
-                combo.push(clean.to_string());
-            }
+        },
+        Err(reason) => {
+            notes.push(format!("invalid .ai/model_combo.txt: {reason}"));
+            (Vec::new(), BTreeMap::new())
         }
-    }
+    };
 
     let mut default_sizes = BTreeMap::new();
-    for m in &["boss", "code", "debug", "chat", "agent"] {
+    for m in PLANNER_MODES {
         default_sizes.insert((*m).to_string(), "S".to_string());
     }
 
-    // Try parsing model_knowledge.json
-    if let Ok(kb_raw) = fs::read_to_string(&kb_path) {
-        if let Ok(kb) = serde_json::from_str::<serde_json::Value>(&kb_raw) {
-            let mut roles = Vec::new();
-            if let Some(reqs) = kb.get("mode_requirements").and_then(|v| v.as_object()) {
-                for (mode, req) in reqs {
-                    let mode_norm = canonical_mode(mode);
-                    let primary_class = req
-                        .get("primary_class")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("workhorse");
-
+    // Knowledge table through the allocator's validated loader
+    // (ADR-190): bounded, regular-file only, unknown modes and
+    // undeclared classes refuse. This legacy reader used to
+    // re-parse the same file unbounded through symlinks and
+    // invent a `workhorse` class for malformed requirements.
+    let kb_path = root.join(".ai").join("model_knowledge.json");
+    if fs::symlink_metadata(&kb_path).is_ok() {
+        match crate::allocator::load_knowledge(root) {
+            Ok(kb) => {
+                let mut roles = Vec::new();
+                for (mode, req) in &kb.mode_requirements {
                     // Model name: a lock wins, else the combo's first line.
                     // A role with no real model source is SKIPPED: inventing
                     // an id here (`default-<class>-model`) used to leak into
                     // machine-readable `--json status` output, where an
                     // agent would try to call a model that does not exist.
-                    let Some(model) = locks
-                        .get(&mode_norm)
-                        .cloned()
-                        .or_else(|| combo.first().cloned())
+                    let Some(model) = locks.get(mode).cloned().or_else(|| combo.first().cloned())
                     else {
                         continue;
                     };
-
                     roles.push(RoleAllocation {
-                        mode: mode_norm,
+                        mode: mode.clone(),
                         model,
-                        class: primary_class.to_string(),
+                        class: req.primary_class.clone(),
                         recommended_ticket_size: "S".to_string(),
                     });
                 }
+                if !roles.is_empty() {
+                    roles.sort_by(|a, b| a.mode.cmp(&b.mode));
+                    return RouterAssignment {
+                        is_live: false,
+                        source: offline_source("offline (.ai/model_knowledge.json)", &notes),
+                        roles,
+                        recommended_ticket_sizes: default_sizes,
+                    };
+                }
             }
-
-            if !roles.is_empty() {
-                return RouterAssignment {
-                    is_live: false,
-                    source: offline_source("offline (.ai/model_knowledge.json)"),
-                    roles,
-                    recommended_ticket_sizes: default_sizes,
-                };
+            Err(reason) => {
+                notes.push(format!("invalid .ai/model_knowledge.json: {reason}"));
             }
         }
     }
@@ -322,9 +463,9 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
         .collect();
 
     let source = if roles.is_empty() {
-        offline_source("offline (default): no models known")
+        offline_source("offline (default): no models known", &notes)
     } else {
-        offline_source("offline (default)")
+        offline_source("offline (default)", &notes)
     };
 
     RouterAssignment {
@@ -403,6 +544,79 @@ mod tests {
         let code = res.roles.iter().find(|r| r.mode == "code").unwrap();
         assert_eq!(code.model, "plain-model");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn live_assignment_refuses_hostile_payloads() {
+        // ADR-192: duplicate canonical modes, invented `unknown`
+        // models, blank/control ids, and malformed sizes used to
+        // apply silently in the legacy client.
+        for body in [
+            r#"{"roles":{"boss":"m1","Boss":"m2"}}"#,
+            r#"{"roles":{"hermes":"m1","agent":"m2"}}"#,
+            r#"{"roles":{"boss":{"class":"flagship"}}}"#,
+            r#"{"roles":{"boss":"  "}}"#,
+            "{\"roles\":{\"boss\":\"m\\u001b[2J\"}}",
+            r#"{"roles":{"boss":42}}"#,
+            r#"{"roles":{"boss":{"model":"m","class":""}}}"#,
+            r#"{"roles":{"boss":"m"},"recommended_ticket_sizes":{"boss":"huge"}}"#,
+            r#"{"roles":{"boss":"m"},"recommended_ticket_sizes":{"hermes":"S","agent":"L"}}"#,
+            r#"{"roles":{"mystery":"m"}}"#,
+            r#"{"roles":{}}"#,
+        ] {
+            assert!(
+                parse_live_assignment("127.0.0.1", 20128, body).is_none(),
+                "{body}"
+            );
+        }
+        let ok = parse_live_assignment(
+            "127.0.0.1",
+            20128,
+            r#"{"roles":{"hermes":{"id":"docs-model","recommended_ticket_size":"m"},"code":"coder-model","mystery":"ignored"},"recommended_ticket_sizes":{"code":"S"}}"#,
+        )
+        .expect("valid payload");
+        assert!(ok.is_live);
+        assert_eq!(ok.roles.len(), 2);
+        let agent = ok.roles.iter().find(|r| r.mode == "agent").unwrap();
+        assert_eq!(agent.model, "docs-model");
+        assert_eq!(agent.recommended_ticket_size, "M");
+    }
+
+    #[test]
+    fn combo_parser_fails_closed_on_bad_locks() {
+        for text in [
+            "boss=\n",
+            "judge=model\n",
+            "boss=a\nboss=b\n",
+            "hermes=a\nagent=b\n",
+            "=model\n",
+            "boss = \u{1b}[2J\n",
+        ] {
+            assert!(parse_combo(text).is_err(), "{text:?}");
+        }
+        let (combo, locks) =
+            parse_combo("\u{feff}plain-model # comment\nboss = locked-model\nplain-model\n")
+                .expect("valid combo");
+        assert_eq!(combo, vec!["plain-model".to_string()]);
+        assert_eq!(locks.get("boss").map(String::as_str), Some("locked-model"));
+    }
+
+    #[test]
+    fn resolve_names_an_invalid_combo_and_uses_nothing_from_it() {
+        let dir =
+            std::env::temp_dir().join(format!("va-router-invalid-combo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ai = dir.join(".ai");
+        fs::create_dir_all(&ai).unwrap();
+        fs::write(ai.join("model_combo.txt"), "real-model\nboss=\n").unwrap();
+        let res = resolve_assignment(&dir);
+        assert!(!res.is_live);
+        assert!(
+            res.source.contains("invalid .ai/model_combo.txt"),
+            "{}",
+            res.source
+        );
+        assert!(res.roles.is_empty(), "{:?}", res.roles);
         let _ = fs::remove_dir_all(&dir);
     }
 }

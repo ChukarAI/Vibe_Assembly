@@ -142,7 +142,8 @@ impl FromStr for StrengthTier {
             "standard" => Ok(StrengthTier::Standard),
             "strong" => Ok(StrengthTier::Strong),
             other => Err(format!(
-                "unknown tier `{other}` (expected weak|standard|strong)"
+                "unknown tier `{}` (expected weak|standard|strong)",
+                echoed_value(other)
             )),
         }
     }
@@ -190,20 +191,70 @@ pub struct ModelSignals {
     pub latency_p50_ms: Option<u64>,
 }
 
+/// A config value echoed in an error: bounded, control and
+/// bidi characters neutralized, so a hostile role map cannot
+/// forge terminal output through a parse error (ADR-192).
+pub(crate) fn echoed_value(value: &str) -> String {
+    value
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Whether `class` carries one of `words` as a whole segment
+/// (split on `-`/`_`/space/`/`/`.`), not negated by a preceding
+/// `non`/`not`/`no`/`never` segment. ADR-192: substring matching
+/// scored `elite` as fast (contains `lite`), `minimum` as mini,
+/// `decode` as code, and `non-flagship` as flagship (+3, Strong
+/// on that alone).
+fn class_has_segment(class: &str, words: &[&str]) -> bool {
+    let segments: Vec<&str> = class
+        .split(['-', '_', ' ', '/', '.'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    segments.iter().enumerate().any(|(index, segment)| {
+        // A negator within the two preceding segments
+        // (`non-flagship`, `not-a-coder`) cancels the word.
+        words.contains(segment)
+            && !segments[index.saturating_sub(2)..index]
+                .iter()
+                .any(|prev| matches!(*prev, "non" | "not" | "no" | "never"))
+    })
+}
+
 impl ModelSignals {
     /// Merge another source's fields into this one: a field already
     /// present wins, an absent field takes the other's value. The
     /// assignment and the models list describe the same model from
     /// two sides; neither may erase the other's evidence.
     pub fn merge(&mut self, other: ModelSignals) {
-        if self.class.is_none() {
-            self.class = other.class;
+        // A blank class/ticket or an out-of-range permille is
+        // silence, not evidence: it must not block the other
+        // source's real value (ADR-192).
+        if self.class.as_deref().is_none_or(|c| c.trim().is_empty()) {
+            self.class = other.class.filter(|c| !c.trim().is_empty());
         }
         if self.context_window.is_none() {
             self.context_window = other.context_window;
         }
-        if self.ticket_size.is_none() {
-            self.ticket_size = other.ticket_size;
+        if self
+            .ticket_size
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty())
+        {
+            self.ticket_size = other.ticket_size.filter(|t| !t.trim().is_empty());
         }
         if self.effort_levels.is_none() {
             self.effort_levels = other.effort_levels;
@@ -211,8 +262,13 @@ impl ModelSignals {
         if self.stated_tier.is_none() {
             self.stated_tier = other.stated_tier;
         }
-        if self.coding_strength_permille.is_none() {
-            self.coding_strength_permille = other.coding_strength_permille;
+        if self
+            .coding_strength_permille
+            .is_none_or(|permille| permille > 1000)
+        {
+            self.coding_strength_permille = other
+                .coding_strength_permille
+                .filter(|permille| *permille <= 1000);
         }
         if self.family.is_none() {
             self.family = other.family;
@@ -255,21 +311,15 @@ impl ModelSignals {
 
         if let Some(class) = &self.class {
             let class = class.to_ascii_lowercase();
-            if class.contains("flagship") || class.contains("frontier") {
+            if class_has_segment(&class, &["flagship", "frontier"]) {
                 points += 3;
                 positive += 3;
                 informative = true;
-            } else if class.contains("coder")
-                || class.contains("code")
-                || class.contains("reasoner")
-            {
+            } else if class_has_segment(&class, &["coder", "code", "reasoner"]) {
                 points += 1;
                 positive += 1;
                 informative = true;
-            } else if ["fast", "small", "mini", "lite", "tiny"]
-                .iter()
-                .any(|word| class.contains(word))
-            {
+            } else if class_has_segment(&class, &["fast", "small", "mini", "lite", "tiny"]) {
                 points -= 2;
                 informative = true;
             }
@@ -278,7 +328,12 @@ impl ModelSignals {
             // runs) without claiming evidence either way.
         }
 
-        if let Some(context) = self.context_window {
+        // Zero and absurd (>16M, the allocator's cap) context
+        // windows are not evidence either way.
+        if let Some(context) = self
+            .context_window
+            .filter(|context| (1..=16_777_216).contains(context))
+        {
             let context_points = if context >= 262_144 {
                 2
             } else if context >= 131_072 {
@@ -318,14 +373,19 @@ impl ModelSignals {
         }
 
         if let Some(levels) = &self.effort_levels {
-            if levels.is_empty() {
+            // Depth counts distinct stated levels: four copies of
+            // `low` (or blanks) are not a four-level ladder.
+            let mut distinct: Vec<String> = Vec::new();
+            for level in levels {
+                let level = level.trim().to_ascii_lowercase();
+                if !level.is_empty() && !distinct.contains(&level) {
+                    distinct.push(level);
+                }
+            }
+            if distinct.is_empty() {
                 points -= 1;
                 informative = true;
-            } else if levels.len() >= 4
-                || levels
-                    .iter()
-                    .any(|level| level.eq_ignore_ascii_case("xhigh"))
-            {
+            } else if distinct.len() >= 4 || distinct.iter().any(|level| level == "xhigh") {
                 points += 1;
                 positive += 1;
                 informative = true;
@@ -388,7 +448,13 @@ impl ModelSignals {
         if let Some(tier) = self.stated_tier {
             return Some(tier);
         }
-        if let Some(permille) = self.coding_strength_permille {
+        // A permille outside 0..=1000 is not a measurement; it
+        // falls through to the heuristic score (and to Weak when
+        // nothing else informs) instead of claiming Strong.
+        if let Some(permille) = self
+            .coding_strength_permille
+            .filter(|permille| *permille <= 1000)
+        {
             return Some(if permille >= 700 {
                 StrengthTier::Strong
             } else if permille <= 350 {
@@ -773,5 +839,77 @@ mod tests {
         assert_eq!(merged.context_window, Some(131_072));
         assert_eq!(merged.ticket_size.as_deref(), Some("M"));
         assert_eq!(merged.effort_levels, Some(vec!["low".to_string()]));
+    }
+    #[test]
+    fn class_segments_are_whole_and_unnegated() {
+        // ADR-192 glued/negated class names claim nothing: the
+        // source exists but is uninformative, so Weak.
+        for class in [
+            "elite",
+            "minimum",
+            "decode",
+            "encoder",
+            "smalltalk",
+            "non-flagship",
+            "not-a-coder",
+            "flagshipish",
+        ] {
+            assert_eq!(
+                signals(Some(class), None, None, None).derive("some-model"),
+                Some(StrengthTier::Weak),
+                "{class}"
+            );
+        }
+        assert_eq!(
+            signals(Some("frontier-coder"), None, None, None).derive("some-model"),
+            Some(StrengthTier::Strong)
+        );
+    }
+
+    #[test]
+    fn effort_depth_counts_distinct_levels() {
+        let dup = signals(None, None, None, Some(vec!["low", "low", " LOW ", "low"]));
+        // One distinct level: stated capability, no depth point.
+        assert_eq!(dup.score("some-model").0, 0);
+        assert_eq!(dup.derive("some-model"), Some(StrengthTier::Standard));
+        let blank = signals(None, None, None, Some(vec!["", " "]));
+        assert_eq!(blank.derive("some-model"), Some(StrengthTier::Weak));
+        let real = signals(
+            Some("coder"),
+            Some(131_072),
+            Some("M"),
+            Some(vec!["low", "medium", "high", " xhigh "]),
+        );
+        assert_eq!(real.derive("some-coder"), Some(StrengthTier::Strong));
+    }
+
+    #[test]
+    fn invalid_signals_claim_nothing_and_do_not_block_merge() {
+        let mut s = ModelSignals {
+            coding_strength_permille: Some(5000),
+            ..ModelSignals::default()
+        };
+        assert_eq!(s.derive("some-model"), Some(StrengthTier::Weak));
+        s.merge(ModelSignals {
+            coding_strength_permille: Some(850),
+            class: Some("coder".into()),
+            ..ModelSignals::default()
+        });
+        assert_eq!(s.derive("some-model"), Some(StrengthTier::Strong));
+
+        let mut blank = signals(Some("  "), None, Some(""), None);
+        blank.merge(signals(Some("flagship"), None, Some("M"), None));
+        assert_eq!(blank.class.as_deref(), Some("flagship"));
+        assert_eq!(blank.ticket_size.as_deref(), Some("M"));
+
+        // Zero / absurd context does not drag a flagship down.
+        assert_eq!(
+            signals(Some("flagship"), Some(0), None, None).derive("some-model"),
+            Some(StrengthTier::Strong)
+        );
+        assert_eq!(
+            signals(Some("flagship"), Some(u64::MAX), None, None).derive("some-model"),
+            Some(StrengthTier::Strong)
+        );
     }
 }

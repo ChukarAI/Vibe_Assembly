@@ -965,11 +965,16 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
         println!(" {}Wave:{} {}", p.dim, p.reset, wave);
     }
 
-    if let va_core::lock::LockStatus::Held(info) = check_task_lock(root) {
-        println!(
+    match check_task_lock(root) {
+        va_core::lock::LockStatus::Held(info) => println!(
             " {}🔒 TASK LOCK:{} {}Held by PID {} ({}){}",
             p.yellow, p.reset, p.dim, info.pid, info.holder, p.reset
-        );
+        ),
+        va_core::lock::LockStatus::Malformed(reason) => println!(
+            " {}🔒 TASK LOCK:{} {}Malformed lock file: {}{}",
+            p.yellow, p.reset, p.dim, reason, p.reset
+        ),
+        _ => {}
     }
 
     if ws.router_assignment.is_live {
@@ -1195,36 +1200,41 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
         }
     };
 
-    let combo_path = root.join(".ai").join("model_combo.txt");
-    let example_path = root.join(".ai").join("model_combo.example.txt");
-    let active_path = if combo_path.exists() {
-        combo_path
+    // ADR-192: one combo parser for every surface. This copy
+    // used to apply blank/unknown/duplicate locks silently
+    // (`boss=` allocated automatically with a warning) while
+    // status refused the same file; now an invalid combo is a
+    // named error here too, bounded and symlink-refusing.
+    let combo_name = if root.join(".ai").join("model_combo.txt").exists() {
+        "model_combo.txt"
     } else {
-        example_path
+        "model_combo.example.txt"
     };
-    let mut combo: Vec<String> = Vec::new();
-    let mut locked = std::collections::BTreeMap::new();
-
-    if let Ok(text) = std::fs::read_to_string(&active_path) {
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+    let (mut combo, locked) =
+        match va_core::router::read_ai_text(root, combo_name, va_core::router::MAX_COMBO_BYTES) {
+            Ok(None) => (Vec::new(), std::collections::BTreeMap::new()),
+            Ok(Some(text)) => match va_core::router::parse_combo(&text) {
+                Ok(parsed) => parsed,
+                Err(reason) => {
+                    let error = format!("invalid .ai/{combo_name}: {reason}");
+                    if json {
+                        println!("{}", serde_json::json!({"status": "error", "error": error}));
+                    } else {
+                        eprintln!("❌ {error}");
+                    }
+                    return ExitCode::from(1);
+                }
+            },
+            Err(reason) => {
+                let error = format!("invalid .ai/{combo_name}: {reason}");
+                if json {
+                    println!("{}", serde_json::json!({"status": "error", "error": error}));
+                } else {
+                    eprintln!("❌ {error}");
+                }
+                return ExitCode::from(1);
             }
-            let clean = match line.find('#') {
-                Some(i) => line[..i].trim(),
-                None => line,
-            };
-            if clean.is_empty() {
-                continue;
-            }
-            if let Some((mode, model)) = clean.split_once('=') {
-                locked.insert(mode.trim().to_lowercase(), model.trim().to_string());
-            } else {
-                combo.push(clean.to_string());
-            }
-        }
-    }
+        };
 
     // Router offline: merge the accepted Vibe Local node's zero-cost
     // models into the pool (ADR-113 — detection alone never adds a
@@ -1400,6 +1410,11 @@ fn run_doctor(
             false,
             "single-writer task lock (.ai/.task.lock)".to_string(),
             format!("held by PID {} ({})", info.pid, info.holder),
+        )),
+        va_core::lock::LockStatus::Malformed(reason) => checks.push((
+            false,
+            "single-writer task lock (.ai/.task.lock)".to_string(),
+            format!("malformed lock file ({reason}); if no task is running, remove .ai/.task.lock"),
         )),
         _ => checks.push((
             true,

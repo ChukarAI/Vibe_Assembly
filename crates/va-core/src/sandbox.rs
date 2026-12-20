@@ -59,7 +59,8 @@ impl FromStr for SandboxMode {
             "workspace-write" => Ok(SandboxMode::WorkspaceWrite),
             "danger-full-access" => Ok(SandboxMode::DangerFullAccess),
             other => Err(format!(
-                "unknown sandbox_mode `{other}` (expected read-only|workspace-write|danger-full-access)"
+                "unknown sandbox_mode `{}` (expected read-only|workspace-write|danger-full-access)",
+                crate::model_profile::echoed_value(other)
             )),
         }
     }

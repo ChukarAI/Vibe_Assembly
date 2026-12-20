@@ -550,6 +550,17 @@ and the MCP-first agent binary.
   `role_models` override without `role_effort` resets that
   role's effort to `auto` for the run, and an effort-only
   override keeps the mapped model.
+- **Legacy fail-open hunt (ADR-194):** the older paths behind
+  the hardened ones no longer fail open. A malformed or
+  symlinked lock file is named as malformed (never reported
+  unlocked, never stolen), locks publish atomically with an
+  owner token so a finishing run cannot delete or heartbeat a
+  replacement holder's lock, and a reused pid reads stale. The
+  legacy assignment view uses the same bounded, strict-framing
+  transport as the main Router client and refuses duplicate
+  modes, blank model ids, and invalid combo/knowledge files
+  by name instead of applying them partially. Strength tiers
+  no longer read `elite` as fast or `non-flagship` as flagship.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

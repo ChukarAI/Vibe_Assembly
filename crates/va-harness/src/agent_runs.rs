@@ -1346,7 +1346,13 @@ pub fn request_cancel(root: &Path, run_id: &str) -> Result<CancelOutcome, AgentE
             // The dead holder's lock goes with it, and the
             // recovery is structured in the event log.
             if read_run_lock(root).is_some_and(|info| info.run_id == run_id) {
-                let _ = std::fs::remove_file(run_lock_path(root));
+                // Claim-verified removal (ADR-192): if a new
+                // holder replaced the dead lock in between, its
+                // file is not ours to delete.
+                if let Ok(Some(contents)) = va_core::lock::read_lock_contents(&run_lock_path(root))
+                {
+                    va_core::lock::claim_lock_file_if_unchanged(&run_lock_path(root), &contents);
+                }
             }
             append_event(
                 root,
@@ -1415,6 +1421,9 @@ pub struct RunLockInfo {
     /// not mistaken for the live holder. Absent in old locks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_started_at_ms: Option<u64>,
+    /// Ownership token of the publishing guard (ADR-192).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
 }
 
 /// The lock file path for the workspace run lock.
@@ -1427,19 +1436,50 @@ pub fn plan_lock_path(root: &Path, plan_id: &str) -> PathBuf {
     runs_dir(root).join(format!("{plan_id}.lock"))
 }
 
-/// Read the workspace run lock, if any. Returns `None` when the file is
-/// absent or unreadable — an unreadable lock is treated as no lock, and
-/// the atomic create in `acquire` is the real arbiter.
+/// Read the workspace run lock, if any. Returns `None` when the
+/// file is absent or malformed — readers that only report state
+/// treat a malformed lock as no readable holder, while
+/// acquisition (the arbiter) distinguishes malformed from
+/// absent and refuses instead of stealing it (ADR-192).
 pub fn read_run_lock(root: &Path) -> Option<RunLockInfo> {
-    let text = std::fs::read_to_string(run_lock_path(root)).ok()?;
-    serde_json::from_str(&text).ok()
+    let contents = va_core::lock::read_lock_contents(&run_lock_path(root))
+        .ok()
+        .flatten()?;
+    parse_run_lock(&contents).ok()
 }
 
-/// A held lock file. Dropping it releases the lock (removes the file);
-/// callers that want to keep the lock must keep the guard alive.
+/// Parse and validate a run-lock payload: plausible pid, valid
+/// run id, bounded control-free holder. A payload this build
+/// would never write is malformed, not a holder to report.
+fn parse_run_lock(contents: &str) -> Result<RunLockInfo, String> {
+    let info: RunLockInfo = serde_json::from_str(contents)
+        .map_err(|e| format!("lock payload is not a valid run lock: {e}"))?;
+    if !va_core::lock::pid_is_plausible(info.pid) {
+        return Err(format!(
+            "lock payload pid {} is not a plausible pid",
+            info.pid
+        ));
+    }
+    if !valid_run_id(&info.run_id) {
+        return Err("lock payload run_id is invalid".to_string());
+    }
+    if info.holder.trim().is_empty()
+        || info.holder.chars().count() > 128
+        || info.holder.chars().any(|c| c.is_control())
+    {
+        return Err("lock payload holder is blank or carries control characters".to_string());
+    }
+    Ok(info)
+}
+
+/// A held lock file. Dropping it releases the lock — only the
+/// exact lock this guard published (owner-token verified,
+/// ADR-192), never a replacement holder's file. Callers that
+/// want to keep the lock must keep the guard alive.
 #[derive(Debug)]
 pub struct FileLockGuard {
     path: PathBuf,
+    owner_token: String,
     active: bool,
 }
 
@@ -1450,7 +1490,7 @@ impl FileLockGuard {
 
     pub fn release(mut self) {
         if self.active {
-            let _ = std::fs::remove_file(&self.path);
+            va_core::lock::release_lock_file(&self.path, &self.owner_token);
             self.active = false;
         }
     }
@@ -1459,21 +1499,30 @@ impl FileLockGuard {
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = std::fs::remove_file(&self.path);
+            va_core::lock::release_lock_file(&self.path, &self.owner_token);
             self.active = false;
         }
     }
 }
 
-/// Refresh a lock file's heartbeat (best-effort: a failed touch never
-/// fails the run — staleness is only consulted by the next acquirer).
-pub fn touch_lock_file(path: &Path) {
-    let Ok(text) = std::fs::read_to_string(path) else {
+/// Refresh a lock file's heartbeat (best-effort: a failed touch
+/// never fails the run — staleness is only consulted by the
+/// next acquirer). Only the lock naming `run_id` and this
+/// process is touched: a run whose lock was stolen as stale
+/// must not extend the replacement holder's heartbeat or
+/// rewrite its payload (ADR-192).
+pub fn touch_lock_file(path: &Path, run_id: &str) {
+    let Ok(Some(contents)) = va_core::lock::read_lock_contents(path) else {
         return;
     };
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&contents) else {
         return;
     };
+    let ours = value.get("run_id").and_then(|v| v.as_str()) == Some(run_id)
+        && value.get("pid").and_then(|v| v.as_u64()) == Some(std::process::id() as u64);
+    if !ours {
+        return;
+    }
     value["heartbeat_ms"] = serde_json::json!(now_ms());
     let _ = va_core::runtime::AtomicStateSync::write_atomic(path, value.to_string().as_bytes());
 }
@@ -1516,8 +1565,13 @@ pub fn dead_lock_owner_reason(root: &Path, run_id: &str) -> Option<(u32, String)
 
 /// Acquire a lock file at `path`, waiting up to `wait_ms` for a live
 /// holder to release it (polling every 250 ms). A stale holder is
-/// stolen on the spot. A live holder past the wait budget refuses with
-/// a structured `workspace_busy` / `plan_busy` error naming the holder.
+/// claimed on the spot (rename-verified, ADR-192). A malformed
+/// lock is never stolen: it waits out the budget like a live
+/// holder, then refuses naming the removal fix — the old
+/// steal-on-unreadable raced the create-then-write window and
+/// could hand one lock to two runs. A live holder past the wait
+/// budget refuses with a structured `workspace_busy` /
+/// `plan_busy` error naming the holder.
 fn acquire_lock_file(
     root: &Path,
     path: &Path,
@@ -1527,50 +1581,84 @@ fn acquire_lock_file(
     busy_code: &'static str,
     busy_fix: &dyn Fn(&str) -> String,
 ) -> Result<FileLockGuard, AgentError> {
-    use std::io::Write as _;
-    let _ = std::fs::create_dir_all(runs_dir(root));
+    let runs = runs_dir(root);
+    if let Ok(meta) = std::fs::symlink_metadata(&runs) {
+        if meta.file_type().is_symlink() {
+            return Err(AgentError::new(
+                "run_record_unreadable",
+                format!(
+                    "run registry {} is a symlink; replace it with a real directory",
+                    runs.display()
+                ),
+                "check the workspace .ai directory is a real directory",
+            ));
+        }
+    }
+    std::fs::create_dir_all(&runs).map_err(|e| {
+        AgentError::new(
+            "run_record_unreadable",
+            format!("cannot create run registry {}: {e}", runs.display()),
+            "check the workspace .ai directory is writable",
+        )
+    })?;
     let waited_start = std::time::Instant::now();
     loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(mut file) => {
-                let now = now_ms();
-                let payload = serde_json::json!({
-                    "pid": std::process::id(),
-                    "run_id": run_id,
-                    "holder": holder,
-                    "acquired_at_ms": now,
-                    "heartbeat_ms": now,
-                    "proc_started_at_ms": va_core::lock::process_start_ms(std::process::id()),
-                });
-                let _ = file.write_all(payload.to_string().as_bytes());
+        let now = now_ms();
+        let payload = serde_json::json!({
+            "pid": std::process::id(),
+            "run_id": run_id,
+            "holder": holder,
+            "acquired_at_ms": now,
+            "heartbeat_ms": now,
+            "proc_started_at_ms": va_core::lock::process_start_ms(std::process::id()),
+        });
+        match va_core::lock::publish_lock_file(path, &payload) {
+            Ok(owner_token) => {
                 return Ok(FileLockGuard {
                     path: path.to_path_buf(),
+                    owner_token,
                     active: true,
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let now = now_ms();
-                let info: Option<RunLockInfo> = std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|t| serde_json::from_str(&t).ok());
-                match info {
-                    // Unreadable or stale: remove and retry once per
-                    // loop iteration (a concurrent stealer may win the
-                    // race — the next iteration retries the create).
-                    None => {
-                        let _ = std::fs::remove_file(path);
+                let contents = va_core::lock::read_lock_contents(path);
+                let parsed = match &contents {
+                    Ok(Some(text)) => Some(parse_run_lock(text)),
+                    Ok(None) => None,
+                    Err(reason) => Some(Err(reason.clone())),
+                };
+                match parsed {
+                    // Vanished between publish and read: retry.
+                    None => continue,
+                    Some(Ok(info)) if lock_is_stale(&info, now_ms()) => {
+                        let claimed = contents
+                            .as_ref()
+                            .ok()
+                            .and_then(|c| c.as_deref())
+                            .is_some_and(|text| {
+                                va_core::lock::claim_lock_file_if_unchanged(path, text)
+                            });
+                        if claimed {
+                            continue;
+                        }
+                        // Changed under us: re-read on the next
+                        // pass, bounded by the wait budget below.
+                        if waited_start.elapsed().as_millis() as u64 >= wait_ms {
+                            return Err(AgentError::new(
+                                busy_code,
+                                format!(
+                                    "workspace lock {} changed while recovering a stale holder; retry",
+                                    path.display()
+                                ),
+                                busy_fix(run_id),
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
                     }
-                    Some(info) if lock_is_stale(&info, now) => {
-                        let _ = std::fs::remove_file(path);
-                    }
-                    Some(info) => {
+                    Some(Ok(info)) => {
                         let waited = waited_start.elapsed().as_millis() as u64;
                         if waited >= wait_ms {
-                            let age = now.saturating_sub(info.acquired_at_ms);
+                            let age = now_ms().saturating_sub(info.acquired_at_ms);
                             return Err(AgentError::new(
                                 busy_code,
                                 format!(
@@ -1578,6 +1666,24 @@ fn acquire_lock_file(
                                     info.run_id, info.pid, age
                                 ),
                                 busy_fix(&info.run_id),
+                            ));
+                        }
+                        let remaining = wait_ms - waited;
+                        std::thread::sleep(std::time::Duration::from_millis(remaining.min(250)));
+                    }
+                    Some(Err(reason)) => {
+                        let waited = waited_start.elapsed().as_millis() as u64;
+                        if waited >= wait_ms {
+                            return Err(AgentError::new(
+                                busy_code,
+                                format!(
+                                    "workspace lock {} is malformed ({reason}); it is never stolen automatically",
+                                    path.display()
+                                ),
+                                format!(
+                                    "if no agent run is active, remove {} and retry",
+                                    path.display()
+                                ),
                             ));
                         }
                         let remaining = wait_ms - waited;
@@ -3202,6 +3308,47 @@ mod tests {
             acquire_run_lock(&root, "run-live", 0).expect("a dead holder's lock is stolen");
         let info = read_run_lock(&root).unwrap();
         assert_eq!(info.run_id, "run-live");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_run_lock_is_never_stolen() {
+        // ADR-192: an unreadable/empty lock used to be removed
+        // and stolen, racing a holder between create and write.
+        for payload in ["", "not json", "{\"pid\":4294967297}"] {
+            let root = temp_root("lock-malformed");
+            std::fs::create_dir_all(runs_dir(&root)).unwrap();
+            std::fs::write(run_lock_path(&root), payload).unwrap();
+            let err = acquire_run_lock(&root, "run-next", 0).unwrap_err();
+            assert_eq!(err.code, "workspace_busy", "{payload:?}");
+            assert!(err.to_string().contains("malformed"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(run_lock_path(&root)).unwrap(),
+                payload,
+                "malformed lock must be left for a human"
+            );
+            assert!(read_run_lock(&root).is_none());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn run_lock_guard_and_heartbeat_never_touch_a_replacement() {
+        let root = temp_root("lock-replacement");
+        let guard = acquire_run_lock(&root, "run-first", 0).unwrap();
+        std::fs::remove_file(run_lock_path(&root)).unwrap();
+        let replacement = acquire_run_lock(&root, "run-second", 0).unwrap();
+        let before = std::fs::read_to_string(run_lock_path(&root)).unwrap();
+        // The displaced run's heartbeat and guard drop leave the
+        // replacement holder's lock byte-identical.
+        touch_lock_file(&run_lock_path(&root), "run-first");
+        drop(guard);
+        assert_eq!(
+            std::fs::read_to_string(run_lock_path(&root)).unwrap(),
+            before
+        );
+        replacement.release();
+        assert!(!run_lock_path(&root).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

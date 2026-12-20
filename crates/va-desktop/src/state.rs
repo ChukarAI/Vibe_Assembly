@@ -1525,6 +1525,7 @@ impl WorkbenchState {
             LockStatus::Unlocked => "FREE",
             LockStatus::Held(_) => "HELD",
             LockStatus::Stale(_) => "STALE",
+            LockStatus::Malformed(_) => "MALFORMED",
         }
     }
 

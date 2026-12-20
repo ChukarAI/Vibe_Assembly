@@ -782,7 +782,7 @@ fn normalize_read_error(e: &std::io::Error) -> String {
 /// `https://` provider endpoints are the one exception — they go through
 /// the OS WinHTTP stack (see `http_request_ex` and `winhttp`).
 #[allow(clippy::too_many_arguments)]
-fn http_request(
+pub(crate) fn http_request(
     method: &str,
     host: &str,
     port: u16,

@@ -1327,7 +1327,7 @@ fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &S
             let record = s.record.clone();
             let _ = save_record(&s.root, &record);
             if let Some(lock_path) = &s.lock_path {
-                touch_lock_file(lock_path);
+                touch_lock_file(lock_path, &s.record.run_id);
             }
         }
         if let AgentEventKind::StepFinished { action, .. } = &event.kind {
@@ -1347,7 +1347,7 @@ fn forward_event(state: &Rc<RefCell<SinkState>>, event: &AgentEvent, session: &S
             let record = s.record.clone();
             let _ = save_record(&s.root, &record);
             if let Some(lock_path) = &s.lock_path {
-                touch_lock_file(lock_path);
+                touch_lock_file(lock_path, &s.record.run_id);
             }
         }
         append_event(&s.root, &s.record.run_id, &event);

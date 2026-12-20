@@ -341,6 +341,15 @@ sync stays labelled beta and the bundle moves as a file.
   every surface (it used to run a full code-mode run). Slim
   tools/list 13,676 B, budget 14,000. Release notes and this
   plan current to ADR-193.
+- **Wave 109, DONE (ADR-194):** legacy fail-open hunt: locks
+  publish atomically with owner tokens (malformed never
+  unlocked/stolen, pid reuse stale, EPERM alive, replacement
+  locks never deleted or heartbeated), the legacy assignment
+  client delegates to the hardened transport and validates
+  payloads/combo/knowledge fail-closed, tier class words are
+  whole unnegated segments with distinct effort levels, role
+  parsing is exact. Release notes and this plan current to
+  ADR-194.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a
@@ -351,10 +360,20 @@ sync stays labelled beta and the bundle moves as a file.
 
 ## Scope cuts / labels
 
-- **Linux GUI: not in 3.0.0** (standing "not now" decision). Linux gets
-  CLI/agent + chat in CLI. Label: "Linux desktop — coming soon".
-- **macOS: no asset** without signing/notarization. Label: "macOS — coming
-  soon" (builds from source).
+Platform decisions (owner, 2026-12-21): launch is **Windows GUI +
+Windows/Linux agent+CLI**. **macOS: not for now** (no MacBook to
+test/sign); label "macOS — coming soon" (builds from source).
+**Linux GUI: post-launch**, after the whole app is built and the
+visual language handed over with a real visual check; packaging
+AppImage + deb + rpm minimum across distros, Flatpak evaluated.
+Architectures ARM and x86 both: Windows GUI x64 + ARM64,
+agent/CLI Windows x64 + ARM64 and Linux x86_64 + aarch64, Linux
+GUI later x86_64 + aarch64. Current `release.yml` builds only
+Windows x64 (GUI + CLI + agent) and Linux x64 (CLI + agent):
+the ARM64/aarch64 assets are the open gap. Closing the
+agent/CLI arch gaps fits proof/launch (cross-compile + smoke
+where CI runners allow; label honestly where no native test
+hardware exists); GUI arch follows GUI timing.
 - **Sync transport: beta.** Bundle export/import ships; live Grid sync
   labelled beta until phone Vibe Chat proves it end-to-end.
 - **Chat mode: beta label** if wave 26 lands without owner visual verdict on
