@@ -817,8 +817,8 @@ mod tests {
     #[test]
     fn gate_child_path_is_the_augmented_child_path() {
         // ADR-168: the PATH a gate child sees is exactly
-        // va_core::child_path() — inherited entries plus the
-        // existing toolchain bin directories — never the raw
+        // va_core::child_path(): inherited entries plus the
+        // existing toolchain bin directories, never the raw
         // launcher PATH that stranded cargo in wave 81.
         let config =
             SandboxConfig::default_for(&std::env::temp_dir()).with_timeout(Duration::from_secs(15));

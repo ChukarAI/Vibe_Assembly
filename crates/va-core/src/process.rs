@@ -114,7 +114,10 @@ const ENV_ALLOWLIST: &[&str] = &[
 /// directory). Resolution is deterministic and stated, never
 /// a guess: `$CARGO_HOME/bin`, then `$HOME/.cargo/bin`
 /// (`%USERPROFILE%\.cargo\bin` on Windows), each only when
-/// it exists on disk, appended AFTER the inherited entries so
+/// it is absolute and exists on disk (a relative HOME or
+/// CARGO_HOME would resolve inside the gate child's working
+/// directory, letting a workspace plant the toolchain),
+/// appended AFTER the inherited entries so
 /// the operator's own `PATH` order always wins and nothing
 /// already resolvable is shadowed.
 pub fn toolchain_bin_dirs() -> Vec<PathBuf> {
@@ -137,7 +140,7 @@ fn toolchain_bin_dirs_from(
     if let Some(home) = home {
         dirs.push(PathBuf::from(home).join(".cargo").join("bin"));
     }
-    dirs.retain(|dir| exists(dir));
+    dirs.retain(|dir| dir.is_absolute() && exists(dir));
     dirs.dedup();
     dirs
 }
@@ -372,6 +375,14 @@ mod tests {
             vec![PathBuf::from("/opt/cargo").join("bin"), home_bin]
         );
         assert!(toolchain_bin_dirs_from(None, None, |_| true).is_empty());
+        // A relative HOME/CARGO_HOME never appends: it would
+        // resolve inside the gate child's working directory.
+        assert!(toolchain_bin_dirs_from(
+            Some(OsStr::new("relative/cargo")),
+            Some(OsStr::new("relative/home")),
+            |_| true
+        )
+        .is_empty());
     }
 
     #[test]

@@ -1106,6 +1106,22 @@ mod tests {
             found.detail
         );
         let _ = std::fs::remove_dir_all(&root);
+
+        // The Python gate runs `python` (and `pytest` when
+        // signalled), never `python3`: doctor checks the
+        // tools the gate actually invokes.
+        let py_root =
+            std::env::temp_dir().join(format!("va-adr168-doctor-py-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&py_root);
+        std::fs::create_dir_all(&py_root).unwrap();
+        std::fs::write(py_root.join("pyproject.toml"), "[project]\n").unwrap();
+        let python = gate_toolchain_check(&py_root, |tool| match tool {
+            "python" => Some(std::path::PathBuf::from("/usr/bin/python")),
+            _ => None,
+        });
+        assert_eq!(python.status, "pass", "{}", python.detail);
+        assert!(python.detail.contains("`python`"), "{}", python.detail);
+        let _ = std::fs::remove_dir_all(&py_root);
     }
 
     fn roles_from(doc: &str) -> AgentRoles {
