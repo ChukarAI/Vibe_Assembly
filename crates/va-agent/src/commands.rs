@@ -936,6 +936,17 @@ pub fn run_init(
     templates_dir: Option<&Path>,
     doctor_command: &str,
 ) -> ExitCode {
+    // ADR-179: an explicit `--templates-dir` that does not exist
+    // refuses instead of being silently ignored.
+    if let Some(dir) = templates_dir {
+        if !dir.is_dir() {
+            eprintln!(
+                "❌ --templates-dir '{}' is not an existing directory. next_action: point it at the directory holding your templates, or omit it to use ./templates; nothing was written.",
+                dir.display()
+            );
+            return ExitCode::from(1);
+        }
+    }
     let tdir = templates_dir
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("templates"));
@@ -1293,7 +1304,7 @@ pub enum AgentCommand {
         /// Stream run events as JSONL on stdout while the run executes
         #[arg(long)]
         stream_jsonl: bool,
-        /// Caller-supplied run id (refused when it already exists)
+        /// Caller-supplied run id: 1..=80 letters, digits, `-` or `_` (refused when invalid or already exists)
         #[arg(long)]
         run_id: Option<String>,
         /// Preview only: show what the run WOULD do (roles, models,
@@ -3309,6 +3320,15 @@ pub fn up_next_action(router_live: bool, local_live: bool) -> (&'static str, &'s
 pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> ExitCode {
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
+
+    // ADR-179: an unknown `--profile` refuses instead of being
+    // silently passed to a spawned Router / ignored.
+    if let Some(value) = profile {
+        if let Err(e) = value.parse::<va_core::runtime::HardwareProfile>() {
+            let _ = agent_error(&e, json);
+            return ExitCode::from(2);
+        }
+    }
 
     let router = match resolved_router_endpoint(json) {
         Ok(router) => router,

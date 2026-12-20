@@ -163,7 +163,7 @@ enum SyncAction {
 enum Command {
     /// Show the ticket queue and resume point (default)
     Status,
-    /// Resolve model allocations for the seven roles
+    /// Resolve model allocations for the five model roles (judge is deterministic; finder is agent-surface only)
     Models {
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -269,7 +269,7 @@ enum Command {
         #[arg(long)]
         tournament: bool,
         /// Run live against Vibe Router with live planner
-        #[arg(long)]
+        #[arg(long, conflicts_with = "offline_mock")]
         live: bool,
         /// Execution mode: code | web | chat | debug
         #[arg(long, default_value = "code")]
@@ -515,6 +515,49 @@ fn main() -> ExitCode {
     va_core::process::run_with_large_stack(real_main)
 }
 
+/// Validate a `--profile` value (ADR-179): an unknown profile used
+/// to be silently ignored (`parse().ok()`), so `run --profile bogus`
+/// executed with the detected profile and reported success.
+fn validate_profile_arg(profile: Option<&str>) -> Result<(), ExitCode> {
+    match profile {
+        None => Ok(()),
+        Some(value) => value
+            .parse::<va_core::runtime::HardwareProfile>()
+            .map(|_| ())
+            .map_err(|e| {
+                eprintln!("❌ {e}");
+                ExitCode::from(2)
+            }),
+    }
+}
+
+/// Whether the invoked command asked for machine-readable output,
+/// so a refusal can honour `--json` instead of printing prose a
+/// script cannot parse (ADR-179).
+fn command_wants_json(cli: &Cli) -> bool {
+    if cli.json {
+        return true;
+    }
+    match &cli.command {
+        Some(Command::Models { json })
+        | Some(Command::Doctor { json, .. })
+        | Some(Command::Prompt { json, .. }) => *json,
+        Some(Command::Run { stream_jsonl, .. }) => *stream_jsonl,
+        Some(Command::Agent { action }) => va_agent::commands::agent_command_json(action),
+        Some(Command::Chat {
+            action: Some(ChatAction::List { json } | ChatAction::Show { json, .. }),
+            ..
+        }) => *json,
+        Some(Command::Session { action }) => match action {
+            SessionCommand::Status { json }
+            | SessionCommand::Fork { json, .. }
+            | SessionCommand::Rollback { json, .. }
+            | SessionCommand::Compact { json, .. } => *json,
+        },
+        _ => false,
+    }
+}
+
 fn real_main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -532,14 +575,11 @@ fn real_main() -> ExitCode {
     }) = &cli.command
     {
         let target = start.join(name);
-        let tdir = templates_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("templates"));
         return va_agent::commands::run_init(
             &target,
             name,
             template.as_deref(),
-            Some(&tdir),
+            templates_dir.as_deref(),
             "vibe-assembly doctor",
         );
     }
@@ -588,6 +628,9 @@ fn real_main() -> ExitCode {
             lang,
             model,
         }) => {
+            if let Err(code) = validate_profile_arg(profile.as_deref()) {
+                return code;
+            }
             let root = Workspace::discover(&start).unwrap_or(start);
             let p_override = profile.as_deref().and_then(|s| s.parse().ok());
             let mode = match mode.parse::<ExecutionMode>() {
@@ -608,6 +651,9 @@ fn real_main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some(Command::Profile { profile, json }) => {
+            if let Err(code) = validate_profile_arg(profile.as_deref()) {
+                return code;
+            }
             let root = Workspace::discover(&start).unwrap_or(start);
             return run_profile(&root, profile.as_deref(), *json);
         }
@@ -638,7 +684,7 @@ fn real_main() -> ExitCode {
             let root = match Workspace::discover(&start) {
                 Some(r) => r,
                 None => {
-                    return no_workspace_error(&start);
+                    return no_workspace_error(&start, command_wants_json(&cli));
                 }
             };
             return run_session(&root, action);
@@ -662,7 +708,7 @@ fn real_main() -> ExitCode {
             let root = match Workspace::discover(&start) {
                 Some(r) => r,
                 None => {
-                    return no_workspace_error(&start);
+                    return no_workspace_error(&start, command_wants_json(&cli));
                 }
             };
             let mode = match mode.parse::<ExecutionMode>() {
@@ -686,6 +732,13 @@ fn real_main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if let Err(code) = validate_profile_arg(profile.as_deref()) {
+                return code;
+            }
+            if *max_steps == 0 {
+                eprintln!("❌ --max-steps must be at least 1");
+                return ExitCode::from(2);
+            }
             if *auto_combo {
                 va_agent::commands::seed_model_combo(&root);
             }
@@ -725,7 +778,7 @@ fn real_main() -> ExitCode {
             let root = match Workspace::discover(&start) {
                 Some(r) => r,
                 None => {
-                    return no_workspace_error(&start);
+                    return no_workspace_error(&start, command_wants_json(&cli));
                 }
             };
             let mode = match mode.parse::<ExecutionMode>() {
@@ -749,6 +802,10 @@ fn real_main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if *max_steps == 0 {
+                eprintln!("❌ --max-steps must be at least 1");
+                return ExitCode::from(2);
+            }
             return run_prompt(
                 &root,
                 text,
@@ -772,7 +829,7 @@ fn real_main() -> ExitCode {
             let root = match Workspace::discover(&start) {
                 Some(r) => r,
                 None => {
-                    return no_workspace_error(&start);
+                    return no_workspace_error(&start, command_wants_json(&cli));
                 }
             };
             let language = match lang.parse::<LanguageLens>() {
@@ -796,10 +853,21 @@ fn real_main() -> ExitCode {
         _ => {}
     }
 
+    // ADR-179: the delegated agent surface keeps the agent
+    // binary's discovery split (ADR-163) — `agent doctor --json`
+    // outside a workspace reports its checks instead of refusing
+    // in prose, exactly like `vibe-assembly-agent doctor --json`.
+    if let Some(Command::Agent { action }) = &cli.command {
+        if !va_agent::commands::agent_command_requires_workspace(action) {
+            let root = Workspace::discover(&start).unwrap_or_else(|| start.clone());
+            return va_agent::run_agent(&root, action, &agent_style(&Palette::detect()));
+        }
+    }
+
     let root = match Workspace::discover(&start) {
         Some(r) => r,
         None => {
-            return no_workspace_error(&start);
+            return no_workspace_error(&start, command_wants_json(&cli));
         }
     };
 
@@ -998,7 +1066,24 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
 /// The non-workspace refusal, with the fix in the same breath
 /// (ADR-152): a first-time user who runs `status`/`doctor` in an
 /// empty directory must not have to guess that `init` exists.
-fn no_workspace_error(start: &Path) -> ExitCode {
+fn no_workspace_error(start: &Path, json: bool) -> ExitCode {
+    // ADR-179: `--json` callers get a JSON document with the same
+    // next_action vocabulary as the agent surface, not prose.
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "error",
+                "error": format!(
+                    "no .ai/ directory found at or above {}; not a Vibe Assembly workspace",
+                    start.display()
+                ),
+                "next_action": "init_workspace",
+                "next_action_detail": "run `vibe-assembly init .` to initialise this directory, or `vibe-assembly init <name>` then `cd <name>`, or cd into an existing workspace; nothing was created",
+            })
+        );
+        return ExitCode::from(1);
+    }
     eprintln!(
         "❌ No .ai/ directory found at or above {}. Not a Vibe Assembly workspace?",
         start.display()
@@ -1837,31 +1922,48 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
                 })
             );
         }
-        println!(
-            "{}",
-            serde_json::json!({
-                "event": "done",
-                "status": "ready",
-                "roles_assigned": assignments.len(),
-                "max_steps": max_steps
-            })
-        );
-        return ExitCode::SUCCESS;
+        if !live && !offline_mock {
+            // Plan preview only: say so in the terminal event,
+            // with the exact next command (ADR-179). With
+            // `--live`/`--offline-mock` the stream continues into
+            // real execution below instead of reporting `done`
+            // for work that never ran.
+            println!(
+                "{}",
+                serde_json::json!({
+                    "event": "done",
+                    "status": "ready",
+                    "executed": false,
+                    "roles_assigned": assignments.len(),
+                    "max_steps": max_steps,
+                    "next_action": "run_live_or_offline_mock",
+                    "next_action_detail": "plan preview only, nothing executed: re-run with --live to execute against your Router, or --offline-mock for the offline smoke run"
+                })
+            );
+            return ExitCode::SUCCESS;
+        }
     }
 
     if live || offline_mock {
         let p = Palette::detect();
         let accent = accent_ansi(mode);
-        println!();
-        println!(
-            " {}LIVE RUN | {}{}  {}*  {}{}",
-            accent,
-            mode.label(),
-            p.reset,
-            p.dim,
-            root.display(),
-            p.reset
-        );
+        if !stream_jsonl {
+            println!();
+            println!(
+                " {}{} | {}{}  {}*  {}{}",
+                accent,
+                if offline_mock {
+                    "OFFLINE MOCK RUN"
+                } else {
+                    "LIVE RUN"
+                },
+                mode.label(),
+                p.reset,
+                p.dim,
+                root.display(),
+                p.reset
+            );
+        }
         let mut planner = build_planner(
             root,
             mode,
@@ -1893,9 +1995,27 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
             Ok(records) => {
                 persist_session(root, &session);
                 let stats = engine.stats();
+                if stream_jsonl {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "done",
+                            "status": "ok",
+                            "executed": true,
+                            "live": live,
+                            "offline_mock": offline_mock,
+                            "steps": records.len(),
+                            "patches": stats.patches_applied,
+                            "verifications": stats.verifications_run,
+                            "max_steps": max_steps
+                        })
+                    );
+                    return ExitCode::SUCCESS;
+                }
                 println!(
-                    " {}OK Live execution completed: {} step(s), {} patch(es), {} verification(s).{}",
+                    " {}OK {} execution completed: {} step(s), {} patch(es), {} verification(s).{}",
                     p.green,
+                    if offline_mock { "Offline mock" } else { "Live" },
                     records.len(),
                     stats.patches_applied,
                     stats.verifications_run,
@@ -1916,6 +2036,19 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
                 diagnosis,
                 ..
             }) => {
+                if stream_jsonl {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "error",
+                            "status": "stagnation",
+                            "executed": true,
+                            "attempts": attempts,
+                            "message": format!("Stagnation detected after {attempts} attempts: {signature} — {diagnosis}"),
+                        })
+                    );
+                    return ExitCode::from(3);
+                }
                 eprintln!(
                     " {}WARN Stagnation detected after {} attempts: {} — {}{}",
                     p.yellow, attempts, signature, diagnosis, p.reset
@@ -1929,6 +2062,19 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
                 return ExitCode::from(3);
             }
             Err(e) => {
+                if stream_jsonl {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "error",
+                            "status": "error",
+                            "executed": true,
+                            "message": e.to_string(),
+                            "next_action_detail": router_transport_fix(&e.to_string()),
+                        })
+                    );
+                    return ExitCode::from(1);
+                }
                 eprintln!(" {}ERR Execution error: {}{}", p.red, e, p.reset);
                 if let Some(fix) = router_transport_fix(&e.to_string()) {
                     eprintln!(" {}{}{}", p.dim, fix, p.reset);
@@ -1978,6 +2124,10 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
         assignments.len(),
         max_steps,
         p.reset
+    );
+    println!(
+        " {}Next: `vibe-assembly run --live` executes against your Router; `vibe-assembly run --offline-mock` is the offline smoke run. This plan executed nothing.{}",
+        p.dim, p.reset
     );
     println!();
     ExitCode::SUCCESS

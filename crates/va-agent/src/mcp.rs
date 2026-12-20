@@ -166,7 +166,7 @@ pub fn run_mcp_server(start: &Path) -> std::io::Result<()> {
 /// it and `vibe_assembly_tool_detail` serves entries verbatim, so
 /// the two can never drift.
 fn tool_catalog() -> Value {
-    json!([
+    let mut catalog = json!([
         {
             "name": "vibe_assembly_list_blocks",
             "description": "List hash-anchored indentation-scoped code blocks for a file. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
@@ -276,7 +276,7 @@ fn tool_catalog() -> Value {
                     "offline_mock": { "type": "boolean", "description": "Deterministic offline no-op smoke run (does NOT implement the task); never calls the Router (default false)" },
                     "role_models": { "type": "object", "description": "Ephemeral per-role overrides for this run only: {role: model-id}" },
                     "role_effort": { "type": "object", "description": "Ephemeral per-role reasoning effort for this run only: {role: auto|minimal|low|medium|high|xhigh}" },
-                    "run_id": { "type": "string", "description": "Caller-supplied run id (refused when it already exists; otherwise one is assigned and returned)" },
+                    "run_id": { "type": "string", "description": "Caller-supplied run id: 1..=80 letters, digits, `-` or `_` (refused when invalid or already exists; otherwise one is assigned and returned)" },
                     "stream_events": { "type": "boolean", "description": "Stream run events as notifications/message lines while the run executes (default false; without it the full event log is returned in the result)" },
                     "dry_run": { "type": "boolean", "description": "Preview only: return what the run WOULD do (roles, models incl. fallbacks, cost estimate, files) without executing anything, writing anything, or calling any model (default false)" },
                     "router_token": { "type": "string", "description": "Router bearer token for THIS call only (sent as Authorization: Bearer). Overrides the environment-discovered auth; never written to disk, logs, or the registry" },
@@ -596,7 +596,116 @@ fn tool_catalog() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    // ADR-179: unknown arguments are refused server-side
+    // (`validate_tool_args`), so the advertised schema says so.
+    if let Some(entries) = catalog.as_array_mut() {
+        for entry in entries {
+            if let Some(schema) = entry.get_mut("inputSchema") {
+                schema["additionalProperties"] = json!(false);
+            }
+        }
+    }
+    catalog
+}
+
+/// Fail-closed argument validation against the catalog schema
+/// (ADR-179): an unknown key, a wrong-typed value, or an
+/// out-of-enum string refuses with `-32602` instead of being
+/// silently ignored while the tool runs with defaults — a caller
+/// who typo'd `offline_mok` or passed `max_steps: "5"` must not
+/// get a live run they did not ask for. Unknown tools skip this
+/// (they earn the unknown-tool error). `null` counts as omitted,
+/// matching how handlers read optional arguments.
+fn validate_tool_args(name: &str, args: &Value) -> Result<(), Value> {
+    let catalog = tool_catalog();
+    let Some(entry) = catalog
+        .as_array()
+        .and_then(|entries| entries.iter().find(|e| e["name"].as_str() == Some(name)))
+    else {
+        return Ok(());
+    };
+    let Some(properties) = entry["inputSchema"]["properties"].as_object() else {
+        return Ok(());
+    };
+    if args.is_null() {
+        return Ok(());
+    }
+    let Some(given) = args.as_object() else {
+        return Err(json!({
+            "code": -32602,
+            "message": format!("arguments for {name} must be a JSON object"),
+        }));
+    };
+    for (key, value) in given {
+        if value.is_null() {
+            continue;
+        }
+        let Some(spec) = properties.get(key) else {
+            let mut known: Vec<&str> = properties.keys().map(String::as_str).collect();
+            known.sort_unstable();
+            return Err(json!({
+                "code": -32602,
+                "message": format!(
+                    "unknown argument `{key}` for {name} (known: {})",
+                    known.join(", ")
+                ),
+            }));
+        };
+        if let Some(want) = spec["type"].as_str() {
+            let ok = match want {
+                "string" => value.is_string(),
+                "boolean" => value.is_boolean(),
+                // Every integer argument in the catalog is a
+                // count/id/timeout: a negative value is a caller
+                // error, not a silent default.
+                "integer" => value.as_u64().is_some(),
+                "number" => value.is_number(),
+                "array" => value.is_array(),
+                "object" => value.is_object(),
+                _ => true,
+            };
+            if !ok {
+                return Err(json!({
+                    "code": -32602,
+                    "message": format!("argument `{key}` for {name} must be of type {want}"),
+                }));
+            }
+        }
+        if let (Some(items), Some(item_type)) = (value.as_array(), spec["items"]["type"].as_str()) {
+            let bad = items.iter().any(|item| match item_type {
+                "string" => !item.is_string(),
+                "integer" => item.as_u64().is_none(),
+                "boolean" => !item.is_boolean(),
+                "object" => !item.is_object(),
+                _ => false,
+            });
+            if bad {
+                return Err(json!({
+                    "code": -32602,
+                    "message": format!(
+                        "argument `{key}` for {name} must be an array of {item_type}"
+                    ),
+                }));
+            }
+        }
+        if let Some(allowed) = spec["enum"].as_array() {
+            if !allowed.contains(value) {
+                let names: Vec<String> = allowed
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                return Err(json!({
+                    "code": -32602,
+                    "message": format!(
+                        "argument `{key}` for {name} must be one of: {}",
+                        names.join(", ")
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One-line catalog summary per tool (ADR-166): what it does, the
@@ -1206,6 +1315,7 @@ fn read_bundle_for_tool(path: &Path) -> Result<String, Value> {
 }
 
 fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> {
+    validate_tool_args(name, args)?;
     // ADR-165: discover per call, so `init .` while the server
     // runs is picked up on the next call; a bound tool outside a
     // workspace refuses before touching anything.
@@ -3472,6 +3582,58 @@ mod tests {
         .to_string();
         let resp_str = handle_mcp_request(&req, root).expect("response");
         serde_json::from_str(&resp_str).unwrap()
+    }
+
+    #[test]
+    fn mcp_unknown_or_mistyped_arguments_refuse_instead_of_defaulting() {
+        // ADR-179: a typo'd `offline_mok` used to be ignored and
+        // the run went live; `max_steps: "5"` silently defaulted.
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = mcp_temp_root("arg-validation");
+        for (tool, args) in [
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "offline_mok": true}),
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "max_steps": "5"}),
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "max_steps": -1}),
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "mode": "bogus"}),
+            ),
+            ("vibe_assembly_agent_doctor", json!({"probe": "yes"})),
+            ("vibe_assembly_agent_doctor", json!({"bogus": 1})),
+            (
+                "vibe_assembly_agent_runs",
+                json!({"action": "status", "run_id": 42}),
+            ),
+        ] {
+            let resp = call_tool(&root, tool, args);
+            assert_eq!(resp["error"]["code"], -32602, "{tool}: {resp}");
+        }
+        // The advertised schema states the same rule.
+        let catalog = tool_catalog();
+        for entry in catalog.as_array().unwrap() {
+            assert_eq!(
+                entry["inputSchema"]["additionalProperties"], false,
+                "{}",
+                entry["name"]
+            );
+        }
+        // A well-formed call still works.
+        let ok = call_tool(
+            &root,
+            "vibe_assembly_run_task",
+            json!({"task": "hi", "offline_mock": true}),
+        );
+        assert_eq!(ok["result"]["isError"], false, "{ok}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

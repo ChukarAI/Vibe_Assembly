@@ -350,7 +350,7 @@ pub fn apply_project_template(
     let src = templates_dir.join(template_name);
     if !src.is_dir() {
         return Err(format!(
-            "Template '{}' not found at {}",
+            "Template '{}' not found at {}. next_action: retry without --template, or point --templates-dir at the directory holding it.",
             template_name,
             src.display()
         ));
@@ -460,6 +460,22 @@ pub fn init_workspace(
             "Invalid project name '{}'. Allowed: letters, numbers, dots, underscores, hyphens (not '..'). next_action: retry as `init <name>` with a new directory name like `my-project`, or `init .` to initialise the current directory in place.",
             project_name
         ));
+    }
+
+    // ADR-179: validate the template before writing anything.
+    // A bogus `--template` on a new project used to create the
+    // directory and seed `.ai/`, then fail — leaving a partial
+    // workspace whose retry refused as "already exists". A
+    // template name is a single directory name, never a path.
+    if let (Some(t_name), Some(t_dir)) = (template, templates_dir) {
+        let src = t_dir.join(t_name);
+        if !is_safe_project_name(t_name) || !src.is_dir() {
+            return Err(format!(
+                "Template '{}' not found at {}. next_action: retry without --template, or point --templates-dir at the directory holding it; nothing was written.",
+                t_name,
+                src.display()
+            ));
+        }
     }
 
     if in_place {

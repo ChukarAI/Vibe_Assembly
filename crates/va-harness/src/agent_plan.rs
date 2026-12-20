@@ -304,11 +304,7 @@ fn save_plan(root: &Path, plan: &PlanRecord) -> Result<(), AgentError> {
 /// Load a plan by id. The id is validated as a file stem: anything
 /// containing a path separator is rejected rather than read.
 pub fn load_plan(root: &Path, plan_id: &str) -> Result<PlanRecord, AgentError> {
-    if plan_id.is_empty()
-        || plan_id.contains('/')
-        || plan_id.contains('\\')
-        || plan_id.contains("..")
-    {
+    if !crate::agent_runs::valid_run_id(plan_id) {
         return Err(AgentError::new(
             "plan_not_found",
             format!("no plan `{plan_id}`"),

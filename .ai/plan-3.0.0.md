@@ -181,6 +181,15 @@ sync stays labelled beta and the bundle moves as a file.
   expense call inflation diagnosed as wire excess over bounded
   replans, not replan churn; observability only, no behaviour
   change. Release notes and this plan current to ADR-178.
+- **Wave 94, DONE (ADR-179):** hostile first-touch bug hunt
+  (CLI init/doctor/run/runs/resume, MCP tools/list/doctor/run_task,
+  README first run): traversal run ids wrote outside the registry,
+  `--root <file|missing>` silently doctored the cwd workspace,
+  `run --stream-jsonl` reported done without executing, unknown
+  `--profile`/MCP arguments were silently ignored, `--json`
+  refusals printed prose, bogus template left a partial workspace.
+  All fixed fail-closed with regression tests. Release notes and
+  this plan current to ADR-179.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, dispatch the
   Release workflow once as a dry run and inspect the
   `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0

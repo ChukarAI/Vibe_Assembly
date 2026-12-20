@@ -577,11 +577,25 @@ pub fn run_agent_task_with_sink(
         return r;
     }
 
-    // Resolve the run id. A caller-supplied id that already has a record
-    // refuses as a duplicate — the caller can inspect or resume it.
+    // Resolve the run id. A caller-supplied id is validated as a
+    // file stem first (ADR-179): a traversal/blank/over-long id
+    // refuses as `invalid_run_id` before anything is written,
+    // instead of escaping `.ai/agent_runs/` or silently generating
+    // a different id than the caller asked for. An id that already
+    // has a record refuses as a duplicate — the caller can inspect
+    // or resume it.
     let run_id = match req.run_id.as_deref() {
-        Some(id) if !id.trim().is_empty() => {
-            let id = id.trim().to_string();
+        Some(id) => {
+            if !crate::agent_runs::valid_run_id(id) {
+                let mut r = AgentRunResult::refused_err(
+                    mode.as_str(),
+                    id,
+                    crate::agent_runs::invalid_run_id_error(id),
+                );
+                r.duration_ms = started.elapsed().as_millis() as u64;
+                return r;
+            }
+            let id = id.to_string();
             if record_path(root, &id).exists() {
                 let status = load_record(root, &id)
                     .map(|r| r.status.as_str().to_string())
@@ -3723,6 +3737,34 @@ mod tests {
             std::env::var(AGENT_DEPTH_ENV).is_err(),
             "the depth variable must be restored after a run"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn traversal_caller_run_id_is_refused_and_writes_nothing() {
+        // ADR-179: the CLI/MCP `--run-id ../escape` shape.
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("traversal-id");
+        for bad in ["../escape-run", "..", "  ", "bad id!"] {
+            let result = run_agent_task(
+                &root,
+                AgentRunRequest {
+                    task: "Say hello.".to_string(),
+                    mode: ExecutionMode::Chat,
+                    offline_mock: true,
+                    run_id: Some(bad.to_string()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(result.status, "refused", "{bad:?}");
+            assert_eq!(
+                result.error_kind.as_deref(),
+                Some("invalid_run_id"),
+                "{bad:?}"
+            );
+        }
+        assert!(!root.join(".ai/escape-run.json").exists());
+        assert!(!crate::agent_runs::runs_dir(&root).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

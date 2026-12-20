@@ -24,12 +24,31 @@ impl Workspace {
     /// Walk up from `start` looking for a `.ai/` directory, mirroring the
     /// `vibe-assembly` CLI's discovery rule.
     pub fn discover(start: &Path) -> Option<PathBuf> {
+        // Fail closed on a start that is not an existing directory
+        // (ADR-179): an explicit `--root <file>` or `--root <missing>`
+        // must not silently resolve to whatever workspace happens to
+        // contain the current directory. The ancestor walk below
+        // would otherwise reach the empty relative path, whose
+        // `.ai` is the cwd's — doctoring/running the wrong workspace
+        // with root `""`.
+        if !start.is_dir() {
+            return None;
+        }
         let mut cur = Some(start);
         while let Some(dir) = cur {
+            // The parent of a bare relative name (`sub`) is the empty
+            // path, which means the current directory — name it `.`
+            // so a discovered root is never the empty string, and
+            // stop there (`.`'s parent is the empty path again).
+            let (dir, next) = if dir.as_os_str().is_empty() {
+                (Path::new("."), None)
+            } else {
+                (dir, dir.parent())
+            };
             if dir.join(".ai").is_dir() {
                 return Some(dir.to_path_buf());
             }
-            cur = dir.parent();
+            cur = next;
         }
         None
     }
@@ -130,5 +149,45 @@ impl Workspace {
             return 0;
         }
         (self.active_task.verified_steps().len() * 100) / total
+    }
+}
+
+#[cfg(test)]
+mod discover_tests {
+    use super::*;
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("va-discover-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".ai")).unwrap();
+        std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
+        std::fs::write(dir.join("afile"), "x").unwrap();
+        dir
+    }
+
+    #[test]
+    fn discover_refuses_file_and_missing_starts() {
+        // ADR-179: `--root afile` / `--root nope` inside a workspace
+        // used to doctor the cwd workspace with root `""`.
+        let root = temp_workspace("refuse");
+        assert_eq!(Workspace::discover(&root.join("afile")), None);
+        assert_eq!(Workspace::discover(&root.join("nope")), None);
+        assert_eq!(Workspace::discover(&root.join("nope/deeper")), None);
+        assert_eq!(
+            Workspace::discover(&root.join("sub/deep")),
+            Some(root.clone())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_dot_terminates_and_relative_missing_refuses() {
+        // ADR-179: `.`'s parent is the empty path; mapping it back
+        // to `.` must not loop forever, and a relative missing
+        // start refuses instead of resolving to the cwd workspace.
+        let found = Workspace::discover(Path::new("."));
+        assert!(found.as_deref() != Some(Path::new("")));
+        assert_eq!(Workspace::discover(Path::new("va-no-such-dir-179")), None);
     }
 }

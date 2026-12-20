@@ -387,6 +387,32 @@ pub fn new_run_id(task: &str) -> String {
     format!("run-{:016x}", crate::session::fnv1a64(seed.as_bytes()))
 }
 
+/// Whether `id` may name a run's files (ADR-179). A run id becomes
+/// a file stem under `.ai/agent_runs/`, so it is validated like a
+/// conversation id (ADR-114): 1..=80 chars of `[A-Za-z0-9_-]`.
+/// Anything else — `../escape`, `a/b`, `.`, `..`, spaces, an
+/// over-long name — is refused before any path is built from it,
+/// instead of writing the record/events/session outside the
+/// registry (or failing later with a misleading "check .ai is
+/// writable"). Generated `run-<hex>` / `plan-<hex>` ids and plain
+/// caller ids like `my-run_1` all satisfy this.
+pub fn valid_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The structured refusal for an id [`valid_run_id`] rejects.
+pub fn invalid_run_id_error(id: &str) -> AgentError {
+    AgentError::new(
+        "invalid_run_id",
+        format!("invalid run id `{id}`"),
+        "pass a run id of 1..=80 letters, digits, `-` or `_` (generated ids look like `run-<hex>`; list known runs with `agent runs`)",
+    )
+}
+
 pub fn runs_dir(root: &Path) -> PathBuf {
     root.join(".ai").join(AGENT_RUNS_DIR)
 }
@@ -462,6 +488,16 @@ pub struct SnapshotStore {
 
 impl SnapshotStore {
     pub fn load(root: &Path, run_id: &str) -> Self {
+        // ADR-179: an invalid id reads nothing and saves nothing.
+        if !valid_run_id(run_id) {
+            return Self {
+                root: root.to_path_buf(),
+                run_id: run_id.to_string(),
+                data: RunSnapshots::default(),
+                stored_bytes: 0,
+                unreadable: true,
+            };
+        }
         let path = snapshots_path(root, run_id);
         let (data, unreadable) = match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<RunSnapshots>(&text) {
@@ -928,7 +964,9 @@ pub fn list_run_ids(root: &Path) -> Vec<String> {
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            name.strip_suffix(".json").map(str::to_string)
+            name.strip_suffix(".json")
+                .filter(|id| valid_run_id(id))
+                .map(str::to_string)
         })
         .collect();
     ids.sort();
@@ -936,6 +974,9 @@ pub fn list_run_ids(root: &Path) -> Vec<String> {
 }
 
 pub fn load_record(root: &Path, run_id: &str) -> Result<RunRecord, AgentError> {
+    if !valid_run_id(run_id) {
+        return Err(invalid_run_id_error(run_id));
+    }
     let path = record_path(root, run_id);
     let text = std::fs::read_to_string(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -958,6 +999,9 @@ pub fn load_record(root: &Path, run_id: &str) -> Result<RunRecord, AgentError> {
 }
 
 pub fn save_record(root: &Path, record: &RunRecord) -> Result<(), String> {
+    if !valid_run_id(&record.run_id) {
+        return Err(invalid_run_id_error(&record.run_id).to_string());
+    }
     let dir = runs_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let text = serde_json::to_string_pretty(record)
@@ -972,6 +1016,9 @@ pub fn save_record(root: &Path, record: &RunRecord) -> Result<(), String> {
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
+    if !valid_run_id(run_id) {
+        return;
+    }
     use std::io::Write;
     let dir = runs_dir(root);
     if std::fs::create_dir_all(&dir).is_err() {
@@ -989,6 +1036,9 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
 /// Read the run's event log. A malformed line is skipped and counted —
 /// one corrupt line must not hide the rest of the log.
 pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize), AgentError> {
+    if !valid_run_id(run_id) {
+        return Err(invalid_run_id_error(run_id));
+    }
     let path = events_path(root, run_id);
     let text = std::fs::read_to_string(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -1021,6 +1071,9 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
 
 /// Persist the session DAG snapshot for the run's latest checkpoint.
 pub fn save_checkpoint_session(root: &Path, run_id: &str, session: &Session) -> Result<(), String> {
+    if !valid_run_id(run_id) {
+        return Err(invalid_run_id_error(run_id).to_string());
+    }
     let dir = runs_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     va_core::runtime::AtomicStateSync::write_atomic(
@@ -1031,6 +1084,9 @@ pub fn save_checkpoint_session(root: &Path, run_id: &str, session: &Session) -> 
 }
 
 pub fn load_checkpoint_session(root: &Path, run_id: &str) -> Result<Session, AgentError> {
+    if !valid_run_id(run_id) {
+        return Err(invalid_run_id_error(run_id));
+    }
     let path = session_path(root, run_id);
     let text = std::fs::read_to_string(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -1494,6 +1550,16 @@ pub fn acquire_run_lock(
 /// waiting: a second plan command on the same plan refuses at once with
 /// `plan_busy`.
 pub fn acquire_plan_lock(root: &Path, plan_id: &str) -> Result<FileLockGuard, AgentError> {
+    // ADR-179: the lock file is written before `load_plan` runs, so
+    // the id is validated here too — a traversal plan id must not
+    // write a lock outside the registry.
+    if !valid_run_id(plan_id) {
+        return Err(AgentError::new(
+            "plan_not_found",
+            format!("no plan `{plan_id}`"),
+            "pass the plan id from `agent plan-create` (plan-<hex>)",
+        ));
+    }
     let path = plan_lock_path(root, plan_id);
     acquire_lock_file(root, &path, plan_id, "plan", 0, "plan_busy", &|id| {
         format!("wait for the in-flight plan command to finish, then retry (`agent plan-status {id}` to inspect it)")
@@ -2467,6 +2533,43 @@ mod tests {
             "lines: {:?}",
             summary.lines
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn traversal_run_ids_are_refused_before_any_path_is_built() {
+        // ADR-179: `--run-id ../escape-run` used to write the
+        // record/events/session outside `.ai/agent_runs/` and
+        // report success; status/logs read them back the same way.
+        let root = temp_root("traversal");
+        for bad in [
+            "../escape-run",
+            "../../escape2",
+            "a/b",
+            "..",
+            ".",
+            "",
+            "bad id!",
+            "x".repeat(81).as_str(),
+        ] {
+            assert!(!valid_run_id(bad), "{bad:?}");
+            assert_eq!(load_record(&root, bad).unwrap_err().code, "invalid_run_id");
+            assert_eq!(read_events(&root, bad).unwrap_err().code, "invalid_run_id");
+            assert_eq!(
+                load_checkpoint_session(&root, bad).unwrap_err().code,
+                "invalid_run_id"
+            );
+            let record = RunRecord::new(bad, "task", "code");
+            assert!(save_record(&root, &record).is_err(), "{bad:?}");
+            assert!(acquire_plan_lock(&root, bad).is_err(), "{bad:?}");
+        }
+        assert!(valid_run_id("run-0123456789abcdef"));
+        assert!(valid_run_id("my-run_1"));
+        // Nothing escaped the registry, and the registry itself
+        // holds no record/lock for the refused ids.
+        assert!(!root.join("escape2.json").exists());
+        assert!(!root.join(".ai/escape-run.json").exists());
+        assert_eq!(list_run_ids(&root), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&root);
     }
 

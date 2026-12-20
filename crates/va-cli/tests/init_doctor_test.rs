@@ -55,3 +55,105 @@ fn fresh_init_passes_doctor() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn run_cli_full(cwd: &Path, args: &[&str]) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(args)
+        .current_dir(cwd)
+        .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+        .output()
+        .expect("run vibe-assembly");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+#[test]
+fn first_touch_error_paths_fail_closed() {
+    // ADR-179 hostile first-touch pass: every case here used to
+    // report success (or prose where JSON was promised) while
+    // doing something other than what was asked.
+    let base = std::env::temp_dir().join(format!("va-first-touch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // `--json` outside a workspace is a JSON document, not prose.
+    let (code, stdout, _) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains("\"next_action\": \"init_workspace\"")
+            || stdout.contains("\"next_action\":\"init_workspace\""),
+        "{stdout}"
+    );
+    // Delegated agent doctor reports its checks outside a
+    // workspace, like the agent binary.
+    let (code, stdout, _) = run_cli_full(&base, &["agent", "doctor", "--json"]);
+    assert_eq!(code, 1);
+    assert!(stdout.contains("workspace_initialised"), "{stdout}");
+
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(base.join("afile"), "x").unwrap();
+    std::fs::create_dir_all(base.join("sub/deep")).unwrap();
+
+    // An explicit `--root` naming a file or a missing directory
+    // must not silently doctor the cwd workspace.
+    for root in ["afile", "nope", "nope/deeper"] {
+        let (code, stdout, _) = run_cli_full(&base, &["doctor", "--root", root, "--json"]);
+        assert_eq!(code, 1, "--root {root}: {stdout}");
+        assert!(stdout.contains("init_workspace"), "--root {root}: {stdout}");
+    }
+    // A real subdirectory resolves upward, with a non-empty root.
+    let (code, stdout, _) = run_cli_full(&base, &["doctor", "--root", "sub/deep", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"root\": \".\""), "{stdout}");
+
+    // Invalid values refuse instead of being silently ignored.
+    for args in [
+        vec!["run", "--profile", "bogus"],
+        vec!["run", "--max-steps", "0"],
+        vec!["profile", "--profile", "bogus"],
+        vec!["run", "--live", "--offline-mock"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+    }
+
+    // Plain `run` is a plan preview and says it executed nothing.
+    let (code, stdout, _) = run_cli_full(&base, &["run"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("This plan executed nothing"), "{stdout}");
+    let (code, stdout, _) = run_cli_full(&base, &["run", "--stream-jsonl"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("\"executed\":false"), "{stdout}");
+    assert!(stdout.contains("run_live_or_offline_mock"), "{stdout}");
+
+    // `--offline-mock --stream-jsonl` actually executes the mock
+    // and reports it; it is not labelled a live run.
+    let (code, stdout, _) = run_cli_full(&base, &["run", "--offline-mock", "--stream-jsonl"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"executed\":true"), "{stdout}");
+    assert!(stdout.contains("\"offline_mock\":true"), "{stdout}");
+    let (code, stdout, _) = run_cli_full(&base, &["run", "--offline-mock"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("OFFLINE MOCK RUN"), "{stdout}");
+    assert!(!stdout.contains("LIVE RUN"), "{stdout}");
+
+    // A bogus template writes nothing (no partial workspace whose
+    // retry then refuses as "already exists"), and an explicit
+    // missing --templates-dir is not silently ignored.
+    let (code, _, stderr) = run_cli_full(&base, &["init", "newproj", "-t", "bogus-template"]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("nothing was written"), "{stderr}");
+    assert!(!base.join("newproj").exists());
+    let (code, _, stderr) = run_cli_full(
+        &base,
+        &["init", "newproj", "--templates-dir", "no-such-dir"],
+    );
+    assert_eq!(code, 1, "{stderr}");
+    assert!(!base.join("newproj").exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

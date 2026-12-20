@@ -343,6 +343,18 @@ and the MCP-first agent binary.
   Wave 91 could not show whether an escalation happened live;
   now a zero is a measurement, not an absence. No harness
   behaviour change.
+- **First-touch surfaces fail closed (ADR-179):** a hostile pass
+  over the stranger/agent entry points found silent-success bugs,
+  now fixed: caller run ids are validated as file stems (a
+  `../` id can no longer write run files outside `.ai/agent_runs/`),
+  `--root` naming a file or missing directory refuses instead of
+  silently using the current workspace, `run --stream-jsonl` with
+  `--live`/`--offline-mock` actually executes and reports the real
+  outcome (plan previews state they executed nothing), unknown
+  `--profile` values and unknown/mistyped MCP arguments refuse
+  instead of being ignored, `--json` refusals outside a workspace
+  are JSON with `next_action: init_workspace`, and a bogus
+  `init --template` writes nothing.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
