@@ -679,7 +679,25 @@ fn probe_gate_tool(
     // rustup's own default.
     cmd.env("RUSTUP_AUTO_INSTALL", "0");
     va_core::quiet_command(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| {
+    // ADR-176 (CI-measured): ETXTBSY is transient — a tool
+    // binary being written/replaced (or a just-written script
+    // still open in a parallel process) refuses exec for
+    // milliseconds, and doctor called that a broken install
+    // needing repair. Retry the spawn briefly inside the
+    // probe bound; a tool still busy after that fails with
+    // the same classified shape as before.
+    let mut spawn_attempt = 0;
+    let spawned = loop {
+        match cmd.spawn() {
+            Ok(child) => break Ok(child),
+            Err(e) if cfg!(unix) && e.raw_os_error() == Some(26) && spawn_attempt < 40 => {
+                spawn_attempt += 1;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let mut child = spawned.map_err(|e| {
         let shape = match e.kind() {
             std::io::ErrorKind::PermissionDenied => {
                 "it is not executable by this user (permission denied)"
@@ -1517,6 +1535,22 @@ mod tests {
         let failure = probe_gate_tool(&silent, "cargo", "cargo check --all-targets", &root, 5_000)
             .unwrap_err();
         assert!(failure.contains("printed nothing"), "{failure}");
+
+        // ADR-176 (CI-measured ETXTBSY): a tool still open for
+        // writing refuses exec transiently; the probe retries
+        // inside its bound instead of calling the install
+        // broken. The writer closes after 150 ms, well inside
+        // the retry window.
+        let busy = write_tool("cargo-busy", "#!/bin/sh\necho 'cargo 1.100.0 (busy)'\n");
+        let writer = std::fs::OpenOptions::new().write(true).open(&busy).unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(writer);
+        });
+        let answered =
+            probe_gate_tool(&busy, "cargo", "cargo check --all-targets", &root, 5_000).unwrap();
+        assert_eq!(answered, "cargo 1.100.0 (busy)");
+        closer.join().unwrap();
 
         let hung = write_tool("cargo-hung", "#!/bin/sh\nsleep 30\n");
         let started = Instant::now();
