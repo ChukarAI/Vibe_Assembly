@@ -3,7 +3,6 @@
 //!
 //! Pure native Rust implementation mirroring `bin/allocate-models.js`.
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -60,23 +59,210 @@ pub struct AllocationResult {
     pub warnings: Vec<String>,
 }
 
+const MAX_KNOWLEDGE_BYTES: u64 = 256 * 1024;
+const MAX_KNOWLEDGE_MODELS: usize = 512;
+const MAX_ALIASES_PER_MODEL: usize = 32;
+const KNOWN_MODES: &[&str] = &["boss", "chat", "code", "debug", "agent"];
+
+fn has_control(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+/// Load and validate `.ai/model_knowledge.json`. The file is
+/// stranger-repo input: bounded, regular-file only, symlinked
+/// `.ai` or file refused, and every shape that used to apply
+/// silently (unknown mode/class, duplicate or ambiguous alias,
+/// empty name, zero context, control characters) refuses named
+/// instead of allocating on a misread table.
 pub fn load_knowledge(root: &Path) -> Result<ModelKnowledge, String> {
-    let p = if root.ends_with("model_knowledge.json") {
+    let direct = root.ends_with("model_knowledge.json");
+    let p = if direct {
         root.to_path_buf()
     } else {
         root.join(".ai").join("model_knowledge.json")
     };
-
+    if !direct {
+        let ai = root.join(".ai");
+        if let Ok(meta) = fs::symlink_metadata(&ai) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing symlinked {}: replace it with a real directory",
+                    ai.display()
+                ));
+            }
+        }
+    }
+    let meta =
+        fs::symlink_metadata(&p).map_err(|e| format!("Could not read {}: {}", p.display(), e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "Refusing {}: model knowledge must be a regular file, not a symlink or special file",
+            p.display()
+        ));
+    }
+    if meta.len() > MAX_KNOWLEDGE_BYTES {
+        return Err(format!(
+            "Refusing {}: {} bytes exceeds the {}-byte model-knowledge cap",
+            p.display(),
+            meta.len(),
+            MAX_KNOWLEDGE_BYTES
+        ));
+    }
     let content =
         fs::read_to_string(&p).map_err(|e| format!("Could not read {}: {}", p.display(), e))?;
-    serde_json::from_str(&content).map_err(|e| format!("Could not parse {}: {}", p.display(), e))
+    let mut knowledge: ModelKnowledge = serde_json::from_str(&content)
+        .map_err(|e| format!("Could not parse {}: {}", p.display(), e))?;
+    validate_knowledge(&mut knowledge).map_err(|e| format!("Invalid {}: {}", p.display(), e))?;
+    Ok(knowledge)
+}
+
+fn validate_knowledge(k: &mut ModelKnowledge) -> Result<(), String> {
+    if k.classes.is_empty() {
+        return Err("classes must not be empty".to_string());
+    }
+    for (class, desc) in &k.classes {
+        if class.trim().is_empty() || has_control(class) || has_control(desc) {
+            return Err(format!(
+                "class {class:?} is empty or carries control characters"
+            ));
+        }
+    }
+    if k.mode_requirements.is_empty() {
+        return Err("mode_requirements must not be empty".to_string());
+    }
+    // Legacy `hermes` key normalizes to `agent` (router.rs does
+    // the same); both present is ambiguous and refuses.
+    if k.mode_requirements.contains_key("hermes") {
+        if k.mode_requirements.contains_key("agent") {
+            return Err("mode_requirements has both \"hermes\" and \"agent\"".to_string());
+        }
+        let req = k.mode_requirements.remove("hermes").unwrap();
+        k.mode_requirements.insert("agent".to_string(), req);
+    }
+    for (mode, req) in &k.mode_requirements {
+        if !KNOWN_MODES.contains(&mode.as_str()) {
+            return Err(format!(
+                "unknown mode {mode:?} in mode_requirements (known: {})",
+                KNOWN_MODES.join(", ")
+            ));
+        }
+        if !k.classes.contains_key(&req.primary_class) {
+            return Err(format!(
+                "mode {mode:?} primary_class {:?} is not a declared class",
+                req.primary_class
+            ));
+        }
+        let mut seen_fallbacks: Vec<&str> = Vec::new();
+        for fallback in &req.fallback_classes {
+            if !k.classes.contains_key(fallback) {
+                return Err(format!(
+                    "mode {mode:?} fallback_class {fallback:?} is not a declared class"
+                ));
+            }
+            if fallback == &req.primary_class || seen_fallbacks.contains(&fallback.as_str()) {
+                return Err(format!(
+                    "mode {mode:?} fallback_classes repeats {fallback:?}"
+                ));
+            }
+            seen_fallbacks.push(fallback);
+        }
+        if req.why.as_deref().is_some_and(has_control) {
+            return Err(format!("mode {mode:?} why carries control characters"));
+        }
+    }
+    if k.models.len() > MAX_KNOWLEDGE_MODELS {
+        return Err(format!(
+            "{} models exceeds the {MAX_KNOWLEDGE_MODELS}-model cap",
+            k.models.len()
+        ));
+    }
+    let mut seen_names: Vec<String> = Vec::new();
+    let mut seen_keys: Vec<(String, String)> = Vec::new();
+    for model in &k.models {
+        if model.name.trim().is_empty() || has_control(&model.name) {
+            return Err("a model name is empty or carries control characters".to_string());
+        }
+        if !k.classes.contains_key(&model.class) {
+            return Err(format!(
+                "model {:?} class {:?} is not a declared class",
+                model.name, model.class
+            ));
+        }
+        if model
+            .context_tokens
+            .is_some_and(|n| n == 0 || n > 16_777_216)
+        {
+            return Err(format!(
+                "model {:?} context_tokens {:?} is outside 1..=16777216",
+                model.name, model.context_tokens
+            ));
+        }
+        if model.notes.as_deref().is_some_and(has_control) {
+            return Err(format!(
+                "model {:?} notes carry control characters",
+                model.name
+            ));
+        }
+        if model.aliases.len() > MAX_ALIASES_PER_MODEL {
+            return Err(format!(
+                "model {:?} has {} aliases, over the {MAX_ALIASES_PER_MODEL} cap",
+                model.name,
+                model.aliases.len()
+            ));
+        }
+        let norm_name = normalize_name(&model.name);
+        if norm_name.is_empty() || seen_names.contains(&norm_name) {
+            return Err(format!(
+                "duplicate or unmatchable model name {:?}",
+                model.name
+            ));
+        }
+        seen_names.push(norm_name);
+        for alias in &model.aliases {
+            if alias.trim().is_empty() || has_control(alias) {
+                return Err(format!(
+                    "model {:?} has an empty or control alias",
+                    model.name
+                ));
+            }
+            let key = normalize_name(alias);
+            if key.is_empty() {
+                return Err(format!(
+                    "model {:?} alias {alias:?} normalizes to nothing",
+                    model.name
+                ));
+            }
+            // The same alias claimed by two entries is ambiguous:
+            // longest-match would silently pick the first.
+            if let Some((_, owner)) = seen_keys.iter().find(|(k, _)| *k == key) {
+                if owner != &model.name {
+                    return Err(format!(
+                        "alias {alias:?} is claimed by both {owner:?} and {:?}",
+                        model.name
+                    ));
+                }
+            } else {
+                seen_keys.push((key, model.name.clone()));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn normalize_name(name: &str) -> String {
-    name.to_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '+' || *c == '-')
-        .collect()
+    // Separators become `-` (never vanish), so `anthropic/claude`
+    // and `claude_sonnet` keep their segment boundaries for the
+    // boundary-aware alias match below.
+    let mut out = String::with_capacity(name.len());
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '+' {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_string()
 }
 
 /// Match a user model string to a knowledge-base entry via aliases/substring.
@@ -86,15 +272,20 @@ pub fn classify_model(model_name: &str, knowledge: &ModelKnowledge) -> Classifie
 
     for model in &knowledge.models {
         let mut keys: Vec<String> = Vec::with_capacity(model.aliases.len() + 1);
-        keys.push(model.name.to_lowercase());
+        keys.push(normalize_name(&model.name));
         for a in &model.aliases {
             keys.push(normalize_name(a));
         }
 
         let mut match_len = 0;
         for k in keys {
-            let matched = norm.contains(&k) || (norm.len() >= 4 && k.contains(&norm));
-            if matched && k.len() > match_len {
+            // Boundary-aware: alias `r1` never matches `model-r10`
+            // or `xr1`, `gpt-5` never matches `gpt-5x`; a provider
+            // or version suffix still matches (`deepseek-r1:free`,
+            // `anthropic/claude-sonnet`). The old reverse-containment
+            // arm (`k.contains(norm)`) is gone: a fragment of an
+            // alias is not evidence for the whole entry.
+            if crate::knowledge::boundary_contains(&norm, &k) && k.len() > match_len {
                 match_len = k.len();
             }
         }
@@ -121,19 +312,30 @@ pub fn classify_model(model_name: &str, knowledge: &ModelKnowledge) -> Classifie
         };
     }
 
-    // Heuristics sweep for unknown names
-    let reason_re = Regex::new(r"r\d|reason|think").unwrap();
-    let coder_re = Regex::new(r"cod(e|er)|dev").unwrap();
-    let fast_re = Regex::new(r"flash|nano|mini|lite|turbo|haiku").unwrap();
-    let flagship_re = Regex::new(r"pro|ultra|opus|max|flagship").unwrap();
-
-    let class = if reason_re.is_match(&norm) {
+    // Heuristics sweep for unknown names: whole-segment tags only,
+    // so `product` is not flagship (`pro`), `minimum` is not fast
+    // (`mini`), `elite` is not fast (`lite`), `device` is not a
+    // coder (`dev`), and `maximum` is not flagship (`max`).
+    let segments: Vec<&str> = norm.split(['-', '.']).collect();
+    let has_tag = |tags: &[&str]| segments.iter().any(|seg| tags.contains(seg));
+    let reasoner = has_tag(&["reason", "reasoner", "reasoning", "think", "thinking"])
+        || segments
+            .iter()
+            .any(|seg| seg.len() > 8 && seg.ends_with("reasoner"))
+        || segments.iter().any(|seg| {
+            seg.len() >= 2 && seg.starts_with('r') && seg[1..].chars().all(|c| c.is_ascii_digit())
+        });
+    let class = if reasoner {
         "reasoner"
-    } else if coder_re.is_match(&norm) {
+    } else if has_tag(&["code", "coder", "coding", "dev"])
+        || segments
+            .iter()
+            .any(|seg| seg.len() > 5 && seg.ends_with("coder"))
+    {
         "coder"
-    } else if fast_re.is_match(&norm) {
+    } else if has_tag(&["flash", "nano", "mini", "lite", "turbo", "haiku"]) {
         "fast"
-    } else if flagship_re.is_match(&norm) {
+    } else if has_tag(&["pro", "ultra", "opus", "max", "flagship"]) {
         "flagship"
     } else {
         "workhorse"
@@ -157,8 +359,39 @@ pub fn allocate(
     locked: &BTreeMap<String, String>,
 ) -> AllocationResult {
     let mut warnings = Vec::new();
-    let classified: Vec<ClassifiedModel> =
-        combo.iter().map(|m| classify_model(m, knowledge)).collect();
+    // Blank, control-character, oversize, and duplicate combo
+    // entries are not models: never assigned, and a duplicate
+    // never counts as a second distinct model.
+    let mut seen_combo: Vec<&str> = Vec::new();
+    let classified: Vec<ClassifiedModel> = combo
+        .iter()
+        .filter(|m| {
+            let id = m.trim();
+            !id.is_empty() && id.len() <= 512 && !has_control(id) && !seen_combo.contains(&id) && {
+                seen_combo.push(id);
+                true
+            }
+        })
+        .map(|m| classify_model(m.trim(), knowledge))
+        .collect();
+    for mode in locked.keys() {
+        let canonical = if mode == "hermes" {
+            "agent"
+        } else {
+            mode.as_str()
+        };
+        if !knowledge.mode_requirements.contains_key(canonical) {
+            warnings.push(format!(
+                "lock for unknown mode \"{mode}\" ignored - known modes: {}",
+                knowledge
+                    .mode_requirements
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
 
     let mut by_class: BTreeMap<String, Vec<ClassifiedModel>> = BTreeMap::new();
     for c in &classified {
@@ -179,7 +412,10 @@ pub fn allocate(
 
     // Explicit user locks win first
     for mode in knowledge.mode_requirements.keys() {
-        if let Some(lock_target) = locked.get(mode) {
+        let lock_target = locked
+            .get(mode)
+            .or_else(|| (mode == "agent").then(|| locked.get("hermes")).flatten());
+        if let Some(lock_target) = lock_target {
             if let Some(found) = classified.iter().find(|c| &c.raw == lock_target) {
                 assignments.insert(
                     mode.clone(),
@@ -190,6 +426,12 @@ pub fn allocate(
                         locked: true,
                     },
                 );
+                if assignments.values().any(|a| a.model == found.raw) {
+                    warnings.push(format!(
+                        "lock for {mode} shares \"{}\" with another locked mode.",
+                        found.raw
+                    ));
+                }
                 used.insert(found.raw.clone());
             } else {
                 warnings.push(format!(
@@ -455,5 +697,135 @@ mod tests {
         let kb = sample_knowledge();
         let r = allocate(&[], &kb, &BTreeMap::new());
         assert_eq!(r.assignments.len(), 0);
+    }
+    #[test]
+    fn alias_match_needs_a_boundary() {
+        let kb = sample_knowledge();
+        // r1 glued inside a longer segment is not DeepSeek R.
+        assert!(!classify_model("model-r10", &kb).matched);
+        assert!(!classify_model("xr1-model", &kb).matched);
+        assert!(classify_model("provider/deepseek-r1:free", &kb).matched);
+        assert_eq!(
+            classify_model("provider/deepseek-r1:free", &kb).class,
+            "reasoner"
+        );
+        // A fragment of an alias is not evidence for the entry.
+        assert!(!classify_model("deepseek", &kb).matched);
+    }
+
+    #[test]
+    fn heuristic_tags_are_whole_segments() {
+        let kb = sample_knowledge();
+        for (name, class) in [
+            ("product-maximum", "workhorse"),
+            ("minimum-elite-device", "workhorse"),
+            ("model-r2", "reasoner"),
+            ("model-pro", "flagship"),
+            ("model-mini", "fast"),
+        ] {
+            let c = classify_model(name, &kb);
+            assert_eq!(c.class, class, "{name}");
+            assert!(!c.matched, "{name}");
+        }
+    }
+
+    #[test]
+    fn allocate_skips_blank_duplicate_and_unknown_locks_warn() {
+        let kb = sample_knowledge();
+        let combo = vec![
+            "".to_string(),
+            "llama-4-scout".to_string(),
+            "llama-4-scout".to_string(),
+        ];
+        let mut locked = BTreeMap::new();
+        locked.insert("judge".to_string(), "llama-4-scout".to_string());
+        locked.insert("hermes".to_string(), "llama-4-scout".to_string());
+        let r = allocate(&combo, &kb, &locked);
+        assert_eq!(r.assignments.len(), 5);
+        assert!(r.assignments.values().all(|a| a.model == "llama-4-scout"));
+        assert!(r.unassigned.is_empty(), "{:?}", r.unassigned);
+        assert!(
+            r.warnings.iter().any(|w| w.contains("unknown mode")),
+            "{:?}",
+            r.warnings
+        );
+        // The legacy hermes lock lands on agent.
+        assert!(r.assignments["agent"].locked);
+    }
+
+    fn write_knowledge(tag: &str, body: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("va-alloc-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".ai")).unwrap();
+        fs::write(dir.join(".ai").join("model_knowledge.json"), body).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_knowledge_validates_the_table() {
+        let good = r#"{"classes":{"fast":"f"},"mode_requirements":{"chat":{"primary_class":"fast","fallback_classes":[]}},"models":[{"name":"M","aliases":["m1"],"class":"fast","context_tokens":128000}]}"#;
+        let dir = write_knowledge("good", good);
+        assert!(load_knowledge(&dir).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+
+        for (tag, body, needle) in [
+            (
+                "unknown-mode",
+                r#"{"classes":{"fast":"f"},"mode_requirements":{"judge":{"primary_class":"fast","fallback_classes":[]}},"models":[]}"#,
+                "unknown mode",
+            ),
+            (
+                "unknown-class",
+                r#"{"classes":{"fast":"f"},"mode_requirements":{"chat":{"primary_class":"nope","fallback_classes":[]}},"models":[]}"#,
+                "not a declared class",
+            ),
+            (
+                "dup-alias",
+                r#"{"classes":{"fast":"f","coder":"c"},"mode_requirements":{"chat":{"primary_class":"fast","fallback_classes":[]}},"models":[{"name":"A","aliases":["x1"],"class":"fast"},{"name":"B","aliases":["x1"],"class":"coder"}]}"#,
+                "claimed by both",
+            ),
+            (
+                "zero-context",
+                r#"{"classes":{"fast":"f"},"mode_requirements":{"chat":{"primary_class":"fast","fallback_classes":[]}},"models":[{"name":"A","aliases":[],"class":"fast","context_tokens":0}]}"#,
+                "context_tokens",
+            ),
+        ] {
+            let dir = write_knowledge(tag, body);
+            let err = load_knowledge(&dir).unwrap_err();
+            assert!(err.contains(needle), "{tag}: {err}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_knowledge_refuses_symlink_and_oversize() {
+        let dir = write_knowledge("link", "{}");
+        let target = dir.join("elsewhere.json");
+        fs::write(&target, "{}").unwrap();
+        let link = dir.join(".ai").join("model_knowledge.json");
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(load_knowledge(&dir).unwrap_err().contains("regular file"));
+        let _ = fs::remove_dir_all(&dir);
+
+        let big = " ".repeat((MAX_KNOWLEDGE_BYTES + 1) as usize);
+        let dir = write_knowledge("big", &big);
+        assert!(load_knowledge(&dir).unwrap_err().contains("cap"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seeded_knowledge_classifies_flagships_honestly() {
+        // The shipped table (init seeds it verbatim): generic
+        // family aliases used to claim claude-opus as coder and
+        // gemini-2.5-pro as fast.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let kb = load_knowledge(&root).expect("seeded knowledge validates");
+        assert_eq!(classify_model("claude-opus-4.6", &kb).class, "flagship");
+        assert_eq!(classify_model("gemini-2.5-pro", &kb).class, "flagship");
+        assert_eq!(classify_model("gemini-2.5-flash", &kb).class, "fast");
+        assert_eq!(classify_model("deepseek-r2", &kb).class, "reasoner");
+        assert_eq!(classify_model("gpt-5-mini", &kb).class, "fast");
     }
 }

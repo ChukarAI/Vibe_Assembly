@@ -56,10 +56,17 @@ fn is_passing_test(trimmed: &str) -> bool {
 }
 
 fn is_diagnostic_header(trimmed: &str) -> bool {
-    trimmed.starts_with("error")
-        || trimmed.starts_with("warning")
-        || trimmed.contains(": error")
-        || trimmed.contains(": warning")
+    // Exact header shapes only: `errors found: ...` and
+    // `warningless ...` are ordinary output, never collapsed as
+    // duplicate diagnostics.
+    trimmed.starts_with("error:")
+        || trimmed.starts_with("error[")
+        || trimmed.starts_with("warning:")
+        || trimmed.starts_with("warning[")
+        || trimmed.contains(": error:")
+        || trimmed.contains(": error[")
+        || trimmed.contains(": warning:")
+        || trimmed.contains(": warning[")
         || trimmed.starts_with("note:")
         || trimmed.starts_with("help:")
 }
@@ -132,7 +139,7 @@ pub fn compress_tool_output(text: &str) -> (String, usize) {
         if line.len() >= 8 && out.last().is_some_and(|l| l == line) {
             let mut run = 1usize;
             while let Some(next) = lines.peek() {
-                if *next != line {
+                if next.rsplit('\r').next().unwrap_or(next) != line {
                     break;
                 }
                 lines.next();
@@ -159,25 +166,86 @@ pub fn compress_tool_output(text: &str) -> (String, usize) {
 }
 
 fn spill_original(text: &str, spill_dir: &Path) -> Option<PathBuf> {
+    // A stranger repo can plant `.ai/gate_output` (or `.ai`
+    // itself) as a symlink: never spill gate output through it,
+    // and never truncate a symlinked or special spill file.
+    if let Some(parent) = spill_dir.parent() {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(spill_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
     std::fs::create_dir_all(spill_dir).ok()?;
     let name = format!("gate-output-{:016x}.txt", hash_file(text));
     let path = spill_dir.join(&name);
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        if existing == text {
-            return Some(path);
+    match write_spill_file(&path, text) {
+        SpillWrite::Written | SpillWrite::AlreadySame => Some(path),
+        SpillWrite::Collision => {
+            // Hash collision with different content: never
+            // overwrite another output's recovery file. The
+            // length-suffixed name gets the same treatment; a
+            // second collision refuses the pointer entirely.
+            let alt = spill_dir.join(format!(
+                "gate-output-{:016x}-{}.txt",
+                hash_file(text),
+                text.len()
+            ));
+            match write_spill_file(&alt, text) {
+                SpillWrite::Written | SpillWrite::AlreadySame => Some(alt),
+                SpillWrite::Collision | SpillWrite::Refused => None,
+            }
         }
-        // Hash collision with different content: never overwrite
-        // another output's recovery file.
-        let alt = spill_dir.join(format!(
-            "gate-output-{:016x}-{}.txt",
-            hash_file(text),
-            text.len()
-        ));
-        std::fs::write(&alt, text).ok()?;
-        return Some(alt);
+        SpillWrite::Refused => None,
     }
-    std::fs::write(&path, text).ok()?;
-    Some(path)
+}
+
+enum SpillWrite {
+    Written,
+    AlreadySame,
+    Collision,
+    Refused,
+}
+
+fn write_spill_file(path: &Path, text: &str) -> SpillWrite {
+    use std::io::Write;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return SpillWrite::Refused;
+        }
+        return match std::fs::read_to_string(path) {
+            Ok(existing) if existing == text => SpillWrite::AlreadySame,
+            Ok(_) => SpillWrite::Collision,
+            // Unreadable or invalid UTF-8: never truncate it.
+            Err(_) => SpillWrite::Refused,
+        };
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(mut file) => match file.write_all(text.as_bytes()) {
+            Ok(()) => SpillWrite::Written,
+            Err(_) => SpillWrite::Refused,
+        },
+        // Lost a create race: re-check what landed there.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            match std::fs::read_to_string(path) {
+                Ok(existing) if existing == text => SpillWrite::AlreadySame,
+                _ => SpillWrite::Refused,
+            }
+        }
+        Err(_) => SpillWrite::Refused,
+    }
 }
 
 /// Render gate/tool output for a prompt within `max_bytes`:
@@ -191,6 +259,19 @@ pub fn render_gate_output(text: &str, max_bytes: usize, spill_dir: &Path) -> Com
     if text.len() <= max_bytes && saving < MIN_SAVING_BYTES {
         return CompressedOutput {
             text: text.to_string(),
+            original_bytes: text.len(),
+            collapsed_lines: 0,
+            spill_path: None,
+        };
+    }
+    // The pointer itself must fit the budget: a very long
+    // workspace path would otherwise blow the prompt cap the
+    // caller set. Too small a budget renders the ADR-080
+    // truncation with no pointer claim instead.
+    let pointer_len = spill_dir.as_os_str().len() + 128;
+    if pointer_len > max_bytes {
+        return CompressedOutput {
+            text: truncate_observation(text, max_bytes),
             original_bytes: text.len(),
             collapsed_lines: 0,
             spill_path: None,
@@ -322,6 +403,61 @@ mod tests {
         let rendered = render_gate_output(&text, 1024, &dir);
         assert!(rendered.text.len() <= 1024 + 160, "{}", rendered.text.len());
         assert!(rendered.spill_path.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn ordinary_error_words_are_not_diagnostic_headers() {
+        let text = "errors found in the widget subsystem today\n\
+                    first separator line of output\n\
+                    errors found in the widget subsystem today\n\
+                    warningless build output line here ok\n\
+                    second separator line of output\n\
+                    warningless build output line here ok\n";
+        let (out, _) = compress_tool_output(text);
+        assert_eq!(out.matches("errors found").count(), 2, "{out}");
+        assert!(!out.contains("duplicate diagnostic"), "{out}");
+        // Real headers still collapse.
+        let real = "error[E0308]: mismatched types in the widget\n\
+                    error[E0308]: mismatched types in the widget\n";
+        let (out, _) = compress_tool_output(real);
+        assert_eq!(out.matches("error[E0308]").count(), 1, "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_refuses_symlinked_dir_and_file() {
+        let dir = temp_dir("symlink");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let link_dir = dir.join("gate_output");
+        std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+        let text = "   Compiling a v0.1.0\n".repeat(50) + "error: boom\n";
+        let rendered = render_gate_output(&text, 4096, &link_dir);
+        assert!(rendered.spill_path.is_none());
+        assert!(!rendered.text.contains("re-fetch"), "{}", rendered.text);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        // A symlinked spill file is never truncated.
+        let spill_dir = dir.join("real");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let name = format!("gate-output-{:016x}.txt", hash_file(&text));
+        std::os::unix::fs::symlink(&victim, spill_dir.join(name)).unwrap();
+        let rendered = render_gate_output(&text, 4096, &spill_dir);
+        assert!(rendered.spill_path.is_none());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tiny_budget_never_carries_an_over_budget_pointer() {
+        let dir = temp_dir("tiny");
+        let text = "   Compiling a v0.1.0\n".repeat(200);
+        let rendered = render_gate_output(&text, 64, &dir);
+        assert!(rendered.spill_path.is_none());
+        assert!(!rendered.text.contains("re-fetch"), "{}", rendered.text);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

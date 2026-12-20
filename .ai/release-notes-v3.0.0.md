@@ -492,6 +492,24 @@ and the MCP-first agent binary.
   marker matches the workspace guard that enforces it, and
   `init --json` joins the structured flow with a `next_action`
   naming the exact doctor command.
+- **Model-identity + gate-spill + terminal hunt (ADR-190):**
+  model names a Router or a stranger repo hands the harness no
+  longer misclaim capability. `gpt-5-mini` scores as the mini
+  model it is, not the `gpt-5` flagship; glued or fragment names
+  (`notgpt-5`, `claude-sonnetish`) claim no curated benchmark;
+  `product`, `maximum`, and `model-r10` earn no tag boosts;
+  a `model-0.5m` parameter count claims no context window; and
+  blank or duplicate catalogue ids never fill a role. The
+  offline knowledge table is validated on load: an unknown
+  mode or class, an alias claimed by two entries, or a
+  symlinked table refuses with the fix named, and the seeded
+  table no longer classifies claude-opus as a coder or
+  gemini-2.5-pro as fast. Gate-output recovery files are never
+  written through a symlink or over another output's spill,
+  ordinary `errors found:` lines survive compression, and
+  queue/TUI text from a stranger repo or Router is stripped of
+  terminal-escape and bidi forgeries (NO_COLOR and TERM=dumb
+  honored).
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

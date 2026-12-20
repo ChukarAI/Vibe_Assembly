@@ -15,7 +15,7 @@ use va_core::runtime::{detect_system_specs, HardwareProfile, StorageMode};
 use va_core::state::Workspace;
 use va_harness::session::{ContextWindowConfig, Session};
 
-use crate::render::{role_icon, Palette};
+use crate::render::{role_icon, sanitize_terminal_text, Palette};
 
 pub fn run_tui(
     root: &Path,
@@ -168,7 +168,12 @@ fn render_dashboard(
         p.reset,
         language.resolve(root).label()
     );
-    println!("   {}Model:{}       {}", p.dim, p.reset, active_model);
+    println!(
+        "   {}Model:{}       {}",
+        p.dim,
+        p.reset,
+        sanitize_terminal_text(&active_model)
+    );
     println!(
         "   {}Context:{}     {}% of {}-token window  {}{}{}  ({} tokens, {} auto-compaction(s))",
         p.dim,
@@ -233,11 +238,21 @@ fn render_dashboard(
         p.bold, p.reset
     );
     let (conn_label, models) = if gateway.is_live() {
-        let label = format!("{}🟢 LIVE ({}){}", p.green, gateway.source, p.reset);
+        let label = format!(
+            "{}🟢 LIVE ({}){}",
+            p.green,
+            sanitize_terminal_text(&gateway.source),
+            p.reset
+        );
         (label, gateway.model_names())
     } else {
         let reason = gateway.detail.as_deref().unwrap_or("offline fallback");
-        let label = format!("{}⚠ OFFLINE ({}){}", p.yellow, reason, p.reset);
+        let label = format!(
+            "{}⚠ OFFLINE ({}){}",
+            p.yellow,
+            sanitize_terminal_text(reason),
+            p.reset
+        );
         let fallback_models = vec![
             "claude-opus".into(),
             "qwen3-coder".into(),
@@ -264,7 +279,7 @@ fn render_dashboard(
             a.role.as_str(),
             role_icon(a.role.as_str()),
             p.bold,
-            a.model,
+            sanitize_terminal_text(&a.model),
             p.reset,
             a.score,
             a.role.as_str()
@@ -291,9 +306,19 @@ fn render_dashboard(
         p.reset,
         session.len()
     );
-    println!("   {}Head Node:{}     {:?}", p.dim, p.reset, session.head());
+    println!(
+        "   {}Head Node:{}     {}",
+        p.dim,
+        p.reset,
+        sanitize_terminal_text(&format!("{:?}", session.head()))
+    );
     let path = session.current_path().unwrap_or_default();
-    println!("   {}Active Branch:{} {:?}", p.dim, p.reset, path);
+    println!(
+        "   {}Active Branch:{} {}",
+        p.dim,
+        p.reset,
+        sanitize_terminal_text(&format!("{path:?}"))
+    );
 
     let cost_micros = session.total_cost_micros();
     let cost_usd = cost_micros as f64 / 1_000_000.0;
@@ -340,10 +365,17 @@ fn render_dashboard(
     if let Some(wave) = &ws.active_task.wave_name {
         println!();
         println!(" {}📋 WORKSPACE CONTRACT STATUS{}", p.bold, p.reset);
-        println!("   {}Active Wave:{}   {}", p.dim, p.reset, wave);
         println!(
-            "   {}Active Ticket:{} {:?}",
-            p.dim, p.reset, ws.active_task.active_id
+            "   {}Active Wave:{}   {}",
+            p.dim,
+            p.reset,
+            sanitize_terminal_text(wave)
+        );
+        println!(
+            "   {}Active Ticket:{} {}",
+            p.dim,
+            p.reset,
+            sanitize_terminal_text(&format!("{:?}", ws.active_task.active_id))
         );
         println!(
             "   {}Remaining:{}     {} ticket(s) in queue",

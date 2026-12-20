@@ -16,7 +16,7 @@
 use serde::Serialize;
 
 use crate::agent_roles::is_free_model;
-use crate::knowledge::{normalize, score_model, Role};
+use crate::knowledge::{context_evidence_tokens, score_model, Role};
 use crate::router_client::GatewayModel;
 
 /// Context window from name evidence only: an explicit size marker
@@ -24,44 +24,7 @@ use crate::router_client::GatewayModel;
 /// when the id carries no evidence — the knowledge table's 128k fallback
 /// for unknown names is a guess and must never be reported as metadata.
 pub fn curated_context_tokens(id: &str) -> Option<usize> {
-    let norm = normalize(id);
-    for token in norm.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if let Some(num) = token.strip_suffix('k') {
-            if let Ok(n) = num.parse::<usize>() {
-                if (4..=2_000).contains(&n) {
-                    return Some(n * 1024);
-                }
-            }
-        }
-        if let Some(num) = token.strip_suffix('m') {
-            if let Ok(n) = num.parse::<usize>() {
-                if (1..=10).contains(&n) {
-                    return Some(n * 1_048_576);
-                }
-            }
-        }
-        if let Ok(n) = token.parse::<usize>() {
-            if (32_000..=2_000_000).contains(&n) {
-                return Some(n);
-            }
-        }
-    }
-    if norm.contains("claude") {
-        return Some(200_000);
-    }
-    if norm.contains("gemini") {
-        return Some(1_048_576);
-    }
-    if norm.contains("kimi") || norm.contains("nemotron") {
-        return Some(262_144);
-    }
-    if norm.contains("gpt") || norm.contains("o1") || norm.contains("o3") {
-        return Some(128_000);
-    }
-    if norm.contains("deepseek") || norm.contains("qwen") || norm.contains("llama") {
-        return Some(128_000);
-    }
-    None
+    context_evidence_tokens(id)
 }
 
 /// One model's metadata: live Router facts plus labelled curated
@@ -153,8 +116,26 @@ pub fn recommend(
     advertised: &[GatewayModel],
     top_n: usize,
 ) -> Vec<ModelRecommendation> {
-    let mut scored: Vec<(f32, bool, usize, &GatewayModel)> = advertised
+    // Duplicate, blank, control-character, and oversize ids from a
+    // hostile catalogue never rank twice (or at all).
+    let mut seen_ids: Vec<&str> = Vec::new();
+    let pool: Vec<&GatewayModel> = advertised
         .iter()
+        .filter(|m| {
+            let id = m.id.trim();
+            !id.is_empty()
+                && id.len() <= 512
+                && !id.chars().any(char::is_control)
+                && !seen_ids.contains(&id)
+                && {
+                    seen_ids.push(id);
+                    true
+                }
+        })
+        .collect();
+    let mut scored: Vec<(f32, bool, usize, &GatewayModel)> = pool
+        .iter()
+        .copied()
         .map(|m| {
             let fitness = score_model(&m.id, 0.5);
             (
@@ -336,5 +317,24 @@ mod tests {
         let list = advertised();
         assert_eq!(recommend(&Role::Code, &list, 2).len(), 2);
         assert!(recommend(&Role::Code, &[], 5).is_empty());
+    }
+    #[test]
+    fn curated_context_shares_the_evidence_rule() {
+        assert_eq!(curated_context_tokens("model-0.5m"), None);
+        assert_eq!(curated_context_tokens("notclaude-xyz"), None);
+        assert_eq!(curated_context_tokens("model-262144"), Some(262_144));
+    }
+
+    #[test]
+    fn recommendations_skip_duplicate_and_blank_ids() {
+        let mut pool = advertised();
+        pool.push(pool[0].clone());
+        pool.push(GatewayModel {
+            id: "  ".to_string(),
+            ..Default::default()
+        });
+        let recs = recommend(&Role::Boss, &pool, 10);
+        assert_eq!(recs.len(), 4);
+        assert_eq!(recs.iter().filter(|r| r.id == "gpt-5.2").count(), 1);
     }
 }

@@ -5124,7 +5124,6 @@ dependencies = [
 name = "va-core"
 version = "2.9.0"
 dependencies = [
- "regex",
  "serde",
  "serde_json",
 ]
@@ -5142,7 +5141,6 @@ dependencies = [
 name = "va-harness"
 version = "2.9.0"
 dependencies = [
- "regex",
  "serde",
  "serde_json",
  "va-core",

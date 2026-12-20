@@ -289,6 +289,20 @@ sync stays labelled beta and the bundle moves as a file.
   found init was the one subcommand without --json, now
   structured with next_action on both binaries. Release notes
   and this plan current to ADR-189.
+- **Wave 105, DONE (ADR-190):** hostile hunt on model identity,
+  gate-output spill, and terminal rendering: `gpt-5-mini` no
+  longer claims the `gpt-5` flagship benchmark, glued/fragment
+  names claim no curated data, tags are whole segments,
+  baselines clamp, decimal parameter counts claim no context
+  window, blank/duplicate ids never fill a role; the knowledge
+  table loads bounded and validated (unknown mode/class,
+  duplicate alias, symlinks refuse named) and the seeded table
+  no longer calls claude-opus a coder or gemini-2.5-pro fast;
+  gate-output spill refuses symlinks and never overwrites a
+  recovery file, ordinary `errors found:` lines are not
+  diagnostics; queue/TUI text is stripped of terminal and bidi
+  forgeries and NO_COLOR/TERM=dumb are honored. Release notes
+  and this plan current to ADR-190.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a
