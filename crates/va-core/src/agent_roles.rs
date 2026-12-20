@@ -131,12 +131,15 @@ pub const DEFAULT_MAX_DEPTH: u32 = 1;
 pub const DEFAULT_MAX_COST_MICROS: u64 = 1_000_000;
 /// Default per-step transport-retry wall-clock budget (ADR-091):
 /// same-model retries and fallback candidates together may wait
-/// at most this long in one step. The first attempt of each
-/// completion is never charged, so a legitimately slow model
-/// keeps its full per-call timeout; the budget bounds only the
-/// burn after a failure. 180 s equals one default call timeout:
-/// worst case one completion waits first-attempt + one budget
-/// (360 s at defaults) instead of first + retry + fallback +
+/// at most this long in one step. Wave 82: a first attempt with
+/// untried fallbacks behind it is capped at its fair share of
+/// this budget (45 s at defaults with 4 candidates) and charged
+/// only when it fails, so one hung primary cannot burn the
+/// whole budget before the chain runs; a successful first
+/// attempt and a single-candidate first attempt stay uncharged
+/// at the full per-call timeout. 180 s equals one default call
+/// timeout: worst case one hanging chain waits about one budget
+/// in total instead of first + retry + fallback +
 /// fallback-retry (720 s, the wave-10 live-eval burn).
 pub const DEFAULT_TRANSPORT_RETRY_BUDGET_MS: u64 = 180_000;
 /// Bounds for an explicit `transport_retry_budget_ms` limit,

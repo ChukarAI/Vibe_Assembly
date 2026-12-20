@@ -127,7 +127,14 @@ sync stays labelled beta and the bundle moves as a file.
 - **Wave 80, DONE (ADR-165):** MCP workspace parity: bound tools
   refuse outside a workspace with `next_action: init_workspace`
   creating nothing, discovery tools work anywhere, workspace
-  discovered per call. Release notes and this plan current to ADR-165.
+  discovered per call.
+- **Wave 81, DONE (ADR-166):** progressive disclosure: slim MCP
+  `tools/list` (29,276 B -> 9,309 B), full detail on demand via
+  `vibe_assembly_tool_detail`, fail-closed unknown names.
+- **Wave 82, DONE (ADR-167):** first attempt joins the transport
+  fair share: hung primary capped at ceil(budget/candidates) and
+  charged only on failure, so the fallback chain actually runs.
+  Release notes and this plan current to ADR-167.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.

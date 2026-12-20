@@ -390,8 +390,10 @@ pub enum AgentEventKind {
     /// answer, so the run stopped instead of placing another
     /// attempt. `spent_ms` is the measured retry/fallback wait;
     /// `detail` names the models tried and the last failure.
-    /// The first attempt of each completion is never charged:
-    /// a legitimately slow model keeps its full call timeout.
+    /// A successful first attempt is never charged; a failed
+    /// first attempt with a chain behind it counts its fair
+    /// share (wave 82), and a single-candidate first attempt
+    /// keeps its full call timeout.
     TransportRetryBudgetExhausted {
         role: String,
         budget_ms: u64,

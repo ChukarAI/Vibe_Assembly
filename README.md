@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1147 tests in the workspace (1145 passing locally; the 2
+**Current status:** 1148 tests in the workspace (1146 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -710,9 +710,13 @@ run time. Fallback never applies to `scope_denied`, `cost_exceeded`, or
 validation errors. Transport retries and fallbacks together wait at most
 `limits.transport_retry_budget_ms` per step (default 180000, settable via
 `roles-set --transport-retry-budget-ms <10000..=600000>` or the MCP roles
-tool); each charged attempt is capped at a fair share of the remaining
-budget over the candidates still untried, so one hung fallback cannot eat
-the whole budget and starve the rest of the chain (ADR-151). A run that
+tool); each attempt with untried candidates behind it, the first
+included, is capped at a fair share of the budget over the candidates
+still untried (180000 / 4 candidates = 45000 ms at defaults; a failed
+first attempt is charged, a slow first success is not, and a
+single-candidate first attempt keeps its full call timeout), so one
+hung model cannot eat the whole budget and starve the rest of the
+chain (ADR-151, ADR-167). A run that
 still dies on transport stops as `transport_retry_budget_exhausted` with
 `next_action: resume_with_different_model` — patched work stays patched,
 and the detail names the exact model/budget command before `resume`.
@@ -945,7 +949,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1110 tests (1108 passing locally; 2 pre-existing sandbox
+Current workspace: **1148 tests (1146 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

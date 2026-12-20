@@ -226,10 +226,15 @@ pub struct LivePlannerConfig {
     pub role_call_timeout_ms: BTreeMap<String, u64>,
     /// Per-step transport-retry wall-clock budget, milliseconds
     /// (ADR-091): same-model retries and fallback candidates in
-    /// one step together wait at most this long. The first
-    /// attempt of each completion is never charged. Filled from
-    /// the role map's `limits.transport_retry_budget_ms` by the
-    /// run/eval layers; the default is one default call timeout.
+    /// one step together wait at most this long. A first attempt
+    /// with untried candidates behind it is capped at its fair
+    /// share of this budget and charged only when it fails, so a
+    /// hung primary cannot burn the whole budget before the
+    /// fallback chain runs (wave 82); a successful first attempt
+    /// and a single-candidate first attempt stay uncharged.
+    /// Filled from the role map's
+    /// `limits.transport_retry_budget_ms` by the run/eval
+    /// layers; the default is one default call timeout.
     pub transport_retry_budget_ms: u64,
     /// Graph test-selection opt-out (ADR-099): true = always
     /// run the full suite alone, never a selected-first pass.
@@ -439,16 +444,65 @@ fn slow_model_timeout_skips_retry(observed_ms: Option<u64>) -> bool {
 /// identical to ADR-091. Successful role-run max latencies in
 /// the same artifacts: median 6.4 s, 39/40 at most 21.6 s, one
 /// 41.5 s — a default-budget share (180 s / 4..2 candidates =
-/// 45..90 s) sits above all of them, and the first attempt of
-/// each completion stays uncharged at its full call timeout,
-/// so a legitimately slow model is still never shrunk on its
-/// first try. Candidates the ADR-138 context assertion will
-/// skip still count in the divisor (unknowable before their
-/// turn): the share only ever shrinks, never grows past the
-/// budget — fail-closed.
+/// 45..90 s) sits above all of them. Wave 80 measured the
+/// hole ADR-151 left: the *first* attempt stayed uncharged at
+/// its full call timeout, so one hung primary burned 182,691 ms
+/// before any fallback was tried and the chain then died
+/// `transport_retry_budget_exhausted` with correctable work
+/// stranded. The first attempt now joins the fair share when
+/// untried candidates stand behind it (see
+/// `transport_attempt_cap_ms`); a single-candidate first
+/// attempt keeps its full call timeout, so a legitimately slow
+/// model with no chain behind it is still never shrunk.
+/// Candidates the ADR-138 context assertion will skip still
+/// count in the divisor (unknowable before their turn): the
+/// share only ever shrinks, never grows past the budget —
+/// fail-closed.
 fn transport_fair_share_timeout_ms(remaining_budget_ms: u64, candidates_left: usize) -> u64 {
     let left = (candidates_left.max(1)) as u64;
     remaining_budget_ms.div_ceil(left)
+}
+
+/// Wave-81 per-attempt transport cap: the timeout ceiling one
+/// attempt may not exceed, or `None` for no cap beyond the
+/// configured call timeout. With untried candidates behind the
+/// current one (`candidates_left > 1`) every attempt — first,
+/// same-model retry, fallback — is capped at a fair share, so
+/// one hung candidate cannot burn the budget the rest of the
+/// chain needs. The first attempt's share is taken from the
+/// *full* step budget, not the remainder: retry spend by an
+/// earlier completion in the same step must not strangle a new
+/// completion's primary to milliseconds, and a first attempt
+/// that succeeds is never charged, so the share only bounds
+/// the hang, never a slow success inside it. Charged attempts
+/// share what remains of the step budget (ADR-151 unchanged).
+/// The last candidate's charged attempt keeps the whole
+/// remainder, and a single-candidate first attempt is uncapped
+/// (ADR-091 byte-identical: no chain exists to protect). The
+/// tradeoff, stated: a primary that would have answered after
+/// its share (45 s at defaults with 4 candidates — above every
+/// successful max latency ADR-151 measured) is cut and the
+/// chain moves on; raising `transport_retry_budget_ms` raises
+/// every share with it.
+fn transport_attempt_cap_ms(
+    budget_ms: u64,
+    spent_ms: u64,
+    candidates_left: usize,
+    first_attempt: bool,
+) -> Option<u64> {
+    let remaining_ms = budget_ms.saturating_sub(spent_ms);
+    if candidates_left > 1 {
+        let basis_ms = if first_attempt {
+            budget_ms
+        } else {
+            remaining_ms
+        };
+        Some(transport_fair_share_timeout_ms(basis_ms, candidates_left).max(1))
+    } else if first_attempt {
+        None
+    } else {
+        Some(remaining_ms.max(1))
+    }
 }
 
 /// One block the Boss wants Code to rewrite.
@@ -3074,10 +3128,11 @@ impl LiveRouterPlanner {
             }
         }
         // ADR-091: the transport-retry budget is per planner
-        // step. Reset lazily when the step moved on; the first
-        // attempt of each completion is never charged, so a
-        // legitimately slow model keeps its full call timeout
-        // and only retry/fallback wait counts against the cap.
+        // step. Reset lazily when the step moved on. Wave 82:
+        // a first attempt with a chain behind it is capped at
+        // its fair share and charged only on failure, so retry,
+        // fallback, and failed-first wait counts against the
+        // cap while a slow first success stays free.
         if self.transport_retry_step != self.step_index {
             self.transport_retry_step = self.step_index;
             self.transport_retry_spent_ms = 0;
@@ -3234,23 +3289,34 @@ impl LiveRouterPlanner {
                     // must not eat the budget the untried fallbacks
                     // behind it need (9/9 measured transport deaths
                     // tried only 2 of 4 candidates that way).
+                    // Wave 82: the first attempt joins the fair
+                    // share when untried candidates stand behind it
+                    // — wave 80 measured one hung primary burning
+                    // the full 180 s call timeout (latency_max
+                    // 182,691 ms) before any fallback ran. Its
+                    // share comes from the full step budget and is
+                    // charged only on failure (below), so a slow
+                    // success inside the share stays free and a
+                    // single-candidate first attempt is uncapped.
                     let charged_to_retry_budget = attempt_number > 0;
-                    if charged_to_retry_budget {
-                        let remaining = self
-                            .config
-                            .transport_retry_budget_ms
-                            .saturating_sub(self.transport_retry_spent_ms);
-                        if remaining == 0 {
-                            return Err(self.transport_retry_budget_error(
-                                role,
-                                &tried,
-                                &last_transport_error,
-                                session,
-                            ));
-                        }
-                        let candidates_left = candidates.len().saturating_sub(candidate);
-                        attempt_timeout_ms = attempt_timeout_ms
-                            .min(transport_fair_share_timeout_ms(remaining, candidates_left));
+                    if charged_to_retry_budget
+                        && self.transport_retry_spent_ms >= self.config.transport_retry_budget_ms
+                    {
+                        return Err(self.transport_retry_budget_error(
+                            role,
+                            &tried,
+                            &last_transport_error,
+                            session,
+                        ));
+                    }
+                    let candidates_left = candidates.len().saturating_sub(candidate);
+                    if let Some(cap_ms) = transport_attempt_cap_ms(
+                        self.config.transport_retry_budget_ms,
+                        self.transport_retry_spent_ms,
+                        candidates_left,
+                        !charged_to_retry_budget,
+                    ) {
+                        attempt_timeout_ms = attempt_timeout_ms.min(cap_ms);
                     }
                     attempt_number += 1;
                     let attempt_started = std::time::Instant::now();
@@ -3474,7 +3540,13 @@ impl LiveRouterPlanner {
                             }),
                         }
                     };
-                    if charged_to_retry_budget {
+                    // Wave 82 charging: a charged attempt always
+                    // counts its wait; a first attempt counts its
+                    // wait only when it failed — the hang that ate
+                    // its fair share is retry burn the fallbacks
+                    // behind it must share what remains after, while
+                    // a slow first success stays free (ADR-091).
+                    if charged_to_retry_budget || completion.is_err() {
                         self.transport_retry_spent_ms = self
                             .transport_retry_spent_ms
                             .saturating_add(attempt_started.elapsed().as_millis() as u64);
@@ -3595,16 +3667,19 @@ impl LiveRouterPlanner {
             match outcome {
                 Ok(pair) => return Ok(pair),
                 Err(e) => {
-                    // ADR-091: a charged attempt that spent the
-                    // last of the budget ends the step structured,
-                    // even when chain links remain — placing the
-                    // next one is exactly the unbounded burn the
-                    // budget exists to stop. (An uncharged first
-                    // attempt never lands here with a spent
-                    // budget of its own making; earlier charged
-                    // spend in the same step still counts, which
-                    // is the per-step scope.)
-                    if attempt_number > 1
+                    // ADR-091: an attempt that spent the last of
+                    // the budget ends the step structured, even
+                    // when chain links remain — placing the next
+                    // one is exactly the unbounded burn the budget
+                    // exists to stop. Wave 82: a failed first
+                    // attempt is charged too, so it can land here
+                    // when earlier spend in the same step left
+                    // less than its share; a single-candidate
+                    // chain keeps the upstream-unavailable label
+                    // (no chain was starved), which is why the
+                    // first attempt only counts with a fallback
+                    // still untried behind it.
+                    if (attempt_number > 1 || candidate + 1 < candidates.len())
                         && self.transport_retry_spent_ms >= self.config.transport_retry_budget_ms
                         && completion_failure_is_fallback_eligible(&e)
                     {
@@ -15818,8 +15893,9 @@ mod tests {
         // fallback-retry (4 x call timeout); now the hung
         // primary goes straight to the fallback and the
         // fallback's wait is clamped to the step budget, then
-        // the run stops structured — two attempts, about
-        // first-timeout + budget of wall clock, never four.
+        // the run stops structured — two attempts, about one
+        // budget of wall clock since wave 82 capped the hung
+        // primary at its fair share too, never four timeouts.
         let root = temp_root("transport-retry-budget");
         let (port, server, bodies) = run_fake_router_delayed(vec![
             (200, chat_body("too late"), 5_000),
@@ -15956,11 +16032,89 @@ mod tests {
     }
 
     #[test]
+    fn hung_primary_is_capped_at_its_fair_share_so_the_chain_runs() {
+        // Wave 82, the wave-80 measured shape scaled down:
+        // budget == one call timeout, the primary hangs, the
+        // first fallback hangs. Pre-wave-82 the primary's first
+        // attempt was uncharged at the full call timeout, so it
+        // burned the whole budget before any fallback ran (live:
+        // latency_max 182,691 ms, then
+        // transport_retry_budget_exhausted). Now the first
+        // attempt is capped at its fair share of the budget and
+        // charged on failure, each charged attempt shares what
+        // remains, and the last fallback answers inside about
+        // one budget of wall clock.
+        // Pure cap bounds: first share from the full budget even
+        // after earlier spend in the step, charged share from
+        // the remainder, last charged candidate keeps the whole
+        // remainder, single-candidate first attempt uncapped.
+        assert_eq!(transport_attempt_cap_ms(180_000, 0, 4, true), Some(45_000));
+        assert_eq!(
+            transport_attempt_cap_ms(180_000, 170_000, 4, true),
+            Some(45_000)
+        );
+        assert_eq!(
+            transport_attempt_cap_ms(180_000, 45_000, 3, false),
+            Some(45_000)
+        );
+        assert_eq!(
+            transport_attempt_cap_ms(180_000, 135_000, 1, false),
+            Some(45_000)
+        );
+        assert_eq!(transport_attempt_cap_ms(180_000, 0, 1, true), None);
+        let root = temp_root("transport-first-share");
+        let (port, server, bodies) = run_fake_router_delayed(vec![
+            (200, chat_body("too late"), 5_000),
+            (200, chat_body("too late"), 5_000),
+            (200, chat_body("saved by last fallback"), 0),
+        ]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 900;
+        config.transport_retry_budget_ms = 900;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config.role_fallbacks.insert(
+            "code".to_string(),
+            vec!["hanging-fallback".to_string(), "last-fallback".to_string()],
+        );
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        let started = std::time::Instant::now();
+        let answer = planner
+            .complete("code", "do the thing", &session)
+            .expect("the last fallback answers inside the same budget");
+        assert_eq!(answer, "saved by last fallback");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(900),
+            "two fair shares (300 + 300 ms), not the primary's full \
+             900 ms timeout plus a fallback share, took {:?}",
+            started.elapsed()
+        );
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(
+            models_of(&bodies),
+            vec![
+                "primary-model".to_string(),
+                "hanging-fallback".to_string(),
+                "last-fallback".to_string(),
+            ],
+            "every candidate tried, hung primary not retried: {bodies:?}"
+        );
+        drop(bodies);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn transport_retry_budget_never_charges_the_first_attempt() {
-        // ADR-091: a legitimately slow first attempt keeps its
-        // full call timeout even when the retry budget is far
-        // smaller than its latency — the budget bounds retries,
-        // not slow models.
+        // ADR-091, kept by wave 82 for a single-candidate chain:
+        // a legitimately slow first attempt keeps its full call
+        // timeout even when the retry budget is far smaller than
+        // its latency — with no fallback behind it there is no
+        // chain to protect, and its success is never charged.
         let root = temp_root("transport-retry-first-free");
         let (port, server, _bodies) =
             run_fake_router_delayed(vec![(200, chat_body("slow but done"), 400)]);

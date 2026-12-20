@@ -1182,9 +1182,14 @@ pub enum AgentCommand {
         /// Per-step transport-retry wall-clock budget in
         /// milliseconds (10000..=600000, default 180000): how long
         /// same-model retries and fallback candidates together may
-        /// wait in one step after a transport failure. Raise it
-        /// after a transport_retry_budget_exhausted stop, then
-        /// resume (ADR-151)
+        /// wait in one step after a transport failure. Each
+        /// attempt with untried fallbacks behind it, the first
+        /// included, is capped at its fair share of this budget
+        /// (180000 / 4 candidates = 45000 ms at defaults), so one
+        /// hung model cannot starve the chain; raise the budget
+        /// to raise every share. Raise it after a
+        /// transport_retry_budget_exhausted stop, then resume
+        /// (ADR-151)
         #[arg(long)]
         transport_retry_budget_ms: Option<u64>,
         /// Cargo workspace packages the canonical gate may skip

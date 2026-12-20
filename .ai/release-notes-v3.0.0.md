@@ -242,6 +242,16 @@ and the MCP-first agent binary.
   (no silent `./.ai/`); discovery tools (judge, models, recommend,
   doctor, roles get/validate) work anywhere, and the server picks
   up a workspace initialised while it runs, no restart.
+- **Progressive disclosure (ADR-166)** — MCP `tools/list` is a slim
+  catalog (name, one-line summary, schema shape; 29,276 B -> 9,309 B)
+  and `vibe_assembly_tool_detail` serves full tool descriptions
+  verbatim on demand, fail-closed on unknown names.
+- **First-attempt fair share (ADR-167)** — a model call with untried
+  fallbacks behind it, the first attempt included, is capped at its
+  fair share of the per-step transport budget (45 s at defaults with
+  4 candidates) and charged only on failure, so one hung primary
+  cannot burn the whole budget before the fallback chain runs; a
+  single-candidate first attempt keeps its full call timeout.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
