@@ -303,6 +303,18 @@ sync stays labelled beta and the bundle moves as a file.
   diagnostics; queue/TUI text is stripped of terminal and bidi
   forgeries and NO_COLOR/TERM=dumb are honored. Release notes
   and this plan current to ADR-190.
+- **Wave 106, DONE (ADR-191):** argument ranges/defaults
+  semantics guard closing the ADR-189 limit: machine-readable
+  minimum/maximum/default in every MCP inputSchema, kept in the
+  slim tools/list; guard derives values from producer constants,
+  range literals, bounded-count call sites, and handler defaults
+  and asserts schema/prose/README agreement. Drift fixed:
+  unstated run/plan/resume ranges, propose language-lens/rounds
+  claims, session_dag silent status default, tail omitted
+  semantics, README no-token-cap claim; fail-closed: max_steps
+  u32 truncation (run/plan/resume/roles-set), top_n bounded
+  1..=500 before any fetch, repomap zero budget refuses.
+  Release notes and this plan current to ADR-191.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

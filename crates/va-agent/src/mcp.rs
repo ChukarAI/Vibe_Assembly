@@ -190,7 +190,7 @@ fn tool_catalog() -> Value {
                     "file": { "type": "string", "description": "Target file path" },
                     "target_hash": { "type": "string", "description": "Block hash in hex (e.g. '3A7F' or 64-bit)" },
                     "replacement": { "type": "string", "description": "Replacement source text" },
-                    "expected_file_hash": { "type": "integer", "description": "Optional whole-file staleness hash" }
+                    "expected_file_hash": { "type": "integer", "minimum": 0, "description": "Optional whole-file staleness hash (minimum 0)" }
                 },
                 "required": ["file", "target_hash", "replacement"]
             }
@@ -212,11 +212,11 @@ fn tool_catalog() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "fork", "rollback", "compact"] },
-                    "node_id": { "type": "integer", "description": "Target node ID for fork or rollback" },
-                    "reason": { "type": "string", "description": "Reason for fork" },
-                    "from_id": { "type": "integer", "description": "Start node ID for compaction" },
-                    "to_id": { "type": "integer", "description": "End node ID for compaction" },
+                    "action": { "type": "string", "enum": ["status", "fork", "rollback", "compact"], "description": "What to do with the session DAG (required; no default)" },
+                    "node_id": { "type": "integer", "minimum": 0, "description": "Target node ID for fork (required) or rollback (minimum 0; omitted on rollback means the last verified node)" },
+                    "reason": { "type": "string", "default": "agent fork", "description": "Reason for fork (default `agent fork`)" },
+                    "from_id": { "type": "integer", "minimum": 0, "description": "Start node ID for compaction (minimum 0, required for compact)" },
+                    "to_id": { "type": "integer", "minimum": 0, "description": "End node ID for compaction (minimum 0, required for compact)" },
                     "summary": { "type": "string", "description": "Summary payload for compaction" }
                 },
                 "required": ["action"]
@@ -243,8 +243,8 @@ fn tool_catalog() -> Value {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["get", "validate", "set"], "description": "get: show the effective map; validate: check it against the live Router list; set: persist roles/limits" },
-                    "roles": { "type": "object", "description": "For set: {role: {model, effort?}} — only the given roles change" },
-                    "limits": { "type": "object", "description": "For set: {max_steps?, max_cost_micros?, run_timeout_ms?, max_depth?, transport_retry_budget_ms? (10000..=600000), gate_exclude_packages? (array of cargo package names)}" }
+                    "roles": { "type": "object", "description": "For set: {role: {model, effort?, max_cost_micros?, max_tokens? (1..=131072), call_timeout_ms? (10000..=600000), tools?, fallbacks?}} — only the given roles change" },
+                    "limits": { "type": "object", "description": "For set: {max_steps? (1..=1000, default 50), max_cost_micros? (minimum 0, 0 = no cap, default 1000000), run_timeout_ms? (1000..=3600000, default 900000), max_depth? (1..=5, default 1), transport_retry_budget_ms? (10000..=600000, default 180000), gate_exclude_packages? (array of cargo package names)}; omitted limits keep their current values" }
                 },
                 "required": ["action"]
             }
@@ -255,8 +255,8 @@ fn tool_catalog() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "free_only": { "type": "boolean", "description": "Only list free models (default false)" },
-                    "models_timeout_ms": { "type": "integer", "description": "Timeout in milliseconds for the GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router." }
+                    "free_only": { "type": "boolean", "default": false, "description": "Only list free models (default false)" },
+                    "models_timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000, "description": "Timeout in milliseconds for the GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router." }
                 }
             }
         },
@@ -267,21 +267,21 @@ fn tool_catalog() -> Value {
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "Task text (required)" },
-                    "mode": { "type": "string", "enum": ["code", "web", "chat", "debug"], "description": "Execution mode (default code)" },
-                    "max_steps": { "type": "integer", "description": "Step cap for this run (overrides the role-map limit)" },
-                    "run_timeout_ms": { "type": "integer", "description": "Wall-clock deadline for this run in milliseconds" },
-                    "max_cost_micros": { "type": "integer", "description": "Spend cap in micro-dollars for this run (0 = no cap)" },
-                    "max_tokens": { "type": "integer", "description": "Per-call output cap in tokens for every model call in this run (1..=131072). Wins over the role map's per-role value, which wins over the 16384 default" },
-                    "call_timeout_ms": { "type": "integer", "description": "Per-call completion timeout in milliseconds for every model call in this run (10000..=600000). Wins over the role map's per-role value, which wins over the 180000 default; near the run deadline each attempt is clamped to the time left minus a 5 s finalization reserve" },
-                    "offline_mock": { "type": "boolean", "description": "Deterministic offline no-op smoke run (does NOT implement the task); never calls the Router (default false)" },
+                    "mode": { "type": "string", "enum": ["code", "web", "chat", "debug"], "default": "code", "description": "Execution mode (default code)" },
+                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Step cap for this run (1..=1000; overrides the role-map limit, whose default is 50)" },
+                    "run_timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000, "description": "Wall-clock deadline for this run in milliseconds (1000..=3600000; overrides the role-map limit, whose default is 900000)" },
+                    "max_cost_micros": { "type": "integer", "minimum": 0, "description": "Spend cap in micro-dollars for this run (minimum 0; 0 = no cap; overrides the role-map limit, whose default is 1000000)" },
+                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 131072, "description": "Per-call output cap in tokens for every model call in this run (1..=131072). Wins over the role map's per-role value, which wins over the 16384 default" },
+                    "call_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "Per-call completion timeout in milliseconds for every model call in this run (10000..=600000). Wins over the role map's per-role value, which wins over the 180000 default; near the run deadline each attempt is clamped to the time left minus a 5 s finalization reserve" },
+                    "offline_mock": { "type": "boolean", "default": false, "description": "Deterministic offline no-op smoke run (does NOT implement the task); never calls the Router (default false)" },
                     "role_models": { "type": "object", "description": "Ephemeral per-role overrides for this run only: {role: model-id}" },
                     "role_effort": { "type": "object", "description": "Ephemeral per-role reasoning effort for this run only: {role: auto|minimal|low|medium|high|xhigh}" },
                     "run_id": { "type": "string", "description": "Caller-supplied run id: 1..=80 letters, digits, `-` or `_` (refused when invalid or already exists; otherwise one is assigned and returned)" },
-                    "stream_events": { "type": "boolean", "description": "Stream run events as notifications/message lines while the run executes (default false; without it the full event log is returned in the result)" },
-                    "dry_run": { "type": "boolean", "description": "Preview only: return what the run WOULD do (roles, models incl. fallbacks, cost estimate, files) without executing anything, writing anything, or calling any model (default false)" },
+                    "stream_events": { "type": "boolean", "default": false, "description": "Stream run events as notifications/message lines while the run executes (default false; without it the full event log is returned in the result)" },
+                    "dry_run": { "type": "boolean", "default": false, "description": "Preview only: return what the run WOULD do (roles, models incl. fallbacks, cost estimate, files) without executing anything, writing anything, or calling any model (default false)" },
                     "router_token": { "type": "string", "description": "Router bearer token for THIS call only (sent as Authorization: Bearer). Overrides the environment-discovered auth; never written to disk, logs, or the registry" },
                     "router_api_key": { "type": "string", "description": "Router API key for THIS call only (sent as X-API-Key). Same handling as router_token" },
-                    "wait_ms": { "type": "integer", "description": "How long to wait in milliseconds (0..=3600000) for the workspace run lock when another agent run is active, before refusing with workspace_busy (default 0: refuse at once)" }
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "How long to wait in milliseconds (0..=3600000) for the workspace run lock when another agent run is active, before refusing with workspace_busy (default 0: refuse at once)" }
                 },
                 "required": ["task"]
             }
@@ -295,23 +295,23 @@ fn tool_catalog() -> Value {
                     "action": { "type": "string", "enum": ["create", "run", "step", "status", "cancel", "preview"], "description": "What to do with the plan" },
                     "plan_id": { "type": "string", "description": "Plan id (plan-...) — not needed for create or for preview with inline steps" },
                     "steps": { "type": "array", "description": "For create / preview: the plan's steps, each {\"role\": \"code|boss|debug|judge|agent|chat\", \"task\": \"...\", \"id\"?: \"...\", \"mode\"?: \"code|web|chat|debug\"}" },
-                    "only_next": { "type": "boolean", "description": "For run: execute exactly one step, then pause (default false)" },
-                    "stream_events": { "type": "boolean", "description": "For run: stream plan events as notifications/message lines while the plan executes (default false)" },
-                    "max_steps": { "type": "integer", "description": "For run: step cap for each model step" },
-                    "run_timeout_ms": { "type": "integer", "description": "For run: wall-clock deadline in milliseconds for each model step" },
-                    "max_cost_micros": { "type": "integer", "description": "For run: spend cap in micro-dollars for each model step" },
-                    "max_tokens": { "type": "integer", "description": "For run/preview: per-call output cap in tokens for each model step (1..=131072; same precedence as run_task max_tokens)" },
-                    "call_timeout_ms": { "type": "integer", "description": "For run/preview: per-call completion timeout in milliseconds for each model step (10000..=600000; same precedence as run_task call_timeout_ms)" },
-                    "offline_mock": { "type": "boolean", "description": "For run: deterministic offline no-op smoke steps (do NOT implement the task); never calls the Router (default false)" },
+                    "only_next": { "type": "boolean", "default": false, "description": "For run: execute exactly one step, then pause (default false)" },
+                    "stream_events": { "type": "boolean", "default": false, "description": "For run: stream plan events as notifications/message lines while the plan executes (default false)" },
+                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "For run: step cap for each model step (1..=1000; overrides the role-map limit, whose default is 50)" },
+                    "run_timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000, "description": "For run: wall-clock deadline in milliseconds for each model step (1000..=3600000; overrides the role-map limit, whose default is 900000)" },
+                    "max_cost_micros": { "type": "integer", "minimum": 0, "description": "For run: spend cap in micro-dollars for each model step (minimum 0; 0 = no cap; overrides the role-map limit, whose default is 1000000)" },
+                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 131072, "description": "For run/preview: per-call output cap in tokens for each model step (1..=131072; same precedence as run_task max_tokens)" },
+                    "call_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "For run/preview: per-call completion timeout in milliseconds for each model step (10000..=600000; same precedence as run_task call_timeout_ms)" },
+                    "offline_mock": { "type": "boolean", "default": false, "description": "For run: deterministic offline no-op smoke steps (do NOT implement the task); never calls the Router (default false)" },
                     "role_models": { "type": "object", "description": "For run: ephemeral per-role overrides for the plan's model steps: {role: model-id}" },
                     "role_effort": { "type": "object", "description": "For run: ephemeral per-role reasoning effort for the plan's model steps: {role: auto|minimal|low|medium|high|xhigh}" },
                     "router_token": { "type": "string", "description": "For run: Router bearer token for THIS plan's model steps only (same handling as run_task router_token)" },
                     "router_api_key": { "type": "string", "description": "For run: Router API key for THIS plan's model steps only (same handling as run_task router_api_key)" },
-                    "wait_ms": { "type": "integer", "description": "For run: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
-                    "status": { "type": "string", "enum": ["ok", "failed"], "description": "For step: the outcome status (default ok)" },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "For run: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
+                    "status": { "type": "string", "enum": ["ok", "failed"], "default": "ok", "description": "For step: the outcome status (default ok)" },
                     "summary": { "type": "string", "description": "For step: one line saying what the caller did" },
                     "files_touched": { "type": "array", "description": "For step: files the caller touched while performing the step" },
-                    "cost_micros": { "type": "integer", "description": "For step: what the step cost the caller, in micro-dollars, when known" },
+                    "cost_micros": { "type": "integer", "minimum": 0, "description": "For step: what the step cost the caller, in micro-dollars, when known (minimum 0; omitted records 0)" },
                     "reason": { "type": "string", "description": "For cancel: why the plan is being cancelled" }
                 },
                 "required": ["action"]
@@ -326,15 +326,15 @@ fn tool_catalog() -> Value {
                     "action": { "type": "string", "enum": ["list", "status", "logs", "summary", "diff", "cancel", "resume"], "description": "What to do with the run" },
                     "run_id": { "type": "string", "description": "Run id (run-...) — not needed for list" },
                     "failure_category": { "type": "string", "enum": ["transport", "envelope", "protocol", "stagnation_identical", "gate_pressure", "gate_failure", "scope", "slice_coverage", "budget", "review_reject", "criterion_unmet", "cancelled", "unclassified"], "description": "For list: only failed runs in this deterministic failure category (ADR-157)" },
-                    "tail": { "type": "integer", "description": "For logs: only the last N events" },
-                    "max_steps": { "type": "integer", "description": "For resume: step cap for the resumed segment" },
-                    "run_timeout_ms": { "type": "integer", "description": "For resume: wall-clock deadline in milliseconds" },
-                    "max_cost_micros": { "type": "integer", "description": "For resume: spend cap in micro-dollars" },
-                    "max_tokens": { "type": "integer", "description": "For resume: per-call output cap in tokens for the resumed segment (1..=131072; same precedence as run_task max_tokens)" },
-                    "call_timeout_ms": { "type": "integer", "description": "For resume: per-call completion timeout in milliseconds for the resumed segment (10000..=600000; same precedence as run_task call_timeout_ms)" },
+                    "tail": { "type": "integer", "minimum": 0, "description": "For logs: only the last N events (minimum 0; omitted returns every event, 0 returns none)" },
+                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "For resume: step cap for the resumed segment (1..=1000; overrides the role-map limit, whose default is 50)" },
+                    "run_timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000, "description": "For resume: wall-clock deadline in milliseconds (1000..=3600000; overrides the role-map limit, whose default is 900000)" },
+                    "max_cost_micros": { "type": "integer", "minimum": 0, "description": "For resume: spend cap in micro-dollars (minimum 0; 0 = no cap; overrides the role-map limit, whose default is 1000000)" },
+                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 131072, "description": "For resume: per-call output cap in tokens for the resumed segment (1..=131072; same precedence as run_task max_tokens)" },
+                    "call_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "For resume: per-call completion timeout in milliseconds for the resumed segment (10000..=600000; same precedence as run_task call_timeout_ms)" },
                     "router_token": { "type": "string", "description": "For resume: Router bearer token for THIS resume only (same handling as run_task router_token)" },
                     "router_api_key": { "type": "string", "description": "For resume: Router API key for THIS resume only (same handling as run_task router_api_key)" },
-                    "wait_ms": { "type": "integer", "description": "For resume: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" }
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "For resume: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" }
                 },
                 "required": ["action"]
             }
@@ -345,9 +345,9 @@ fn tool_catalog() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "probe": { "type": "boolean", "description": "Also probe each mapped role's primary and first fallback model with one tiny completion (default false)" },
-                    "probe_timeout_ms": { "type": "integer", "description": "Per-call probe timeout in milliseconds (100..=300000, default 30000); only valid together with probe" },
-                    "models_timeout_ms": { "type": "integer", "description": "Timeout in milliseconds for the plain checks' GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router. Does not bound probe completions." },
+                    "probe": { "type": "boolean", "default": false, "description": "Also probe each mapped role's primary and first fallback model with one tiny completion (default false)" },
+                    "probe_timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000, "default": 30000, "description": "Per-call probe timeout in milliseconds (100..=300000, default 30000); only valid together with probe" },
+                    "models_timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000, "description": "Timeout in milliseconds for the plain checks' GET /v1/models fetch (100..=30000, default 900; wins over VIBE_ROUTER_MODELS_TIMEOUT_MS). Raise it for a slow or non-local Router. Does not bound probe completions." },
                     "local_offer": { "type": "string", "enum": ["accept", "decline", "reset"], "description": "Explicit answer to the Vibe Local offer (ADR-113), applied before the checks report: accept adds the detected node as a provider (fails closed when none is detected), decline remembers the no, reset forgets the answer so the next detection offers again. Omit to only report." }
                 }
             }
@@ -359,7 +359,7 @@ fn tool_catalog() -> Value {
                 "type": "object",
                 "properties": {
                     "role": { "type": "string", "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"], "description": "Planner role to recommend for" },
-                    "top_n": { "type": "integer", "description": "How many recommendations (default 5)" }
+                    "top_n": { "type": "integer", "minimum": 1, "maximum": 500, "default": 5, "description": "How many recommendations (1..=500, default 5); fewer when the pool is smaller" }
                 },
                 "required": ["role"]
             }
@@ -372,7 +372,9 @@ fn tool_catalog() -> Value {
                 "properties": {
                     "max_tokens": {
                         "type": "integer",
-                        "description": "Maximum token budget for repomap (default 2048)"
+                        "minimum": 1,
+                        "default": 2048,
+                        "description": "Maximum token budget for repomap (minimum 1, default 2048)"
                     },
                     "priority": {
                         "type": "array",
@@ -382,7 +384,8 @@ fn tool_catalog() -> Value {
                     "format": {
                         "type": "string",
                         "enum": ["text", "json"],
-                        "description": "text (default): human rendering; json: the structured map, same shape as `vibe-assembly repomap --json`"
+                        "default": "text",
+                        "description": "text (default text): human rendering; json: the structured map, same shape as `vibe-assembly repomap --json`"
                     }
                 }
             }
@@ -395,7 +398,8 @@ fn tool_catalog() -> Value {
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Optional compiler command (default: `cargo check --message-format=json`)"
+                        "default": "cargo check --message-format=json",
+                        "description": "Optional compiler command (default `cargo check --message-format=json`); ignored when output is given"
                     },
                     "output": {
                         "type": "string",
@@ -412,32 +416,34 @@ fn tool_catalog() -> Value {
                 "properties": {
                     "candidates": {
                         "type": "array",
+                        "description": "Competing candidate patches to judge (required)",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": { "type": "string" },
-                                "description": { "type": "string" },
+                                "id": { "type": "string", "description": "Candidate id (required, non-empty, unique)" },
+                                "description": { "type": "string", "description": "What this candidate does (required)" },
                                 "patches": {
                                     "type": "array",
+                                    "description": "Hash-anchored patches this candidate applies (required)",
                                     "items": {
                                         "type": "object",
                                         "properties": {
-                                            "file": { "type": "string" },
-                                            "target_hash": { "type": "string" },
-                                            "replacement": { "type": "string" }
+                                            "file": { "type": "string", "description": "Target file path (required)" },
+                                            "target_hash": { "type": "string", "description": "Block hash from list_blocks (required)" },
+                                            "replacement": { "type": "string", "description": "Replacement source text (required)" }
                                         },
                                         "required": ["file", "target_hash", "replacement"]
                                     }
                                 },
-                                "cost_micros": { "type": "integer" },
-                                "latency_ms": { "type": "integer" }
+                                "cost_micros": { "type": "integer", "minimum": 0, "default": 0, "description": "Candidate cost in micro-dollars (minimum 0, default 0)" },
+                                "latency_ms": { "type": "integer", "minimum": 0, "default": 0, "description": "Candidate latency in milliseconds (minimum 0, default 0)" }
                             },
                             "required": ["id", "description", "patches"]
                         }
                     },
                     "verification_command": {
                         "type": "string",
-                        "description": "Optional verification command (e.g. `cargo check`)"
+                        "description": "Optional verification command, e.g. `cargo check` (omitted runs no verification command)"
                     }
                 },
                 "required": ["candidates"]
@@ -451,11 +457,14 @@ fn tool_catalog() -> Value {
                 "properties": {
                     "verification_command": {
                         "type": "string",
-                        "description": "Verification command (default: language lens command)"
+                        "default": "cargo check",
+                        "description": "Verification command (default `cargo check`)"
                     },
                     "k": {
                         "type": "integer",
-                        "description": "Opt-in probing rounds (0 = fast path only)"
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Opt-in probing (minimum 0, default 0): 0 probes only on failure (fast path); any value >= 1 also probes on success — the magnitude does not add rounds"
                     }
                 }
             }
@@ -466,8 +475,8 @@ fn tool_catalog() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "language": { "type": "string" },
-                    "domain": { "type": "string" }
+                    "language": { "type": "string", "description": "Optional language filter (omitted matches every language)" },
+                    "domain": { "type": "string", "description": "Optional domain filter (omitted matches every domain)" }
                 }
             }
         },
@@ -487,6 +496,7 @@ fn tool_catalog() -> Value {
                     },
                     "approved": {
                         "type": "boolean",
+                        "default": false,
                         "description": "Whether a human approved this mutating batch (default false)"
                     },
                     "allowed_apps": {
@@ -504,7 +514,7 @@ fn tool_catalog() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "integer", "description": "Max conversations returned (1..=500, default 50); the total and any omission are stated" }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Max conversations returned (1..=500, default 50); the total and any omission are stated" }
                 }
             }
         },
@@ -515,7 +525,7 @@ fn tool_catalog() -> Value {
                 "type": "object",
                 "properties": {
                     "chat_id": { "type": "string", "description": "Conversation id from vibe_assembly_chat_list" },
-                    "tail": { "type": "integer", "description": "Only the last N messages (1..=1000); totals are stated either way" }
+                    "tail": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Only the last N messages (1..=1000; omitted returns every message); totals are stated either way" }
                 },
                 "required": ["chat_id"]
             }
@@ -528,9 +538,9 @@ fn tool_catalog() -> Value {
                 "properties": {
                     "question": { "type": "string", "description": "The question (required, non-empty)" },
                     "chat_id": { "type": "string", "description": "Continue this existing conversation instead of starting a new one (unknown/corrupt ids refuse before any model call)" },
-                    "offline_mock": { "type": "boolean", "description": "Deterministic offline answer; never calls the Router (default false)" },
-                    "max_tokens": { "type": "integer", "description": "Output cap in tokens for this call (1..=131072; wins over the role map's chat value)" },
-                    "call_timeout_ms": { "type": "integer", "description": "Completion timeout in milliseconds for this call (10000..=600000; wins over the role map's chat value)" },
+                    "offline_mock": { "type": "boolean", "default": false, "description": "Deterministic offline answer; never calls the Router (default false)" },
+                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 131072, "description": "Output cap in tokens for this call (1..=131072; wins over the role map's chat value)" },
+                    "call_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "Completion timeout in milliseconds for this call (10000..=600000; wins over the role map's chat value)" },
                     "router_token": { "type": "string", "description": "Router bearer <redacted> for THIS call only (same handling as run_task router_token)" },
                     "router_api_key": { "type": "string", "description": "Router API key for THIS call only (same handling as run_task router_api_key)" }
                 },
@@ -544,8 +554,8 @@ fn tool_catalog() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Bundle path inside the workspace (suggested suffix .va-sync.jsonl)" },
-                    "include_contents": { "type": "boolean", "description": "Carry workspace file contents, not just the manifest (default false)" },
-                    "force": { "type": "boolean", "description": "Overwrite an existing bundle file at `path` (default false)" }
+                    "include_contents": { "type": "boolean", "default": false, "description": "Carry workspace file contents, not just the manifest (default false)" },
+                    "force": { "type": "boolean", "default": false, "description": "Overwrite an existing bundle file at `path` (default false)" }
                 },
                 "required": ["path"]
             }
@@ -569,7 +579,7 @@ fn tool_catalog() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "Bundle path inside the workspace" },
                     "confirm": { "type": "boolean", "description": "Must be exactly true to import; anything else is a structured refusal" },
-                    "apply_contents": { "type": "boolean", "description": "Also write carried file contents to missing paths (default false; never overwrites)" }
+                    "apply_contents": { "type": "boolean", "default": false, "description": "Also write carried file contents to missing paths (default false; never overwrites)" }
                 },
                 "required": ["path", "confirm"]
             }
@@ -580,14 +590,14 @@ fn tool_catalog() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "max_cycles": { "type": "integer", "description": "Max cycles returned (1..=200, default 20)" },
-                    "max_candidates": { "type": "integer", "description": "Max dead-code candidates returned (1..=500, default 50)" }
+                    "max_cycles": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20, "description": "Max cycles returned (1..=200, default 20)" },
+                    "max_candidates": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Max dead-code candidates returned (1..=500, default 50)" }
                 }
             }
         },
         {
             "name": "vibe_assembly_tool_detail",
-            "description": "Load the full description and argument semantics for one or more tools by name (progressive disclosure, ADR-166): tools/list is a slim catalog (name, one-line summary, schema shape with property descriptions stripped), so call this before the first use of a tool, or whenever the summary leaves any doubt, instead of guessing argument meaning, ranges, defaults, or side effects. Pass `tool` (one name) or `tools` (array of names); returns the full catalog entries. An unknown name fails closed and lists every valid name. Works anywhere, inside or outside a workspace, and reads/writes nothing.",
+            "description": "Load the full description and argument semantics for one or more tools by name (progressive disclosure, ADR-166): tools/list is a slim catalog (name, one-line summary, schema shape with property descriptions stripped but minimum/maximum/default kept), so call this before the first use of a tool, or whenever the summary leaves any doubt, instead of guessing argument meaning, ranges, defaults, or side effects. Pass `tool` (one name) or `tools` (array of names); returns the full catalog entries. An unknown name fails closed and lists every valid name. Works anywhere, inside or outside a workspace, and reads/writes nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -794,9 +804,11 @@ fn tool_summary(name: &str) -> &'static str {
 }
 
 /// Strip every nested `description` from a schema value (ADR-166):
-/// the slim catalog keeps names, types, enums, and required — the
-/// shape a caller needs to form a call — while argument semantics
-/// load on demand through `vibe_assembly_tool_detail`.
+/// the slim catalog keeps names, types, enums, required, and the
+/// machine-readable `minimum`/`maximum`/`default` argument
+/// semantics (ADR-191) — the shape a caller needs to form a call
+/// without guessing a range — while prose semantics load on
+/// demand through `vibe_assembly_tool_detail`.
 fn strip_schema_descriptions(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -868,7 +880,7 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
                 "name": "vibe-assembly",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "tools/list is a slim catalog (name, one-line summary, schema shape only): before the first use of a tool, or whenever a summary leaves any doubt about arguments, ranges, defaults, or side effects, call vibe_assembly_tool_detail with its name for the full description instead of guessing. Tools whose summary ends in [workspace] (plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Unmarked tools work anywhere. On any error, switch on data.next_action when present instead of parsing prose."
+            "instructions": "tools/list is a slim catalog (name, one-line summary, schema shape with machine-readable minimum/maximum/default where an argument has them): before the first use of a tool, or whenever a summary leaves any doubt about arguments, ranges, defaults, or side effects, call vibe_assembly_tool_detail with its name for the full description instead of guessing. Tools whose summary ends in [workspace] (plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Unmarked tools work anywhere. On any error, switch on data.next_action when present instead of parsing prose."
         })),
         "notifications/initialized" => return None,
         "tools/list" => Ok(json!({ "tools": slim_tool_catalog() })),
@@ -1036,6 +1048,24 @@ fn mcp_call_timeout_ms(args: &Value) -> Result<Option<u64>, Value> {
             let n = v.as_u64().ok_or_else(|| {
                 json!({"code": -32602, "message": "call_timeout_ms must be an integer in 10000..=600000"})
             })?;
+            Ok(Some(n))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Parse the optional per-call `max_steps` MCP param. The value
+/// must fit in u32: a truncating `as u32` cast turned 4294967297
+/// into 1, silently bypassing the 1..=1000 range the run layer
+/// enforces (ADR-191). The range itself stays validated in
+/// `merge_roles` / `resume_agent_run`, so the structured
+/// `invalid_limit` refusal shape is unchanged.
+fn mcp_max_steps(args: &Value) -> Result<Option<u32>, Value> {
+    match args.get("max_steps") {
+        Some(v) => {
+            let n = v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(
+                || json!({"code": -32602, "message": "max_steps must be an integer in 1..=1000"}),
+            )?;
             Ok(Some(n))
         }
         None => Ok(None),
@@ -1512,10 +1542,12 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             }))
         }
         "vibe_assembly_session_dag" => {
-            let action = args
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("status");
+            // `action` is required in the schema; defaulting a
+            // missing one to "status" made the advertised contract
+            // a lie a caller could not see (ADR-191).
+            let action = args.get("action").and_then(|v| v.as_str()).ok_or_else(
+                || json!({"code": -32602, "message": "Missing required argument `action` (status|fork|rollback|compact)"}),
+            )?;
             let session_path = workspace_root(root, start, name)?
                 .join(".ai")
                 .join("session.jsonl");
@@ -1925,10 +1957,24 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                                 json!({"code": -32602, "message": format!("Limit `{key}` must be a non-negative integer")})
                             })?;
                             match key.as_str() {
-                                "max_steps" => roles.limits.max_steps = n as u32,
+                                // Checked, never truncating: an
+                                // `as u32` cast turned 4294967297
+                                // into 1 and the strict round-trip
+                                // then blessed it (ADR-191).
+                                "max_steps" => {
+                                    roles.limits.max_steps =
+                                        u32::try_from(n).map_err(|_| {
+                                            json!({"code": -32602, "message": "Limit `max_steps` must be 1..=1000"})
+                                        })?
+                                }
                                 "max_cost_micros" => roles.limits.max_cost_micros = n,
                                 "run_timeout_ms" => roles.limits.run_timeout_ms = n,
-                                "max_depth" => roles.limits.max_depth = n as u32,
+                                "max_depth" => {
+                                    roles.limits.max_depth =
+                                        u32::try_from(n).map_err(|_| {
+                                            json!({"code": -32602, "message": "Limit `max_depth` must be 1..=5"})
+                                        })?
+                                }
                                 // ADR-151: the transport-death error
                                 // tells the caller to raise this
                                 // limit — it must be settable here,
@@ -2034,10 +2080,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 task,
                 mode,
                 role_overrides: overrides,
-                max_steps: args
-                    .get("max_steps")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as u32),
+                max_steps: mcp_max_steps(args)?,
                 run_timeout_ms: args.get("run_timeout_ms").and_then(|v| v.as_u64()),
                 max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
                 max_tokens: mcp_max_tokens(args)?,
@@ -2201,7 +2244,9 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                             let total = events.len();
                             events
                                 .into_iter()
-                                .skip(total.saturating_sub(n as usize))
+                                .skip(
+                                    total.saturating_sub(usize::try_from(n).unwrap_or(usize::MAX)),
+                                )
                                 .collect()
                         }
                         None => events,
@@ -2244,10 +2289,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         r,
                         &run_id,
                         ResumeRequest {
-                            max_steps: args
-                                .get("max_steps")
-                                .and_then(|v| v.as_u64())
-                                .map(|n| n as u32),
+                            max_steps: mcp_max_steps(args)?,
                             run_timeout_ms: args.get("run_timeout_ms").and_then(|v| v.as_u64()),
                             max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
                             max_tokens: mcp_max_tokens(args)?,
@@ -2281,10 +2323,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     task: String::new(),
                     mode: ExecutionMode::Code,
                     role_overrides: mcp_role_overrides(args)?,
-                    max_steps: args
-                        .get("max_steps")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as u32),
+                    max_steps: mcp_max_steps(args)?,
                     run_timeout_ms: args.get("run_timeout_ms").and_then(|v| v.as_u64()),
                     max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
                     max_tokens: mcp_max_tokens(args)?,
@@ -2528,6 +2567,11 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     }
                 }
             }
+            // Bounded like every other count argument, and
+            // validated before any Router fetch: top_n 0 silently
+            // returned an empty list and an unbounded value was a
+            // guess the description never stated (ADR-191).
+            let top_n = mcp_bounded_count_arg(args, "top_n", 5, 500)?;
             resolve_router_endpoint().map_err(|e| {
                 agent_error_json(&va_core::agent_errors::invalid_router_endpoint(&e))
             })?;
@@ -2535,7 +2579,6 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             let advertised = fetch_v1_models_detailed_default(models_timeout_ms).map_err(|e| {
                 agent_error_json(&va_core::agent_errors::router_unreachable(&e.to_string()))
             })?;
-            let top_n = args.get("top_n").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
             let recs = recommend(&role, &advertised, top_n);
             Ok(tool_text(&json!({
                 "role": role_name,
@@ -2543,10 +2586,15 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             })))
         }
         "vibe_assembly_repomap" => {
-            let budget = args
-                .get("max_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(2048) as usize;
+            let budget = match args.get("max_tokens") {
+                None => 2048,
+                Some(v) => {
+                    let n = v.as_u64().filter(|n| *n >= 1).ok_or_else(|| {
+                        json!({"code": -32602, "message": "`max_tokens` must be an integer >= 1 (default 2048)"})
+                    })?;
+                    usize::try_from(n).unwrap_or(usize::MAX)
+                }
+            };
             let priority_files: Vec<PathBuf> = args
                 .get("priority")
                 .and_then(|v| v.as_array())
@@ -2746,7 +2794,8 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
         }
         "vibe_assembly_propose_probe_compose" => {
             let r = workspace_root(root, start, name)?;
-            let k = args.get("k").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let k =
+                usize::try_from(args.get("k").and_then(|v| v.as_u64()).unwrap_or(0)).unwrap_or(1);
             let command = args
                 .get("verification_command")
                 .and_then(|v| v.as_str())
@@ -5232,5 +5281,85 @@ mod tests {
         );
         assert_eq!(bad["error"]["code"], -32602);
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// ADR-191: argument ranges/defaults are machine-readable in
+    /// the slim catalog and enforced fail-closed — a truncating
+    /// cast, a silently defaulted required action, and unbounded
+    /// counts were guesses the schema never stated.
+    #[test]
+    fn mcp_argument_ranges_defaults_fail_closed() {
+        let root = mcp_temp_root("arg-semantics");
+        // session_dag action is required: no silent "status".
+        let resp = call_tool(&root, "vibe_assembly_session_dag", json!({}));
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_session_dag",
+            json!({"action": "status"}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        // max_steps above u32::MAX must not truncate to a valid 1.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_run_task",
+            json!({"task": "x", "offline_mock": true, "max_steps": 4294967297u64}),
+        );
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        // Role-map limits likewise, and nothing lands on disk.
+        for limits in [
+            json!({"max_steps": 4294967297u64}),
+            json!({"max_depth": 4294967297u64}),
+        ] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "limits": limits}),
+            );
+            assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        }
+        assert!(
+            !root.join(".ai").join("agent_roles.json").exists(),
+            "refused limits must not write the role map"
+        );
+        // top_n is bounded before any Router fetch.
+        for bad in [0, 501] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_recommend_models",
+                json!({"role": "code", "top_n": bad}),
+            );
+            assert_eq!(resp["error"]["code"], -32602, "top_n {bad}: {resp}");
+        }
+        // repomap budget 0 is a caller error, not an empty map.
+        let resp = call_tool(&root, "vibe_assembly_repomap", json!({"max_tokens": 0}));
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_slim_catalog_keeps_machine_readable_ranges_and_defaults() {
+        let bare = mcp_bare_root("slim-ranges");
+        let req = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}
+        })
+        .to_string();
+        let resp: Value = serde_json::from_str(&handle_mcp_request(&req, &bare).unwrap()).unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        let run = tools
+            .iter()
+            .find(|t| t["name"] == "vibe_assembly_run_task")
+            .unwrap();
+        let props = &run["inputSchema"]["properties"];
+        assert_eq!(props["max_steps"]["minimum"], 1);
+        assert_eq!(props["max_steps"]["maximum"], 1000);
+        assert_eq!(props["run_timeout_ms"]["minimum"], 1000);
+        assert_eq!(props["run_timeout_ms"]["maximum"], 3600000);
+        assert_eq!(props["wait_ms"]["default"], 0);
+        assert_eq!(props["mode"]["default"], "code");
+        assert!(
+            props["max_steps"].get("description").is_none(),
+            "slim catalog strips prose, keeps semantics: {props}"
+        );
+        let _ = std::fs::remove_dir_all(&bare);
     }
 }

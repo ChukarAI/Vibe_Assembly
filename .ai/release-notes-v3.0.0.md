@@ -510,6 +510,19 @@ and the MCP-first agent binary.
   queue/TUI text from a stranger repo or Router is stripped of
   terminal-escape and bidi forgeries (NO_COLOR and TERM=dumb
   honored).
+- **Argument ranges/defaults semantics guard (ADR-191):** every
+  MCP argument states its range and default machine-readably in
+  the slim `tools/list` schema (`minimum`/`maximum`/`default`
+  kept, prose still on demand via `tool_detail`), and a guard
+  derives each value from the code that enforces or defaults it
+  and checks schema, prose, and README agree. `max_steps`,
+  `run_timeout_ms`, and `max_cost_micros` now state their ranges;
+  `propose_probe_compose` no longer claims a language-lens
+  default or probing rounds it never had; `session_dag` requires
+  its `action` instead of silently defaulting to status;
+  `max_steps` above u32::MAX no longer truncates to a valid 1;
+  `top_n` is bounded 1..=500 and a zero repomap budget refuses,
+  each with the range named instead of a silent empty result.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

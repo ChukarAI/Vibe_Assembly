@@ -293,7 +293,7 @@ enum Command {
         /// Explicit task text instead of .ai/active_task.md
         #[arg(long)]
         prompt: Option<String>,
-        /// Opt-in contrastive probing rounds (0 = zero-overhead fast path)
+        /// Opt-in contrastive probing (0 = probe only on failure; >= 1 also probes on success, magnitude adds no rounds)
         #[arg(long, default_value_t = 0)]
         recursive_k: usize,
         /// Reasoning effort: auto | low | medium | high | xhigh

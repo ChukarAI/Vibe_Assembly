@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1256 tests in the workspace (1254 passing locally; the 2
+**Current status:** 1261 tests in the workspace (1259 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -836,7 +836,8 @@ budget downgrade at 80% of the cost cap bound the run. Past runs teach the
 next plan through a run-experience section in the Boss prompt.
 
 The same surface exists as 26 MCP tools over stdio (`vibe-assembly-agent` with
-no args, or `vibe-assembly mcp`); `tools/list` is a slim catalog and
+no args, or `vibe-assembly mcp`); `tools/list` is a slim catalog (schema shape with machine-readable
+`minimum`/`maximum`/`default` kept, prose descriptions stripped) and
 `vibe_assembly_tool_detail` loads any tool's full description on demand
 (ADR-166) instead of guessing argument semantics:
 `vibe_assembly_agent_roles` (get / validate / set), `vibe_assembly_router_models`,
@@ -957,7 +958,13 @@ with did-you-mean suggestions for close model/role/run names.
   (`max_cost_micros`, default **1,000,000 µ$ = $1.00** — the owner's to tune;
   an explicit 0 still means no cap), and per-role cost caps in the role map.
   A cap trip stops the run with a `cost_exceeded` event naming the scope.
-  There is no token cap yet.
+  Per-call output is capped too: `max_tokens` 1..=131072 (default 16384;
+  a per-call value wins over the per-role value, which wins over the
+  default) and `call_timeout_ms`
+  10000..=600000 (default 180000) bound every model call; `max_steps`
+  1..=1000 (default 50) and `run_timeout_ms` 1000..=3600000 (default
+  900000) bound the run itself. Out-of-range values refuse fail-closed,
+  never clamp.
 - The depth guard (`VIBE_ASSEMBLY_DEPTH`, default max 1) refuses an
   Assembly run nested inside another Assembly run. It is a recursion
   tripwire, not a sandbox: run Assembly in its own container or VM if you
@@ -1031,7 +1038,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1256 tests (1254 passing locally; 2 pre-existing sandbox
+Current workspace: **1261 tests (1259 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
