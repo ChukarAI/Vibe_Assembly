@@ -7,6 +7,8 @@
 //! never flash a console. Captured stdout/stderr piping is unaffected on
 //! every platform; on non-Windows platforms this is a no-op.
 
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 /// Main-thread stack for the CLI binaries.
@@ -103,6 +105,119 @@ const ENV_ALLOWLIST: &[&str] = &[
     "VIBE_ASSEMBLY_DEPTH",
 ];
 
+/// Toolchain bin directories a gate child may need even when
+/// the process that launched Assembly (an MCP host, a systemd
+/// unit, a cron job) handed it a minimal `PATH` without them
+/// (ADR-168, wave-81 dogfood: the driver shell lacked
+/// `~/.cargo/bin`, so the run's gate baseline saw
+/// `cargo: not found` while cargo sat installed in the home
+/// directory). Resolution is deterministic and stated, never
+/// a guess: `$CARGO_HOME/bin`, then `$HOME/.cargo/bin`
+/// (`%USERPROFILE%\.cargo\bin` on Windows), each only when
+/// it exists on disk, appended AFTER the inherited entries so
+/// the operator's own `PATH` order always wins and nothing
+/// already resolvable is shadowed.
+pub fn toolchain_bin_dirs() -> Vec<PathBuf> {
+    let cargo_home = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty());
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+    toolchain_bin_dirs_from(cargo_home.as_deref(), home.as_deref(), |dir| dir.is_dir())
+}
+
+fn toolchain_bin_dirs_from(
+    cargo_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(cargo_home) = cargo_home {
+        dirs.push(PathBuf::from(cargo_home).join("bin"));
+    }
+    if let Some(home) = home {
+        dirs.push(PathBuf::from(home).join(".cargo").join("bin"));
+    }
+    dirs.retain(|dir| exists(dir));
+    dirs.dedup();
+    dirs
+}
+
+/// The `PATH` a harness-spawned child actually runs with: the
+/// inherited entries verbatim, plus any existing toolchain
+/// bin directory (see [`toolchain_bin_dirs`]) not already
+/// present, appended in that fixed order. An inherited entry
+/// is never removed, reordered, or rewritten.
+pub fn child_path() -> OsString {
+    augmented_path(std::env::var_os("PATH").as_deref(), &toolchain_bin_dirs())
+}
+
+fn augmented_path(inherited: Option<&OsStr>, extra_dirs: &[PathBuf]) -> OsString {
+    let mut entries: Vec<PathBuf> = inherited
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default();
+    for dir in extra_dirs {
+        if !entries.contains(dir) {
+            entries.push(dir.clone());
+        }
+    }
+    std::env::join_paths(&entries).unwrap_or_else(|_| inherited.unwrap_or_default().to_os_string())
+}
+
+/// Resolve `tool` the way a gate child would: search
+/// [`child_path`] in order for an executable file of that
+/// name (plus `.exe` on Windows). `None` means the gate
+/// would report the tool not found, whatever the launching
+/// shell could resolve.
+pub fn tool_on_child_path(tool: &str) -> Option<PathBuf> {
+    tool_in_path(tool, &child_path())
+}
+
+fn tool_in_path(tool: &str, path: &OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path) {
+        let candidate = dir.join(tool);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        if cfg!(windows) {
+            let exe = dir.join(format!("{tool}.exe"));
+            if is_executable_file(&exe) {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// The remediation named whenever a gate tool cannot be
+/// resolved (ADR-168): what is missing, where Assembly
+/// already looked, and the exact operator fix. A bare
+/// `cargo: not found` from `sh` names none of these, and the
+/// fix lives in the launching process, not the workspace.
+pub fn tool_not_found_remediation(tool: &str) -> String {
+    if tool == "cargo" {
+        "`cargo` is not resolvable on the gate PATH: Assembly appends `$CARGO_HOME/bin` and `$HOME/.cargo/bin` when they exist, so Rust is either not installed for this user (install it with rustup) or installed under a different HOME/CARGO_HOME than the process that launched Assembly sees; fix that process's environment (add the toolchain bin directory to its PATH, or correct HOME/CARGO_HOME) and restart it (for MCP, restart the server) so gate children inherit it"
+            .to_string()
+    } else {
+        format!(
+            "`{tool}` is not resolvable on the gate PATH Assembly children inherit; install `{tool}` or add its bin directory to the PATH of the process that launched Assembly, then restart that process (for MCP, restart the server) so gate children inherit it"
+        )
+    }
+}
+
 /// Is `name` on the subprocess environment allowlist?
 /// Case-insensitive (Windows env names are), plus the `LC_*`
 /// locale family.
@@ -122,6 +237,13 @@ pub fn scrub_env(command: &mut Command) {
         if env_allowlisted(&name.to_string_lossy()) {
             command.env(name, value);
         }
+    }
+    // ADR-168: the child PATH is the inherited PATH plus the
+    // existing toolchain bin directories, so a launcher with a
+    // minimal PATH cannot strand the gate without cargo.
+    let path = child_path();
+    if !path.is_empty() {
+        command.env("PATH", path);
     }
 }
 
@@ -202,6 +324,79 @@ mod tests {
                 .any(|l| l.to_ascii_uppercase().starts_with("PATH=")),
             "PATH must survive scrubbing: {text}"
         );
+    }
+
+    #[test]
+    fn augmented_path_appends_existing_toolchain_dirs_without_shadowing() {
+        // ADR-168: a launcher PATH without ~/.cargo/bin still
+        // resolves cargo for gate children; inherited order is
+        // never rewritten and duplicates never repeat.
+        let cargo_bin = PathBuf::from("/home/op/.cargo/bin");
+        let extra = vec![cargo_bin.clone()];
+        let joined = augmented_path(Some(OsStr::new("/usr/bin:/bin")), &extra);
+        assert_eq!(
+            std::env::split_paths(&joined).collect::<Vec<_>>(),
+            vec![
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                cargo_bin.clone()
+            ]
+        );
+        // Already present: byte-identical, no duplicate.
+        let inherited = std::env::join_paths(["/home/op/.cargo/bin", "/usr/bin"]).unwrap();
+        assert_eq!(augmented_path(Some(&inherited), &extra), inherited);
+        // No inherited PATH at all: toolchain dirs alone.
+        assert_eq!(
+            augmented_path(None, &extra),
+            std::env::join_paths([&cargo_bin]).unwrap()
+        );
+    }
+
+    #[test]
+    fn toolchain_dirs_come_from_cargo_home_then_home_and_must_exist() {
+        let dirs = toolchain_bin_dirs_from(
+            Some(OsStr::new("/opt/cargo")),
+            Some(OsStr::new("/home/op")),
+            |dir| dir == Path::new("/home/op/.cargo/bin"),
+        );
+        assert_eq!(dirs, vec![PathBuf::from("/home/op/.cargo/bin")]);
+        let both = toolchain_bin_dirs_from(
+            Some(OsStr::new("/opt/cargo")),
+            Some(OsStr::new("/home/op")),
+            |_| true,
+        );
+        assert_eq!(
+            both,
+            vec![
+                PathBuf::from("/opt/cargo/bin"),
+                PathBuf::from("/home/op/.cargo/bin")
+            ]
+        );
+        assert!(toolchain_bin_dirs_from(None, None, |_| true).is_empty());
+    }
+
+    #[test]
+    fn tool_resolution_and_remediation_name_the_fix() {
+        // A tool that exists in an appended dir resolves; one
+        // that exists nowhere does not, and the remediation
+        // names the launching process as the fix site.
+        let dir = std::env::temp_dir().join(format!("va-adr168-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("va-fake-cargo");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = augmented_path(Some(OsStr::new("/usr/bin")), std::slice::from_ref(&dir));
+        assert_eq!(tool_in_path("va-fake-cargo", &path), Some(tool));
+        assert_eq!(tool_in_path("va-no-such-tool-168", &path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+        let fix = tool_not_found_remediation("cargo");
+        assert!(fix.contains("$HOME/.cargo/bin"), "{fix}");
+        assert!(fix.contains("restart"), "{fix}");
+        assert!(tool_not_found_remediation("go").contains("`go`"));
     }
 
     #[test]

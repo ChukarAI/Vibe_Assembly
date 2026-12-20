@@ -2078,7 +2078,13 @@ impl Engine {
                                 &self.repo,
                                 &format!("{}\n{}", res.stdout, res.stderr),
                             );
-                            let detail = if !pinned.is_empty() {
+                            // ADR-168: a failure note (e.g. the
+                            // gate tool never resolved, with its
+                            // remediation) leads the detail; a
+                            // bare shell error names no fix.
+                            let detail = if !judgement.note.is_empty() {
+                                format!("onYield verify `{cmd}` failed: {}", judgement.note)
+                            } else if !pinned.is_empty() {
                                 let feedback =
                                     crate::diagnostics::PinnedDiagnostic::format_feedback(&pinned);
                                 format!("onYield verify `{cmd}` failed:\n{feedback}")
@@ -2440,7 +2446,16 @@ impl Engine {
                         Vec::new()
                     };
 
-                    let (detail, mut err_detail) = if !passed {
+                    let (detail, mut err_detail) = if !passed && !baseline_note.is_empty() {
+                        // ADR-168: the judgement's failure note
+                        // (gate tool unresolvable + remediation)
+                        // is the detail Debug and the operator
+                        // act on, ahead of the raw shell error.
+                        (
+                            format!("{command} failed: {baseline_note}"),
+                            format!("{baseline_note}\n{}", res.stderr),
+                        )
+                    } else if !passed {
                         let pinned = crate::diagnostics::DiagnosticPinpointer::pin_from_output(
                             &self.repo,
                             &format!("{}\n{}", res.stdout, res.stderr),

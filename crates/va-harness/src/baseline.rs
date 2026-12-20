@@ -24,6 +24,11 @@
 //!   failure and fails.
 //! - A baseline command that timed out or could not start
 //!   contributes no exclusions: partial output proves nothing.
+//! - A gate tool that cannot be resolved at all (`cargo: not
+//!   found`, ADR-168) is never a baseline exclusion and never
+//!   passes by signature identity: the gate did not run, so
+//!   there is no failure to call pre-existing. The verdict
+//!   names the remediation instead.
 //!
 //! The captured baseline is cached in
 //! `.ai/agent_runs/gate-baseline.json` under a workspace
@@ -280,6 +285,74 @@ pub struct GateJudgement {
     pub note: String,
 }
 
+/// The tool a gate command could not resolve, when its output
+/// is the shell's command-not-found shape (ADR-168):
+/// `sh: 1: cargo: not found`, `bash: cargo: command not
+/// found`, `zsh: command not found: cargo`, `cargo: command
+/// not found`, or the Windows `'cargo' is not recognized as
+/// an internal or external command`. Deliberately narrow: a
+/// compiler or test line that merely contains "not found"
+/// (a missing method, a failed assertion) never matches, so
+/// real failures keep their baseline treatment.
+pub fn command_not_found_tool(stdout: &str, stderr: &str) -> Option<String> {
+    fn valid_tool(token: &str) -> Option<String> {
+        let token = token.trim().trim_matches('\'').trim_matches('"');
+        if !token.is_empty()
+            && token.len() <= 64
+            && token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+            && token.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            Some(token.to_string())
+        } else {
+            None
+        }
+    }
+    for line in stdout.lines().chain(stderr.lines()) {
+        let line = line.trim();
+        // Windows cmd.
+        if let Some(rest) = line.strip_prefix('\'') {
+            if let Some((tool, tail)) = rest.split_once('\'') {
+                if tail.trim_start().starts_with("is not recognized") {
+                    if let Some(tool) = valid_tool(tool) {
+                        return Some(tool);
+                    }
+                }
+            }
+        }
+        // zsh: `zsh: command not found: cargo`
+        for shell in ["sh", "bash", "dash", "zsh", "fish"] {
+            if let Some(tool) = line
+                .strip_prefix(shell)
+                .and_then(|rest| rest.strip_prefix(": command not found: "))
+            {
+                if let Some(tool) = valid_tool(tool) {
+                    return Some(tool);
+                }
+            }
+        }
+        // `sh: 1: cargo: not found` / `bash: cargo: command
+        // not found` / bare `cargo: command not found`.
+        for suffix in [": command not found", ": not found"] {
+            if let Some(head) = line.strip_suffix(suffix) {
+                let segments: Vec<&str> = head.split(": ").collect();
+                let tool = segments.last().copied().unwrap_or("");
+                let shell_shaped = segments.len() == 1 && suffix == ": command not found"
+                    || segments
+                        .first()
+                        .is_some_and(|first| ["sh", "bash", "dash", "zsh", "fish"].contains(first));
+                if shell_shaped {
+                    if let Some(tool) = valid_tool(tool) {
+                        return Some(tool);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Judge one gate result against the declared known-failing
 /// list plus the captured baseline. Fail-closed: anything not
 /// provably pre-existing fails exactly as before ADR-118.
@@ -298,6 +371,21 @@ pub fn judge_gate(
     };
     if success {
         return plain(true);
+    }
+    // ADR-168: a tool that never resolved means the gate did
+    // not run. It must not pass by baseline signature identity
+    // (a baseline captured under the same broken PATH recorded
+    // exactly this shape before ADR-168), and the verdict
+    // names the fix instead of a bare shell error.
+    if let Some(tool) = command_not_found_tool(stdout, stderr) {
+        return GateJudgement {
+            passed: false,
+            excluded: Vec::new(),
+            note: format!(
+                "gate command `{command}` did not run: {}",
+                va_core::tool_not_found_remediation(&tool)
+            ),
+        };
     }
     let baseline_names: &[String] = baseline.map(|b| b.failing_tests.as_slice()).unwrap_or(&[]);
     if command.contains("cargo test")
@@ -438,6 +526,18 @@ pub fn capture_baseline(
                     continue;
                 }
                 if outcome.success {
+                    continue;
+                }
+                // ADR-168: an unresolvable gate tool is not a
+                // pre-existing failure. Recording its
+                // `cargo: not found` core as the baseline
+                // signature would let every later gate pass by
+                // identity without ever compiling.
+                if let Some(tool) = command_not_found_tool(&outcome.stdout, &outcome.stderr) {
+                    notes.push(format!(
+                        "`{command}` did not run during baseline capture: {}; its failures are not excluded and the gate will fail until this is fixed",
+                        va_core::tool_not_found_remediation(&tool)
+                    ));
                     continue;
                 }
                 if is_test {
@@ -1461,6 +1561,81 @@ mod tests {
             "{}",
             broken_check.detail
         );
+    }
+
+    #[test]
+    fn unresolvable_gate_tool_never_excludes_and_names_the_fix() {
+        // ADR-168, wave-81 shape: driver PATH lacked cargo, the
+        // baseline saw `cargo: not found`. That must record no
+        // signature, exclude nothing, and a later identical
+        // gate failure must fail with the remediation, never
+        // pass by signature identity.
+        for stderr in [
+            "sh: 1: cargo: not found\n",
+            "bash: cargo: command not found\n",
+            "zsh: command not found: cargo\n",
+            "cargo: command not found\n",
+            "'cargo' is not recognized as an internal or external command,\n",
+        ] {
+            assert_eq!(
+                command_not_found_tool("", stderr).as_deref(),
+                Some("cargo"),
+                "{stderr}"
+            );
+        }
+        // Real failure text containing "not found" never matches.
+        for stderr in [
+            "error[E0599]: no method named `factory` found\n",
+            "assertion failed: value not found in map\n",
+            "test m::tests::x ... FAILED\n",
+        ] {
+            assert_eq!(command_not_found_tool("", stderr), None, "{stderr}");
+        }
+
+        let commands = vec![
+            "cargo check --all-targets".to_string(),
+            "cargo test".to_string(),
+        ];
+        let captured = capture_baseline(&commands, "fp".to_string(), |_command| {
+            Ok(BaselineCommandOutcome {
+                success: false,
+                stdout: String::new(),
+                stderr: "sh: 1: cargo: not found\n".to_string(),
+                timed_out: false,
+                duration_ms: 3,
+            })
+        });
+        assert!(captured.check_signature.is_none());
+        assert!(captured.test_signature.is_none());
+        assert!(!captured.excludes_anything());
+        assert!(
+            captured
+                .detail
+                .contains("did not run during baseline capture"),
+            "{}",
+            captured.detail
+        );
+        assert!(
+            captured.detail.contains("$HOME/.cargo/bin"),
+            "{}",
+            captured.detail
+        );
+
+        // Even a pre-ADR-168 baseline whose signature IS the
+        // not-found core cannot pass the gate.
+        let mut legacy = captured.clone();
+        legacy.check_signature = Some(failure_core("sh: 1: cargo: not found"));
+        let judgement = judge_gate(
+            "cargo check --all-targets",
+            false,
+            "",
+            "sh: 1: cargo: not found\n",
+            &[],
+            Some(&legacy),
+        );
+        assert!(!judgement.passed);
+        assert!(judgement.note.contains("did not run"), "{}", judgement.note);
+        assert!(judgement.note.contains("restart"), "{}", judgement.note);
     }
 
     #[test]

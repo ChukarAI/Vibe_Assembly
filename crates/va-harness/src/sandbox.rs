@@ -232,6 +232,23 @@ impl SandboxExecutor {
                 cmd.env(name, value);
             }
         }
+        // ADR-168: gate children run with the augmented child
+        // PATH (inherited entries plus existing toolchain bin
+        // directories), so a launcher whose PATH lacks
+        // ~/.cargo/bin cannot strand `cargo test` at
+        // `cargo: not found`. The whitelist still governs: a
+        // caller that narrows PATH out gets no PATH at all.
+        if self
+            .config
+            .env_whitelist
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case("PATH"))
+        {
+            let path = va_core::child_path();
+            if !path.is_empty() {
+                cmd.env("PATH", path);
+            }
+        }
 
         // ADR-109: point gate children at a dead Router
         // endpoint. The gate runs while the real Router is up
@@ -793,6 +810,25 @@ mod tests {
                 .any(|l| l.to_ascii_uppercase().starts_with("PATH=")),
             "PATH must survive scrubbing: {}",
             res.stdout
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_child_path_is_the_augmented_child_path() {
+        // ADR-168: the PATH a gate child sees is exactly
+        // va_core::child_path() — inherited entries plus the
+        // existing toolchain bin directories — never the raw
+        // launcher PATH that stranded cargo in wave 81.
+        let config =
+            SandboxConfig::default_for(&std::env::temp_dir()).with_timeout(Duration::from_secs(15));
+        let sandbox = SandboxExecutor::new(config);
+        let res = sandbox.execute("printf %s \"$PATH\"", None).unwrap();
+        assert!(res.success, "{}", res.stderr);
+        assert_eq!(
+            res.stdout,
+            va_core::child_path().to_string_lossy(),
+            "gate child PATH must be the augmented child PATH"
         );
     }
 

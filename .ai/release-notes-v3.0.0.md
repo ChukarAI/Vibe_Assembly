@@ -252,6 +252,14 @@ and the MCP-first agent binary.
   4 candidates) and charged only on failure, so one hung primary
   cannot burn the whole budget before the fallback chain runs; a
   single-candidate first attempt keeps its full call timeout.
+- **Gate toolchain resolution (ADR-168)** — gate children run with a
+  deterministic child PATH (inherited entries verbatim, existing
+  `$CARGO_HOME/bin` and `$HOME/.cargo/bin` appended), so an MCP host,
+  systemd unit, or cron job with a minimal PATH cannot strand
+  `cargo test`; `doctor` gains a `gate_toolchain` check stating the
+  exact resolved path or the launching-process fix, and a gate tool
+  that cannot resolve is did-not-run: it never becomes a baseline
+  exclusion and never passes by signature identity.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

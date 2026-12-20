@@ -30,7 +30,7 @@ use va_core::local_node::{
     local_offer_target, local_tier_statement, local_token, probe_vibe_local, save_local_offer,
     LocalNodeStatus, LocalOfferDecision, LocalOfferRecord, LocalOfferState,
 };
-use va_core::modes::ReasoningEffort;
+use va_core::modes::{LanguageLens, ReasoningEffort};
 use va_core::router_client::{
     chat_completion, fetch_v1_models_detailed_default, resolve_models_timeout_ms,
     resolve_router_endpoint, ChatMessage, GatewayModel, RequestContext, RouterAuth, RouterEndpoint,
@@ -334,6 +334,14 @@ fn run_doctor_checks_with(
         checks.push(DoctorCheck::pass("gate_scope", scope.note.clone()));
     }
 
+    // 4c. Gate toolchain resolves for gate children
+    // (ADR-168): the canonical gate runs through `sh -c` with
+    // the scrubbed child PATH, so what matters is not what
+    // this shell resolves but what a gate child would. A
+    // launcher with a minimal PATH (MCP host, systemd, cron)
+    // stranded cargo in wave 81 while doctor said nothing.
+    checks.push(gate_toolchain_check(root, va_core::tool_on_child_path));
+
     // 5 + 6. Router reachable, and every mapped model resolvable
     // against its live pool. One fetch, shared.
     match advertised {
@@ -494,6 +502,107 @@ fn run_doctor_checks_with(
     }
 
     checks
+}
+
+/// The gate tools this workspace's canonical gate needs, as
+/// `(gate command, tool)` in command order, deduplicated by
+/// tool. Derived from the auto-resolved language lens's own
+/// verification/test commands, never from every manifest
+/// present: a polyglot tree (Cargo.toml beside package.json)
+/// gates on cargo alone, and the Python gate runs `python`,
+/// not `python3`. No gate manifest at all means no canonical
+/// gate to resolve tools for.
+fn gate_tools_for(root: &Path) -> Vec<(String, String)> {
+    const MANIFESTS: &[&str] = &[
+        "Cargo.toml",
+        "go.mod",
+        "pyproject.toml",
+        "requirements.txt",
+        "setup.py",
+        "package.json",
+        "tsconfig.json",
+        "CMakeLists.txt",
+        "Makefile",
+        "meson.build",
+    ];
+    if !MANIFESTS
+        .iter()
+        .any(|manifest| root.join(manifest).is_file())
+    {
+        return Vec::new();
+    }
+    let lens = LanguageLens::Auto.resolve(root);
+    let mut commands = vec![lens.verification_command(root)];
+    if let Some(test) = lens.test_command(root) {
+        commands.push(test);
+    }
+    let mut tools: Vec<(String, String)> = Vec::new();
+    for command in commands {
+        let tool = command.split_whitespace().next().map(str::to_string);
+        if let Some(tool) = tool {
+            if !tools.iter().any(|(_, seen)| seen == &tool) {
+                tools.push((command, tool));
+            }
+        }
+    }
+    tools
+}
+
+/// ADR-168 doctor check: every gate tool the workspace's
+/// canonical gate needs must resolve on the child PATH gate
+/// commands run with. Resolution is stated with the exact
+/// path; a tool found only through the appended toolchain
+/// directories says so, because that is the wave-81 shape
+/// working as designed, not luck. An unresolvable tool fails
+/// with the remediation naming the launching process as the
+/// fix site.
+fn gate_toolchain_check(
+    root: &Path,
+    resolve: impl Fn(&str) -> Option<std::path::PathBuf>,
+) -> DoctorCheck {
+    let tools = gate_tools_for(root);
+    if tools.is_empty() {
+        return DoctorCheck::pass(
+            "gate_toolchain",
+            "no gate manifest at the workspace root, so no canonical gate toolchain to resolve",
+        );
+    }
+    let inherited: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    let mut stated: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    for (command, tool) in &tools {
+        match resolve(tool) {
+            Some(path) => {
+                let via_appended = path
+                    .parent()
+                    .is_some_and(|dir| !inherited.iter().any(|entry| entry == dir));
+                stated.push(format!(
+                    "`{tool}` (gate `{command}`) resolves for gate children at {}{}",
+                    path.display(),
+                    if via_appended {
+                        " (not on this process's PATH; the appended toolchain bin directory covers it)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            None => missing.push(format!(
+                "`{tool}` (gate `{command}`): {}",
+                va_core::tool_not_found_remediation(tool)
+            )),
+        }
+    }
+    if missing.is_empty() {
+        DoctorCheck::pass("gate_toolchain", stated.join("; "))
+    } else {
+        DoctorCheck::fail(
+            "gate_toolchain",
+            missing.join("; "),
+            "fix the environment of the process that launches Assembly (its PATH/HOME/CARGO_HOME), restart it (for MCP, restart the server), then re-run `vibe-assembly-agent doctor`",
+        )
+    }
 }
 
 /// Default per-call probe timeout: 30 s. Generous for a cold free-tier
@@ -945,6 +1054,50 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn gate_toolchain_check_states_resolution_or_names_the_fix() {
+        // ADR-168: a Cargo workspace whose cargo does not
+        // resolve for gate children fails doctor with the
+        // remediation; a resolved cargo passes with its path;
+        // no manifest is a stated pass, never silence.
+        let root = std::env::temp_dir().join(format!("va-adr168-doctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let bare = gate_toolchain_check(&root, |_| None);
+        assert_eq!(bare.status, "pass");
+        assert!(bare.detail.contains("no gate manifest"), "{}", bare.detail);
+
+        std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+        let missing = gate_toolchain_check(&root, |_| None);
+        assert_eq!(missing.status, "fail");
+        assert!(missing.detail.contains("`cargo`"), "{}", missing.detail);
+        assert!(
+            missing.detail.contains("$HOME/.cargo/bin"),
+            "{}",
+            missing.detail
+        );
+        assert!(
+            missing.fix.as_deref().unwrap_or("").contains("restart"),
+            "{missing:?}"
+        );
+
+        // Polyglot tree: the canonical gate is cargo alone, so
+        // npm is never demanded.
+        std::fs::write(root.join("package.json"), "{}\n").unwrap();
+        let found = gate_toolchain_check(&root, |tool| {
+            assert_eq!(tool, "cargo");
+            Some(std::path::PathBuf::from("/home/op/.cargo/bin/cargo"))
+        });
+        assert_eq!(found.status, "pass");
+        assert!(
+            found.detail.contains("/home/op/.cargo/bin/cargo"),
+            "{}",
+            found.detail
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn roles_from(doc: &str) -> AgentRoles {
         va_core::agent_roles::parse_agent_roles(doc).unwrap()

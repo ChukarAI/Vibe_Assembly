@@ -134,7 +134,11 @@ sync stays labelled beta and the bundle moves as a file.
 - **Wave 82, DONE (ADR-167):** first attempt joins the transport
   fair share: hung primary capped at ceil(budget/candidates) and
   charged only on failure, so the fallback chain actually runs.
-  Release notes and this plan current to ADR-167.
+- **Wave 83, DONE (ADR-168):** gate toolchain resolution:
+  deterministic child PATH (toolchain bin dirs appended),
+  doctor `gate_toolchain` check, command-not-found gate
+  never baseline-excludes or passes by identity.
+  Release notes and this plan current to ADR-168.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.
