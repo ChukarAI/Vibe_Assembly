@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1163 tests in the workspace (1161 passing locally; the 2
+**Current status:** 1166 tests in the workspace (1164 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -114,7 +114,8 @@ Honest labels: the GPUI desktop (including Chat mode, beta) and the Win32
 computer-use overlay are Windows-only today; Linux ships the headless CLI
 and agent binary (chat included via `chat list|show|handoff`); macOS has
 no signed/notarized assets yet, so source build only. Every release also
-carries a `SHA256SUMS` checksum file. First run on any platform:
+carries a `vibe-assembly-v<version>-SHA256SUMS.txt` checksum file
+covering every asset. First run on any platform:
 `vibe-assembly-agent up --json`, `init <name>` (or `init .` inside an existing project), `doctor --json` — doctor
 states the next step for every check that is not green, including when
 no Router and no local node exist yet; a local model is optional and is
@@ -856,7 +857,10 @@ cost, files — ~20 lines, derived from the record + event log, never
 invented). `runs summary <id>` returns it for the next run to read.
 
 **Doctor.** `vibe-assembly-agent doctor --json` pre-flights the workspace:
-workspace initialised, role map parses, caps set, depth sane, Router
+workspace initialised, role map parses, caps set, depth sane, gate
+scope (`gate_scope`: which workspace members the canonical gate
+covers), gate toolchain (`gate_toolchain`: the gate tools resolve on
+the gate child's PATH and answer their version probe), Router
 reachable, models resolvable, Vibe Local reachable — each check
 `{name, status pass|warn|fail, detail, fix}`. Exit 0 unless any check fails.
 Every failure on the agent surface reports a structured error
@@ -949,7 +953,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1163 tests (1161 passing locally; 2 pre-existing sandbox
+Current workspace: **1166 tests (1164 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

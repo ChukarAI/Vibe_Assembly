@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Execution harness — session trajectory DAG, hash-anchored patcher, diff review, and quality judge"
 
 [dependencies]

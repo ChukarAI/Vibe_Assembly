@@ -260,6 +260,14 @@ and the MCP-first agent binary.
   exact resolved path or the launching-process fix, and a gate tool
   that cannot resolve is did-not-run: it never becomes a baseline
   exclusion and never passes by signature identity.
+- **Gate did-not-run shapes (ADR-169)** — permission denied, exec
+  format error, missing script interpreter, dynamic-loader failure,
+  absent rustup/go toolchain, sandbox spawn failure, and an
+  unwritable cargo build directory now classify as did-not-run like
+  command-not-found (ADR-168): no baseline signature, no exclusion,
+  never a pass by identity, remediation naming the fix outside the
+  workspace; doctor distinguishes a non-executable namesake (the
+  permission fix) from a missing tool.
 - **Upstream preflight/resume detail (ADR-170)** — a run that dies
   because the Router/gateway is unavailable no longer reads as a bare
   abort: its next-action detail names the exact sequence
@@ -289,6 +297,17 @@ and the MCP-first agent binary.
   deterministic missing item, named by exact file:line with the
   fix shape. Formatted-string variables and integer whole-part
   helpers never match.
+- **Launch rehearsal (ADR-174)** — the release workflow can be
+  rehearsed before tagging: a manual dispatch runs verify (against
+  the workspace version as the would-be tag), both platform builds,
+  staging, and checksums, uploads a `release-dry-run` bundle, and
+  publishes nothing (publishing is gated on a tag ref); a re-run over
+  a partial publish uploads over the existing release instead of
+  stranding assets behind an "already exists" failure; only the
+  release job holds write permission. A parity test pins the five
+  asset names across the workflow, README, and these notes, and the
+  README doctor list now names the `gate_scope`/`gate_toolchain`
+  checks doctor actually runs.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
@@ -343,7 +362,10 @@ and the MCP-first agent binary.
 ## Install
 
 Download the asset for your platform from the release, or build from
-source (`cargo build --release`, Rust stable, edition 2021):
+source (Rust stable, edition 2021; name the packages explicitly —
+bare cargo commands skip the desktop crate, ADR-154:
+`cargo build --release -p va-cli -p va-agent` on Linux, plus
+`-p va-desktop` on Windows):
 
 - Windows: `vibe-assembly-windows-x64.exe` (desktop GUI + chat),
   `vibe-assembly-cli-windows-x64.exe`, `vibe-assembly-agent-windows-x64.exe`

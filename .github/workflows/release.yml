@@ -11,14 +11,31 @@ name: Release
 # The release notes live in .ai/release-notes-<tag>.md and must be
 # committed before tagging; the verify job fails loudly if the tag, the
 # workspace version, and the notes file do not all agree.
+#
+# Rehearsal (ADR-174): workflow_dispatch runs the whole pipeline as a
+# dry run — verify (against the workspace version as the would-be tag),
+# both platform builds, staging, checksums, and a combined
+# release-dry-run artifact — and publishes nothing. Publishing is
+# gated on a tag ref, so a dispatch can never create a release, and a
+# re-run of a tag whose release already exists (partial publish,
+# re-run after a runner failure) uploads over it instead of failing
+# on "already exists" with the assets stranded.
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
+# Only the release job writes; verify/build jobs run read-only.
 permissions:
-  contents: write
+  contents: read
+
+# One pipeline per ref at a time; a queued re-run waits, never cancels
+# a publish already in flight.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   verify-version:
@@ -34,16 +51,25 @@ jobs:
             echo "::error::could not read the [workspace.package] version from Cargo.toml"
             exit 1
           fi
-          if [ "v$version" != "${GITHUB_REF_NAME}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match workspace version v$version"
-            exit 1
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+            if [ "v$version" != "$tag" ]; then
+              echo "::error::tag $tag does not match workspace version v$version"
+              exit 1
+            fi
+          else
+            # Dry run: the workspace version is the would-be tag, so
+            # the rehearsal checks exactly what tagging v$version
+            # would check, and publishes nothing.
+            tag="v$version"
+            echo "Dry run (ref ${GITHUB_REF_NAME} is not a tag): rehearsing release $tag, nothing will be published"
           fi
-          notes=".ai/release-notes-${GITHUB_REF_NAME}.md"
+          notes=".ai/release-notes-${tag}.md"
           if [ ! -f "$notes" ]; then
             echo "::error::release notes file $notes is missing; commit it before tagging"
             exit 1
           fi
-          echo "Tag ${GITHUB_REF_NAME} matches workspace version $version; notes: $notes"
+          echo "Tag $tag matches workspace version $version; notes: $notes"
 
   windows:
     needs: verify-version
@@ -67,6 +93,7 @@ jobs:
           test -f dist/vibe-assembly-windows-x64.exe
           test -f dist/vibe-assembly-cli-windows-x64.exe
           test -f dist/vibe-assembly-agent-windows-x64.exe
+          ./dist/vibe-assembly-windows-x64.exe --version
           ./dist/vibe-assembly-cli-windows-x64.exe --version
           ./dist/vibe-assembly-agent-windows-x64.exe --version
       - name: Upload Windows assets
@@ -112,6 +139,8 @@ jobs:
   release:
     needs: [windows, linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Download Windows assets
@@ -124,13 +153,17 @@ jobs:
         with:
           name: release-linux
           path: dist
-      - name: Generate checksums and publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Generate checksums
         shell: bash
         run: |
           set -euo pipefail
-          sums="vibe-assembly-${GITHUB_REF_NAME}-SHA256SUMS.txt"
+          version="$(awk '/^\[workspace\.package\]/{f=1; next} /^\[/{f=0} f && /^version *=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="v$version"
+          fi
+          sums="vibe-assembly-${tag}-SHA256SUMS.txt"
           for f in vibe-assembly-windows-x64.exe vibe-assembly-cli-windows-x64.exe vibe-assembly-agent-windows-x64.exe vibe-assembly-cli-linux-x64 vibe-assembly-agent-linux-x64; do
             if [ ! -f "dist/$f" ]; then
               echo "::error::missing staged asset dist/$f"
@@ -139,17 +172,49 @@ jobs:
           done
           (cd dist && sha256sum vibe-assembly-windows-x64.exe vibe-assembly-cli-windows-x64.exe vibe-assembly-agent-windows-x64.exe vibe-assembly-cli-linux-x64 vibe-assembly-agent-linux-x64 > "$sums")
           cat "dist/$sums"
-          notes=".ai/release-notes-${GITHUB_REF_NAME}.md"
+          (cd dist && sha256sum -c "$sums")
+          notes=".ai/release-notes-${tag}.md"
           if [ ! -f "$notes" ]; then
             echo "::error::release notes file $notes is missing"
             exit 1
           fi
-          gh release create "${GITHUB_REF_NAME}" \
-            --title "Vibe Assembly ${GITHUB_REF_NAME}" \
-            --notes-file "$notes" \
-            "dist/vibe-assembly-windows-x64.exe" \
-            "dist/vibe-assembly-cli-windows-x64.exe" \
-            "dist/vibe-assembly-agent-windows-x64.exe" \
-            "dist/vibe-assembly-cli-linux-x64" \
-            "dist/vibe-assembly-agent-linux-x64" \
-            "dist/$sums"
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "RELEASE_SUMS=$sums" >> "$GITHUB_ENV"
+          echo "RELEASE_NOTES=$notes" >> "$GITHUB_ENV"
+      - name: Upload dry-run bundle
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run
+          path: dist
+          if-no-files-found: error
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets=(
+            "dist/vibe-assembly-windows-x64.exe"
+            "dist/vibe-assembly-cli-windows-x64.exe"
+            "dist/vibe-assembly-agent-windows-x64.exe"
+            "dist/vibe-assembly-cli-linux-x64"
+            "dist/vibe-assembly-agent-linux-x64"
+            "dist/${RELEASE_SUMS}"
+          )
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            # Re-run after a partial publish: replace the assets and
+            # notes on the existing release instead of stranding them
+            # behind an "already exists" failure.
+            echo "Release ${RELEASE_TAG} already exists; uploading over it"
+            gh release upload "${RELEASE_TAG}" --clobber "${assets[@]}"
+            gh release edit "${RELEASE_TAG}" \
+              --title "Vibe Assembly ${RELEASE_TAG}" \
+              --notes-file "${RELEASE_NOTES}"
+          else
+            gh release create "${RELEASE_TAG}" \
+              --title "Vibe Assembly ${RELEASE_TAG}" \
+              --notes-file "${RELEASE_NOTES}" \
+              "${assets[@]}"
+          fi

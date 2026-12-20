@@ -155,9 +155,16 @@ sync stays labelled beta and the bundle moves as a file.
 - **Wave 88, DONE (ADR-173):** plain float print and precomputed
   whole/fraction pair never hide behind format machinery
   elsewhere. Release notes and this plan current to ADR-173.
-- **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
-  workflow verify job requires tag == workspace version == notes file),
-  CI + release workflow green, 6 assets verified.
+- **Wave 89, DONE (ADR-174):** launch rehearsal — release workflow
+  dispatch dry run (publishes nothing, publish gated on a tag ref),
+  idempotent re-publish over a partial release, write permission only
+  on the release job, asset-name parity guard across workflow /
+  README / release notes, README doctor list current.
+- **Launch day (owner):** version bump 2.9.0 → 3.0.0, dispatch the
+  Release workflow once as a dry run and inspect the
+  `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0
+  (release workflow verify job requires tag == workspace version ==
+  notes file), CI + release workflow green, 6 assets verified.
 
 ## Scope cuts / labels
 
