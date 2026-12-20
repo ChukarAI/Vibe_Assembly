@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1281 tests in the workspace (1279 passing locally; the 2
+**Current status:** 1286 tests in the workspace (1284 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -35,6 +35,24 @@ Use focused roles that communicate through regulated markdown state in `.ai/`,
 and execute every edit through a verifiable harness. Because each task starts
 fresh and tickets are small, the limit moves from "chat length" to "ticket
 size" - and tickets are small by design.
+
+**Subscription-token saving, honestly.** The expensive seat is the Boss
+(plan/review); bulk coding goes to cheap/free Router coders, so savings
+come from fewer, smaller Boss turns — not zero. Every run summary and
+slice receipt reports the measured Boss vs coder prompt/completion
+bytes separately. `vibe-assembly-agent runs savings --period 30`
+aggregates local run records (7/30/all days, no telemetry) into a
+savings meter whose saved figure is an *estimate* under a named
+baseline method (context-transfer proxy: direct-Boss baseline estimated
+as measured Boss bytes + measured coder bytes; tokens at bytes/4),
+never presented as measured usage; runs without recorded usage are
+excluded and counted. If a coder seat runs the exact Boss model,
+doctor and the summary warn that saving is minimal for that seat.
+Deterministic offline A/B (same task/workspace, Boss plan head + lean
+inventory vs direct-Boss task + full source contents, 8-file fixture):
+Boss prompt 2,550 B vs direct baseline 18,498 B measured bytes. That
+is a prompt-shape measurement on one fixture shape, not a claim about
+any real subscription bill.
 
 ### Execution modes
 
@@ -807,6 +825,7 @@ vibe-assembly-agent resume run-9f2c41ab77      # continue an interrupted/cancell
 vibe-assembly-agent cancel run-9f2c41ab77      # stop a running run
 vibe-assembly-agent runs summary run-9f2c41ab77  # compact digest: what happened, what failed, what is left open
 vibe-assembly-agent runs diff run-9f2c41ab77     # bounded unified diff of what the run changed
+vibe-assembly-agent runs savings --period 30     # Boss/coder split + labelled savings estimate (7/30/all)
 vibe-assembly-agent doctor --probe               # prove each mapped (or, unmapped, assignment-resolved) model answers
 ```
 
@@ -1038,7 +1057,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1281 tests (1279 passing locally; 2 pre-existing sandbox
+Current workspace: **1286 tests (1284 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

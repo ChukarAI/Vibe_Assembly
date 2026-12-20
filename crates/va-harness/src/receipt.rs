@@ -21,6 +21,12 @@
 //! an operator (or the Router, reading the log) can see which
 //! model was rate-limited or quota-exhausted, on which slice.
 //! No rotation is built here.
+//!
+//! ADR-193 (subscription-token saving): every receipt also
+//! splits measured bytes into Boss (the subscription seat:
+//! plan/review) vs coder (every non-Boss role: code, debug,
+//! judge, agent, chat, finder). Bytes are measured; tokens and
+//! savings are estimates, always labelled with their method.
 
 use serde::{Deserialize, Serialize};
 
@@ -134,6 +140,21 @@ pub struct SliceReceipt {
     pub failed_calls: u64,
     pub prompt_bytes: u64,
     pub completion_bytes: u64,
+    /// Measured Boss-seat split (ADR-193): wire attempts and
+    /// prompt/completion bytes for role `boss` only.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub boss_calls: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub boss_prompt_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub boss_completion_bytes: u64,
+    /// Measured coder-seat split: every non-Boss role.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub coder_calls: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub coder_prompt_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub coder_completion_bytes: u64,
     /// Sum of measured per-attempt wall latency.
     pub latency_ms_total: u64,
     pub latency_ms_max: u64,
@@ -234,6 +255,12 @@ pub struct SliceAccumulator {
     failed_calls: u64,
     prompt_bytes: u64,
     completion_bytes: u64,
+    boss_calls: u64,
+    boss_prompt_bytes: u64,
+    boss_completion_bytes: u64,
+    coder_calls: u64,
+    coder_prompt_bytes: u64,
+    coder_completion_bytes: u64,
     latency_ms_total: u64,
     latency_ms_max: u64,
     patches: u32,
@@ -272,6 +299,7 @@ impl SliceAccumulator {
                 self.started_action = Some(action.clone());
             }
             AgentEventKind::ModelCall {
+                role,
                 model,
                 system_bytes,
                 user_bytes,
@@ -284,10 +312,21 @@ impl SliceAccumulator {
                 if !succeeded {
                     self.failed_calls = self.failed_calls.saturating_add(1);
                 }
-                self.prompt_bytes = self
-                    .prompt_bytes
-                    .saturating_add(system_bytes.saturating_add(*user_bytes));
+                let prompt = system_bytes.saturating_add(*user_bytes);
+                self.prompt_bytes = self.prompt_bytes.saturating_add(prompt);
                 self.completion_bytes = self.completion_bytes.saturating_add(*completion_bytes);
+                if role == "boss" {
+                    self.boss_calls = self.boss_calls.saturating_add(1);
+                    self.boss_prompt_bytes = self.boss_prompt_bytes.saturating_add(prompt);
+                    self.boss_completion_bytes =
+                        self.boss_completion_bytes.saturating_add(*completion_bytes);
+                } else {
+                    self.coder_calls = self.coder_calls.saturating_add(1);
+                    self.coder_prompt_bytes = self.coder_prompt_bytes.saturating_add(prompt);
+                    self.coder_completion_bytes = self
+                        .coder_completion_bytes
+                        .saturating_add(*completion_bytes);
+                }
                 self.latency_ms_total = self.latency_ms_total.saturating_add(*latency_ms);
                 self.latency_ms_max = self.latency_ms_max.max(*latency_ms);
                 if !self.models.contains(model) {
@@ -405,6 +444,12 @@ impl SliceAccumulator {
             failed_calls: acc.failed_calls,
             prompt_bytes: acc.prompt_bytes,
             completion_bytes: acc.completion_bytes,
+            boss_calls: acc.boss_calls,
+            boss_prompt_bytes: acc.boss_prompt_bytes,
+            boss_completion_bytes: acc.boss_completion_bytes,
+            coder_calls: acc.coder_calls,
+            coder_prompt_bytes: acc.coder_prompt_bytes,
+            coder_completion_bytes: acc.coder_completion_bytes,
             latency_ms_total: acc.latency_ms_total,
             latency_ms_max: acc.latency_ms_max,
             patches: acc.patches,
@@ -459,6 +504,12 @@ pub struct ReceiptAggregate {
     pub failed_calls: u64,
     pub prompt_bytes: u64,
     pub completion_bytes: u64,
+    pub boss_calls: u64,
+    pub boss_prompt_bytes: u64,
+    pub boss_completion_bytes: u64,
+    pub coder_calls: u64,
+    pub coder_prompt_bytes: u64,
+    pub coder_completion_bytes: u64,
     pub latency_ms_total: u64,
     pub cost_state: CostState,
     pub measured_cost_micros: Option<u64>,
@@ -486,6 +537,20 @@ impl ReceiptAggregate {
             agg.completion_bytes = agg
                 .completion_bytes
                 .saturating_add(receipt.completion_bytes);
+            agg.boss_calls = agg.boss_calls.saturating_add(receipt.boss_calls);
+            agg.boss_prompt_bytes = agg
+                .boss_prompt_bytes
+                .saturating_add(receipt.boss_prompt_bytes);
+            agg.boss_completion_bytes = agg
+                .boss_completion_bytes
+                .saturating_add(receipt.boss_completion_bytes);
+            agg.coder_calls = agg.coder_calls.saturating_add(receipt.coder_calls);
+            agg.coder_prompt_bytes = agg
+                .coder_prompt_bytes
+                .saturating_add(receipt.coder_prompt_bytes);
+            agg.coder_completion_bytes = agg
+                .coder_completion_bytes
+                .saturating_add(receipt.coder_completion_bytes);
             agg.latency_ms_total = agg
                 .latency_ms_total
                 .saturating_add(receipt.latency_ms_total);
@@ -540,6 +605,99 @@ impl ReceiptAggregate {
             self.calls,
         )
     }
+}
+
+/// The baseline method behind every savings number (ADR-193).
+/// A direct-Boss agent doing the coder work itself would have
+/// to receive at least the context the coders received and
+/// produce at least the output they produced, on top of the
+/// planning/review bytes the Boss actually spent. The baseline
+/// estimate is therefore measured Boss bytes + measured coder
+/// bytes, and the saved estimate is the coder share. This is a
+/// proxy, not a measurement: a direct agent re-reads files and
+/// grows its context per turn (baseline understated), and it
+/// may need fewer, larger turns than the slice loop (baseline
+/// overstated). Tokens are bytes/4, a rough conversion, never
+/// provider-reported usage.
+pub const SAVINGS_BASELINE_METHOD: &str = "context-transfer proxy: direct-Boss baseline estimated as measured Boss bytes + measured coder prompt/completion bytes; saved estimate is the coder share; tokens estimated at bytes/4. Estimate, not measured usage.";
+
+/// One run's (or period's) Boss/coder split with the savings
+/// estimate derived from it. Byte fields are measured;
+/// `baseline_estimate_*` and `saved_estimate_*` are estimates
+/// under [`SAVINGS_BASELINE_METHOD`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavingsEstimate {
+    pub boss_calls: u64,
+    pub boss_prompt_bytes: u64,
+    pub boss_completion_bytes: u64,
+    pub coder_calls: u64,
+    pub coder_prompt_bytes: u64,
+    pub coder_completion_bytes: u64,
+    pub baseline_estimate_bytes: u64,
+    pub saved_estimate_bytes: u64,
+    pub saved_estimate_tokens: u64,
+    pub baseline_method: String,
+    /// Always `estimate`: the honesty label consumers switch on.
+    pub kind: String,
+}
+
+impl SavingsEstimate {
+    pub fn from_split(
+        boss_calls: u64,
+        boss_prompt_bytes: u64,
+        boss_completion_bytes: u64,
+        coder_calls: u64,
+        coder_prompt_bytes: u64,
+        coder_completion_bytes: u64,
+    ) -> Self {
+        let boss_bytes = boss_prompt_bytes.saturating_add(boss_completion_bytes);
+        let coder_bytes = coder_prompt_bytes.saturating_add(coder_completion_bytes);
+        Self {
+            boss_calls,
+            boss_prompt_bytes,
+            boss_completion_bytes,
+            coder_calls,
+            coder_prompt_bytes,
+            coder_completion_bytes,
+            baseline_estimate_bytes: boss_bytes.saturating_add(coder_bytes),
+            saved_estimate_bytes: coder_bytes,
+            saved_estimate_tokens: coder_bytes / 4,
+            baseline_method: SAVINGS_BASELINE_METHOD.to_string(),
+            kind: "estimate".to_string(),
+        }
+    }
+
+    /// The honest one-line label: measured split first, estimate
+    /// named as an estimate with its method in short form.
+    pub fn label(&self) -> String {
+        format!(
+            "boss/coder split (measured bytes): boss {} prompt + {} completion ({} calls) · coder {} prompt + {} completion ({} calls) · estimated saved ~{} B (~{} tokens, estimate: context-transfer proxy, not measured)",
+            self.boss_prompt_bytes,
+            self.boss_completion_bytes,
+            self.boss_calls,
+            self.coder_prompt_bytes,
+            self.coder_completion_bytes,
+            self.coder_calls,
+            self.saved_estimate_bytes,
+            self.saved_estimate_tokens,
+        )
+    }
+}
+
+/// Roles whose model equalling the Boss model makes the
+/// subscription-saving mechanism minimal: the same seat pays
+/// for planning and coding. Exact string equality only — no
+/// identity guessing across providers or aliases (ADR-193).
+pub fn same_model_as_boss(
+    models_used: &std::collections::BTreeMap<String, String>,
+) -> Vec<&'static str> {
+    let Some(boss) = models_used.get("boss") else {
+        return Vec::new();
+    };
+    ["code", "debug", "judge", "agent", "chat", "finder"]
+        .into_iter()
+        .filter(|role| models_used.get(*role) == Some(boss))
+        .collect()
 }
 
 #[cfg(test)]
@@ -746,5 +904,70 @@ mod tests {
             outcome_for_step("done", false, Some("slop"), 0),
             "judge_rejected"
         );
+    }
+    #[test]
+    fn receipt_splits_boss_and_coder_bytes() {
+        let mut acc = SliceAccumulator::new();
+        acc.observe(&AgentEventKind::ModelCall {
+            role: "boss".to_string(),
+            model: "boss-model".to_string(),
+            system_bytes: 100,
+            user_bytes: 900,
+            completion_bytes: 200,
+            latency_ms: 10,
+            succeeded: true,
+        });
+        acc.observe(&model_call("coder:free", true));
+        acc.observe(&AgentEventKind::ModelCall {
+            role: "judge".to_string(),
+            model: "judge-model".to_string(),
+            system_bytes: 50,
+            user_bytes: 50,
+            completion_bytes: 10,
+            latency_ms: 10,
+            succeeded: true,
+        });
+        let receipt = acc.finish(
+            1,
+            "patch".into(),
+            "applied".into(),
+            None,
+            None,
+            String::new(),
+        );
+        assert_eq!(receipt.boss_calls, 1);
+        assert_eq!(receipt.boss_prompt_bytes, 1_000);
+        assert_eq!(receipt.boss_completion_bytes, 200);
+        assert_eq!(receipt.coder_calls, 2);
+        assert_eq!(receipt.coder_prompt_bytes, 1_100);
+        assert_eq!(receipt.coder_completion_bytes, 60);
+        let agg = ReceiptAggregate::from_receipts(&[receipt]);
+        assert_eq!(agg.boss_prompt_bytes, 1_000);
+        assert_eq!(agg.coder_prompt_bytes, 1_100);
+    }
+
+    #[test]
+    fn savings_estimate_labels_itself_an_estimate() {
+        let est = SavingsEstimate::from_split(2, 4_000, 1_000, 5, 20_000, 4_000);
+        assert_eq!(est.kind, "estimate");
+        assert_eq!(est.baseline_estimate_bytes, 29_000);
+        assert_eq!(est.saved_estimate_bytes, 24_000);
+        assert_eq!(est.saved_estimate_tokens, 6_000);
+        assert!(est.baseline_method.contains("Estimate, not measured"));
+        let label = est.label();
+        assert!(label.contains("measured bytes"), "{label}");
+        assert!(label.contains("estimate:"), "{label}");
+        assert!(label.contains("not measured"), "{label}");
+    }
+
+    #[test]
+    fn same_model_as_boss_is_exact_equality_only() {
+        let mut models = std::collections::BTreeMap::new();
+        models.insert("boss".to_string(), "big-model".to_string());
+        models.insert("code".to_string(), "big-model".to_string());
+        models.insert("debug".to_string(), "big-model:free".to_string());
+        assert_eq!(same_model_as_boss(&models), vec!["code"]);
+        models.remove("boss");
+        assert!(same_model_as_boss(&models).is_empty());
     }
 }

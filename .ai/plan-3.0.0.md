@@ -349,7 +349,17 @@ sync stays labelled beta and the bundle moves as a file.
   payloads/combo/knowledge fail-closed, tier class words are
   whole unnegated segments with distinct effort levels, role
   parsing is exact. Release notes and this plan current to
-  ADR-194.
+  ADR-193.
+  ADR-192.
+- **Wave 110, DONE (ADR-195):** subscription-token saving:
+  Boss/coder measured byte split in receipts + summaries,
+  savings meter (`runs savings --period 7|30|all`, local
+  records only, estimate labelled with baseline method),
+  deterministic A/B Boss prompt 2,550 B vs direct baseline
+  18,498 B on an 8-file fixture, Boss head trimmed to
+  2,199 B (budget 2,400), same-model-as-Boss warning in
+  doctor + summary. Release notes and this plan current to
+  ADR-195.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

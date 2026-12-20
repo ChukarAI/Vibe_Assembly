@@ -34,7 +34,10 @@ use crate::baseline::GateBaseline;
 use crate::engine::{BudgetKind, NextAction, StopReason};
 use crate::failure::FailureCategory;
 use crate::live_planner::RolePromptUsage;
-use crate::receipt::{CostState, QuotaSignal, ReceiptAggregate, SliceAccumulator, SliceReceipt};
+use crate::receipt::{
+    same_model_as_boss, CostState, QuotaSignal, ReceiptAggregate, SavingsEstimate,
+    SliceAccumulator, SliceReceipt,
+};
 use crate::session::Session;
 
 /// Directory (inside `.ai/`) holding run records.
@@ -1957,6 +1960,15 @@ pub struct RunSummary {
     /// Stated, never silently folded into the receipts.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unreceipted_calls: u64,
+    /// Boss/coder measured byte split + savings estimate
+    /// (ADR-193). `None` when usage is unknown: no split and
+    /// no invented savings for a run that recorded neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub savings: Option<SavingsEstimate>,
+    /// Non-Boss roles running the exact Boss model (ADR-193):
+    /// the saving mechanism is minimal for those seats.
+    #[serde(default, skip_serializing_if = "is_empty_vec")]
+    pub same_model_roles: Vec<String>,
 }
 
 /// `skip_serializing_if` for the new summary counters: a zero count
@@ -2163,6 +2175,29 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         }
         total
     });
+    // ADR-193: Boss seat vs every non-Boss (coder) seat, from
+    // the same measured usage; unknown usage stays unknown.
+    let savings = usage_by_role.as_ref().map(|by_role| {
+        let boss = by_role.get("boss").cloned().unwrap_or_default();
+        let mut coder = RolePromptUsage::default();
+        for (role, usage) in by_role {
+            if role != "boss" {
+                coder.add(usage);
+            }
+        }
+        SavingsEstimate::from_split(
+            boss.calls,
+            boss.prompt_bytes(),
+            boss.completion_bytes,
+            coder.calls,
+            coder.prompt_bytes(),
+            coder.completion_bytes,
+        )
+    });
+    let same_model_roles: Vec<String> = same_model_as_boss(&record.models_used)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     // ADR-143 cost honesty, in derivation order:
     // 1. The whole event log through the receipt accumulator —
     //    exact priced/unpriced counts whenever ModelCall events
@@ -2388,6 +2423,16 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             }
         }
         _ => lines.push("model calls: unknown (usage not recorded for this run)".to_string()),
+    }
+    if let Some(savings) = &savings {
+        lines.push(savings.label());
+    }
+    if !same_model_roles.is_empty() {
+        lines.push(format!(
+            "savings warning: {} seat(s) run the Boss model ({}) — subscription saving is minimal for those seats; point them at cheap/free Router coders",
+            same_model_roles.join(", "),
+            record.models_used.get("boss").map(String::as_str).unwrap_or("?")
+        ));
     }
     // ADR-143: the receipts aggregate — one line, outcomes and
     // the newest certified gate tree; per-slice detail rides in
@@ -2651,7 +2696,128 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         unknown_cost_calls,
         quota_signals,
         unreceipted_calls,
+        savings,
+        same_model_roles,
     })
+}
+
+/// One auditable savings-meter entry (ADR-193): a terminal run
+/// with recorded usage. Byte split measured; savings estimated
+/// under the named baseline method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavingsEntry {
+    pub run_id: String,
+    pub status: String,
+    pub finished_at_ms: u64,
+    pub savings: SavingsEstimate,
+}
+
+/// Cumulative savings meter over a period (ADR-193), derived
+/// on read from local run records only — no telemetry, no new
+/// storage. Runs with unknown usage are counted as excluded,
+/// never estimated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavingsMeter {
+    /// `7d` | `30d` | `all`.
+    pub period: String,
+    pub entries: Vec<SavingsEntry>,
+    /// Terminal runs in the period whose usage was not
+    /// recorded; excluded from every total.
+    pub excluded_unknown_usage: usize,
+    pub totals: SavingsEstimate,
+    pub baseline_method: String,
+    /// Always `estimate`.
+    pub kind: String,
+}
+
+impl SavingsMeter {
+    pub fn label(&self) -> String {
+        format!(
+            "estimated ~{} tokens saved in {} ({} run(s), estimate: context-transfer proxy, not measured; {} run(s) excluded, usage unknown)",
+            self.totals.saved_estimate_tokens,
+            match self.period.as_str() {
+                "7d" => "last 7 days",
+                "30d" => "last 30 days",
+                _ => "all recorded runs",
+            },
+            self.entries.len(),
+            self.excluded_unknown_usage,
+        )
+    }
+}
+
+/// Aggregate the savings meter for `period_days` (`None` = all
+/// recorded runs) ending at `now_ms`. Only terminal runs with a
+/// finish time inside the period count.
+pub fn savings_meter(root: &Path, period_days: Option<u64>, now_ms: u64) -> SavingsMeter {
+    let period = match period_days {
+        Some(7) => "7d",
+        Some(30) => "30d",
+        Some(_) => "custom",
+        None => "all",
+    }
+    .to_string();
+    let cutoff = period_days.map(|days| now_ms.saturating_sub(days.saturating_mul(86_400_000)));
+    let mut entries = Vec::new();
+    let mut excluded_unknown_usage = 0usize;
+    let (mut bc, mut bp, mut bcomp, mut cc, mut cp, mut ccomp) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    for id in list_run_ids(root) {
+        let Ok(record) = load_record(root, &id) else {
+            continue;
+        };
+        let Some(finished_at_ms) = record.finished_at_ms else {
+            continue;
+        };
+        if record.status == RunStatus::Running {
+            continue;
+        }
+        if let Some(cutoff) = cutoff {
+            if finished_at_ms < cutoff {
+                continue;
+            }
+        }
+        let Some(by_role) = &record.usage_by_role else {
+            excluded_unknown_usage += 1;
+            continue;
+        };
+        let boss = by_role.get("boss").cloned().unwrap_or_default();
+        let mut coder = RolePromptUsage::default();
+        for (role, usage) in by_role {
+            if role != "boss" {
+                coder.add(usage);
+            }
+        }
+        let savings = SavingsEstimate::from_split(
+            boss.calls,
+            boss.prompt_bytes(),
+            boss.completion_bytes,
+            coder.calls,
+            coder.prompt_bytes(),
+            coder.completion_bytes,
+        );
+        bc = bc.saturating_add(savings.boss_calls);
+        bp = bp.saturating_add(savings.boss_prompt_bytes);
+        bcomp = bcomp.saturating_add(savings.boss_completion_bytes);
+        cc = cc.saturating_add(savings.coder_calls);
+        cp = cp.saturating_add(savings.coder_prompt_bytes);
+        ccomp = ccomp.saturating_add(savings.coder_completion_bytes);
+        entries.push(SavingsEntry {
+            run_id: record.run_id,
+            status: record.status.as_str().to_string(),
+            finished_at_ms,
+            savings,
+        });
+    }
+    entries.sort_by_key(|entry| entry.finished_at_ms);
+    SavingsMeter {
+        period,
+        entries,
+        excluded_unknown_usage,
+        totals: SavingsEstimate::from_split(bc, bp, bcomp, cc, cp, ccomp),
+        baseline_method: crate::receipt::SAVINGS_BASELINE_METHOD.to_string(),
+        kind: "estimate".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -3566,6 +3732,12 @@ mod tests {
                         failed_calls: 0,
                         prompt_bytes: 1_000,
                         completion_bytes: 50,
+                        boss_calls: 0,
+                        boss_prompt_bytes: 0,
+                        boss_completion_bytes: 0,
+                        coder_calls: priced + unknown,
+                        coder_prompt_bytes: 1_000,
+                        coder_completion_bytes: 50,
                         latency_ms_total: 900,
                         latency_ms_max: 900,
                         patches: 1,
@@ -4275,6 +4447,67 @@ mod tests {
             result.diff
         );
         assert!(!result.diff.contains("TOKEN"), "{}", result.diff);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn savings_meter_aggregates_periods_and_excludes_unknown() {
+        let root = temp_root("savings-meter");
+        let now = 100 * 86_400_000u64;
+        let make = |id: &str, finished: u64, usage: Option<BTreeMap<String, RolePromptUsage>>| {
+            let mut record = RunRecord::new(id, "task", "code");
+            record.status = RunStatus::Ok;
+            record.finished_at_ms = Some(finished);
+            record.usage_by_role = usage;
+            save_record(&root, &record).unwrap();
+        };
+        let usage = |boss_prompt: u64, coder_prompt: u64| {
+            let mut map = BTreeMap::new();
+            map.insert(
+                "boss".to_string(),
+                RolePromptUsage {
+                    calls: 1,
+                    system_bytes: boss_prompt,
+                    user_bytes: 0,
+                    completion_bytes: 0,
+                    latency_ms_total: 0,
+                    latency_ms_max: 0,
+                },
+            );
+            map.insert(
+                "code".to_string(),
+                RolePromptUsage {
+                    calls: 2,
+                    system_bytes: coder_prompt,
+                    user_bytes: 0,
+                    completion_bytes: 0,
+                    latency_ms_total: 0,
+                    latency_ms_max: 0,
+                },
+            );
+            Some(map)
+        };
+        make("run-recent", now - 86_400_000, usage(1_000, 8_000));
+        make("run-old", now - 40 * 86_400_000, usage(1_000, 4_000));
+        make("run-unknown", now - 86_400_000, None);
+
+        let meter30 = savings_meter(&root, Some(30), now);
+        assert_eq!(meter30.period, "30d");
+        assert_eq!(meter30.entries.len(), 1);
+        assert_eq!(meter30.excluded_unknown_usage, 1);
+        assert_eq!(meter30.totals.saved_estimate_bytes, 8_000);
+        assert_eq!(meter30.totals.saved_estimate_tokens, 2_000);
+        assert_eq!(meter30.kind, "estimate");
+        assert!(meter30
+            .label()
+            .contains("estimated ~2000 tokens saved in last 30 days"));
+        assert!(meter30.label().contains("not measured"));
+
+        let meter_all = savings_meter(&root, None, now);
+        assert_eq!(meter_all.entries.len(), 2);
+        assert_eq!(meter_all.totals.saved_estimate_bytes, 12_000);
+
+        let meter7 = savings_meter(&root, Some(7), now);
+        assert_eq!(meter7.entries.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -41,7 +41,7 @@ use va_harness::agent_run::{
 };
 use va_harness::agent_runs::{
     derive_run_next_action, list_run_ids, load_record, now_ms, read_events, read_run_lock,
-    request_cancel, run_diff, summarize_run, CancelOutcome, RunRecord, RunSummary,
+    request_cancel, run_diff, savings_meter, summarize_run, CancelOutcome, RunRecord, RunSummary,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
@@ -1187,6 +1187,17 @@ pub enum RunsCommand {
         /// Run id (run-...)
         run_id: String,
         /// Emit machine-readable JSON (diff + notes + counts)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cumulative subscription-savings meter (ADR-193): measured
+    /// Boss/coder byte split per terminal run plus the labelled
+    /// savings estimate, local records only
+    Savings {
+        /// Period: 7, 30, or all (days)
+        #[arg(long, default_value = "30")]
+        period: String,
+        /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -2740,6 +2751,42 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     Err(e) => agent_error_structured(&e, *summary_json || *json),
                 };
             }
+            if let Some(RunsCommand::Savings {
+                period,
+                json: savings_json,
+            }) = action
+            {
+                let period_days = match period.as_str() {
+                    "7" => Some(7),
+                    "30" => Some(30),
+                    "all" => None,
+                    other => {
+                        return agent_error(
+                            &format!("unknown savings period `{other}` (want 7, 30, or all)"),
+                            *savings_json || *json,
+                        )
+                    }
+                };
+                let meter = savings_meter(root, period_days, now_ms());
+                if *savings_json || *json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&meter).unwrap_or_default()
+                    );
+                } else {
+                    println!("{}", meter.label());
+                    println!("baseline method: {}", meter.baseline_method);
+                    for entry in &meter.entries {
+                        println!(
+                            "  {} {} · {}",
+                            entry.run_id,
+                            entry.status,
+                            entry.savings.label()
+                        );
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
             let now = now_ms();
             let mut rows: Vec<serde_json::Value> = Vec::new();
             for id in list_run_ids(root) {
@@ -2801,6 +2848,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     "{}",
                     serde_json::json!({
                         "runs": rows,
+                        "savings_30d": savings_meter(root, Some(30), now),
                         "locked_by": locked_by,
                         "next_action": list_next_action,
                         "next_action_detail": list_next_detail,
@@ -4300,6 +4348,12 @@ mod tests {
                         failed_calls: 1,
                         prompt_bytes: 1_000,
                         completion_bytes: 0,
+                        boss_calls: 0,
+                        boss_prompt_bytes: 0,
+                        boss_completion_bytes: 0,
+                        coder_calls: 1,
+                        coder_prompt_bytes: 1_000,
+                        coder_completion_bytes: 0,
                         latency_ms_total: 300,
                         latency_ms_max: 300,
                         patches: 0,

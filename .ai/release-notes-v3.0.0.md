@@ -561,6 +561,17 @@ and the MCP-first agent binary.
   modes, blank model ids, and invalid combo/knowledge files
   by name instead of applying them partially. Strength tiers
   no longer read `elite` as fast or `non-flagship` as flagship.
+- **Subscription-token saving (ADR-195):** the Boss seat
+  plans and reviews; cheap/free Router coders do the bulk
+  coding. Receipts and run summaries split measured
+  prompt/completion bytes into Boss vs coder seats, and
+  `runs savings --period 7|30|all` aggregates local records
+  into a meter whose saved figure is labelled an estimate
+  with its baseline method named (never measured usage;
+  unknown-usage runs are excluded and counted). A coder seat
+  running the exact Boss model warns in doctor and the
+  summary. Offline A/B on an 8-file fixture: Boss prompt
+  2,550 B vs direct-Boss baseline 18,498 B measured bytes.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

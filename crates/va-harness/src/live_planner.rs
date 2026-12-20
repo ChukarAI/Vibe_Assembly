@@ -15113,19 +15113,18 @@ fn boss_plan_head(
 ) -> String {
     format!(
         "TASK\n{task}\n\n\
-         Your job: identify the files and exact blocks needed for the next step of the task.\n\
-         Reply with JSON only, no prose, using this schema:\n\
+         Job: pick files/blocks for the next step. JSON only, no prose:\n\
          {BOSS_PLAN_SCHEMA}\n\
          Rules:\n\
-         - `block_hash` is the 4-hex hash from the repository map below; copy it, never invent one.\n\
-         - Plan steps only for work the WORKSPACE FILES inventory shows is missing or stub-sized; skip complete-looking files unless the TASK demands changing them.\n\
-         - Step size: at most {max_targets} targets across at most {max_files} file(s) (coder tier: {code_tier}); plan finer when possible, excess targets defer to later steps.\n\
-         - Orient via graph first: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} with no targets (depth 1-2, max 4 queries). Ambiguous claims no target. Flow: {{\"kind\":\"path\",\"target\":\"A\",\"to\":\"B\",\"depth\":4}}, exact/resolved hops only.\n\
-         - Finder (search-only, last resort; never for a graph-resolvable symbol): for a string literal, config key, error message, comment, or same-named definition the graph cannot place, {{\"finder\":{{\"question\":\"one narrow location question\",\"terms\":[\"literal search term\"]}}}} with no targets; verified file:line locations only come back. One dispatch per planning round, {MAX_FINDER_CALLS_PER_RUN} per run.\n\
-         - Atomic: a signature/variant change or cross-file rename (definition + sites compile together or not at all) declares \"atomic\":{{\"symbol\":\"<defined name>\",\"files\":[definition + EVERY caller/match-site file]}} and targets every atomic file in this plan; caps raise this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files). Each atomic file must link to the symbol (graph edge/reference) or the declaration is rejected. Otherwise \"atomic\":null. Graph first only if sites are unknown; never plan some sites only.\n\
-         - Parallel: targets in different, mutually independent files (no shared symbols, neither uses the other) may reply \"parallel\":true (concurrent coder calls, one per file; graph verifies, unproven stays serial). Otherwise \"parallel\":false; never parallel an atomic step.\n\
-         - Slice spec: \"spec\":{{\"success\":\"<command that must pass for this slice, or null>\",\"retry\":\"standard|escalate_early|persist|abort_on_failure\"}}, or \"spec\":null for standing terms (canonical gate; standard escalates at 3 gate failures, stops at 5; escalate_early 2/4; persist 4/7; abort_on_failure stops at the first). Harness stamps contract refs itself, never invent them. Legacy \"verify\" always null, never declare both.\n\
-         - Task complete or no code change required: {{\"done\":true}}.\n"
+         - `block_hash`: copy the 4-hex hash from the map; never invent one.\n\
+         - Plan only work the inventory shows missing or stub-sized; skip complete files unless TASK demands changing them.\n\
+         - Step size: at most {max_targets} targets across at most {max_files} file(s) (coder tier: {code_tier}); finer when possible, excess defers.\n\
+         - Graph first: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} no targets (depth 1-2, max 4 queries). Ambiguous claims no target. Flow: {{\"kind\":\"path\",\"target\":\"A\",\"to\":\"B\",\"depth\":4}}, exact/resolved hops only.\n\
+         - Finder (search-only, last resort; never graph-resolvable): literal/config key/error/comment/same-named definition the graph cannot place: {{\"finder\":{{\"question\":\"one narrow location question\",\"terms\":[\"literal search term\"]}}}} no targets; verified file:line only. One dispatch per planning round, {MAX_FINDER_CALLS_PER_RUN} per run.\n\
+         - Atomic (signature/variant/rename compiling together or not at all): \"atomic\":{{\"symbol\":\"<defined name>\",\"files\":[definition + EVERY caller/match-site file]}}, target every atomic file; caps raise this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files); each file must link to the symbol or rejection. Else \"atomic\":null. Graph first only if sites unknown; never plan some sites only.\n\
+         - Parallel: independent files (no shared symbols, neither uses the other) may set \"parallel\":true (one coder call per file; graph verifies, unproven stays serial). Else \"parallel\":false; never parallel an atomic step.\n\
+         - Slice spec: \"spec\":{{\"success\":\"<command that must pass, or null>\",\"retry\":\"standard|escalate_early|persist|abort_on_failure\"}}, or \"spec\":null (canonical gate; standard escalates at 3 gate failures, stops at 5; escalate_early 2/4; persist 4/7; abort_on_failure first). Harness stamps contract refs; never invent them. Legacy \"verify\" always null, never declare both.\n\
+         - Complete / no change needed: {{\"done\":true}}.\n"
     )
 }
 
@@ -26703,12 +26702,13 @@ mod tests {
     fn boss_plan_head_stays_within_diet_budget_and_keeps_rules() {
         // ADR-159: the stable Boss head (TASK excluded) was
         // ~4.16 KB of job/schema/rules repeated on every one of
-        // wave 73's 206 Boss calls; the compressed head must
-        // stay under budget and keep every load-bearing rule.
+        // wave 73's 206 Boss calls; ADR-193 trimmed it to
+        // 2,199 B measured. The compressed head must stay under
+        // budget and keep every load-bearing rule.
         let head = boss_plan_head("", 3, 1, StrengthTier::Weak, 8, 4);
         assert!(
-            head.len() <= 2_800,
-            "boss head {} bytes exceeds ADR-159 diet budget 2800",
+            head.len() <= 2_400,
+            "boss head {} bytes exceeds ADR-193 diet budget 2400",
             head.len()
         );
         for kept in [
@@ -26738,6 +26738,44 @@ mod tests {
         assert!(!head.contains("still-missing"), "{head}");
         // Run-constant inputs render byte-identically (prefix cache).
         assert_eq!(head, boss_plan_head("", 3, 1, StrengthTier::Weak, 8, 4));
+    }
+
+    #[test]
+    fn boss_prompt_vs_direct_baseline_ab_measured() {
+        // ADR-193 deterministic offline A/B, same task and
+        // workspace: Assembly Boss bytes (plan head + lean
+        // inventory) vs a direct-Boss baseline that must carry
+        // the task plus every source file's full contents to
+        // edit safely. Measured bytes, printed for the launch
+        // claim; the ratio bound is the regression pin.
+        let root = temp_root("boss-ab");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        std::fs::write(root.join(".ai/active_task.md"), "add retry to fetch").unwrap();
+        let mut direct_bytes = "add retry to fetch".len();
+        for i in 0..8 {
+            let body = format!(
+                "pub fn module_{i}() -> u32 {{\n{}\n}}\n",
+                "    let value = 1;\n".repeat(120)
+            );
+            direct_bytes += body.len();
+            std::fs::write(root.join(format!("src/module_{i}.rs")), body).unwrap();
+        }
+        let planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+        let session = Session::new();
+        let inventory = planner.workspace_inventory(&session, InventoryEvidence::Lean);
+        let head = boss_plan_head("add retry to fetch", 3, 1, StrengthTier::Weak, 8, 4);
+        let boss_bytes = head.len() + inventory.len();
+        eprintln!(
+            "ADR-193 A/B: boss_bytes={boss_bytes} (head {} + inventory {}) direct_baseline_bytes={direct_bytes}",
+            head.len(),
+            inventory.len()
+        );
+        assert!(
+            boss_bytes * 2 < direct_bytes,
+            "boss {boss_bytes} B must stay under half the direct baseline {direct_bytes} B"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -29206,7 +29244,7 @@ mod tests {
             "COMPLETION REVIEW — still missing:",
             "src/main.rs CLI",
             "WORKSPACE FILES",
-            "identify the files and exact blocks",
+            "pick files/blocks for the next step",
             "FOLLOW-UP",
             "corrected",
             BOSS_PLAN_SCHEMA,
@@ -29373,7 +29411,7 @@ mod tests {
         assert_eq!(
             bodies
                 .iter()
-                .filter(|b| b.contains("identify the files and exact blocks"))
+                .filter(|b| b.contains("pick files/blocks for the next step"))
                 .count(),
             2,
             "the Boss must be asked twice: {bodies:?}"
@@ -31085,7 +31123,7 @@ mod tests {
             "over-cap inventory must state the cap and omitted count (ADR-104): {prompt}"
         );
         assert!(
-            prompt.contains("Plan steps only for work the WORKSPACE FILES inventory shows is missing or stub-sized"),
+            prompt.contains("Plan only work the inventory shows missing or stub-sized"),
             "plan prompt must carry the inventory rule: {prompt}"
         );
         assert!(

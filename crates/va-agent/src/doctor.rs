@@ -273,6 +273,24 @@ fn router_assignment_check(assignment: &RouterAssignment, models_ok: bool) -> Do
         .iter()
         .filter_map(|role| role.readiness_warning())
         .collect();
+    // ADR-193: coder seats on the exact Boss model make the
+    // subscription-saving mechanism minimal. Exact equality
+    // only, no identity guessing.
+    if let Some(boss) = assignment.roles.iter().find(|r| r.mode == "boss") {
+        let same: Vec<&str> = assignment
+            .roles
+            .iter()
+            .filter(|r| r.mode != "boss" && r.model == boss.model)
+            .map(|r| r.mode.as_str())
+            .collect();
+        if !same.is_empty() {
+            warnings.push(format!(
+                "{} seat(s) run the Boss model ({}) — subscription saving is minimal for those seats; point them at cheap/free Router coders",
+                same.join(", "),
+                boss.model
+            ));
+        }
+    }
     for role in &assignment.roles {
         if let Some(status) = &role.status {
             if status != "ready" {
@@ -308,7 +326,7 @@ fn router_assignment_check(assignment: &RouterAssignment, models_ok: bool) -> Do
         DoctorCheck::warn(
             "router_assignment",
             format!(
-                "assignment answered ({summary}) but readiness is unproven: {}",
+                "assignment answered ({summary}) with warnings: {}",
                 warnings.join("; ")
             ),
             "prove completions before a live run: `vibe-assembly-agent doctor --probe --json` (one tiny completion per assigned model); if it fails, fix the upstream key/quota for the named model, then re-probe",
@@ -2374,6 +2392,22 @@ mod tests {
                          "debug":{"model":"same"},"chat":{"model":"tiny"}}}"#,
         )
         .unwrap();
+        // ADR-193: coder seats on the Boss model warn that the
+        // subscription saving is minimal for those seats.
+        let shared_check = router_assignment_check(&shared, true);
+        assert_eq!(shared_check.status, "warn", "{shared_check:?}");
+        assert!(
+            shared_check
+                .detail
+                .contains("subscription saving is minimal"),
+            "{}",
+            shared_check.detail
+        );
+        assert!(
+            shared_check.detail.contains("code, debug"),
+            "{}",
+            shared_check.detail
+        );
         let probed = assignment_probe_roles(&shared);
         assert_eq!(probed.roles.len(), 2, "{probed:?}");
         assert!(probed.roles.values().any(|r| r.model == "same"));
