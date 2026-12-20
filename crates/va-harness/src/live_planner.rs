@@ -16985,6 +16985,18 @@ mod tests {
             assert!(!is_local_endpoint_host(host), "{host} is not local");
         }
 
+        // Refused ports are fixed below the ephemeral range, so
+        // a parallel test binding port 0 can never be assigned
+        // one and answer in the dead gateway's place (the
+        // bind-drop-a-port-0 shape races exactly that on CI).
+        // Each is proven free by binding it once, then dropped.
+        fn refused_port(port: u16) -> u16 {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+                .expect("fixed refused-test port is free");
+            drop(listener);
+            port
+        }
+
         // Recovery: nothing listens when the completion starts.
         // The fake gateway binds the same port only after the
         // wait-start event fires (the ensure.sh restart, scaled
@@ -16995,10 +17007,7 @@ mod tests {
         // connect and drop without a request, so the server
         // skips empty accepts.
         let root = temp_root("refused-wait-recovery");
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        let port = refused_port(20_917);
         let (restart_tx, restart_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             use std::io::{Read, Write};
@@ -17006,14 +17015,19 @@ mod tests {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
-            let listener = loop {
+            let mut listener = None;
+            for _ in 0..100 {
                 match std::net::TcpListener::bind(("127.0.0.1", port)) {
-                    Ok(listener) => break listener,
+                    Ok(bound) => {
+                        listener = Some(bound);
+                        break;
+                    }
                     Err(_) => {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                 }
-            };
+            }
+            let listener = listener.expect("restarted fake gateway binds");
             loop {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
@@ -17114,10 +17128,7 @@ mod tests {
         // ends upstream_unavailable with the wait stated and
         // the resume next action, inside about one budget.
         let root = temp_root("refused-wait-dead");
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        let port = refused_port(20_918);
         let mut config = LivePlannerConfig::default_for(&root);
         config.router_host = "127.0.0.1".to_string();
         config.router_port = port;
@@ -17159,10 +17170,7 @@ mod tests {
         // waits only its share, then the Router fallback on a
         // different endpoint answers inside the same budget.
         let root = temp_root("refused-wait-fair-share");
-        let local_port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        let local_port = refused_port(20_919);
         let (router_port, router_server, router_bodies) =
             run_fake_router_capturing(vec![(200, chat_body("cloud answer"))]);
         let mut config = LivePlannerConfig::default_for(&root);
