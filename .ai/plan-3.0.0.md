@@ -145,7 +145,10 @@ sync stays labelled beta and the bundle moves as a file.
   pass by identity; doctor names the permission fix.
 - **Wave 85, DONE (ADR-170):** upstream death earns doctor
   preflight + exact resume/verify detail, never a bare abort.
-  Release notes and this plan current to ADR-170.
+- **Wave 86, DONE (ADR-171):** doctor executes the gate tool
+  version probe (bounded, gate-child environment); a broken
+  rustup shim fails pre-flight with its remediation.
+  Release notes and this plan current to ADR-171.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, tag v3.0.0 (release
   workflow verify job requires tag == workspace version == notes file),
   CI + release workflow green, 6 assets verified.

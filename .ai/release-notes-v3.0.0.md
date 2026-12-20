@@ -266,6 +266,14 @@ and the MCP-first agent binary.
   (`doctor --json` preflight until the Router check passes, then the
   exact resume command, with patched work staying patched; or verify
   patched work before any fresh run when no checkpoint loads).
+- **Doctor gate-tool version probe (ADR-171)** — pre-flight no
+  longer stops at resolving the canonical gate's tools on the gate
+  PATH: it runs each one's version command in the gate child's
+  environment (workspace cwd, scrubbed env, 10 s bound), so a
+  broken rustup shim, a loader-broken install, or a dead
+  interpreter fails `doctor` with the exact remediation instead
+  of killing the first gate command mid-run. The probe never
+  installs anything (`RUSTUP_AUTO_INSTALL=0` for the probe only).
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

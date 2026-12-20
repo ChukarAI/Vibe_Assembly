@@ -335,15 +335,21 @@ fn run_doctor_checks_with(
     }
 
     // 4c. Gate toolchain resolves for gate children
-    // (ADR-168): the canonical gate runs through `sh -c` with
-    // the scrubbed child PATH, so what matters is not what
-    // this shell resolves but what a gate child would. A
-    // launcher with a minimal PATH (MCP host, systemd, cron)
-    // stranded cargo in wave 81 while doctor said nothing.
+    // (ADR-168) and answers when run (ADR-171): the
+    // canonical gate runs through `sh -c` with the scrubbed
+    // child PATH, so what matters is not what this shell
+    // resolves but what a gate child would. A launcher with
+    // a minimal PATH (MCP host, systemd, cron) stranded
+    // cargo in wave 81 while doctor said nothing, and a
+    // broken rustup shim resolves fine while every gate
+    // command dies on it, so resolution alone is not proof.
     checks.push(gate_toolchain_check(
         root,
         va_core::tool_on_child_path,
         va_core::tool_shadow_on_child_path,
+        |path, tool, command| {
+            probe_gate_tool(path, tool, command, root, GATE_TOOL_PROBE_TIMEOUT_MS)
+        },
     ));
 
     // 5 + 6. Router reachable, and every mapped model resolvable
@@ -552,18 +558,220 @@ fn gate_tools_for(root: &Path) -> Vec<(String, String)> {
     tools
 }
 
-/// ADR-168 doctor check: every gate tool the workspace's
-/// canonical gate needs must resolve on the child PATH gate
-/// commands run with. Resolution is stated with the exact
-/// path; a tool found only through the appended toolchain
+/// Wall-clock bound for one gate-tool version probe
+/// (ADR-171). Measured on the wave-86 host: cargo 185 ms,
+/// node 212 ms, cmake 303 ms, npm/npx ~1.9 s — the slowest
+/// canonical gate tools by an order of magnitude. 10 s
+/// leaves 5x headroom over npm on a loaded host while a
+/// hung tool still cannot hold doctor hostage; at most two
+/// tools gate a workspace, so the worst case is bounded
+/// and stated in the timeout failure itself.
+const GATE_TOOL_PROBE_TIMEOUT_MS: u64 = 10_000;
+
+/// The version invocation for a canonical gate tool. `go`
+/// is the one exception: it takes a subcommand (`go
+/// version`), and `go --version` is an unknown-flag error
+/// on a healthy install. Every other canonical gate tool
+/// (cargo, python, pytest, npx, node, npm, cmake, make,
+/// cc) answers `--version`.
+fn gate_tool_version_args(tool: &str) -> &'static [&'static str] {
+    if tool == "go" {
+        &["version"]
+    } else {
+        &["--version"]
+    }
+}
+
+/// First non-empty line of probe output, bounded and with
+/// control characters flattened: doctor output is read by
+/// agents, and a broken tool's output is untrusted text.
+fn probe_first_line(stdout: &str, stderr: &str) -> Option<String> {
+    const MAX: usize = 160;
+    let line = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let flattened: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if flattened.chars().count() <= MAX {
+        Some(flattened)
+    } else {
+        Some(format!(
+            "{}…",
+            flattened.chars().take(MAX).collect::<String>()
+        ))
+    }
+}
+
+/// Drain one probe pipe on a thread, keeping only the first
+/// bytes: a tool that spews cannot deadlock doctor on a
+/// full pipe buffer, and the kept prefix is all the
+/// classification and the stated line ever read.
+fn spawn_capped_reader<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+) -> std::sync::mpsc::Receiver<String> {
+    const KEEP: usize = 8192;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if kept.len() < KEEP {
+                        let take = (KEEP - kept.len()).min(n);
+                        kept.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
+    });
+    rx
+}
+
+/// Run one resolved gate tool's version command the way a
+/// gate child would meet it (ADR-171): the resolved path
+/// itself, the workspace root as cwd (a rustup shim reads
+/// the workspace's pinned toolchain there, so a pin that is
+/// not installed fails here exactly as at the gate), and
+/// the scrubbed child environment gate commands run with
+/// (ADR-087/168), so HOME/CARGO_HOME/RUSTUP_HOME/PATH are
+/// the gate's, not this shell's. Bounded by `timeout_ms`;
+/// a tool that outlives the bound is killed, never waited
+/// on. `Ok` carries the version line the tool answered
+/// with; `Err` carries the failure with its remediation —
+/// the ADR-169 did-not-run classifier's, when the output is
+/// one of its measured shapes (broken rustup shim, missing
+/// loader library, …), so doctor and the gate name the
+/// same fix for the same breakage.
+fn probe_gate_tool(
+    path: &Path,
+    tool: &str,
+    command: &str,
+    root: &Path,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let version_call = format!("{tool} {}", gate_tool_version_args(tool).join(" "));
+    let repair = format!(
+        "repair or reinstall `{tool}` for this user, or point the PATH of the process that launched Assembly at a working install, then restart that process (for MCP, restart the server) and re-run `vibe-assembly-agent doctor`"
+    );
+    let mut cmd = std::process::Command::new(path);
+    cmd.args(gate_tool_version_args(tool))
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    va_core::scrub_env(&mut cmd);
+    // Doctor proves, it does not install: in a workspace
+    // pinning an uninstalled toolchain, a bare `cargo
+    // --version` makes the rustup shim download it
+    // (measured shape: with auto-install off it fails fast
+    // with `toolchain '...' is not installed`, which the
+    // ADR-169 classifier already names). The download is
+    // the operator's decision, prompted by the remediation,
+    // never a pre-flight side effect. Set after scrubbing,
+    // explicitly, for this probe only; gate children keep
+    // rustup's own default.
+    cmd.env("RUSTUP_AUTO_INSTALL", "0");
+    va_core::quiet_command(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| {
+        let shape = match e.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                "it is not executable by this user (permission denied)"
+            }
+            std::io::ErrorKind::NotFound => {
+                "its interpreter or loader is missing (the file exists, what it needs to start does not)"
+            }
+            _ => "the operating system refused to start it",
+        };
+        format!(
+            "`{tool}` (gate `{command}`) resolves for gate children at {} but cannot start: {shape} ({e}); {repair}",
+            path.display()
+        )
+    })?;
+    let stdout_rx = child.stdout.take().map(spawn_capped_reader);
+    let stderr_rx = child.stderr.take().map(spawn_capped_reader);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "`{tool}` (gate `{command}`) resolves for gate children at {} but doctor could not wait on `{version_call}` ({e}); {repair}",
+                    path.display()
+                ));
+            }
+        }
+    };
+    // Readers finish when the pipes close. A grandchild that
+    // inherited a pipe (npm spawning node) can hold one open
+    // past the child's death, so collection is bounded too;
+    // whatever arrived is what gets classified and stated.
+    let collect = |rx: Option<std::sync::mpsc::Receiver<String>>| -> String {
+        rx.and_then(|rx| rx.recv_timeout(Duration::from_millis(500)).ok())
+            .unwrap_or_default()
+    };
+    let stdout = collect(stdout_rx);
+    let stderr = collect(stderr_rx);
+    let Some(status) = status else {
+        return Err(format!(
+            "`{tool}` (gate `{command}`) resolves for gate children at {} but `{version_call}` did not answer within {timeout_ms} ms and was killed; a gate command would hang the same way; {repair}",
+            path.display()
+        ));
+    };
+    if status.success() {
+        return match probe_first_line(&stdout, &stderr) {
+            Some(line) => Ok(line),
+            None => Err(format!(
+                "`{tool}` (gate `{command}`) resolves for gate children at {} and `{version_call}` exited 0 but printed nothing, so doctor cannot prove it answers; {repair}",
+                path.display()
+            )),
+        };
+    }
+    let first = probe_first_line(&stdout, &stderr)
+        .map(|line| format!(": {line}"))
+        .unwrap_or_default();
+    match va_harness::baseline::gate_did_not_run(&stdout, &stderr) {
+        Some(did) => Err(format!(
+            "`{tool}` (gate `{command}`) resolves for gate children at {} but `{version_call}` failed ({status}){first}; {}",
+            path.display(),
+            did.remediation
+        )),
+        None => Err(format!(
+            "`{tool}` (gate `{command}`) resolves for gate children at {} but `{version_call}` failed ({status}){first}; the gate command would fail the same way; {repair}",
+            path.display()
+        )),
+    }
+}
+
+/// ADR-168 doctor check, executed since ADR-171: every gate
+/// tool the workspace's canonical gate needs must resolve
+/// on the child PATH gate commands run with AND answer its
+/// version command when run as a gate child would run it.
+/// Resolution is stated with the exact path and the version
+/// line; a tool found only through the appended toolchain
 /// directories says so, because that is the wave-81 shape
-/// working as designed, not luck. An unresolvable tool fails
-/// with the remediation naming the launching process as the
-/// fix site.
+/// working as designed, not luck. An unresolvable or
+/// unanswering tool fails with the remediation naming the
+/// launching process / toolchain install as the fix site.
 fn gate_toolchain_check(
     root: &Path,
     resolve: impl Fn(&str) -> Option<std::path::PathBuf>,
     shadow: impl Fn(&str) -> Option<std::path::PathBuf>,
+    probe: impl Fn(&Path, &str, &str) -> Result<String, String>,
 ) -> DoctorCheck {
     let tools = gate_tools_for(root);
     if tools.is_empty() {
@@ -580,18 +788,30 @@ fn gate_toolchain_check(
     for (command, tool) in &tools {
         match resolve(tool) {
             Some(path) => {
-                let via_appended = path
-                    .parent()
-                    .is_some_and(|dir| !inherited.iter().any(|entry| entry == dir));
-                stated.push(format!(
-                    "`{tool}` (gate `{command}`) resolves for gate children at {}{}",
-                    path.display(),
-                    if via_appended {
-                        " (not on this process's PATH; the appended toolchain bin directory covers it)"
-                    } else {
-                        ""
+                // ADR-171: resolved is not answered. A broken
+                // rustup shim (or a loader-broken install, a
+                // dead interpreter) resolves on the child
+                // PATH and then kills every gate command;
+                // doctor runs the version probe so that
+                // breakage fails here, with its remediation,
+                // instead of after a run's deadline.
+                match probe(&path, tool, command) {
+                    Ok(version) => {
+                        let via_appended = path
+                            .parent()
+                            .is_some_and(|dir| !inherited.iter().any(|entry| entry == dir));
+                        stated.push(format!(
+                            "`{tool}` (gate `{command}`) resolves for gate children at {} and answers `{version}`{}",
+                            path.display(),
+                            if via_appended {
+                                " (not on this process's PATH; the appended toolchain bin directory covers it)"
+                            } else {
+                                ""
+                            }
+                        ));
                     }
-                ));
+                    Err(failure) => missing.push(failure),
+                }
             }
             // ADR-169: unresolved but a non-executable
             // namesake sits on the PATH: the gate shell
@@ -618,7 +838,7 @@ fn gate_toolchain_check(
         DoctorCheck::fail(
             "gate_toolchain",
             missing.join("; "),
-            "fix the environment of the process that launches Assembly (its PATH/HOME/CARGO_HOME), restart it (for MCP, restart the server), then re-run `vibe-assembly-agent doctor`",
+            "fix the toolchain install or the environment of the process that launches Assembly (its PATH/HOME/CARGO_HOME/RUSTUP_HOME), restart it (for MCP, restart the server), then re-run `vibe-assembly-agent doctor`",
         )
     }
 }
@@ -1083,12 +1303,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        let bare = gate_toolchain_check(&root, |_| None, |_| None);
+        let answers = |_: &Path, tool: &str, _: &str| Ok(format!("{tool} 1.0.0"));
+        let bare = gate_toolchain_check(&root, |_| None, |_| None, answers);
         assert_eq!(bare.status, "pass");
         assert!(bare.detail.contains("no gate manifest"), "{}", bare.detail);
 
         std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
-        let missing = gate_toolchain_check(&root, |_| None, |_| None);
+        let missing = gate_toolchain_check(&root, |_| None, |_| None, answers);
         assert_eq!(missing.status, "fail");
         assert!(missing.detail.contains("`cargo`"), "{}", missing.detail);
         assert!(
@@ -1116,6 +1337,7 @@ mod tests {
                 )
             },
             |_| None,
+            answers,
         );
         assert_eq!(found.status, "pass");
         let resolved = std::path::PathBuf::from("/home/op")
@@ -1127,6 +1349,11 @@ mod tests {
             "{}",
             found.detail
         );
+        assert!(
+            found.detail.contains("answers `cargo 1.0.0`"),
+            "{}",
+            found.detail
+        );
         // ADR-169: unresolved with a non-executable namesake
         // on the PATH fails doctor naming permission as the
         // fix; resolved behind a namesake passes, because
@@ -1134,7 +1361,8 @@ mod tests {
         let shadow_path = std::path::PathBuf::from("/home/op")
             .join("bin")
             .join("cargo");
-        let shadowed = gate_toolchain_check(&root, |_| None, |_| Some(shadow_path.clone()));
+        let shadowed =
+            gate_toolchain_check(&root, |_| None, |_| Some(shadow_path.clone()), answers);
         assert_eq!(shadowed.status, "fail", "{}", shadowed.detail);
         assert!(
             shadowed.detail.contains("is not executable"),
@@ -1157,6 +1385,7 @@ mod tests {
                 )
             },
             |_| Some(shadow_path.clone()),
+            answers,
         );
         assert_eq!(
             resolved_behind_shadow.status, "pass",
@@ -1180,10 +1409,129 @@ mod tests {
                 _ => None,
             },
             |_| None,
+            answers,
         );
         assert_eq!(python.status, "pass", "{}", python.detail);
         assert!(python.detail.contains("`python`"), "{}", python.detail);
         let _ = std::fs::remove_dir_all(&py_root);
+    }
+
+    #[test]
+    fn gate_toolchain_check_fails_a_resolved_tool_that_does_not_answer() {
+        // ADR-171: resolution is not proof. A resolved tool
+        // whose version probe fails (the broken rustup shim
+        // shape) fails doctor with the probe's remediation,
+        // never a pass stating only the path.
+        let root = std::env::temp_dir().join(format!("va-adr171-doctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+        let broken = gate_toolchain_check(
+            &root,
+            |_| {
+                Some(
+                    std::path::PathBuf::from("/home/op")
+                        .join(".cargo")
+                        .join("bin")
+                        .join("cargo"),
+                )
+            },
+            |_| None,
+            |_, _, _| {
+                Err(
+                    "`cargo` resolves but `cargo --version` failed; run `rustup default stable`"
+                        .to_string(),
+                )
+            },
+        );
+        assert_eq!(broken.status, "fail", "{}", broken.detail);
+        assert!(
+            broken.detail.contains("rustup default stable"),
+            "{}",
+            broken.detail
+        );
+        assert!(
+            broken.fix.as_deref().unwrap_or("").contains("RUSTUP_HOME"),
+            "{broken:?}"
+        );
+        // `go` takes a subcommand; every other canonical
+        // gate tool answers `--version`.
+        assert_eq!(gate_tool_version_args("go"), &["version"]);
+        for tool in [
+            "cargo", "python", "pytest", "npx", "node", "npm", "cmake", "make", "cc",
+        ] {
+            assert_eq!(gate_tool_version_args(tool), &["--version"], "{tool}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_tool_probe_executes_bounds_and_classifies() {
+        // ADR-171, real execution: an answering tool returns
+        // its version line; the measured broken-rustup-shim
+        // output classifies through ADR-169 and names the
+        // rustup remediation; a missing interpreter fails at
+        // spawn naming the shape; a hung tool is killed at
+        // the bound, not waited on.
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("va-adr171-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let write_tool = |name: &str, body: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let healthy = write_tool("cargo", "#!/bin/sh\necho 'cargo 1.100.0 (fake)'\n");
+        let answered =
+            probe_gate_tool(&healthy, "cargo", "cargo check --all-targets", &root, 5_000).unwrap();
+        assert_eq!(answered, "cargo 1.100.0 (fake)");
+
+        // Measured wave-85 shape: the real rustup shim with
+        // an empty RUSTUP_HOME exits 1 with this text.
+        let shim = write_tool(
+            "cargo-shim",
+            "#!/bin/sh\necho \"error: rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured.\" >&2\nexit 1\n",
+        );
+        let failure =
+            probe_gate_tool(&shim, "cargo", "cargo check --all-targets", &root, 5_000).unwrap_err();
+        assert!(failure.contains("could not choose a version"), "{failure}");
+        assert!(failure.contains("rustup default stable"), "{failure}");
+
+        let dead_interpreter = write_tool("cargo-dead", "#!/nonexistent/va171-interp\necho hi\n");
+        let failure = probe_gate_tool(
+            &dead_interpreter,
+            "cargo",
+            "cargo check --all-targets",
+            &root,
+            5_000,
+        )
+        .unwrap_err();
+        assert!(failure.contains("cannot start"), "{failure}");
+        assert!(failure.contains("interpreter"), "{failure}");
+
+        let silent = write_tool("cargo-silent", "#!/bin/sh\nexit 0\n");
+        let failure = probe_gate_tool(&silent, "cargo", "cargo check --all-targets", &root, 5_000)
+            .unwrap_err();
+        assert!(failure.contains("printed nothing"), "{failure}");
+
+        let hung = write_tool("cargo-hung", "#!/bin/sh\nsleep 30\n");
+        let started = Instant::now();
+        let failure =
+            probe_gate_tool(&hung, "cargo", "cargo check --all-targets", &root, 300).unwrap_err();
+        assert!(
+            failure.contains("did not answer within 300 ms"),
+            "{failure}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "probe outlived its bound: {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn roles_from(doc: &str) -> AgentRoles {
