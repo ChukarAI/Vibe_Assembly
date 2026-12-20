@@ -192,7 +192,7 @@ and the MCP-first agent binary.
   state only, never error text or a model guess; eval reports a
   failed-only category histogram and `agent runs --failure-category`
   (CLI and MCP) filters past runs by class.
-- **Identical-failure baseline exclusion + eval checkpoints (ADR-158)** , 
+- **Identical-failure baseline exclusion + eval checkpoints (ADR-158)** —
   full repeat-3 eval over all 24 fixtures: 71/72 pass, 37,330 prompt
   bytes per pass; the one failure exposed name-only gate-baseline
   exclusion certifying a still-failing target test Done, so exclusion
@@ -375,6 +375,23 @@ and the MCP-first agent binary.
   role map exists (it used to prove nothing in a fresh
   workspace), and an upstream-relayed 403 quotes the Router's
   reason instead of prescribing a token.
+- **Hostile hunt round 2 (ADR-182):** sync bundles whose
+  manifest paths collide (`a` beside `a/b`, case-only
+  duplicates), exceed the export caps, or overflow the byte
+  total now reject whole before any write instead of failing
+  mid-import; chat/run/plan files naming a different id than
+  their file name fail closed instead of loading as that
+  other conversation/run/plan; empty or tampered session
+  checkpoints are corrupt, not resumable, and checkpoint
+  integrity is verified on load; think-only chat replies
+  error instead of persisting as empty answers, and chat
+  surfaces state only the persistence that actually happened;
+  role-map shapes that applied silently (duplicate role
+  spellings, `external` as a fallback, v2 keys in a v1 file,
+  padded known-failing names) refuse or normalize. The
+  release workflow refuses DRAFT-marked notes, compares each
+  staged binary's `--version` to the workspace version, and
+  a re-publish over an existing release ends published.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

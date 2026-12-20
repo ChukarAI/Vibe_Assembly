@@ -496,8 +496,18 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
             .ok_or_else(|| format!("invalid {AGENT_ROLES_FILE}: `roles` must be an object"))?;
         for (key, entry) in roles_obj {
             let role = Role::parse(key).ok_or_else(|| {
-                format!("invalid {AGENT_ROLES_FILE}: unknown role `{key}` (expected boss|code|debug|judge|agent|chat)")
+                format!("invalid {AGENT_ROLES_FILE}: unknown role `{key}` (expected boss|code|debug|judge|agent|chat|finder)")
             })?;
+            // Role keys normalize (case, the `hermes` alias),
+            // so `Boss` beside `boss` — or `hermes` beside
+            // `agent` — is one role written twice; the second
+            // used to silently overwrite the first (ADR-182).
+            if out.roles.contains_key(role.as_str()) {
+                return Err(format!(
+                    "invalid {AGENT_ROLES_FILE}: role `{}` is written twice (key `{key}` duplicates an earlier entry)",
+                    role.as_str()
+                ));
+            }
             let entry_obj = entry.as_object().ok_or_else(|| {
                 format!("invalid {AGENT_ROLES_FILE}: role `{key}` must be an object")
             })?;
@@ -506,14 +516,19 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                     ekey.as_str(),
                     "fallbacks" | "max_tokens" | "call_timeout_ms" | "tier" | "temperature"
                 );
-                let known = matches!(
-                    ekey.as_str(),
-                    "model" | "effort" | "max_cost_micros" | "tools"
-                ) || (version == u64::from(AGENT_ROLES_VERSION) && v3_only);
+                // `max_cost_micros`/`tools` are version 2
+                // additions (module doc); a v1 file carrying
+                // them used to apply them silently (ADR-182).
+                let v2_only = matches!(ekey.as_str(), "max_cost_micros" | "tools");
+                let known = matches!(ekey.as_str(), "model" | "effort")
+                    || (version >= 2 && v2_only)
+                    || (version == u64::from(AGENT_ROLES_VERSION) && v3_only);
                 if !known {
                     return Err(format!(
                         "invalid {AGENT_ROLES_FILE}: unknown key `{ekey}` in role `{key}`{}",
-                        if ekey == "fallbacks" {
+                        if v2_only && version < 2 {
+                            " (needs schema version 2)"
+                        } else if ekey == "fallbacks" {
                             " (fallbacks need schema version 3)"
                         } else if ekey == "max_tokens" {
                             " (max_tokens needs schema version 3)"
@@ -738,6 +753,15 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                                 "invalid {AGENT_ROLES_FILE}: role `{key}` fallback `{id}` is not a valid local target (expected `local:<model-id>`)"
                             ));
                         }
+                        // `external` is a primary-role marker,
+                        // never a model a chain can fall back to
+                        // (ADR-182); it used to ride to the
+                        // Router as a literal model id.
+                        if id == EXTERNAL_MODEL {
+                            return Err(format!(
+                                "invalid {AGENT_ROLES_FILE}: role `{key}` fallback `external` is not a model; external marks the primary role only"
+                            ));
+                        }
                         if id == model {
                             return Err(format!(
                                 "invalid {AGENT_ROLES_FILE}: role `{key}` fallback `{id}` duplicates the primary model"
@@ -834,14 +858,29 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                         "invalid {AGENT_ROLES_FILE}: `known_failing_tests` must be an array of test names"
                     )
                 })?;
-                let mut names = Vec::new();
+                if arr.len() > 512 {
+                    return Err(format!(
+                        "invalid {AGENT_ROLES_FILE}: `known_failing_tests` names more than 512 tests"
+                    ));
+                }
+                let mut names: Vec<String> = Vec::new();
                 for item in arr {
-                    let name = item.as_str().filter(|n| !n.trim().is_empty()).ok_or_else(|| {
-                        format!(
-                            "invalid {AGENT_ROLES_FILE}: `known_failing_tests` entries must be non-empty strings"
-                        )
-                    })?;
-                    names.push(name.to_string());
+                    // Stored trimmed and deduplicated
+                    // (ADR-182): a padded name could never
+                    // match a real test, so the exclusion the
+                    // operator declared silently never applied.
+                    let name = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty() && n.len() <= 512)
+                        .ok_or_else(|| {
+                            format!(
+                                "invalid {AGENT_ROLES_FILE}: `known_failing_tests` entries must be non-empty strings"
+                            )
+                        })?;
+                    if !names.iter().any(|n| n == name) {
+                        names.push(name.to_string());
+                    }
                 }
                 out.limits.known_failing_tests = names;
                 continue;
@@ -2012,6 +2051,49 @@ mod tests {
             parse_agent_roles(r#"{"version": 1, "roles": {"hermes": {"model": "x"}}}"#).unwrap();
         assert!(parsed.roles.contains_key("agent"));
         assert!(!parsed.roles.contains_key("hermes"));
+    }
+
+    #[test]
+    fn malformed_shapes_that_used_to_apply_silently_now_refuse() {
+        // ADR-182 hostile config shapes.
+        for (doc, needle) in [
+            // One role, two spellings: second overwrote first.
+            (
+                r#"{"version": 3, "roles": {"Boss": {"model": "a"}, "boss": {"model": "b"}}}"#,
+                "written twice",
+            ),
+            (
+                r#"{"version": 3, "roles": {"hermes": {"model": "a"}, "agent": {"model": "b"}}}"#,
+                "written twice",
+            ),
+            // `external` as a fallback rode to the Router.
+            (
+                r#"{"version": 3, "roles": {"code": {"model": "a", "fallbacks": ["external"]}}}"#,
+                "not a model",
+            ),
+            // Version 2 keys in a version 1 file applied.
+            (
+                r#"{"version": 1, "roles": {"code": {"model": "a", "tools": {"patch": false}}}}"#,
+                "needs schema version 2",
+            ),
+            (
+                r#"{"version": 1, "roles": {"code": {"model": "a", "max_cost_micros": 5}}}"#,
+                "needs schema version 2",
+            ),
+        ] {
+            let error = parse_agent_roles(doc).unwrap_err();
+            assert!(error.contains(needle), "{doc} -> {error}");
+        }
+        // Padded/duplicate known-failing names normalize so
+        // the declared exclusion can actually match.
+        let parsed = parse_agent_roles(
+            r#"{"version": 3, "limits": {"known_failing_tests": ["  test_a ", "test_a", "test_b"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.limits.known_failing_tests,
+            vec!["test_a".to_string(), "test_b".to_string()]
+        );
     }
 
     #[test]

@@ -1016,6 +1016,7 @@ fn parse_manifest_payload(
     id: &str,
     payload: &Value,
     includes_contents: bool,
+    content_total: &mut u64,
 ) -> Result<BundleManifestFile, SyncError> {
     let context = format!("manifest file {id}");
     let path = field_str(payload, "path", &context)?.to_string();
@@ -1043,6 +1044,32 @@ fn parse_manifest_payload(
                 return Err(invalid(format!(
                     "{context} carries contents but the header says \
                      includes_contents is false"
+                )));
+            }
+            // Mirror the export caps on the way in (ADR-182):
+            // a crafted bundle must not make import decode or
+            // write more than an honest export could carry.
+            // Checked before decoding so the allocation itself
+            // is bounded, not just the verdict after it.
+            if size > MAX_CONTENT_FILE_BYTES {
+                return Err(invalid(format!(
+                    "{context} content is {size} bytes, over the \
+                     {MAX_CONTENT_FILE_BYTES}-byte per-file contents cap"
+                )));
+            }
+            if text.len() as u64 > MAX_CONTENT_FILE_BYTES.div_ceil(3) * 4 {
+                return Err(invalid(format!(
+                    "{context} content_base64 is longer than the \
+                     {MAX_CONTENT_FILE_BYTES}-byte per-file contents cap allows"
+                )));
+            }
+            *content_total = content_total
+                .checked_add(size)
+                .ok_or_else(|| invalid(format!("{context} contents total overflows")))?;
+            if *content_total > MAX_CONTENT_TOTAL_BYTES {
+                return Err(invalid(format!(
+                    "bundle contents exceed the {MAX_CONTENT_TOTAL_BYTES}-byte \
+                     total contents cap at {context}"
                 )));
             }
             let bytes =
@@ -1133,7 +1160,14 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
     let counts = field(&header, "counts", "bundle header")?.clone();
     let expected_chats = field_u64(&counts, "chats", "bundle header counts")? as usize;
     let expected_runs = field_u64(&counts, "runs", "bundle header counts")? as usize;
-    let expected_manifest = field_u64(&counts, "manifest_files", "bundle header counts")? as usize;
+    let expected_manifest_raw = field_u64(&counts, "manifest_files", "bundle header counts")?;
+    if expected_manifest_raw > MAX_MANIFEST_FILES as u64 {
+        return Err(invalid(format!(
+            "bundle header counts {expected_manifest_raw} manifest files, over the \
+             {MAX_MANIFEST_FILES}-file manifest cap an honest export enforces"
+        )));
+    }
+    let expected_manifest = expected_manifest_raw as usize;
 
     // Trailer last; everything before it is checksummed.
     let trailer = parse_line(lines[lines.len() - 1], lines.len())?;
@@ -1168,6 +1202,7 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
     let mut chats: Vec<Conversation> = Vec::new();
     let mut runs: Vec<RunRecord> = Vec::new();
     let mut manifest: Vec<BundleManifestFile> = Vec::new();
+    let mut content_total: u64 = 0;
     let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
     for (index, line) in entry_lines.iter().enumerate() {
         let line_number = index + 2;
@@ -1200,9 +1235,12 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
         match kind.as_str() {
             "chat" => chats.push(parse_chat_payload(&id, &payload)?),
             "run" => runs.push(parse_run_payload(&id, &payload)?),
-            "manifest_file" => {
-                manifest.push(parse_manifest_payload(&id, &payload, includes_contents)?)
-            }
+            "manifest_file" => manifest.push(parse_manifest_payload(
+                &id,
+                &payload,
+                includes_contents,
+                &mut content_total,
+            )?),
             other => {
                 return Err(corrupt(format!(
                     "{context} has unknown entry type `{other}`"
@@ -1224,6 +1262,46 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
             runs.len(),
             manifest.len()
         )));
+    }
+    // Manifest paths must be jointly writable (ADR-182): an
+    // exact-duplicate check cannot see `a` beside `a/b` (the
+    // second write needs `a` to be a directory) or paths that
+    // differ only by case (one file on Windows/macOS default
+    // filesystems). Either shape used to fail mid-import,
+    // after chats and runs were already written; reject the
+    // whole bundle here, before any write. The size total is
+    // checked too: two crafted u64::MAX sizes overflowed the
+    // inspect report's sum.
+    {
+        let mut folded: BTreeMap<String, &str> = BTreeMap::new();
+        let mut exact: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut manifest_total: u64 = 0;
+        for file in &manifest {
+            manifest_total = manifest_total
+                .checked_add(file.size)
+                .ok_or_else(|| invalid("manifest file sizes overflow the bundle byte total"))?;
+            if let Some(other) = folded.insert(file.path.to_lowercase(), &file.path) {
+                return Err(invalid(format!(
+                    "manifest paths `{other}` and `{}` differ only by case; \
+                     they are one file on a case-insensitive filesystem",
+                    file.path
+                )));
+            }
+            exact.insert(&file.path);
+        }
+        for file in &manifest {
+            let mut ancestor = file.path.as_str();
+            while let Some((parent, _)) = ancestor.rsplit_once('/') {
+                if exact.contains(parent) {
+                    return Err(invalid(format!(
+                        "manifest path `{}` sits under manifest file `{parent}`; \
+                         a path cannot be both a file and a directory",
+                        file.path
+                    )));
+                }
+                ancestor = parent;
+            }
+        }
     }
     chats.sort_by(|a, b| a.id.cmp(&b.id));
     runs.sort_by(|a, b| a.run_id.cmp(&b.run_id));
@@ -1252,7 +1330,10 @@ pub fn inspect_bundle(text: &str) -> Result<InspectReport, SyncError> {
         chats: bundle.chats.len(),
         runs: bundle.runs.len(),
         manifest_files: bundle.manifest.len(),
-        manifest_bytes: bundle.manifest.iter().map(|file| file.size).sum(),
+        manifest_bytes: bundle
+            .manifest
+            .iter()
+            .fold(0u64, |total, file| total.saturating_add(file.size)),
         content_files: bundle
             .manifest
             .iter()
@@ -1262,8 +1343,7 @@ pub fn inspect_bundle(text: &str) -> Result<InspectReport, SyncError> {
             .manifest
             .iter()
             .filter(|file| file.content.is_some())
-            .map(|file| file.size)
-            .sum(),
+            .fold(0u64, |total, file| total.saturating_add(file.size)),
         entry_count: bundle.entry_count,
         bundle_checksum: bundle.bundle_checksum.clone(),
         checksums_verified: true,
@@ -2014,6 +2094,108 @@ mod tests {
         assert!(list_run_ids(&target).is_empty());
         cleanup(&source);
         cleanup(&target);
+    }
+
+    /// A checksummed bundle built by hand, the way a crafted
+    /// one arrives: every checksum valid, semantics hostile.
+    fn crafted_bundle(manifest: Vec<Value>, includes_contents: bool) -> String {
+        let header = serde_json::json!({
+            "type": "sync_bundle_header",
+            "format": SYNC_BUNDLE_FORMAT,
+            "schema_version": SYNC_SCHEMA_VERSION,
+            "exported_at_ms": 42_000,
+            "origin": "crafted",
+            "includes_contents": includes_contents,
+            "counts": {"chats": 0, "runs": 0, "manifest_files": manifest.len()},
+        });
+        let mut lines = vec![canonical_json(&header)];
+        for payload in &manifest {
+            lines.push(canonical_json(&serde_json::json!({
+                "type": "manifest_file",
+                "id": payload["path"],
+                "checksum": entry_checksum(payload),
+                "payload": payload,
+            })));
+        }
+        let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let trailer = serde_json::json!({
+            "type": "sync_bundle_trailer",
+            "entry_count": manifest.len(),
+            "bundle_checksum": format!("sha256:{}", sha256_hex(body.as_bytes())),
+        });
+        format!("{body}{}\n", canonical_json(&trailer))
+    }
+
+    fn manifest_entry(path: &str, size: u64) -> Value {
+        serde_json::json!({
+            "path": path,
+            "size": size,
+            "sha256": sha256_hex(b"x"),
+        })
+    }
+
+    #[test]
+    fn crafted_manifest_collisions_and_caps_fail_before_any_write() {
+        // ADR-182: each shape below used to parse cleanly and
+        // fail (or overflow) only during import/inspect.
+        let cases: Vec<(Vec<Value>, bool, &str)> = vec![
+            // A file that is also a directory prefix.
+            (
+                vec![manifest_entry("a", 1), manifest_entry("a/b.txt", 1)],
+                false,
+                "both a file and a directory",
+            ),
+            // One file on a case-insensitive filesystem.
+            (
+                vec![
+                    manifest_entry("Src/Main.rs", 1),
+                    manifest_entry("src/main.rs", 1),
+                ],
+                false,
+                "differ only by case",
+            ),
+            // Sizes whose total overflows u64.
+            (
+                vec![
+                    manifest_entry("a.bin", u64::MAX),
+                    manifest_entry("b.bin", u64::MAX),
+                ],
+                false,
+                "overflow",
+            ),
+            // Contents past the per-file export cap.
+            (
+                vec![serde_json::json!({
+                    "path": "big.bin",
+                    "size": MAX_CONTENT_FILE_BYTES + 1,
+                    "sha256": sha256_hex(b"x"),
+                    "content_base64": base64_encode(b"x"),
+                })],
+                true,
+                "per-file contents cap",
+            ),
+        ];
+        for (manifest, contents, needle) in cases {
+            let bundle = crafted_bundle(manifest, contents);
+            let error = parse_bundle(&bundle).unwrap_err();
+            assert_eq!(error.kind, "invalid_entry", "error: {error}");
+            assert!(
+                error.message.contains(needle),
+                "error `{}` must name {needle}",
+                error.message
+            );
+            assert!(inspect_bundle(&bundle).is_err());
+        }
+        // Header count past the manifest cap rejects before
+        // the entries are even read.
+        let mut bundle = crafted_bundle(Vec::new(), false);
+        bundle = bundle.replacen(
+            "\"manifest_files\":0",
+            &format!("\"manifest_files\":{}", MAX_MANIFEST_FILES + 1),
+            1,
+        );
+        let error = parse_bundle(&bundle).unwrap_err();
+        assert!(error.message.contains("manifest cap"), "error: {error}");
     }
 
     #[test]

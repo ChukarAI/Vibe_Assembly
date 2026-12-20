@@ -324,3 +324,19 @@ fn telemetry_and_judge_verified_hash_recorded_and_persisted() {
     let node = restored.get(n1).unwrap();
     assert_eq!(node.judge_verified_hash, Some(v_hash));
 }
+
+#[test]
+fn jsonl_load_rejects_tampered_text_and_max_node_id() {
+    // ADR-182: integrity is a load-time invariant; the old
+    // test only proved a fresh log verifies.
+    let s = seeded();
+    let raw = s.to_jsonl();
+    let tampered = raw.replace("fix the parser", "fix the hostile parser");
+    assert!(matches!(
+        Session::from_jsonl(&tampered),
+        Err(SessionError::IntegrityViolation { .. })
+    ));
+    // A crafted u64::MAX id overflowed `id + 1` and panicked.
+    let max_id = raw.replacen("\"id\":1", &format!("\"id\":{}", u64::MAX), 1);
+    assert!(Session::from_jsonl(&max_id).is_err());
+}

@@ -989,13 +989,31 @@ pub fn load_record(root: &Path, run_id: &str) -> Result<RunRecord, AgentError> {
             )
         }
     })?;
-    serde_json::from_str(&text).map_err(|e| {
+    let record: RunRecord = serde_json::from_str(&text).map_err(|e| {
         AgentError::new(
             "run_record_corrupt",
             format!("run record {run_id} is not valid JSON: {e}"),
             "the record is corrupt; the run cannot be resumed from it",
         )
-    })
+    })?;
+    // The file name is the id every caller addressed
+    // (ADR-182): a record naming another run used to load
+    // as that run, so resume combined one run's checkpoint
+    // and lock with another's task and overwrote the other
+    // record on save. Sync export already refused this
+    // shape; the loader every surface shares now does too.
+    if record.run_id != run_id {
+        return Err(AgentError::new(
+            "run_record_corrupt",
+            format!(
+                "run record file {run_id}.json carries run_id {}; \
+                 the record is corrupt or was renamed by hand",
+                record.run_id
+            ),
+            "the record is corrupt; the run cannot be resumed from it",
+        ));
+    }
+    Ok(record)
 }
 
 pub fn save_record(root: &Path, record: &RunRecord) -> Result<(), String> {
@@ -1103,13 +1121,30 @@ pub fn load_checkpoint_session(root: &Path, run_id: &str) -> Result<Session, Age
             )
         }
     })?;
-    Session::from_jsonl(&text).map_err(|e| {
+    let session = Session::from_jsonl(&text).map_err(|e| {
         AgentError::new(
             "run_checkpoint_corrupt",
             format!("session checkpoint for run `{run_id}` is corrupt: {e}"),
             "the checkpoint cannot be restored; start a fresh run instead",
         )
-    })
+    })?;
+    // An empty file is a truncated checkpoint, not a usable
+    // one (ADR-182): every real checkpoint holds at least
+    // the task prompt node, and resuming from an empty
+    // session silently drops the run's whole context while
+    // reporting a resume. Integrity is verified inside
+    // `Session::from_jsonl` for modern lines.
+    if session.is_empty() {
+        return Err(AgentError::new(
+            "run_checkpoint_corrupt",
+            format!(
+                "session checkpoint for run `{run_id}` is empty; \
+                 it was truncated and holds no trajectory to resume from"
+            ),
+            "the checkpoint cannot be restored; start a fresh run instead",
+        ));
+    }
+    Ok(session)
 }
 
 /// Whether `agent resume <run-id>` could actually restore this run:
@@ -2478,6 +2513,18 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
 mod tests {
     use super::*;
 
+    /// A real checkpoint holds at least the task prompt
+    /// node; an empty session file is truncated (ADR-182).
+    fn checkpoint_session() -> Session {
+        let mut session = Session::new();
+        session.push(crate::session::NodeKind::Prompt {
+            role: "user".to_string(),
+            text: "do a thing".to_string(),
+        });
+        session.commit().unwrap();
+        session
+    }
+
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("va-agent-runs-test-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2570,6 +2617,47 @@ mod tests {
         assert!(!root.join("escape2.json").exists());
         assert!(!root.join(".ai/escape-run.json").exists());
         assert_eq!(list_run_ids(&root), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mismatched_record_and_corrupt_checkpoint_fail_closed() {
+        // ADR-182: identity and checkpoint integrity are
+        // load-time invariants, not caller homework.
+        let root = temp_root("identity-corruption");
+        let record = RunRecord::new("run-real", "task", "code");
+        save_record(&root, &record).unwrap();
+        std::fs::copy(
+            record_path(&root, "run-real"),
+            record_path(&root, "run-other"),
+        )
+        .unwrap();
+        let error = load_record(&root, "run-other").unwrap_err();
+        assert_eq!(error.code, "run_record_corrupt");
+        assert!(error.message.contains("run-real"), "{}", error.message);
+
+        // Empty checkpoint file: truncated, not usable.
+        std::fs::write(session_path(&root, "run-real"), "").unwrap();
+        assert_eq!(
+            load_checkpoint_session(&root, "run-real").unwrap_err().code,
+            "run_checkpoint_corrupt"
+        );
+        assert!(!has_usable_checkpoint(&root, "run-real"));
+
+        // Tampered trajectory text with stale hashes.
+        save_checkpoint_session(&root, "run-real", &checkpoint_session()).unwrap();
+        assert!(has_usable_checkpoint(&root, "run-real"));
+        let raw = std::fs::read_to_string(session_path(&root, "run-real")).unwrap();
+        std::fs::write(
+            session_path(&root, "run-real"),
+            raw.replace("do a thing", "do a hostile thing"),
+        )
+        .unwrap();
+        assert_eq!(
+            load_checkpoint_session(&root, "run-real").unwrap_err().code,
+            "run_checkpoint_corrupt"
+        );
+        assert!(!has_usable_checkpoint(&root, "run-real"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2864,7 +2952,7 @@ mod tests {
         let (_, _, resumable, action, _) = derive_run_next_action(&root, &record, now);
         assert!(!resumable);
         assert_eq!(action, NextAction::Inspect);
-        save_checkpoint_session(&root, "run-died", &Session::new()).unwrap();
+        save_checkpoint_session(&root, "run-died", &checkpoint_session()).unwrap();
         let (reason, _, resumable, action, detail) = derive_run_next_action(&root, &record, now);
         assert_eq!(reason, StopReason::Other);
         assert!(resumable);
@@ -2894,7 +2982,7 @@ mod tests {
         record.stop_reason = Some(StopReason::UpstreamUnavailable);
         record.patches = 2;
         save_record(&root, &record).unwrap();
-        save_checkpoint_session(&root, "run-upstream", &Session::new()).unwrap();
+        save_checkpoint_session(&root, "run-upstream", &checkpoint_session()).unwrap();
         let (reason, _, resumable, action, detail) = derive_run_next_action(&root, &record, now);
         assert_eq!(reason, StopReason::UpstreamUnavailable);
         assert!(resumable);
@@ -3459,7 +3547,7 @@ mod tests {
         save_record(&root, &record).unwrap();
         // A checkpoint exists, so this failed run genuinely is
         // resumable (ADR-040) and the open item may say so.
-        save_checkpoint_session(&root, "run-fail", &Session::new()).unwrap();
+        save_checkpoint_session(&root, "run-fail", &checkpoint_session()).unwrap();
         let summary = summarize_run(&root, "run-fail").unwrap();
         assert!(summary.resumable);
         assert!(summary
@@ -3551,7 +3639,7 @@ mod tests {
         record.status = RunStatus::Error;
         record.error = Some("boom".to_string());
         save_record(&root, &record).unwrap();
-        save_checkpoint_session(&root, "run-fail", &Session::new()).unwrap();
+        save_checkpoint_session(&root, "run-fail", &checkpoint_session()).unwrap();
         let summary = summarize_run(&root, "run-fail").unwrap();
         // The record lists no checkpoint at all — only the file exists
         // (a crash between the session write and the record write, or

@@ -476,7 +476,11 @@ impl Session {
             let mut acc = content;
             for parent in &node.parents {
                 acc = fnv1a64(&acc.to_le_bytes());
-                acc ^= self.nodes[parent].state_hash;
+                acc ^= self
+                    .nodes
+                    .get(parent)
+                    .ok_or(SessionError::MissingParent(*parent))?
+                    .state_hash;
                 acc = acc.wrapping_mul(0x100_0000_01b3);
             }
             if acc != node.state_hash {
@@ -598,13 +602,53 @@ impl Session {
                 if session.nodes.contains_key(&node.id) {
                     return Err(SessionError::DuplicateNode(node.id));
                 }
-                for parent in &node.parents {
+                for (index, parent) in node.parents.iter().enumerate() {
+                    if node.parents[..index].contains(parent) {
+                        return Err(SessionError::JsonlParseError(format!(
+                            "node {} lists parent {parent} twice",
+                            node.id
+                        )));
+                    }
                     if !session.nodes.contains_key(parent) {
                         return Err(SessionError::MissingParent(*parent));
                     }
                 }
+                // Integrity is verified on load (ADR-182), not
+                // only when a caller remembers to ask: a
+                // checkpoint edited out of band used to resume
+                // with the edited trajectory and stale hashes.
+                // Legacy lines below keep their stored hashes
+                // unverified (their hash input is not the
+                // modern node shape); a modern descendant still
+                // verifies against the stored parent state.
+                let content = Self::compute_content_hash(&node);
+                if content != node.content_hash {
+                    return Err(SessionError::IntegrityViolation {
+                        node: node.id,
+                        expected: content,
+                        actual: node.content_hash,
+                    });
+                }
+                let mut acc = content;
+                for parent in &node.parents {
+                    acc = fnv1a64(&acc.to_le_bytes());
+                    acc ^= session.nodes[parent].state_hash;
+                    acc = acc.wrapping_mul(0x100_0000_01b3);
+                }
+                if acc != node.state_hash {
+                    return Err(SessionError::IntegrityViolation {
+                        node: node.id,
+                        expected: acc,
+                        actual: node.state_hash,
+                    });
+                }
                 let id = node.id;
-                session.next_id = session.next_id.max(id + 1);
+                // u64::MAX used to overflow `id + 1` here: a
+                // crafted checkpoint panicked the loader.
+                let next = id.checked_add(1).ok_or_else(|| {
+                    SessionError::JsonlParseError(format!("node id {id} has no successor"))
+                })?;
+                session.next_id = session.next_id.max(next);
                 session.head = Some(id);
                 session.nodes.insert(id, node);
                 continue;
@@ -636,7 +680,10 @@ impl Session {
                     judge_verified_hash: None,
                 },
             );
-            session.next_id = session.next_id.max(id + 1);
+            let next = id.checked_add(1).ok_or_else(|| {
+                SessionError::JsonlParseError(format!("node id {id} has no successor"))
+            })?;
+            session.next_id = session.next_id.max(next);
             session.head = Some(id);
         }
         Ok(session)

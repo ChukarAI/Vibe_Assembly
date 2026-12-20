@@ -4166,7 +4166,15 @@ mod tests {
         record.error = Some("cost cap exceeded for role `code`".to_string());
         record.error_kind = Some("cost_cap_exceeded".to_string());
         save_record(&root, &record).unwrap();
-        save_checkpoint_session(&root, "run-show", &Session::new()).unwrap();
+        {
+            let mut session = Session::new();
+            session.push(va_harness::session::NodeKind::Prompt {
+                role: "user".to_string(),
+                text: "fix the thing".to_string(),
+            });
+            session.commit().unwrap();
+            save_checkpoint_session(&root, "run-show", &session).unwrap();
+        }
         let summary = summarize_run(&root, "run-show").unwrap();
         let story = format_run_story(&record, &summary);
         assert!(story.contains("run run-show — error"), "{story}");

@@ -208,7 +208,19 @@ sync stays labelled beta and the bundle moves as a file.
   (403 blocked / 404), no completion proof claimed. Exact
   owner-keys proof sequence in README. Release notes and this
   plan current to ADR-181.
-- **Launch day (owner):** version bump 2.9.0 → 3.0.0, dispatch the
+- **Wave 97, DONE (ADR-182):** hostile hunt round 2 (sync
+  bundle hostile inputs, chat error paths, resume/checkpoint
+  corruption, malformed config) + release rehearsal
+  deepening: identity/integrity are load-time invariants for
+  chats, runs, plans and checkpoints; crafted bundles reject
+  before any write; config shapes that applied silently
+  refuse; release verify refuses DRAFT notes, staging
+  compares binary --version to the workspace version,
+  re-publish ends published, parity guard covers the v3.0.0
+  draft. Release notes and this plan current to ADR-182.
+- **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
+  the DRAFT marker from `.ai/release-notes-v3.0.0.md`
+  (verify refuses it), dispatch the
   Release workflow once as a dry run and inspect the
   `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0
   (release workflow verify job requires tag == workspace version ==

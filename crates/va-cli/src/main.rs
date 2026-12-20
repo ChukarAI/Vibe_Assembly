@@ -2987,10 +2987,19 @@ fn run_chat(
     }
 
     persist_session(root, &session);
-    println!(
-        " {}conversation {} saved · read-only mode never wrote project files{}",
-        p.dim, conversation.id, p.reset
-    );
+    // Claim only what persisted (ADR-182): a failed create
+    // or append used to end with "saved" anyway.
+    if persisted {
+        println!(
+            " {}conversation {} saved · read-only mode never wrote project files{}",
+            p.dim, conversation.id, p.reset
+        );
+    } else {
+        eprintln!(
+            " {}⚠ conversation {} was NOT saved (see the persistence warning above) · read-only mode never wrote project files{}",
+            p.red, conversation.id, p.reset
+        );
+    }
     ExitCode::SUCCESS
 }
 

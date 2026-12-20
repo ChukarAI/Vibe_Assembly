@@ -120,6 +120,76 @@ fn release_assets_agree_across_workflow_readme_and_notes() {
 }
 
 #[test]
+fn next_release_draft_and_binary_versions_are_guarded() {
+    // ADR-182: the parity test above reads the notes for the
+    // *current* workspace version, so the v3.0.0 draft could
+    // drift from the asset scheme unnoticed until launch
+    // day. Guard the draft too, and pin the workflow checks
+    // that keep a mislabelled or draft release from
+    // publishing green.
+    let workflow = read(".github/workflows/release.yml");
+    let version = workspace_version();
+    let draft = read(".ai/release-notes-v3.0.0.md");
+    for asset in ASSETS {
+        assert!(
+            draft.contains(asset),
+            "v3.0.0 draft notes must name {asset}"
+        );
+    }
+    assert!(
+        draft.contains("vibe-assembly-v3.0.0-SHA256SUMS.txt"),
+        "v3.0.0 draft notes must name its SHA256SUMS file"
+    );
+    if version == "3.0.0" {
+        assert!(
+            !draft.contains("DRAFT (not released"),
+            "launch version reached: finalise the v3.0.0 notes (remove the DRAFT marker)"
+        );
+    } else {
+        assert!(
+            draft.contains("DRAFT (not released"),
+            "pre-launch v3.0.0 notes must stay labelled DRAFT"
+        );
+    }
+    // The workflow refuses DRAFT notes and compares each
+    // staged binary's --version against the workspace
+    // version; a re-publish ends published, not draft.
+    assert!(
+        workflow.contains("DRAFT (not released"),
+        "verify job must refuse notes still carrying the DRAFT marker"
+    );
+    for expected in [
+        "vibe-assembly-desktop $version",
+        "vibe-assembly $version",
+        "vibe-assembly-agent $version",
+    ] {
+        assert!(
+            workflow.contains(expected),
+            "staging must compare --version against {expected:?}"
+        );
+    }
+    assert!(
+        workflow.contains("--draft=false") && workflow.contains("--prerelease=false"),
+        "re-publish over an existing release must end published"
+    );
+    // One shared version: every crate inherits it, so the
+    // --version comparison cannot pass on one crate and
+    // drift on another.
+    for crate_toml in [
+        "crates/va-core/Cargo.toml",
+        "crates/va-cli/Cargo.toml",
+        "crates/va-agent/Cargo.toml",
+        "crates/va-desktop/Cargo.toml",
+        "crates/va-harness/Cargo.toml",
+    ] {
+        assert!(
+            read(crate_toml).contains("version.workspace = true"),
+            "{crate_toml} must inherit the workspace version"
+        );
+    }
+}
+
+#[test]
 fn release_workflow_is_rehearsable_and_publishes_only_from_a_tag() {
     let workflow = read(".github/workflows/release.yml");
     assert!(

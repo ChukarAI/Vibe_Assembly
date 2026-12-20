@@ -10802,6 +10802,20 @@ impl LiveRouterPlanner {
             surface.render_with_working_set(&working_set),
         );
         let (text, delivery) = self.complete_with_delivery("chat", &prompt, session, on_delta)?;
+        // A reply that is only a think block (or whitespace)
+        // is not an answer (ADR-182): every chat surface
+        // strips think blocks, so it used to persist an
+        // empty assistant message and report success.
+        if va_core::router_client::strip_think_blocks(&text)
+            .trim()
+            .is_empty()
+        {
+            return Err(EngineError::Aborted(
+                "chat model returned no visible answer (empty or reasoning-only reply); \
+                 ask again or map the chat role to another model"
+                    .to_string(),
+            ));
+        }
         Ok(AskOutcome { text, delivery })
     }
 
@@ -18653,6 +18667,9 @@ mod tests {
         let sse_body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n";
         let json_body = r#"{"model":"m","choices":[{"message":{"content":"whole"}}]}"#;
         let partial_body = "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\ndata: {\"error\":{\"message\":\"boom\"}}\n\n";
+        // ADR-182: a reasoning-only reply is not an answer.
+        let think_only_body =
+            r#"{"model":"m","choices":[{"message":{"content":"<think>only reasoning</think>"}}]}"#;
         let responses = vec![
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
@@ -18665,6 +18682,10 @@ mod tests {
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial_body}",
                 partial_body.len()
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{think_only_body}",
+                think_only_body.len()
             ),
         ];
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -18740,7 +18761,9 @@ mod tests {
                 .contains("stream interrupted after 1 chunk(s)"),
             "{error}"
         );
-        // Exactly three requests: the partial failure spent no
+        let error = planner.ask("hi", &session).unwrap_err();
+        assert!(error.to_string().contains("no visible answer"), "{error}");
+        // Exactly four requests: the partial failure spent no
         // retry and no fallback.
         server.join().expect("fake Router thread");
         let _ = std::fs::remove_dir_all(&root);

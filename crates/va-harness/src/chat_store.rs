@@ -282,7 +282,8 @@ impl Conversation {
     /// An empty conversation hands off an explicit empty
     /// marker rather than inventing a goal.
     pub fn handoff_task(&self, max_bytes: usize) -> String {
-        let max_bytes = max_bytes.max(256);
+        // The caller's bound is the bound (ADR-182): a
+        // `--max-bytes 64` handoff used to return 256 bytes.
         let goal = self
             .messages
             .iter()
@@ -378,7 +379,13 @@ pub fn truncate_bytes(text: &str, max_bytes: usize) -> String {
         return text.to_string();
     }
     if max_bytes <= 3 {
-        return text.chars().take(max_bytes).collect();
+        // Byte bound, not char count: taking `max_bytes`
+        // multibyte chars returned up to 4x the bound.
+        let mut end = max_bytes.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_string();
     }
     let mut end = max_bytes - 3;
     while end > 0 && !text.is_char_boundary(end) {
@@ -439,13 +446,6 @@ struct MessageLine {
 /// overwritten or merged.
 pub fn create_conversation(root: &Path, conversation: &Conversation) -> Result<PathBuf, String> {
     let path = conversation_path(root, &conversation.id)?;
-    if path.exists() {
-        return Err(format!(
-            "conversation {} already exists at {}",
-            conversation.id,
-            path.display()
-        ));
-    }
     let dir = chats_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let header = HeaderLine {
@@ -454,8 +454,25 @@ pub fn create_conversation(root: &Path, conversation: &Conversation) -> Result<P
     };
     let line = serde_json::to_string(&header)
         .map_err(|e| format!("cannot serialize conversation header: {e}"))?;
-    std::fs::write(&path, format!("{line}\n"))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    // create_new, not exists-then-write (ADR-182): two
+    // creators racing the same id must not truncate the
+    // winner's header and messages.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "conversation {} already exists at {}",
+                    conversation.id,
+                    path.display()
+                )
+            } else {
+                format!("cannot write {}: {e}", path.display())
+            }
+        })?;
+    writeln!(file, "{line}").map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -478,9 +495,28 @@ pub fn append_message(root: &Path, id: &str, message: &ChatMessage) -> Result<()
     let raw =
         serde_json::to_string(&line).map_err(|e| format!("cannot serialize chat message: {e}"))?;
     let mut file = std::fs::OpenOptions::new()
+        .read(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    // A file whose last line lost its newline (hand edit,
+    // truncated copy) must not have the new message glued
+    // onto that line, corrupting both (ADR-182).
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let len = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        .len();
+    if len > 0 {
+        file.seek(SeekFrom::Start(len - 1))
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if last[0] != b'\n' {
+            writeln!(file).map_err(|e| format!("cannot append to {}: {e}", path.display()))?;
+        }
+    }
     writeln!(file, "{raw}").map_err(|e| format!("cannot append to {}: {e}", path.display()))
 }
 
@@ -522,6 +558,21 @@ fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
             path.display(),
             conversation.id
         ));
+    }
+    // The file name is the id every caller addressed
+    // (ADR-182): a header naming a different conversation
+    // used to load as that other id, so `chat --continue a`
+    // appended into b's file and sync export could emit
+    // duplicate ids its own import then rejected.
+    if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+        if stem != conversation.id {
+            return Err(format!(
+                "{} header carries conversation id `{}` but the file is `{stem}.jsonl`; \
+                 the conversation is corrupt or was renamed by hand",
+                path.display(),
+                conversation.id
+            ));
+        }
     }
     for (index, line) in lines {
         if line.trim().is_empty() {
@@ -769,6 +820,53 @@ mod tests {
         assert_eq!(format_latency(64_000), "64 s");
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1_572_864), "1.5 MB");
+    }
+
+    #[test]
+    fn header_id_must_match_the_file_name_and_append_repairs_newline() {
+        // ADR-182: a renamed/mismatched file fails closed
+        // instead of loading as the other conversation.
+        let root = temp_root("identity");
+        let conversation = Conversation::new("chat-real".to_string(), "Real".to_string(), None);
+        create_conversation(&root, &conversation).unwrap();
+        let real = conversation_path(&root, "chat-real").unwrap();
+        let renamed = conversation_path(&root, "chat-other").unwrap();
+        std::fs::copy(&real, &renamed).unwrap();
+        let error = load_conversation(&root, "chat-other").unwrap_err();
+        assert!(error.contains("chat-real"), "error: {error}");
+        let list = list_conversations(&root);
+        assert_eq!(list.conversations.len(), 1);
+        assert_eq!(list.errors.len(), 1);
+
+        // Appending after a missing final newline keeps both
+        // lines parseable instead of gluing them together.
+        let raw = std::fs::read_to_string(&real).unwrap();
+        std::fs::write(&real, raw.trim_end_matches('\n')).unwrap();
+        append_message(
+            &root,
+            "chat-real",
+            &ChatMessage::new(ChatRole::User, "after"),
+        )
+        .unwrap();
+        let loaded = load_conversation(&root, "chat-real").unwrap();
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(loaded.messages[0].text, "after");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handoff_and_truncate_respect_small_byte_bounds() {
+        let mut conversation =
+            Conversation::new("chat-small".to_string(), "Small".to_string(), None);
+        conversation
+            .messages
+            .push(ChatMessage::new(ChatRole::User, "é".repeat(200)));
+        for bound in [0usize, 3, 10, 64, 255] {
+            let task = conversation.handoff_task(bound);
+            assert!(task.len() <= bound, "bound {bound}: {} bytes", task.len());
+        }
+        assert!(truncate_bytes(&"é".repeat(10), 2).len() <= 2);
+        assert!(truncate_bytes(&"é".repeat(10), 3).len() <= 3);
     }
 
     #[test]

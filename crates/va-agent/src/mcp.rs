@@ -3052,10 +3052,24 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     let notice =
                         ChatMessage::new(ChatRole::System, format!("Read-only query failed: {e}"))
                             .with_call(planner.last_model_call.clone());
-                    let _ = append_message(r, &conversation.id, &notice);
+                    // State only what actually persisted
+                    // (ADR-182): the notice append used to be
+                    // swallowed while the error claimed it was
+                    // in the thread.
+                    let persisted = match append_message(r, &conversation.id, &notice) {
+                        Ok(()) => format!(
+                            "question and failure notice persisted in conversation {}",
+                            conversation.id
+                        ),
+                        Err(append_error) => format!(
+                            "question persisted in conversation {}; the failure notice \
+                             could not be appended: {append_error}",
+                            conversation.id
+                        ),
+                    };
                     Err(structured_error(
                         "chat_failed",
-                        format!("{e} (question and failure notice persisted in conversation {})", conversation.id),
+                        format!("{e} ({persisted})"),
                         Some("check the Router with vibe_assembly_agent_doctor, then ask again in the same conversation"),
                     ))
                 }
