@@ -16985,6 +16985,10 @@ mod tests {
             assert!(!is_local_endpoint_host(host), "{host} is not local");
         }
 
+        // Budgets below are scaled for a refused connect that
+        // itself takes seconds on Windows: that latency is
+        // charged to the step budget (wave 82), and a share
+        // must remain after it or no wait is bought at all.
         // Refused ports are fixed below the ephemeral range, so
         // a parallel test binding port 0 can never be assigned
         // one and answer in the dead gateway's place (the
@@ -17069,7 +17073,7 @@ mod tests {
         config.router_host = "127.0.0.1".to_string();
         config.router_port = port;
         config.timeout_ms = 5_000;
-        config.transport_retry_budget_ms = 3_000;
+        config.transport_retry_budget_ms = 12_000;
         config
             .role_models
             .insert("code".to_string(), "primary-model".to_string());
@@ -17133,7 +17137,7 @@ mod tests {
         config.router_host = "127.0.0.1".to_string();
         config.router_port = port;
         config.timeout_ms = 5_000;
-        config.transport_retry_budget_ms = 600;
+        config.transport_retry_budget_ms = 6_000;
         config
             .role_models
             .insert("code".to_string(), "primary-model".to_string());
@@ -17155,12 +17159,12 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("still refused"), "wait stated: {msg}");
         assert!(
-            started.elapsed() >= std::time::Duration::from_millis(350),
+            started.elapsed() >= std::time::Duration::from_millis(2_500),
             "the share was really waited, took {:?}",
             started.elapsed()
         );
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(15_000),
+            started.elapsed() < std::time::Duration::from_millis(30_000),
             "fail-closed after the budget, took {:?}",
             started.elapsed()
         );
@@ -17178,7 +17182,7 @@ mod tests {
         config.router_port = router_port;
         config.local_endpoint = Some(("127.0.0.1".to_string(), local_port));
         config.timeout_ms = 5_000;
-        config.transport_retry_budget_ms = 900;
+        config.transport_retry_budget_ms = 7_200;
         config
             .role_models
             .insert("code".to_string(), "local:phi-4".to_string());
@@ -17192,12 +17196,12 @@ mod tests {
             .expect("the Router fallback answers after one share of waiting");
         assert_eq!(answer, "cloud answer");
         assert!(
-            started.elapsed() >= std::time::Duration::from_millis(250),
+            started.elapsed() >= std::time::Duration::from_millis(1_500),
             "the local share was really waited, took {:?}",
             started.elapsed()
         );
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(15_000),
+            started.elapsed() < std::time::Duration::from_millis(30_000),
             "one share, not the whole budget, took {:?}",
             started.elapsed()
         );
