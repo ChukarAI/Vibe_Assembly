@@ -439,6 +439,12 @@ and the MCP-first agent binary.
   unauthenticated LAN announcement, enrichment probing is
   budget-bounded as a whole, IPv6 endpoints bracket correctly,
   chunked model catalogues decode, truncated bodies refuse).
+- **Launch checklist audit, second pass (ADR-186):** the README
+  now names all 26 MCP tools (10 were missing from the list) and
+  every doctor check by its exact name, and the planner-role
+  table gains Finder. A guard test derives the tool and check
+  names from the code, so either list drifting again fails CI
+  instead of reaching a stranger. No behaviour change.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
@@ -469,7 +475,10 @@ and the MCP-first agent binary.
   step-1 aborts and one malformed HTTP response, both fixed in
   ADR-177), criterion_unmet 1. Gateway health dominates the
   transport count; not comparable to the 16-fixture baselines
-  above.
+  above. That wave-92 run is the latest full-suite (24-fixture)
+  repeat-3 measurement; the ADR-177/180/183 re-prompt fixes after
+  it are proven by tests and target-fixture repeat-3 runs, not by
+  a new full-suite number, and none is claimed here.
 
 ## Known limits (honest labels)
 

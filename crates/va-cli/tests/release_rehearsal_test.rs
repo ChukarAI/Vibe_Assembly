@@ -237,3 +237,130 @@ fn readme_doctor_list_matches_the_checks_doctor_runs() {
         );
     }
 }
+
+/// Extract every `"vibe_assembly_*"` tool name declared as a catalog
+/// `"name":` entry in mcp.rs (test-section duplicates dedupe away).
+fn catalog_tool_names() -> Vec<String> {
+    let mcp = read("crates/va-agent/src/mcp.rs");
+    let mut names: Vec<String> = Vec::new();
+    for line in mcp.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("\"name\": \"vibe_assembly_") {
+            if let Some(end) = rest.find('"') {
+                let name = format!("vibe_assembly_{}", &rest[..end]);
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Extract every doctor check name from the `DoctorCheck::pass /
+/// warn / fail` constructors in doctor.rs: the first string literal
+/// after each constructor is the check `name`.
+fn doctor_check_names() -> Vec<String> {
+    let doctor = read("crates/va-agent/src/doctor.rs");
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = doctor.as_str();
+    loop {
+        let mut next: Option<usize> = None;
+        for ctor in [
+            "DoctorCheck::pass(",
+            "DoctorCheck::warn(",
+            "DoctorCheck::fail(",
+        ] {
+            if let Some(pos) = rest.find(ctor) {
+                next = Some(match next {
+                    None => pos,
+                    Some(prev) => prev.min(pos),
+                });
+            }
+        }
+        let Some(pos) = next else { break };
+        rest = &rest[pos..];
+        let Some(open) = rest.find('"') else { break };
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('"') else { break };
+        let name = after[..close].to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+        rest = &after[close..];
+    }
+    names.sort();
+    names
+}
+
+#[test]
+fn readme_mcp_and_doctor_lists_match_the_code() {
+    // ADR-186 launch checklist audit: the README named only 16 of
+    // the 26 MCP tools and paraphrased the doctor checks, so a
+    // stranger agent had to guess the rest existed. Derive both
+    // lists from code; a new tool or check fails here until the
+    // README names it.
+    let readme = read("README.md");
+    let tools = catalog_tool_names();
+    assert!(
+        tools.len() >= 26,
+        "catalog extraction found only {} tools; the guard itself is broken",
+        tools.len()
+    );
+    assert!(
+        readme.contains(&format!("{} MCP tools", tools.len())),
+        "README must state the current MCP tool count ({})",
+        tools.len()
+    );
+    for tool in &tools {
+        assert!(
+            readme.contains(tool.as_str()),
+            "README MCP list must name {tool}"
+        );
+    }
+    let checks = doctor_check_names();
+    assert!(
+        checks.len() >= 11,
+        "doctor extraction found only {} checks; the guard itself is broken",
+        checks.len()
+    );
+    let doctor = readme
+        .split("**Doctor.**")
+        .nth(1)
+        .expect("README has a Doctor paragraph");
+    let doctor = doctor.split("\n\n").next().unwrap();
+    for check in &checks {
+        assert!(
+            doctor.contains(&format!("`{check}`")),
+            "README Doctor paragraph must name the `{check}` check by its exact name"
+        );
+    }
+}
+
+#[test]
+fn plan_wave_order_and_single_launch_day() {
+    // ADR-186: parallel waves landed wave 99 before wave 98 in the
+    // plan and duplicated the launch-day entry, so the checklist a
+    // launch is driven from contradicted itself.
+    let plan = read(".ai/plan-3.0.0.md");
+    assert_eq!(
+        plan.matches("**Launch day (owner):**").count(),
+        1,
+        "plan must carry exactly one launch-day entry"
+    );
+    let pos = |needle: &str| {
+        plan.find(needle)
+            .unwrap_or_else(|| panic!("plan must contain {needle}"))
+    };
+    assert!(pos("**Wave 98,") < pos("**Wave 99,"), "wave 98 before 99");
+    assert!(pos("**Wave 99,") < pos("**Wave 100,"), "wave 99 before 100");
+    assert!(
+        pos("**Wave 100,") < pos("**Wave 101,"),
+        "wave 100 before 101"
+    );
+    assert!(
+        pos("**Wave 101,") < pos("**Launch day (owner):**"),
+        "launch day after the last wave"
+    );
+}

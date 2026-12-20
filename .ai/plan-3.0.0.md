@@ -12,7 +12,7 @@ is free-API-first and must work fully without local models; Vibe Local is its
 optional local endpoint. Conversations/workspace sync between phone Chat and
 PC Assembly, local-first (Grid/user server, no forced cloud account).
 
-## Pillar status (honest, inspected 2026-12-17 at ef5b3a7)
+## Pillar status (honest, inspected 2026-12-17 at ef5b3a7; labels re-audited waves 100-101, ADR-185/186 — still beta where stated, owner Windows visual verdict still pending)
 
 ### 1. Desktop chat mode — IMPLEMENTED (Wave 26, ADR-112; streaming Wave 30, ADR-116; beta, visual verdict pending)
 Exists: GPUI 0.2.2 desktop (Liquid Glass + Paper & Ink), assistant composer,
@@ -246,6 +246,13 @@ sync stays labelled beta and the bundle moves as a file.
   local token no longer travels to unauthenticated LAN
   announcements, IPv6 endpoints bracket, chunked local catalogues
   decode. Release notes and this plan current to ADR-185.
+- **Wave 101, DONE (ADR-186):** launch checklist audit, second
+  pass: README MCP list now names all 26 tools (10 were missing),
+  doctor paragraph names every check id, planner-role table gains
+  Finder, eval-baseline currency stated in the release notes; a
+  guard test derives tool/check names from code so the lists
+  cannot drift silently again. Release notes and this plan
+  current to ADR-186.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1209 tests in the workspace (1207 passing locally; the 2
+**Current status:** 1211 tests in the workspace (1209 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -62,6 +62,7 @@ both desktop surfaces also expose a live context meter.
 | Judge | Deterministic anti-slop gate, independent of the coding model |
 | Chat | Answers questions without writing files |
 | Agent | Documentation and release notes, written from disk evidence |
+| Finder | Search-only location ranking when the graph cannot answer; verified `file:line` only (agent surface) |
 
 The live loop is:
 
@@ -834,8 +835,10 @@ fallback chain — while per-role `max_tokens`, a per-call timeout knob, and a
 budget downgrade at 80% of the cost cap bound the run. Past runs teach the
 next plan through a run-experience section in the Boss prompt.
 
-The same surface exists as MCP tools over stdio (`vibe-assembly-agent` with
-no args, or `vibe-assembly mcp`):
+The same surface exists as 26 MCP tools over stdio (`vibe-assembly-agent` with
+no args, or `vibe-assembly mcp`); `tools/list` is a slim catalog and
+`vibe_assembly_tool_detail` loads any tool's full description on demand
+(ADR-166) instead of guessing argument semantics:
 `vibe_assembly_agent_roles` (get / validate / set), `vibe_assembly_router_models`,
 `vibe_assembly_recommend_models`, `vibe_assembly_run_task` (with
 `stream_events: true` it emits `notifications/message` lines as the run
@@ -852,7 +855,16 @@ the model/latency/prompt-bytes call record),
 `vibe_assembly_sync_import` (the sync bundle; import requires an
 explicit `confirm: true` and never overwrites),
 `vibe_assembly_graph_health` (dependency cycles and dead-code
-candidates — candidates only, never claimed dead), plus the fixed
+candidates — candidates only, never claimed dead),
+`vibe_assembly_list_blocks` / `vibe_assembly_patch_block` /
+`vibe_assembly_diagnose_blocks` (hash-anchored block inspection and
+patching), `vibe_assembly_judge_diff` (deterministic diff gate),
+`vibe_assembly_session_dag` (status / fork / rollback / compact),
+`vibe_assembly_tournament_step` (judged candidate patches),
+`vibe_assembly_propose_probe_compose` (propose-probe-compose step),
+`vibe_assembly_query_experience` (past-run experience lookup), and
+`vibe_assembly_computer_use_dry_run` (dry-run only, no OS input
+injection), plus the fixed
 `vibe_assembly_auto_combo` (now allocates from the real pool — live Router
 models, else `.ai/model_combo.txt`, plus Vibe Local when the Router is
 offline — and reports `source` + `models_available`) and
@@ -903,15 +915,15 @@ compact digest (what happened, what failed, what is left open, models,
 cost, files — ~20 lines, derived from the record + event log, never
 invented). `runs summary <id>` returns it for the next run to read.
 
-**Doctor.** `vibe-assembly-agent doctor --json` pre-flights the workspace:
-workspace initialised, role map parses, caps set, depth sane, gate
-scope (`gate_scope`: which workspace members the canonical gate
-covers), gate toolchain (`gate_toolchain`: the gate tools resolve on
-the gate child's PATH and answer their version probe), Router
-reachable, Router assignment + observed readiness
-(`router_assignment`: assigned roles/classes, warning when a
-`ready` role has never been observed completing), models
-resolvable, Vibe Local reachable — each check
+**Doctor.** `vibe-assembly-agent doctor --json` pre-flights the workspace
+with these checks, by exact `name`: `workspace_initialised`,
+`role_map_valid`, `caps_set`, `depth_sane`, `gate_scope` (which
+workspace members the canonical gate covers), `gate_toolchain` (the
+gate tools resolve on the gate child's PATH and answer their version
+probe), `router_reachable`, `router_assignment` (assigned
+roles/classes, warning when a `ready` role has never been observed
+completing), `models_resolvable`, `vibe_local_reachable`, and
+`local_models_resolvable` (when a local node is in play) — each check
 `{name, status pass|warn|fail, detail, fix}`. Exit 0 unless any check fails.
 Every failure on the agent surface reports a structured error
 `{"error": {"code", "message", "fix", "suggestions", "alternatives"}}`,
@@ -1003,7 +1015,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1209 tests (1207 passing locally; 2 pre-existing sandbox
+Current workspace: **1211 tests (1209 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
