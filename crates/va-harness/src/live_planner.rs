@@ -231,7 +231,10 @@ pub struct LivePlannerConfig {
     /// share of this budget and charged only when it fails, so a
     /// hung primary cannot burn the whole budget before the
     /// fallback chain runs (wave 82); a successful first attempt
-    /// and a single-candidate first attempt stay uncharged.
+    /// and a single-candidate first attempt stay uncharged. A
+    /// refused connect to a local endpoint waits inside this
+    /// same budget for the endpoint to accept connections again
+    /// (ADR-175), charged like a retry attempt.
     /// Filled from the role map's
     /// `limits.transport_retry_budget_ms` by the run/eval
     /// layers; the default is one default call timeout.
@@ -503,6 +506,98 @@ fn transport_attempt_cap_ms(
     } else {
         Some(remaining_ms.max(1))
     }
+}
+
+/// ADR-175: a completion failure is a connection refusal only
+/// when the connect path said so. The plain-TCP clients prefix
+/// connect errors with `connect:` and carry the OS wording
+/// (`Connection refused (os error 111)` on Linux, `No
+/// connection could be made because the target machine actively
+/// refused it. (os error 10061)` on Windows); the WinHTTP TLS
+/// path surfaces its own refusal wording without the prefix.
+/// Connect timeouts, DNS failures, resets and the ADR-113
+/// no-accepted-local-endpoint refusal are not this shape: only
+/// a refused connect proves nothing is listening yet, which is
+/// exactly the gateway-restart window a bounded wait can ride
+/// out.
+fn completion_failure_is_connection_refused(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    (lower.contains("connect:") || lower.contains("winhttp"))
+        && (lower.contains("refused")
+            || lower.contains("os error 111")
+            || lower.contains("os error 10061")
+            || lower.contains("econnrefused"))
+}
+
+/// ADR-175: the refused-wait applies to a local endpoint only.
+/// A loopback gateway that died is restarted by its supervisor
+/// (the measured ensure.sh shape); a remote endpoint refusing
+/// is the provider's answer, and waiting out the step budget
+/// on it would only delay the fallback chain. Loopback IPs,
+/// the unspecified address (connecting to it reaches this
+/// host), `localhost` and `*.localhost` are local; every other
+/// host, including LAN addresses, is not.
+fn is_local_endpoint_host(host: &str) -> bool {
+    let host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(addr) => addr.is_loopback() || addr.is_unspecified(),
+        Err(_) => false,
+    }
+}
+
+/// `host:port` for messages, bracketing an IPv6 literal so the
+/// port stays unambiguous.
+fn endpoint_display(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// ADR-175: how long one candidate may wait for a refused
+/// local endpoint to accept connections again, inside the
+/// existing per-step transport budget. The wait is charged to
+/// the same spent counter as retry/fallback attempts, so the
+/// step total stays bounded by `budget_ms` with no new knob.
+/// Fair-share interaction (ADR-151/167): one candidate's wait
+/// is its fair share of what remains, minus a probe reserve
+/// (a third of the share, at most 15 s) held back so the
+/// completion that follows a late recovery still gets a real
+/// attempt timeout instead of the milliseconds left after
+/// sleeping to the budget edge. Candidates sharing one dead
+/// gateway therefore wait the budget out between them, each
+/// re-probing on its turn, while a candidate on a different
+/// endpoint (a `local:` target beside Router fallbacks, or the
+/// reverse) still gets its share after at most one share of
+/// waiting. A share under 30 ms buys no wait at all: the
+/// existing immediate retry/fallback behaviour stands.
+fn connection_refused_wait_ms(budget_ms: u64, spent_ms: u64, candidates_left: usize) -> u64 {
+    let remaining_ms = budget_ms.saturating_sub(spent_ms);
+    let share_ms = transport_fair_share_timeout_ms(remaining_ms, candidates_left);
+    if share_ms < 30 {
+        return 0;
+    }
+    let probe_reserve_ms = (share_ms / 3).min(15_000);
+    share_ms.saturating_sub(probe_reserve_ms)
+}
+
+/// ADR-175 poll cadence inside a refused wait: about eight
+/// probes per wait, never faster than 25 ms (a restarting
+/// gateway does not need hammering) and never slower than 5 s
+/// (recovery is noticed promptly against a minutes-scale
+/// restart). The sleep is always truncated to the wait left,
+/// so the cadence can never overshoot the budget.
+fn connection_refused_poll_ms(wait_ms: u64) -> u64 {
+    (wait_ms / 8).clamp(25, 5_000)
 }
 
 /// One block the Boss wants Code to rewrite.
@@ -3237,6 +3332,13 @@ impl LiveRouterPlanner {
             }
             tried.push(model.clone());
             let mut retried = false;
+            // ADR-175: at most one refused-endpoint wait per
+            // candidate per completion. A gateway that returns
+            // and dies again inside one completion falls through
+            // to the ordinary retry/fallback chain; the next
+            // candidate (and the next completion, charged to the
+            // same step budget) may wait its own share.
+            let mut refused_waited = false;
             // ADR-113 candidate routing, decided before any wire
             // attempt so a refused candidate counts no call: a local
             // target with no accepted endpoint fails closed as
@@ -3636,6 +3738,64 @@ impl LiveRouterPlanner {
                                 ));
                             }
                             last_transport_error = e.clone();
+                            // ADR-175: a refused connect to a
+                            // local endpoint is the gateway-
+                            // restart window: the attempt failed
+                            // in milliseconds, so the whole chain
+                            // used to abort `upstream_unavailable`
+                            // with the step's transport budget
+                            // unspent while the supervisor
+                            // restarted the gateway within
+                            // minutes (waves 85-88). Wait for the
+                            // endpoint to accept connections
+                            // again, bounded by this candidate's
+                            // fair share of the remaining budget
+                            // (charged like a retry attempt), then
+                            // place the completion once more. A
+                            // wait that ends still refusing breaks
+                            // to the fallback chain with the wait
+                            // stated; the final error stays
+                            // `upstream_unavailable`, so the
+                            // ADR-170 preflight/resume detail is
+                            // the next action, never a model
+                            // change. Remote endpoints, timeouts,
+                            // resets and 5xx never wait.
+                            if !refused_waited && completion_failure_is_connection_refused(&e) {
+                                let endpoint = if is_local_model(&model) {
+                                    self.config.local_endpoint.clone()
+                                } else {
+                                    Some((self.config.router_host.clone(), self.config.router_port))
+                                };
+                                if let Some((host, port)) =
+                                    endpoint.filter(|(host, _)| is_local_endpoint_host(host))
+                                {
+                                    refused_waited = true;
+                                    let candidates_left =
+                                        candidates.len().saturating_sub(candidate);
+                                    match self.wait_for_refused_local_endpoint(
+                                        role,
+                                        &model,
+                                        &host,
+                                        port,
+                                        candidates_left,
+                                        session,
+                                    ) {
+                                        Ok((true, true, _waited_ms)) => {
+                                            retried = true;
+                                            continue;
+                                        }
+                                        Ok((true, false, waited_ms)) => {
+                                            break Err(format!(
+                                                "{e}; waited {waited_ms} ms for local endpoint {} to accept connections again inside the {} ms per-step transport budget and it still refused",
+                                                endpoint_display(&host, port),
+                                                self.config.transport_retry_budget_ms
+                                            ));
+                                        }
+                                        Ok((false, _, _)) => {}
+                                        Err(engine_err) => return Err(engine_err),
+                                    }
+                                }
+                            }
                             let retryable =
                                 !e.contains("401") && !e.contains("403") && !e.contains("HTTP 4");
                             // ADR-091: a timeout with a fallback still
@@ -3729,6 +3889,137 @@ impl LiveRouterPlanner {
                     });
                 }
             }
+        }
+    }
+
+    /// ADR-175: wait, bounded, for a refused local endpoint to
+    /// accept connections again. Returns `(attempted,
+    /// recovered, waited_ms)`: `attempted` is false when the
+    /// candidate's fair share of the remaining step budget (or
+    /// the time left before the run deadline's finalization
+    /// reserve) buys no wait, and the caller keeps the existing
+    /// immediate retry/fallback behaviour. The measured wait
+    /// is charged to `transport_retry_spent_ms` on every exit,
+    /// including cancel and deadline, so waiting can never
+    /// extend the step past its transport budget. Probes are
+    /// bare TCP connects on the same resolved address the
+    /// completion client uses: no prompt bytes, no model call,
+    /// no cost, and a probe that connects proves only that
+    /// something listens again; the retried completion still
+    /// judges the answer. Cancel and the deadline reserve are
+    /// re-checked between polls, so a minutes-scale wait stays
+    /// interruptible and never sleeps past the run deadline.
+    #[allow(clippy::too_many_arguments)]
+    fn wait_for_refused_local_endpoint(
+        &mut self,
+        role: &str,
+        model: &str,
+        host: &str,
+        port: u16,
+        candidates_left: usize,
+        session: &Session,
+    ) -> Result<(bool, bool, u64), EngineError> {
+        use std::net::ToSocketAddrs;
+        let budget_ms = self.config.transport_retry_budget_ms;
+        let mut wait_ms =
+            connection_refused_wait_ms(budget_ms, self.transport_retry_spent_ms, candidates_left);
+        if let Some(remaining_ms) = self.deadline_remaining_ms() {
+            wait_ms = wait_ms.min(remaining_ms.saturating_sub(DEADLINE_FINALIZATION_RESERVE_MS));
+        }
+        if wait_ms == 0 {
+            return Ok((false, false, 0));
+        }
+        let endpoint = endpoint_display(host, port);
+        self.emit(
+            AgentEventKind::ConnectionRefusedWait {
+                role: role.to_string(),
+                model: model.to_string(),
+                endpoint: endpoint.clone(),
+                wait_ms,
+                budget_ms,
+                spent_ms: self.transport_retry_spent_ms,
+                detail: format!(
+                    "local endpoint {endpoint} refused the connect; waiting up to {wait_ms} ms inside the {budget_ms} ms per-step transport budget for it to accept connections again"
+                ),
+            },
+            session,
+        );
+        let started = std::time::Instant::now();
+        let poll_ms = connection_refused_poll_ms(wait_ms);
+        let mut recovered = false;
+        let mut stop: Option<EngineError> = None;
+        loop {
+            if self.cancel_requested() {
+                stop = Some(EngineError::Cancelled {
+                    steps: self.step_index as u32,
+                });
+                break;
+            }
+            if let Some(remaining_ms) = self.deadline_remaining_ms() {
+                if remaining_ms <= DEADLINE_FINALIZATION_RESERVE_MS {
+                    stop = Some(EngineError::DeadlineReserve {
+                        steps: (self.step_index as u32).saturating_sub(1),
+                        remaining_ms,
+                    });
+                    break;
+                }
+            }
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if elapsed_ms >= wait_ms {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(
+                poll_ms.min(wait_ms - elapsed_ms),
+            ));
+            // One bare connect probe. A refused local connect
+            // and an accepted one both answer immediately; the
+            // timeout only bounds a probe against an address
+            // that drops packets, and its measured time is
+            // charged below either way.
+            let probe_timeout_ms =
+                (wait_ms.saturating_sub(started.elapsed().as_millis() as u64)).clamp(50, 250);
+            if let Ok(mut addrs) = format!("{host}:{port}").to_socket_addrs() {
+                if let Some(addr) = addrs.next() {
+                    if std::net::TcpStream::connect_timeout(
+                        &addr,
+                        std::time::Duration::from_millis(probe_timeout_ms),
+                    )
+                    .is_ok()
+                    {
+                        recovered = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let waited_ms = started.elapsed().as_millis() as u64;
+        self.transport_retry_spent_ms = self.transport_retry_spent_ms.saturating_add(waited_ms);
+        let detail = if recovered {
+            format!(
+                "local endpoint {endpoint} accepts connections again after {waited_ms} ms; retrying the completion"
+            )
+        } else if stop.is_some() {
+            format!("wait for local endpoint {endpoint} stopped after {waited_ms} ms")
+        } else {
+            format!(
+                "local endpoint {endpoint} still refuses after waiting {waited_ms} ms inside the {budget_ms} ms per-step transport budget"
+            )
+        };
+        self.emit(
+            AgentEventKind::ConnectionRefusedWait {
+                role: role.to_string(),
+                model: model.to_string(),
+                endpoint,
+                wait_ms: waited_ms,
+                budget_ms,
+                spent_ms: self.transport_retry_spent_ms,
+                detail,
+            },
+            session,
+        );
+        match stop {
+            Some(err) => Err(err),
+            None => Ok((true, recovered, waited_ms)),
         }
     }
 
@@ -16641,6 +16932,253 @@ mod tests {
             "the first attempt really waited"
         );
         server.join().expect("fake Router thread");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn connection_refused_local_endpoint_waits_inside_the_transport_budget() {
+        // ADR-175, the waves 85-88 measured death scaled down:
+        // the local gateway dies mid-run, every candidate's
+        // connect is refused in milliseconds, and the chain
+        // aborted `upstream_unavailable` with the 180 s step
+        // budget unspent while the supervisor restarted the
+        // gateway within minutes. Now a refused local endpoint
+        // is waited out inside that same budget: one candidate
+        // waits its fair share minus a probe reserve, charged
+        // like a retry attempt, then the completion is placed
+        // again; still refusing after the wait ends
+        // `upstream_unavailable` (ADR-170 preflight/resume next
+        // action), never a model-change stop.
+        // Pure bounds: defaults wait 30 s per candidate of four
+        // (45 s share, 15 s probe reserve) and 165 s for a
+        // single candidate; earlier spend shrinks the share; a
+        // share under 30 ms buys no wait.
+        assert_eq!(connection_refused_wait_ms(180_000, 0, 4), 30_000);
+        assert_eq!(connection_refused_wait_ms(180_000, 0, 1), 165_000);
+        assert_eq!(connection_refused_wait_ms(180_000, 150_000, 1), 20_000);
+        assert_eq!(connection_refused_wait_ms(900, 0, 1), 600);
+        assert_eq!(connection_refused_wait_ms(60, 0, 4), 0);
+        assert_eq!(connection_refused_wait_ms(180_000, 180_000, 1), 0);
+        assert_eq!(connection_refused_poll_ms(30_000), 3_750);
+        assert_eq!(connection_refused_poll_ms(165_000), 5_000);
+        assert_eq!(connection_refused_poll_ms(600), 75);
+        // Classifier: only a refused connect, only local hosts.
+        assert!(completion_failure_is_connection_refused(
+            "connect: Connection refused (os error 111)"
+        ));
+        assert!(completion_failure_is_connection_refused(
+            "connect: No connection could be made because the target machine actively refused it. (os error 10061)"
+        ));
+        assert!(!completion_failure_is_connection_refused(
+            "connect: Connection timed out (os error 110)"
+        ));
+        assert!(!completion_failure_is_connection_refused(
+            "connect: local target `local:x` has no accepted Vibe Local endpoint"
+        ));
+        assert!(!completion_failure_is_connection_refused(
+            "HTTP 503: overloaded"
+        ));
+        for host in ["127.0.0.1", "127.5.0.9", "localhost", "::1", "[::1]"] {
+            assert!(is_local_endpoint_host(host), "{host} is local");
+        }
+        for host in ["example.com", "192.168.1.1", "10.0.0.1"] {
+            assert!(!is_local_endpoint_host(host), "{host} is not local");
+        }
+
+        // Recovery: nothing listens when the completion starts;
+        // the fake gateway binds the same port 350 ms later
+        // (the ensure.sh restart, scaled down) and answers the
+        // retried completion. Bare TCP probes connect and drop
+        // without a request, so the server skips empty accepts.
+        let root = temp_root("refused-wait-recovery");
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+                .expect("restarted fake gateway binds");
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if head.is_empty() {
+                    continue;
+                }
+                let head_text = String::from_utf8_lossy(&head).to_string();
+                let content_len = head_text
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body_buf = vec![0u8; content_len];
+                let _ = stream.read_exact(&mut body_buf);
+                let body = chat_body("back from restart");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+                return;
+            }
+        });
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config.transport_retry_budget_ms = 1_500;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        let events: std::rc::Rc<std::cell::RefCell<Vec<AgentEventKind>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let capture = events.clone();
+        let mut planner = LiveRouterPlanner::with_config(config).with_event_sink(Box::new(
+            move |event, _session| {
+                capture.borrow_mut().push(event.kind.clone());
+            },
+        ));
+        let session = Session::new();
+        let started = std::time::Instant::now();
+        let answer = planner
+            .complete("code", "do the thing", &session)
+            .expect("the restarted gateway answers the retried completion");
+        assert_eq!(answer, "back from restart");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(300),
+            "the wait really rode out the restart, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(4_000),
+            "bounded by the budget, took {:?}",
+            started.elapsed()
+        );
+        server.join().expect("restarted fake gateway thread");
+        // The refused attempt and the retried completion both
+        // count as calls; the bare probes count nothing.
+        assert_eq!(planner.prompt_usage_total().calls, 2);
+        let kinds = events.borrow();
+        let waits: Vec<&AgentEventKind> = kinds
+            .iter()
+            .filter(|k| matches!(k, AgentEventKind::ConnectionRefusedWait { .. }))
+            .collect();
+        assert_eq!(waits.len(), 2, "wait start and recovery events: {kinds:?}");
+        assert!(
+            matches!(
+                waits[1],
+                AgentEventKind::ConnectionRefusedWait { detail, .. }
+                    if detail.contains("accepts connections again")
+            ),
+            "recovery stated: {waits:?}"
+        );
+        drop(kinds);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Still dead: the wait spends its share, then the run
+        // ends upstream_unavailable with the wait stated and
+        // the resume next action, inside about one budget.
+        let root = temp_root("refused-wait-dead");
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config.transport_retry_budget_ms = 600;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let started = std::time::Instant::now();
+        let err = planner
+            .complete("code", "do the thing", &session)
+            .expect_err("a gateway that never returns still fails closed");
+        assert!(
+            matches!(err, EngineError::UpstreamUnavailable(_)),
+            "upstream, not a model-change stop: {err:?}"
+        );
+        let (reason, _) = err.stop_reason();
+        assert_eq!(reason, StopReason::UpstreamUnavailable);
+        assert_eq!(
+            crate::engine::NextAction::derive(reason, None, true, true),
+            crate::engine::NextAction::Resume
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("still refused"), "wait stated: {msg}");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(350),
+            "the share was really waited, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(3_000),
+            "fail-closed after the budget, took {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Fair share across endpoints: a dead local target
+        // waits only its share, then the Router fallback on a
+        // different endpoint answers inside the same budget.
+        let root = temp_root("refused-wait-fair-share");
+        let local_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let (router_port, router_server, router_bodies) =
+            run_fake_router_capturing(vec![(200, chat_body("cloud answer"))]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = router_port;
+        config.local_endpoint = Some(("127.0.0.1".to_string(), local_port));
+        config.timeout_ms = 5_000;
+        config.transport_retry_budget_ms = 900;
+        config
+            .role_models
+            .insert("code".to_string(), "local:phi-4".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["cloud-free".to_string()]);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let started = std::time::Instant::now();
+        let answer = planner
+            .complete("code", "do the thing", &session)
+            .expect("the Router fallback answers after one share of waiting");
+        assert_eq!(answer, "cloud answer");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(250),
+            "the local share was really waited, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(3_000),
+            "one share, not the whole budget, took {:?}",
+            started.elapsed()
+        );
+        router_server.join().expect("fake Router thread");
+        assert_eq!(
+            models_of(&router_bodies.lock().expect("router recorder")),
+            vec!["cloud-free"],
+            "only the fallback reaches the Router"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

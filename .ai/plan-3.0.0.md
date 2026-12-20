@@ -160,6 +160,11 @@ sync stays labelled beta and the bundle moves as a file.
   idempotent re-publish over a partial release, write permission only
   on the release job, asset-name parity guard across workflow /
   README / release notes, README doctor list current.
+- **Wave 90, DONE (ADR-175):** connection-refused local endpoint
+  waits inside the per-step transport budget (fair share per
+  candidate, probe reserve, still-refusing keeps
+  `upstream_unavailable`). Release notes and this plan current
+  to ADR-175.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, dispatch the
   Release workflow once as a dry run and inspect the
   `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0

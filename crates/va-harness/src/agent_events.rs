@@ -400,6 +400,29 @@ pub enum AgentEventKind {
         spent_ms: u64,
         detail: String,
     },
+    /// ADR-175: a completion's connect was refused by a local
+    /// endpoint (the gateway-restart window), so the planner
+    /// waits inside the existing per-step transport budget for
+    /// the endpoint to accept connections again instead of
+    /// aborting in milliseconds with the budget unspent. Emitted
+    /// when the wait starts (`detail` states the bound) and
+    /// again when it ends (`detail` states recovered or still
+    /// refusing, with the measured wait); `wait_ms` is the
+    /// allowance on the first event and the measured wait on
+    /// the second. The probes are bare TCP connects: no prompt
+    /// bytes, no model call, no cost. The wait is charged to
+    /// the step's transport budget exactly like a retry
+    /// attempt, so it can never extend the step past
+    /// `budget_ms` of transport waiting.
+    ConnectionRefusedWait {
+        role: String,
+        model: String,
+        endpoint: String,
+        wait_ms: u64,
+        budget_ms: u64,
+        spent_ms: u64,
+        detail: String,
+    },
     /// The pre-send context-budget assertion refused one candidate
     /// (ADR-138): the estimated prompt tokens plus the resolved
     /// output cap exceeded the served window the Router stated for

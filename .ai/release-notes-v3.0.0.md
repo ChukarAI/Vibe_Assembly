@@ -308,6 +308,15 @@ and the MCP-first agent binary.
   asset names across the workflow, README, and these notes, and the
   README doctor list now names the `gate_scope`/`gate_toolchain`
   checks doctor actually runs.
+- **Refused local endpoint waits (ADR-175):** when a local gateway
+  dies mid-run and refuses connects, the run no longer aborts in
+  milliseconds with its transport budget unspent: each candidate waits
+  one fair share of the remaining per-step budget for the endpoint to
+  accept connections again (bare TCP probes, stated by
+  `connection_refused_wait` events), then retries the completion. A
+  gateway still refusing after the wait ends `upstream_unavailable`
+  with the wait stated and the doctor-preflight/resume next action.
+  Remote endpoints, timeouts, resets and 5xx never wait.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

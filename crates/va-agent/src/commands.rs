@@ -1187,7 +1187,10 @@ pub enum AgentCommand {
         /// included, is capped at its fair share of this budget
         /// (180000 / 4 candidates = 45000 ms at defaults), so one
         /// hung model cannot starve the chain; raise the budget
-        /// to raise every share. Raise it after a
+        /// to raise every share. A refused connect to a local
+        /// endpoint (a restarting gateway) waits inside this
+        /// budget for the endpoint to accept again instead of
+        /// aborting at once. Raise it after a
         /// transport_retry_budget_exhausted stop, then resume
         /// (ADR-151)
         #[arg(long)]

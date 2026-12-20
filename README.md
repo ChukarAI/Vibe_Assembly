@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1166 tests in the workspace (1164 passing locally; the 2
+**Current status:** 1167 tests in the workspace (1165 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -717,7 +717,13 @@ still untried (180000 / 4 candidates = 45000 ms at defaults; a failed
 first attempt is charged, a slow first success is not, and a
 single-candidate first attempt keeps its full call timeout), so one
 hung model cannot eat the whole budget and starve the rest of the
-chain (ADR-151, ADR-167). A run that
+chain (ADR-151, ADR-167). A refused connect to a local
+endpoint (a restarting gateway) waits inside the same budget for the
+endpoint to accept connections again, one fair share per candidate,
+instead of aborting in milliseconds with the budget unspent; remote
+endpoints, timeouts and 5xx never wait, and a gateway still refusing
+after the wait ends `upstream_unavailable` with the wait stated
+(ADR-174). A run that
 still dies on transport stops as `transport_retry_budget_exhausted` with
 `next_action: resume_with_different_model` — patched work stays patched,
 and the detail names the exact model/budget command before `resume`.
@@ -953,7 +959,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1166 tests (1164 passing locally; 2 pre-existing sandbox
+Current workspace: **1167 tests (1165 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
