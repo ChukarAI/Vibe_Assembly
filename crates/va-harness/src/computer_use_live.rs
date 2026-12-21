@@ -47,9 +47,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::computer_use::{
-    append_audit_jsonl, is_sensitive_target, AuditEntry, BatchReport, ComputerAction,
-    ComputerUseError, ComputerUseRunner, DesktopDriver, MouseButton, PhysicalPoint, SafetyPolicy,
-    ScreenRect, ScreenshotFrame, ScreenshotScale, TargetContext,
+    append_audit_jsonl, is_sensitive_target, refuse_symlink_or_non_regular, AuditEntry,
+    BatchReport, ComputerAction, ComputerUseError, ComputerUseRunner, DesktopDriver, MouseButton,
+    PhysicalPoint, SafetyPolicy, ScreenRect, ScreenshotFrame, ScreenshotScale, TargetContext,
 };
 
 /// Explicit per-session live enable. `enabled: false` (the default)
@@ -104,30 +104,147 @@ struct IndicatorGuard {
     path: Option<PathBuf>,
     session_id: String,
     app_name: String,
+    /// True only once the `live` write landed; drop then owes
+    /// the `stopped` rewrite. A guard that never armed writes
+    /// nothing, so a refused batch leaves no stale claim.
+    armed: bool,
 }
 
 impl IndicatorGuard {
-    fn write(&self, state: &str) {
-        if let Some(path) = &self.path {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+    /// Write the indicator, failing closed (ADR-209): the
+    /// visible indicator is a stated structural bound, so a
+    /// live batch that cannot show it must not run, and a
+    /// symlinked indicator must not truncate an outside file.
+    fn write(&self, state: &str) -> Result<(), ComputerUseError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        refuse_symlink_or_non_regular(path, "live indicator")?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ComputerUseError::DriverFailed(format!(
+                        "cannot create live indicator dir {}: {e}",
+                        parent.display()
+                    ))
+                })?;
             }
-            let body = serde_json::json!({
-                "state": state,
-                "session_id": self.session_id,
-                "app_name": self.app_name,
-                "note": "live computer-use control; create the stop file or kill the process to halt",
-            });
-            let _ = std::fs::write(path, body.to_string());
         }
+        refuse_symlink_or_non_regular(path, "live indicator")?;
+        let body = serde_json::json!({
+            "state": state,
+            "session_id": self.session_id,
+            "app_name": self.app_name,
+            "note": "live computer-use control; create the stop file or kill the process to halt",
+        });
+        std::fs::write(path, body.to_string()).map_err(|e| {
+            ComputerUseError::DriverFailed(format!(
+                "cannot write live indicator {}: {e}; live input refuses without its visible indicator",
+                path.display()
+            ))
+        })
     }
 }
 
 impl Drop for IndicatorGuard {
     fn drop(&mut self) {
-        self.write("stopped");
+        if self.armed {
+            let _ = self.write("stopped");
+        }
+    }
+}
+
+/// Focus guard (ADR-209): the proven target was checked once
+/// before the batch, so a focus change mid-batch (a dialog, a
+/// notification, the human alt-tabbing) received the remaining
+/// clicks and typing unchecked, including into a password
+/// window. Every capture and every injected action re-proves
+/// focus first: same app as proven (title may change within
+/// the app), still allowlisted, never unknown, never
+/// sensitive. The check-to-inject window shrinks to one driver
+/// call; it cannot vanish without OS-level focus locking.
+struct FocusGuardDriver<'a> {
+    inner: &'a mut dyn DesktopDriver,
+    proven_app: String,
+    allowed_apps: Vec<String>,
+    allowed_domains: Vec<String>,
+}
+
+impl FocusGuardDriver<'_> {
+    fn prove_focus(&self) -> Result<(), ComputerUseError> {
+        let now = self.inner.active_target();
+        let refuse = |why: String| {
+            Err(ComputerUseError::DriverFailed(format!(
+                "focus changed during live batch: {why}; refusing further input"
+            )))
+        };
+        if unknown_target(&now) {
+            return refuse(format!(
+                "focused window is now unknown (app `{}` title `{}`)",
+                now.app_name, now.window_title
+            ));
+        }
+        if is_sensitive_target(&now) {
+            return refuse(format!(
+                "focused window `{}` in `{}` is now a sensitive credential/payment target",
+                now.window_title, now.app_name
+            ));
+        }
+        if !now
+            .app_name
+            .trim()
+            .eq_ignore_ascii_case(self.proven_app.trim())
+        {
+            return refuse(format!(
+                "focused app is now `{}`; the batch proved `{}`",
+                now.app_name, self.proven_app
+            ));
+        }
+        let policy = SafetyPolicy {
+            allowed_apps: self.allowed_apps.clone(),
+            allowed_domains: self.allowed_domains.clone(),
+            ..SafetyPolicy::default()
+        };
+        if !policy.app_allowed(&now.app_name) {
+            return refuse(format!("focused app `{}` is not allowlisted", now.app_name));
+        }
+        if !policy.domain_allowed(now.domain.as_deref()) {
+            return refuse(format!(
+                "focused domain `{}` is not allowlisted",
+                now.domain.as_deref().unwrap_or("")
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl DesktopDriver for FocusGuardDriver<'_> {
+    fn capture_screenshot(&mut self) -> Result<ScreenshotFrame, ComputerUseError> {
+        self.prove_focus()?;
+        self.inner.capture_screenshot()
+    }
+
+    fn execute_action(&mut self, action: &ComputerAction) -> Result<(), ComputerUseError> {
+        self.prove_focus()?;
+        self.inner.execute_action(action)
+    }
+
+    fn execute_physical(
+        &mut self,
+        action: &ComputerAction,
+        primary: Option<PhysicalPoint>,
+        secondary: Option<PhysicalPoint>,
+    ) -> Result<(), ComputerUseError> {
+        self.prove_focus()?;
+        self.inner.execute_physical(action, primary, secondary)
+    }
+
+    fn active_target(&self) -> TargetContext {
+        self.inner.active_target()
+    }
+
+    fn screen_bounds(&self) -> ScreenRect {
+        self.inner.screen_bounds()
     }
 }
 
@@ -262,12 +379,32 @@ pub fn run_live_batch(
             aborted.store(true, Ordering::SeqCst);
         }
     }
-    let indicator = IndicatorGuard {
+    // The audit destination is proven writable-shaped before
+    // anything executes (ADR-209): discovering a symlinked or
+    // non-regular audit log after injecting input would leave
+    // a live batch with no durable receipt.
+    if let Some(audit_path) = &enable.audit_path {
+        refuse_symlink_or_non_regular(audit_path, "audit log")?;
+        if let Some(parent) = audit_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ComputerUseError::DriverFailed(format!(
+                        "cannot create audit dir {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        refuse_symlink_or_non_regular(audit_path, "audit log")?;
+    }
+    let mut indicator = IndicatorGuard {
         path: enable.indicator_path.clone(),
         session_id: enable.session_id.clone(),
         app_name: actual.app_name.clone(),
+        armed: false,
     };
-    indicator.write("live");
+    indicator.write("live")?;
+    indicator.armed = true;
 
     // Emergency stop: poll the stop file and trip the runner's
     // kill-switch between actions.
@@ -285,8 +422,14 @@ pub fn run_live_batch(
                 }
             });
         }
+        let mut guarded = FocusGuardDriver {
+            inner: driver,
+            proven_app: actual.app_name.clone(),
+            allowed_apps: enable.allowed_apps.clone(),
+            allowed_domains: enable.allowed_domains.clone(),
+        };
         let result = ComputerUseRunner::new().run_batch(
-            driver,
+            &mut guarded,
             &policy,
             actions,
             &target,
@@ -325,8 +468,17 @@ pub fn run_live_batch(
 /// Encode top-down BGRA pixels as a 32-bpp BMP, so a captured
 /// frame is a viewable image receipt with zero dependencies.
 pub fn bmp_encode(width: u32, height: u32, bgra_top_down: &[u8]) -> Vec<u8> {
-    let row = (width as usize) * 4;
-    let pixels = row * (height as usize);
+    // Checked shape (ADR-209): dimensions come from the OS or
+    // the X server, and an impossible frame must encode as
+    // empty, never overflow-panic or resize toward gigabytes.
+    // 256 MiB covers an 8K frame with room to spare.
+    let Some(pixels) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|n| *n > 0 && *n <= 256 * 1024 * 1024)
+    else {
+        return Vec::new();
+    };
     let mut out = Vec::with_capacity(54 + pixels);
     out.extend_from_slice(b"BM");
     out.extend_from_slice(&((54 + pixels) as u32).to_le_bytes());
@@ -1119,6 +1271,16 @@ pub mod x11 {
                         let reply_sequence = u16::from_le_bytes([head[2], head[3]]);
                         let extra =
                             u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize * 4;
+                        // Bounded allocation (ADR-209): the length
+                        // is server-supplied; a hostile or broken
+                        // display must not make the client allocate
+                        // gigabytes before a byte arrives. The cap
+                        // matches bmp_encode's frame bound.
+                        if extra > 256 * 1024 * 1024 {
+                            return Err(fail(format!(
+                                "X11 reply claims {extra} extra bytes, over the 256 MiB bound; failing closed"
+                            )));
+                        }
                         let mut body = vec![0u8; extra];
                         if extra > 0 {
                             self.read_exact(&mut body)?;
@@ -1296,7 +1458,25 @@ pub mod x11 {
     /// Parse `DISPLAY` into (host, display number).
     fn parse_display(value: &str) -> Option<(String, u32)> {
         let (host, rest) = value.rsplit_once(':')?;
-        let number: u32 = rest.split('.').next()?.parse().ok()?;
+        let (number, screen) = match rest.split_once('.') {
+            Some((number, screen)) => (number, Some(screen)),
+            None => (rest, None),
+        };
+        // Digits only, bounded (ADR-209): `6000 + number as u16`
+        // wrapped a huge display number onto a different port,
+        // and a signed or junk suffix parsed as a display.
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if let Some(screen) = screen {
+            if screen.is_empty() || !screen.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        let number: u32 = number.parse().ok()?;
+        if number > 1023 {
+            return None;
+        }
         Some((host.to_string(), number))
     }
 
@@ -1308,6 +1488,15 @@ pub mod x11 {
         let path = std::env::var_os("XAUTHORITY")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(home).join(".Xauthority"));
+        // Bounded (ADR-209): a crafted XAUTHORITY must not be
+        // read whole into memory; real files are kilobytes.
+        if std::fs::metadata(&path)
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX)
+            > 1024 * 1024
+        {
+            return None;
+        }
         let data = std::fs::read(path).ok()?;
         let mut at = 0usize;
         let read_u16 = |data: &[u8], at: &mut usize| -> Option<usize> {
@@ -1426,6 +1615,11 @@ pub mod x11 {
             if roots == 0 {
                 return Err(fail("X11 display has no screens"));
             }
+            if max_keycode < min_keycode {
+                return Err(fail(format!(
+                    "X11 setup keycode range {min_keycode}..={max_keycode} is inverted; failing closed"
+                )));
+            }
             let root_at = 32 + vendor_len + pad4(vendor_len) + formats * 8;
             if body.len() < root_at + 40 {
                 return Err(fail("X11 setup root truncated"));
@@ -1438,6 +1632,11 @@ pub mod x11 {
             ]);
             let width = u16::from_le_bytes([body[root_at + 20], body[root_at + 21]]);
             let height = u16::from_le_bytes([body[root_at + 22], body[root_at + 23]]);
+            if width == 0 || height == 0 {
+                return Err(fail(
+                    "X11 display reports a zero-size screen; failing closed",
+                ));
+            }
             let mut conn = Conn {
                 stream,
                 sequence: 0,
@@ -1939,6 +2138,162 @@ mod tests {
         assert_eq!(report.batch.executed, 0);
         assert!(driver.executed.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Driver whose focus flips to a password window after the
+    /// first executed action (ADR-209 regression shape).
+    struct FlippingDriver {
+        inner: DryRunDriver,
+        flip_after_execute: bool,
+        checks: std::cell::Cell<usize>,
+    }
+
+    impl DesktopDriver for FlippingDriver {
+        fn capture_screenshot(&mut self) -> Result<ScreenshotFrame, ComputerUseError> {
+            self.inner.capture_screenshot()
+        }
+        fn execute_action(&mut self, action: &ComputerAction) -> Result<(), ComputerUseError> {
+            self.inner.execute_action(action)
+        }
+        fn active_target(&self) -> TargetContext {
+            let n = self.checks.get();
+            self.checks.set(n + 1);
+            let flipped = if self.flip_after_execute {
+                !self.inner.executed.is_empty()
+            } else {
+                n >= 1
+            };
+            if flipped {
+                target("browser", "enter your password")
+            } else {
+                target("notepad", "notes")
+            }
+        }
+    }
+
+    #[test]
+    fn live_focus_drift_and_failed_before_capture_stop_input() {
+        let aborted = AtomicBool::new(false);
+        let two_clicks = vec![click()[0].clone(), click()[0].clone()];
+
+        // Focus flips before the first capture: zero execution,
+        // zero screenshots of the password window.
+        let mut driver = FlippingDriver {
+            inner: DryRunDriver::new(target("notepad", "notes")),
+            flip_after_execute: false,
+            checks: std::cell::Cell::new(0),
+        };
+        let report = run_live_batch(
+            &mut driver,
+            &enable(&["notepad", "browser"]),
+            &target("notepad", "notes"),
+            &two_clicks,
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.batch.executed, 0, "{:?}", report.batch);
+        assert!(driver.inner.executed.is_empty() && driver.inner.captures == 0);
+        assert!(
+            report
+                .batch
+                .stopped_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("focus changed")),
+            "{:?}",
+            report.batch.stopped_reason
+        );
+
+        // Focus flips after the first click: the after-capture is
+        // refused and the second click never injects.
+        let mut driver = FlippingDriver {
+            inner: DryRunDriver::new(target("notepad", "notes")),
+            flip_after_execute: true,
+            checks: std::cell::Cell::new(0),
+        };
+        let report = run_live_batch(
+            &mut driver,
+            &enable(&["notepad", "browser"]),
+            &target("notepad", "notes"),
+            &two_clicks,
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.batch.executed, 1, "{:?}", report.batch);
+        assert_eq!(driver.inner.executed.len(), 1);
+        assert_eq!(
+            report.batch.stopped_reason.as_deref(),
+            Some("verification_failed")
+        );
+
+        // A failed before-capture stops the mutating action
+        // instead of executing it without its receipt bracket.
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        driver.fail_on_capture_index = Some(0);
+        let report = run_live_batch(
+            &mut driver,
+            &enable(&["notepad"]),
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.batch.executed, 0);
+        assert!(driver.executed.is_empty());
+        assert!(
+            report
+                .batch
+                .stopped_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("before-capture failed")),
+            "{:?}",
+            report.batch.stopped_reason
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_symlinked_indicator_or_audit_refuses_before_input() {
+        let aborted = AtomicBool::new(false);
+        for which in ["indicator", "audit"] {
+            let dir =
+                std::env::temp_dir().join(format!("va-cu-symlink-{which}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, "keep me\n").unwrap();
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            let mut enable = enable(&["notepad"]);
+            if which == "indicator" {
+                enable.indicator_path = Some(link);
+            } else {
+                enable.audit_path = Some(link);
+            }
+            let mut driver = DryRunDriver::new(target("notepad", "notes"));
+            let err = run_live_batch(
+                &mut driver,
+                &enable,
+                &target("notepad", "notes"),
+                &click(),
+                &aborted,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("symlink"), "{which}: {err}");
+            assert!(
+                driver.executed.is_empty() && driver.captures == 0,
+                "{which}: zero input before the refusal"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "keep me\n",
+                "{which}: victim untouched"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // Impossible BMP shapes encode empty, never panic/OOM.
+        assert!(bmp_encode(0, 10, &[]).is_empty());
+        assert!(bmp_encode(u32::MAX, u32::MAX, &[]).is_empty());
+        assert!(bmp_encode(100_000, 100_000, &[]).is_empty());
     }
 
     #[test]

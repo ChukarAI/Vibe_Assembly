@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1320 tests in the workspace (1318 passing locally; the 2
+**Current status:** 1322 tests in the workspace (1320 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -358,8 +358,14 @@ session. The driver proves the actually-focused app/window first:
 unknown focus, a focused app that does not match the plan target, or
 an app outside the allowlist denies with zero execution; a
 password/payment target returns takeover with zero execution and zero
-screenshots. While live, `.ai/computer_use_live.json` states `live`
-(then `stopped`); creating `.ai/computer_use_stop` halts between
+screenshots. Focus is re-proven before every capture and every
+injected action (ADR-209): a mid-batch focus change to another app,
+an unknown window, or a sensitive surface stops further input, and a
+failed before-screenshot stops the mutating action instead of
+executing it without its receipt. While live,
+`.ai/computer_use_live.json` states `live` (then `stopped`) and the
+batch refuses to start if that indicator cannot be written;
+creating `.ai/computer_use_stop` halts between
 actions; every mutating action is receipted with before/after
 screenshot hashes in `.ai/computer_use_audit.jsonl` (typed text
 redacted). Coordinates are physical pixels validated against the real
@@ -1106,7 +1112,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1320 tests (1318 passing locally; 2 pre-existing sandbox
+Current workspace: **1322 tests (1320 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

@@ -983,8 +983,13 @@ pub struct DryRunDriver {
     /// Test hook: the zero-based `execute_action` call index that should
     /// fail with [`ComputerUseError::DriverFailed`].
     pub fail_on_action_index: Option<usize>,
+    /// Test hook: the zero-based `capture_screenshot` call index
+    /// that should fail (ADR-209: a failed before-capture must
+    /// stop a mutating action, not execute it unverified).
+    pub fail_on_capture_index: Option<usize>,
     frame_counter: u64,
     execute_calls: usize,
+    capture_calls: usize,
 }
 
 impl DryRunDriver {
@@ -995,8 +1000,10 @@ impl DryRunDriver {
             executed: Vec::new(),
             captures: 0,
             fail_on_action_index: None,
+            fail_on_capture_index: None,
             frame_counter: 0,
             execute_calls: 0,
+            capture_calls: 0,
         }
     }
 
@@ -1018,6 +1025,13 @@ impl DryRunDriver {
 
 impl DesktopDriver for DryRunDriver {
     fn capture_screenshot(&mut self) -> Result<ScreenshotFrame, ComputerUseError> {
+        let call = self.capture_calls;
+        self.capture_calls += 1;
+        if self.fail_on_capture_index == Some(call) {
+            return Err(ComputerUseError::DriverFailed(format!(
+                "simulated capture failure at capture call {call}"
+            )));
+        }
         self.captures += 1;
         Ok(self.next_frame())
     }
@@ -1101,7 +1115,37 @@ pub fn from_jsonl(text: &str) -> Result<Vec<AuditEntry>, ComputerUseError> {
 /// the file when needed. Append-safe: existing records are never rewritten,
 /// which is what makes the log append-only (`.ai/computer_use_audit.jsonl`
 /// is the conventional location).
+/// Refuse an audit/indicator destination that is a symlink or a
+/// non-regular file (ADR-209): a stranger checkout seeding
+/// `.ai/computer_use_audit.jsonl` as a symlink must not turn the
+/// append-only audit into an append to an outside file, and a
+/// FIFO must not hang the batch. A missing path is fine; the
+/// caller creates it. Checked again at append time, so the
+/// pre-flight check in the live gate and this one agree.
+pub(crate) fn refuse_symlink_or_non_regular(
+    path: &Path,
+    what: &str,
+) -> Result<(), ComputerUseError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ComputerUseError::DriverFailed(format!(
+            "{what} {} is a symlink; refusing to write through it - replace it with a real file",
+            path.display()
+        ))),
+        Ok(meta) if !meta.is_file() => Err(ComputerUseError::DriverFailed(format!(
+            "{what} {} is not a regular file; refusing",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ComputerUseError::DriverFailed(format!(
+            "cannot stat {what} {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
 pub fn append_audit_jsonl(path: &Path, entries: &[AuditEntry]) -> Result<(), ComputerUseError> {
+    refuse_symlink_or_non_regular(path, "audit log")?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -1109,6 +1153,7 @@ pub fn append_audit_jsonl(path: &Path, entries: &[AuditEntry]) -> Result<(), Com
             })?;
         }
     }
+    refuse_symlink_or_non_regular(path, "audit log")?;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1485,9 +1530,28 @@ impl ComputerUseRunner {
                 }
                 _ => {
                     // Mutating: bracket with verification screenshots.
+                    // A failed before-capture stops the action
+                    // (ADR-209): executing anyway would mutate the
+                    // screen with no receipt of what it replaced,
+                    // while the report still claimed the bracket.
                     let before = match driver.capture_screenshot() {
                         Ok(frame) => Some(frame.hash()),
-                        Err(_) => None,
+                        Err(e) => {
+                            report.audit.push(self.entry(
+                                action,
+                                target,
+                                coordinates,
+                                "verification_failed",
+                                approver,
+                                false,
+                                None,
+                                None,
+                            ));
+                            report.stopped_reason = Some(format!(
+                                "verification_failed: before-capture failed ({e}); action not executed"
+                            ));
+                            break;
+                        }
                     };
                     if let Err(e) = driver.execute_physical(
                         action,
