@@ -17,7 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{IpAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -338,6 +338,9 @@ pub fn discover_lan_workers(discovery_port: u16, timeout_ms: u64) -> Vec<LocalNo
             // Windows surfaces ICMP port-unreachable from the broadcast as a
             // reset on the next receive; keep listening until the window ends.
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            // ADR-226: a signal during the receive window is
+            // not the end of discovery.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -902,7 +905,8 @@ fn http_get_local(
         stream
             .set_read_timeout(Some(remaining(deadline)?))
             .map_err(|e| e.to_string())?;
-        let read = stream.read(&mut chunk).map_err(|e| format!("read: {e}"))?;
+        let read = crate::process::read_retry_interrupted(&mut stream, &mut chunk)
+            .map_err(|e| format!("read: {e}"))?;
         if read == 0 {
             break;
         }

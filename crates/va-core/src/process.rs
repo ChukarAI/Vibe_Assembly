@@ -50,6 +50,34 @@ pub fn run_with_large_stack(f: impl FnOnce() -> ExitCode + Send + 'static) -> Ex
     }
 }
 
+/// One `read` that retries `Interrupted` (ADR-226).
+///
+/// A signal landing during a blocking read surfaces as
+/// `ErrorKind::Interrupted` (EINTR); it is not EOF, not a
+/// timeout, and not a failure of the peer. `read_to_end`,
+/// `read_exact`, and `write_all` retry it internally, but
+/// every hand-rolled read loop in the workspace treated it
+/// as terminal: the HTTP exchange failed with `read:
+/// Interrupted system call`, pipe drains stopped early and
+/// silently truncated captured output, and the MCP/stdin
+/// frame readers exited. Measured first in the wave 140
+/// suite run (`hostile_endpoint_shapes_fail_closed` under
+/// load, green standalone). Callers with a total deadline
+/// re-check it at their loop top, so the retry cannot
+/// outlive the budget; per-read socket timeouts still bound
+/// each attempt exactly as std's own retrying readers do.
+pub fn read_retry_interrupted(
+    reader: &mut impl std::io::Read,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
 /// Prepare `command` for a non-interactive spawn whose output is captured
 /// through pipes: on Windows, suppress the console window a GUI parent
 /// would otherwise allocate for it. Never use this for a spawn whose
@@ -568,7 +596,7 @@ pub fn run_bounded(
         std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             loop {
-                match pipe.read(&mut chunk) {
+                match read_retry_interrupted(&mut pipe, &mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if let Ok(mut drain) = writer.lock() {
@@ -1001,6 +1029,47 @@ mod tests {
         assert!(fix.contains("$HOME/.cargo/bin"), "{fix}");
         assert!(fix.contains("restart"), "{fix}");
         assert!(tool_not_found_remediation("go").contains("`go`"));
+    }
+
+    #[test]
+    fn read_retry_interrupted_retries_eintr_and_passes_other_errors() {
+        // ADR-226: a reader that answers Interrupted twice
+        // before data must read as if the signals never
+        // landed; a real error still surfaces at once.
+        struct Flaky {
+            interrupts_left: u32,
+            fail: bool,
+        }
+        impl std::io::Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupts_left > 0 {
+                    self.interrupts_left -= 1;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                if self.fail {
+                    return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+                }
+                buf[..2].copy_from_slice(b"ok");
+                Ok(2)
+            }
+        }
+        let mut flaky = Flaky {
+            interrupts_left: 2,
+            fail: false,
+        };
+        let mut buf = [0u8; 8];
+        assert_eq!(read_retry_interrupted(&mut flaky, &mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"ok");
+        let mut flaky = Flaky {
+            interrupts_left: 1,
+            fail: true,
+        };
+        assert_eq!(
+            read_retry_interrupted(&mut flaky, &mut buf)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
     }
 
     #[test]

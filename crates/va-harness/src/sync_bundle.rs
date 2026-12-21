@@ -353,8 +353,7 @@ fn sha256_file(path: &Path) -> Result<(u64, String), SyncError> {
     let mut size = 0u64;
     let mut chunk = [0u8; 64 * 1024];
     loop {
-        let read = file
-            .read(&mut chunk)
+        let read = va_core::process::read_retry_interrupted(&mut file, &mut chunk)
             .map_err(|e| io_error(&format!("cannot read {}", path.display()), &e))?;
         if read == 0 {
             break;

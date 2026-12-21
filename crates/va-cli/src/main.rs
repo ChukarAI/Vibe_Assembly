@@ -71,9 +71,13 @@ pub(crate) fn read_bounded_line(
     let mut drained = 0usize;
     let mut over_cap = false;
     loop {
-        let chunk = reader
-            .fill_buf()
-            .map_err(|e| format!("stdin read failed: {e}"))?;
+        // ADR-226: EINTR is not EOF; the line reader retries.
+        let chunk = loop {
+            match reader.fill_buf() {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => break other.map_err(|e| format!("stdin read failed: {e}"))?,
+            }
+        };
         if chunk.is_empty() {
             if over_cap {
                 return Err(format!(

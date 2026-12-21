@@ -703,7 +703,7 @@ fn spawn_drain(
         let tail_cap = max_bytes - head_cap;
         let mut chunk = [0u8; 8192];
         loop {
-            match reader.read(&mut chunk) {
+            match va_core::process::read_retry_interrupted(&mut reader, &mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if let Ok(mut guard) = thread_state.lock() {

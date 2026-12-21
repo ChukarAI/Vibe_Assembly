@@ -1237,7 +1237,7 @@ fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
             if let Some(mut pipe) = pipe {
                 let mut chunk = [0u8; 8192];
                 loop {
-                    match pipe.read(&mut chunk) {
+                    match va_core::process::read_retry_interrupted(&mut pipe, &mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             total += n as u64;

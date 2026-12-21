@@ -795,7 +795,7 @@ fn spawn_capped_reader<R: std::io::Read + Send + 'static>(
         let mut kept: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
-            match pipe.read(&mut chunk) {
+            match va_core::process::read_retry_interrupted(&mut pipe, &mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if kept.len() < KEEP {

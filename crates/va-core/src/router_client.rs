@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -1081,8 +1081,7 @@ fn http_request_ex(
         stream
             .set_read_timeout(Some(remaining(deadline)?))
             .map_err(|e| e.to_string())?;
-        let read = stream
-            .read(&mut chunk)
+        let read = crate::process::read_retry_interrupted(&mut stream, &mut chunk)
             .map_err(|e| normalize_read_error(&e))?;
         if read == 0 {
             break;
@@ -1986,8 +1985,7 @@ pub fn chat_completion_streaming(
             return Err("malformed HTTP response: head over 64 KiB".to_string());
         }
         let mut buf = [0u8; 8192];
-        let read = stream
-            .read(&mut buf)
+        let read = crate::process::read_retry_interrupted(&mut stream, &mut buf)
             .map_err(|e| normalize_read_error(&e))?;
         if read == 0 {
             return Err("malformed HTTP response: closed before head".to_string());
@@ -2012,7 +2010,7 @@ pub fn chat_completion_streaming(
         let mut error_body = decode_body(&body_rest)?;
         let mut buf = [0u8; 8192];
         while error_body.len() < 64 * 1024 {
-            match stream.read(&mut buf) {
+            match crate::process::read_retry_interrupted(&mut stream, &mut buf) {
                 Ok(0) => break,
                 Ok(read) => error_body.extend_from_slice(&decode_body(&buf[..read])?),
                 Err(_) => break,
@@ -2037,8 +2035,7 @@ pub fn chat_completion_streaming(
         let mut whole = decode_body(&body_rest)?;
         let mut buf = [0u8; 8192];
         loop {
-            let read = stream
-                .read(&mut buf)
+            let read = crate::process::read_retry_interrupted(&mut stream, &mut buf)
                 .map_err(|e| normalize_read_error(&e))?;
             if read == 0 {
                 break;
@@ -2096,8 +2093,7 @@ pub fn chat_completion_streaming(
     )?;
     let mut buf = [0u8; 8192];
     while !saw_done {
-        let read = stream
-            .read(&mut buf)
+        let read = crate::process::read_retry_interrupted(&mut stream, &mut buf)
             .map_err(|e| normalize_read_error(&e))?;
         if read == 0 {
             break;
@@ -3240,6 +3236,7 @@ pub fn chat_completion_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn sse_decoder_handles_split_frames_done_and_comments() {

@@ -166,7 +166,13 @@ fn read_mcp_frame<R: BufRead>(reader: &mut R, cap: usize) -> std::io::Result<Opt
     let mut oversize = false;
     let mut saw_any = false;
     loop {
-        let chunk = reader.fill_buf()?;
+        // ADR-226: EINTR is not EOF; the frame reader retries.
+        let chunk = loop {
+            match reader.fill_buf() {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => break other?,
+            }
+        };
         if chunk.is_empty() {
             // EOF.
             if !saw_any {
