@@ -1483,11 +1483,32 @@ pub mod x11 {
     /// MIT-MAGIC-COOKIE-1 from `~/.Xauthority` for this display,
     /// when present. Absent/unparseable means try without auth
     /// (the common local/Xvfb case); the server decides.
+    /// The Xauthority file to read (ADR-222): absolute
+    /// bases only. A relative or empty `XAUTHORITY`/`HOME`
+    /// resolved against the launch directory, so a
+    /// workspace-seeded `.Xauthority` cookie was read as
+    /// the operator's and presented to the DISPLAY host,
+    /// which may be a remote TCP X server. A malformed
+    /// explicit `XAUTHORITY` reads nothing (no silent
+    /// fallback to a different cookie); absent means try
+    /// without auth, as before.
+    pub(crate) fn xauthority_path_from(
+        xauthority: Option<&std::ffi::OsStr>,
+        home: Option<&std::ffi::OsStr>,
+    ) -> Option<std::path::PathBuf> {
+        if let Some(path) = xauthority {
+            let path = std::path::PathBuf::from(path);
+            return path.is_absolute().then_some(path);
+        }
+        let home = std::path::PathBuf::from(home?);
+        home.is_absolute().then(|| home.join(".Xauthority"))
+    }
+
     fn xauthority_cookie(display: u32) -> Option<Vec<u8>> {
-        let home = std::env::var_os("HOME")?;
-        let path = std::env::var_os("XAUTHORITY")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(home).join(".Xauthority"));
+        let path = xauthority_path_from(
+            std::env::var_os("XAUTHORITY").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )?;
         // Bounded (ADR-209/214): a crafted XAUTHORITY must
         // not be read whole into memory; real files are
         // kilobytes. Canonicalize the operator/env-named path
@@ -1935,6 +1956,36 @@ mod tests {
             x: 10.0,
             y: 20.0,
         }]
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn xauthority_bases_must_be_absolute() {
+        // ADR-222: a relative/empty XAUTHORITY or HOME
+        // read a workspace-seeded cookie as the operator's
+        // and presented it to the DISPLAY host.
+        use std::ffi::OsStr;
+        let abs = std::env::temp_dir();
+        assert_eq!(
+            super::x11::xauthority_path_from(Some(abs.as_os_str()), None),
+            Some(abs.clone())
+        );
+        assert_eq!(
+            super::x11::xauthority_path_from(
+                Some(OsStr::new(".Xauthority")),
+                Some(abs.as_os_str())
+            ),
+            None,
+            "malformed explicit XAUTHORITY reads nothing, no fallback"
+        );
+        assert_eq!(
+            super::x11::xauthority_path_from(None, Some(OsStr::new(""))),
+            None
+        );
+        assert_eq!(
+            super::x11::xauthority_path_from(None, Some(abs.as_os_str())),
+            Some(abs.join(".Xauthority"))
+        );
     }
 
     #[test]

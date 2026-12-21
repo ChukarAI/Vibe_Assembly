@@ -247,7 +247,17 @@ impl SandboxExecutor {
                             .starts_with(&prefix.to_ascii_uppercase()),
                         None => entry.eq_ignore_ascii_case(&name_text),
                     });
-            if whitelisted {
+            // ADR-222: a relative/empty path base (HOME,
+            // CARGO_HOME, TMPDIR, COMSPEC, ...) resolves
+            // inside the workspace cwd; it never reaches
+            // the gate child. PATH is never copied verbatim
+            // either: only child_path() below may set it, so
+            // an all-relative inherited PATH cannot survive
+            // by child_path() coming back empty.
+            if whitelisted
+                && !name_text.eq_ignore_ascii_case("PATH")
+                && va_core::child_env_value_allowed(&name_text, &value)
+            {
                 cmd.env(name, value);
             }
         }
@@ -602,15 +612,33 @@ impl SandboxExecutor {
     }
 }
 
-fn cargo_home() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("CARGO_HOME") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
+/// The cargo home bind-mounted writable into the sandbox
+/// (ADR-222): absolute bases only. A relative or empty
+/// `CARGO_HOME`/`HOME` resolved against the executor's
+/// workspace cwd, so `CARGO_HOME=../../.ssh` bind-mounted
+/// that directory writable inside the confinement the note
+/// claimed, and `HOME=` bound `./.cargo`. A malformed
+/// `CARGO_HOME` falls through to a usable absolute `HOME`;
+/// neither usable binds nothing.
+fn cargo_home_from(
+    cargo_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = cargo_home {
+        let path = PathBuf::from(dir);
+        if path.is_absolute() {
+            return Some(path);
         }
     }
-    std::env::var("HOME")
-        .ok()
-        .map(|home| PathBuf::from(home).join(".cargo"))
+    let home = PathBuf::from(home?);
+    home.is_absolute().then(|| home.join(".cargo"))
+}
+
+fn cargo_home() -> Option<PathBuf> {
+    cargo_home_from(
+        std::env::var_os("CARGO_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 /// Kill a timed-out child and, on Unix, its whole process
@@ -1048,6 +1076,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cargo_home_bind_needs_an_absolute_base() {
+        // ADR-222: a relative CARGO_HOME bind-mounted a
+        // directory outside the workspace writable inside
+        // the confinement; empty HOME bound `./.cargo`.
+        use std::ffi::OsStr;
+        let abs = std::env::temp_dir();
+        assert_eq!(
+            cargo_home_from(Some(abs.as_os_str()), None),
+            Some(abs.clone())
+        );
+        assert_eq!(cargo_home_from(Some(OsStr::new("../../.ssh")), None), None);
+        assert_eq!(
+            cargo_home_from(Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
+        );
+        assert_eq!(cargo_home_from(None, Some(OsStr::new("."))), None);
+        // A malformed CARGO_HOME falls through to a usable
+        // absolute HOME.
+        assert_eq!(
+            cargo_home_from(Some(OsStr::new("relative")), Some(abs.as_os_str())),
+            Some(abs.join(".cargo"))
+        );
     }
 
     #[test]

@@ -171,11 +171,22 @@ fn augmented_path(inherited: Option<&OsStr>, extra_dirs: &[PathBuf]) -> OsString
         })
         .unwrap_or_default();
     for dir in extra_dirs {
-        if !entries.contains(dir) {
+        if dir.is_absolute() && !entries.contains(dir) {
             entries.push(dir.clone());
         }
     }
-    std::env::join_paths(&entries).unwrap_or_else(|_| inherited.unwrap_or_default().to_os_string())
+    // ADR-222: never fall back to the inherited PATH
+    // verbatim. join_paths fails on an entry containing the
+    // separator (or a quote on Windows), and the old
+    // fallback re-admitted exactly the relative entries
+    // ADR-221 dropped. Drop unjoinable entries instead;
+    // an empty result means no PATH reaches the child.
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    entries.retain(|entry| {
+        let text = entry.to_string_lossy();
+        !text.contains(separator) && !(cfg!(windows) && text.contains('"'))
+    });
+    std::env::join_paths(&entries).unwrap_or_default()
 }
 
 /// Resolve `tool` the way a gate child would: search
@@ -316,6 +327,71 @@ pub fn env_allowlisted(name: &str) -> bool {
     upper.starts_with("LC_") || ENV_ALLOWLIST.contains(&upper.as_str())
 }
 
+/// Whether an allowlisted variable's value may reach a
+/// child (ADR-222). The path-valued bases (`HOME`,
+/// `USERPROFILE`, `CARGO_HOME`, `RUSTUP_HOME`, `TMPDIR`,
+/// `TEMP`, `TMP`, and the Windows resolution set
+/// `SYSTEMROOT`/`WINDIR`/`COMSPEC`) must be absolute: a
+/// relative or empty value resolves against the child's
+/// working directory, the workspace under inspection, so
+/// `HOME=.` made cargo/git read workspace-seeded config
+/// (`.cargo/config.toml` can name a rustc wrapper) as the
+/// operator's own, `TMPDIR=.` put child temp files in the
+/// checkout, and a relative `COMSPEC` named a planted
+/// command interpreter. Dropping the variable is the
+/// fail-closed shape: tools fall back to their own
+/// defaults (passwd home, system temp) instead of the
+/// workspace. `SYSTEMDRIVE` is a drive designator, not a
+/// path, so exactly `X:` counts. `PATH` passes verbatim
+/// only when every entry is absolute: `scrub_env` and the
+/// gate executor overwrite it with [`child_path`], but
+/// only when that is non-empty, so a `PATH=.` with no
+/// toolchain directory to append survived the scrub as
+/// the child's PATH. A mixed PATH is dropped here and
+/// re-set from `child_path` (its absolute entries plus
+/// toolchain dirs). Non-path values pass.
+pub fn child_env_value_allowed(name: &str, value: &OsStr) -> bool {
+    let upper = name.to_ascii_uppercase();
+    match upper.as_str() {
+        "HOME" | "USERPROFILE" | "CARGO_HOME" | "RUSTUP_HOME" | "TMPDIR" | "TEMP" | "TMP"
+        | "SYSTEMROOT" | "WINDIR" | "COMSPEC" => Path::new(value).is_absolute(),
+        "PATH" => {
+            !value.is_empty() && std::env::split_paths(value).all(|entry| entry.is_absolute())
+        }
+        "SYSTEMDRIVE" => {
+            let text = value.to_string_lossy();
+            text.len() == 2
+                && text.as_bytes()[0].is_ascii_alphabetic()
+                && text.as_bytes()[1] == b':'
+        }
+        _ => true,
+    }
+}
+
+/// Copy allowlisted variables from `vars` onto `command`
+/// (already cleared by the caller), applying the ADR-222
+/// value rule. `PATH` is never copied verbatim: the only
+/// PATH a child may see is [`child_path`], set by
+/// [`scrub_env`] after this copy. Copying it here left the
+/// raw inherited value in place whenever `child_path()`
+/// came back empty (a PATH of only relative entries),
+/// re-admitting the workspace-resolved entries ADR-221
+/// dropped.
+fn copy_allowlisted_env(
+    command: &mut Command,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) {
+    for (name, value) in vars {
+        let name_text = name.to_string_lossy();
+        if name_text.eq_ignore_ascii_case("PATH") {
+            continue;
+        }
+        if env_allowlisted(&name_text) && child_env_value_allowed(&name_text, &value) {
+            command.env(name, value);
+        }
+    }
+}
+
 /// Scrub `command`'s environment to the allowlist: clear
 /// everything, then copy back only allowlisted variables from
 /// the current process. Callers that must set a specific
@@ -323,11 +399,7 @@ pub fn env_allowlisted(name: &str) -> bool {
 /// scrubbing, explicitly.
 pub fn scrub_env(command: &mut Command) {
     command.env_clear();
-    for (name, value) in std::env::vars_os() {
-        if env_allowlisted(&name.to_string_lossy()) {
-            command.env(name, value);
-        }
-    }
+    copy_allowlisted_env(command, std::env::vars_os());
     // ADR-168: the child PATH is the inherited PATH plus the
     // existing toolchain bin directories, so a launcher with a
     // minimal PATH cannot strand the gate without cargo.
@@ -735,6 +807,108 @@ mod tests {
             Path::new(git.get_program()).is_absolute(),
             "git program must be absolute: {:?}",
             git.get_program()
+        );
+    }
+
+    #[test]
+    fn relative_env_bases_never_reach_a_child() {
+        // ADR-222: path-valued allowlist bases must be
+        // absolute; relative/empty resolves in the
+        // workspace cwd. SYSTEMDRIVE is a drive designator.
+        let abs = std::env::temp_dir();
+        for name in [
+            "HOME",
+            "USERPROFILE",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+        ] {
+            assert!(child_env_value_allowed(name, abs.as_os_str()), "{name}");
+            assert!(
+                !child_env_value_allowed(name, OsStr::new("")),
+                "{name} empty"
+            );
+            assert!(
+                !child_env_value_allowed(name, OsStr::new(".")),
+                "{name} dot"
+            );
+            assert!(
+                !child_env_value_allowed(name, OsStr::new("relative/dir")),
+                "{name} relative"
+            );
+        }
+        assert!(child_env_value_allowed("SYSTEMDRIVE", OsStr::new("C:")));
+        assert!(!child_env_value_allowed("SYSTEMDRIVE", OsStr::new("C")));
+        assert!(!child_env_value_allowed("SYSTEMDRIVE", OsStr::new(".")));
+        // PATH passes verbatim only all-absolute; a mixed or
+        // relative-only PATH is dropped and re-set from
+        // child_path, so `PATH=.` cannot survive the scrub
+        // when no toolchain directory exists to overwrite it.
+        let joined = std::env::join_paths([abs.clone(), abs.clone()]).expect("join");
+        assert!(child_env_value_allowed("PATH", &joined));
+        assert!(!child_env_value_allowed("PATH", OsStr::new("")));
+        assert!(!child_env_value_allowed("PATH", OsStr::new(".")));
+        let mixed = std::env::join_paths([abs.clone(), PathBuf::from(".")]).expect("join");
+        assert!(!child_env_value_allowed("PATH", &mixed));
+        // Non-path values pass untouched.
+        assert!(child_env_value_allowed("LANG", OsStr::new("en_US.UTF-8")));
+        assert!(child_env_value_allowed(
+            "VIBE_ASSEMBLY_DEPTH",
+            OsStr::new("1")
+        ));
+    }
+
+    #[test]
+    fn verbatim_path_and_relative_bases_never_copy_to_a_child() {
+        // ADR-222: PATH is set only from child_path(); the
+        // verbatim copy survived whenever child_path() was
+        // empty. Relative bases drop; absolute ones copy.
+        let abs = std::env::temp_dir();
+        let mut command = Command::new("git");
+        command.env_clear();
+        copy_allowlisted_env(
+            &mut command,
+            [
+                (OsString::from("PATH"), OsString::from(".:bin")),
+                (OsString::from("Path"), OsString::from(".")),
+                (OsString::from("HOME"), OsString::from(".")),
+                (OsString::from("TMPDIR"), abs.clone().into_os_string()),
+                (OsString::from("LANG"), OsString::from("en_US.UTF-8")),
+            ],
+        );
+        let copied: Vec<(&OsStr, Option<&OsStr>)> = command.get_envs().collect();
+        assert!(
+            copied
+                .iter()
+                .all(|(name, _)| !name.to_string_lossy().eq_ignore_ascii_case("PATH")),
+            "verbatim PATH copied: {copied:?}"
+        );
+        assert!(
+            copied
+                .iter()
+                .all(|(name, _)| name.to_string_lossy() != "HOME"),
+            "relative HOME copied: {copied:?}"
+        );
+        assert!(copied.iter().any(|(name, value)| {
+            name.to_string_lossy() == "TMPDIR" && *value == Some(abs.as_os_str())
+        }));
+        assert!(copied
+            .iter()
+            .any(|(name, _)| name.to_string_lossy() == "LANG"));
+        // augmented_path never falls back to inherited
+        // verbatim when an entry cannot be joined.
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let unjoinable = PathBuf::from(format!("{}{separator}planted", abs.to_string_lossy()));
+        let joined = augmented_path(Some(OsStr::new(".:bin")), &[unjoinable]);
+        assert_eq!(
+            joined,
+            OsString::new(),
+            "fallback re-admitted relative PATH"
         );
     }
 

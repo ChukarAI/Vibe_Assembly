@@ -596,7 +596,22 @@ fn read_legacy_token_file(path: &Path, workspace_seeded: bool) -> Option<String>
     Some(raw)
 }
 
-fn legacy_token_path(workspace_root: Option<&Path>) -> Option<(PathBuf, bool)> {
+/// Legacy token candidates in discovery order (ADR-222):
+/// workspace-seeded first, then the operator's home
+/// dotfiles. A home base counts only when absolute: an
+/// empty or relative `HOME`/`USERPROFILE` resolves against
+/// the launch directory, so the candidate was a
+/// workspace-seeded file wearing the operator-dotfile
+/// trust class, where a symlink is allowed, and a planted
+/// `.vibe_router_token` symlink could point at a
+/// single-line secret outside the workspace and have it
+/// sent to the Router as a bearer token, defeating the
+/// ADR-212 seeded-symlink rule.
+fn legacy_token_candidates(
+    workspace_root: Option<&Path>,
+    userprofile: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Vec<(PathBuf, bool)> {
     // (path, workspace_seeded): seeded candidates are held to
     // the no-symlink rule in read_legacy_token_file.
     let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
@@ -605,19 +620,25 @@ fn legacy_token_path(workspace_root: Option<&Path>) -> Option<(PathBuf, bool)> {
         candidates.push((root.join(".ai").join(".vibe_router_token"), true));
         candidates.push((root.join("portable_data").join(".vibe_router_token"), true));
     }
-    if let Ok(userprofile) = std::env::var("USERPROFILE") {
-        candidates.push((PathBuf::from(userprofile).join(".vibe_router_token"), false));
+    if let Some(userprofile) = userprofile.map(PathBuf::from).filter(|p| p.is_absolute()) {
+        candidates.push((userprofile.join(".vibe_router_token"), false));
     }
-    if let Ok(home) = std::env::var("HOME") {
-        candidates.push((PathBuf::from(&home).join(".vibe_router_token"), false));
+    if let Some(home) = home.map(PathBuf::from).filter(|p| p.is_absolute()) {
+        candidates.push((home.join(".vibe_router_token"), false));
         candidates.push((
-            PathBuf::from(&home)
-                .join(".config")
-                .join("vibe_router")
-                .join("token"),
+            home.join(".config").join("vibe_router").join("token"),
             false,
         ));
     }
+    candidates
+}
+
+fn legacy_token_path(workspace_root: Option<&Path>) -> Option<(PathBuf, bool)> {
+    let candidates = legacy_token_candidates(
+        workspace_root,
+        std::env::var_os("USERPROFILE").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    );
     candidates.into_iter().find(|(path, seeded)| {
         // A seeded candidate under a symlinked subdirectory
         // (.ai, portable_data) is outside state wearing a
@@ -4265,6 +4286,27 @@ mod tests {
         drop(file);
         assert_eq!(read_legacy_token_file(&big, false), None);
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn legacy_token_home_bases_must_be_absolute() {
+        // ADR-222: an empty/relative HOME or USERPROFILE
+        // made a workspace-seeded token file wear the
+        // operator-dotfile trust class (symlink allowed),
+        // defeating the ADR-212 seeded-symlink rule.
+        use std::ffi::OsStr;
+        let root = std::env::temp_dir().join("va-adr222-root");
+        let candidates =
+            legacy_token_candidates(Some(&root), Some(OsStr::new("")), Some(OsStr::new(".")));
+        assert_eq!(candidates.len(), 3, "{candidates:?}");
+        assert!(candidates.iter().all(|(_, seeded)| *seeded));
+        let home = std::env::temp_dir();
+        let candidates =
+            legacy_token_candidates(None, Some(OsStr::new("relative")), Some(home.as_os_str()));
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+        assert!(candidates
+            .iter()
+            .all(|(path, seeded)| !seeded && path.is_absolute()));
     }
 
     #[test]
