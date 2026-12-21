@@ -130,7 +130,7 @@ fn format_unit(args: fmt::Arguments<'_>, newline: bool) -> String {
 /// Non-Unix keeps the std handle, where ENOSPC and broken
 /// pipe still surface and only the invalid-handle case
 /// keeps std's swallow.
-fn write_stdout_bytes(bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_stdout_bytes(bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::io::FromRawFd as _;
@@ -145,6 +145,24 @@ fn write_stdout_bytes(bytes: &[u8]) -> std::io::Result<()> {
         let mut stdout = std::io::stdout().lock();
         stdout.write_all(bytes)?;
         stdout.flush()
+    }
+}
+
+/// Write raw bytes to stdout, terminating exactly as a
+/// failed print does (ADR-228). For writers with no error
+/// channel of their own, above all the MCP streaming
+/// notification sinks: they used to ignore every write
+/// result, so a run kept mutating a workspace after its
+/// only observer's pipe had closed. The lock is the print
+/// lock, so a notification unit cannot interleave with a
+/// print unit.
+pub fn emit_stdout_bytes(bytes: &[u8]) {
+    let result = {
+        let _guard = print_lock(&STDOUT_PRINT_LOCK);
+        write_stdout_bytes(bytes)
+    };
+    if let Err(error) = result {
+        stdout_write_failure(&error);
     }
 }
 

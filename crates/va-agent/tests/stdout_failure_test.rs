@@ -131,3 +131,45 @@ fn clap_and_stderr_failures_keep_exact_codes() {
 
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
+#[test]
+fn mcp_response_write_failure_is_a_server_error_never_silent() {
+    // ADR-228: the MCP writer used io::stdout(), whose EBADF
+    // swallow exited 0 with every response lost on a
+    // read-only stdout. All three failure shapes now exit 1
+    // with the server diagnostic on stderr; a protocol
+    // server reports through its error channel, so even a
+    // closed pipe is exit 1 here, not SIGPIPE death.
+    use std::io::Write as _;
+    let cwd = temp_dir("agent-mcp");
+    let request = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n";
+
+    for (label, stdout) in [
+        ("dev-full", dev_full()),
+        ("read-only", read_only(&cwd)),
+        ("closed-pipe", closed_pipe()),
+    ] {
+        let mut child = command(&cwd, &["mcp"])
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(request).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{label}: {}",
+            stderr_of(&output)
+        );
+        assert!(
+            stderr_of(&output).contains("MCP server error"),
+            "{label}: {}",
+            stderr_of(&output)
+        );
+        assert!(!stderr_of(&output).contains("panicked"), "{label}");
+    }
+
+    let _ = std::fs::remove_dir_all(&cwd);
+}

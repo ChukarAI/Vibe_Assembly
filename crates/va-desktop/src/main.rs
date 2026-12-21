@@ -37,6 +37,12 @@ use va_core::state::Workspace;
 
 use crate::state::{Workbench, WorkbenchState};
 
+// ADR-228: --help/--version and the early-exit diagnostics
+// print fail-closed, as in the CLI binaries (ADR-227);
+// std's macros panicked on /dev/full and swallowed a
+// read-only descriptor. The workbench itself is untouched.
+use va_core::{va_eprintln as eprintln, va_println as println};
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct DesktopArgs {
     start: Option<PathBuf>,

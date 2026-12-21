@@ -257,9 +257,12 @@ fn serve_mcp_frames<R: BufRead, W: Write>(
                 )),
             },
         };
-        if let Some(resp) = response {
+        if let Some(mut resp) = response {
+            // One write unit per frame (ADR-228): a partial
+            // frame followed by a failed newline write would
+            // leave the client parsing a torn line.
+            resp.push('\n');
             writer.write_all(resp.as_bytes())?;
-            writer.write_all(b"\n")?;
             writer.flush()?;
         }
     }
@@ -270,9 +273,32 @@ fn serve_mcp_frames<R: BufRead, W: Write>(
 /// the workspace is discovered from it on every call (ADR-165), so
 /// initialising the directory while the server runs needs no
 /// restart.
+/// The MCP response writer (ADR-228): descriptor writes
+/// through `va_core::process`, never `io::stdout()`, whose
+/// EBADF swallow measured a server exiting 0 with every
+/// response lost on a read-only stdout, still executing
+/// tool calls nobody could observe. A failed response
+/// write propagates as the server error it is (exit 1
+/// with the diagnostic on stderr, broken pipe included:
+/// a protocol server reports through its error channel,
+/// unlike a CLI print dying by SIGPIPE).
+struct StdoutWriter;
+
+impl Write for StdoutWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        va_core::process::write_stdout_bytes(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // Descriptor writes are unbuffered; nothing to drain.
+        Ok(())
+    }
+}
+
 pub fn run_mcp_server(start: &Path) -> std::io::Result<()> {
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
+    let mut stdout = StdoutWriter;
     let mut handle = stdin.lock();
     serve_mcp_frames(&mut handle, &mut stdout, start, MAX_MCP_REQUEST_BYTES)
 }
@@ -2957,12 +2983,12 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             // single-threaded, so no line can interleave with the response.
             let sink = if stream {
                 Some(Box::new(|event: &AgentEvent, _session: &Session| {
+                    // ADR-228: a notification that cannot land
+                    // ends the process fail-closed instead of
+                    // letting the run mutate unseen; the sink
+                    // has no error channel of its own.
                     let note = mcp_event_notification(event);
-                    let mut out = std::io::stdout();
-                    use std::io::Write;
-                    let _ = out.write_all(note.as_bytes());
-                    let _ = out.write_all(b"\n");
-                    let _ = out.flush();
+                    va_core::process::emit_stdout_bytes(format!("{note}\n").as_bytes());
                 }) as va_harness::agent_events::EventSink)
             } else {
                 None
@@ -3207,12 +3233,12 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         .unwrap_or(false);
                     let sink = if stream {
                         Some(Box::new(|event: &AgentEvent, _session: &Session| {
+                            // ADR-228: a notification that cannot land
+                            // ends the process fail-closed instead of
+                            // letting the run mutate unseen; the sink
+                            // has no error channel of its own.
                             let note = mcp_event_notification(event);
-                            let mut out = std::io::stdout();
-                            use std::io::Write;
-                            let _ = out.write_all(note.as_bytes());
-                            let _ = out.write_all(b"\n");
-                            let _ = out.flush();
+                            va_core::process::emit_stdout_bytes(format!("{note}\n").as_bytes());
                         })
                             as va_harness::agent_events::EventSink)
                     } else {
