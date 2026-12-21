@@ -589,6 +589,16 @@ and the MCP-first agent binary.
   states `nullable` (only the computer-use target's
   `domain`/`field_hint`), and an unknown argument refuses even
   when its value is `null`.
+- **Per-model failure-shape fallback (ADR-199):** a model-not-found
+  404, a 413 size/tokens-per-minute cap, or a 403 relayed from one
+  upstream provider now walks the role's fallback chain immediately
+  (Router auth failures still never fall back), and pre-flight drops
+  a candidate the connected Router does not advertise, stated as an
+  event, when a later candidate is advertised, so one role map can
+  prioritise a model that exists on one Router and not another.
+  Measured on the local Router over two fixtures, four mixed
+  boss/coder combinations passed 7/8 attempts; best measured
+  39,386 prompt bytes per pass (small-n window measurement).
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

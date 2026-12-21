@@ -106,6 +106,10 @@ pub fn classify_quota_signal(text: &str) -> Option<&'static str> {
         "rate-limited",
         "rate limited",
         "too many requests",
+        // ADR-199: the per-model cap shape a live eval hit as
+        // HTTP 413, not 429.
+        "tokens per minute",
+        "requests per minute",
     ];
     if RATE.iter().any(|phrase| lower.contains(phrase)) {
         return Some("rate_limited");
@@ -827,6 +831,12 @@ mod tests {
         assert_eq!(
             classify_quota_signal("insufficient_quota: you exceeded your current quota"),
             Some("quota_exhausted")
+        );
+        assert_eq!(
+            classify_quota_signal(
+                "chat completion failed with HTTP 413: Request too large on tokens per minute (TPM): Limit 8000, Requested 9514"
+            ),
+            Some("rate_limited")
         );
         assert_eq!(classify_quota_signal("HTTP 502 bad gateway"), None);
         assert_eq!(classify_quota_signal("read timeout"), None);

@@ -10,7 +10,10 @@
 //! 3. Pre-flight (skipped for `--offline-mock`): the Router must answer
 //!    `GET /v1/models`; otherwise the run refuses with
 //!    `router_unreachable` before any engine work, and every mapped model
-//!    is checked against the advertised list. A run whose used roles are
+//!    is checked against the advertised list. A chain candidate this
+//!    Router does not advertise is dropped from the effective chain
+//!    (ADR-199, stated as a `FallbackUsed` event) when a later candidate
+//!    is advertised; a role with no advertised candidate still refuses. A run whose used roles are
 //!    all external or `local:` targets (ADR-113) skips the Router
 //!    pre-flight entirely — it never calls the Router — and local
 //!    targets validate against the accepted node's live catalogue.
@@ -1522,13 +1525,79 @@ fn roles_all_local_or_external(req: &AgentRunRequest, roles: &AgentRoles) -> boo
     })
 }
 
+/// Pre-flight chain degradation (ADR-199): split every role's
+/// candidate chain into the candidates this Router advertises (plus
+/// `local:` candidates, judged against the local catalogue instead)
+/// and the Router candidates it does not. A role keeps its advertised
+/// candidates in chain order — a promo model present on one Router
+/// and absent on another (the wave-114 `nararouter/mistral-5-0-nano`
+/// shape) no longer refuses a run whose fallbacks are healthy here.
+/// The dropped candidates are returned so the run states each drop as
+/// a `FallbackUsed` event, never silently. A role with NO kept
+/// candidate is a refusal problem naming every unknown model, exactly
+/// as the pre-ADR-199 all-or-nothing validation did: a typo'd chain
+/// still fails closed before spend.
+struct ChainDegradation {
+    /// Effective chain per role (kept candidates, chain order). A
+    /// refused role keeps its original chain; the run never starts.
+    effective: BTreeMap<String, Vec<String>>,
+    /// `(role, dropped_model, next_model)` per dropped candidate of a
+    /// surviving role, in role/chain order.
+    dropped: Vec<(String, String, String)>,
+    /// Refusal problems for roles with no kept candidate.
+    problems: Vec<String>,
+}
+
+fn degrade_unadvertised_chains(
+    roles: &AgentRoles,
+    advertised: &[GatewayModel],
+) -> ChainDegradation {
+    let ids: std::collections::HashSet<&str> = advertised.iter().map(|m| m.id.as_str()).collect();
+    let mut out = ChainDegradation {
+        effective: BTreeMap::new(),
+        dropped: Vec::new(),
+        problems: Vec::new(),
+    };
+    for (role, entry) in &roles.roles {
+        if entry.is_external() {
+            out.effective
+                .insert(role.clone(), vec![entry.model.clone()]);
+            continue;
+        }
+        let chain: Vec<String> = std::iter::once(entry.model.clone())
+            .chain(entry.fallbacks.iter().cloned())
+            .collect();
+        let (kept, dropped): (Vec<String>, Vec<String>) = chain
+            .iter()
+            .cloned()
+            .partition(|model| is_local_model(model) || ids.contains(model.as_str()));
+        if kept.is_empty() {
+            for (index, model) in chain.iter().enumerate() {
+                out.problems.push(if index == 0 {
+                    format!("role `{role}` maps to `{model}`, which the Router does not advertise")
+                } else {
+                    format!("role `{role}` fallback `{model}` is not advertised by the Router")
+                });
+            }
+            out.effective.insert(role.clone(), chain);
+            continue;
+        }
+        for model in dropped {
+            out.dropped.push((role.clone(), model, kept[0].clone()));
+        }
+        out.effective.insert(role.clone(), kept);
+    }
+    out
+}
+
 /// Validate the used roles' local targets against the accepted node
 /// (ADR-113), probing it once. Returns the live node (for the planner
 /// config) and every problem that must refuse the run before spend:
 ///
-/// - a local model the accepted node does not advertise — its
-///   completion would 404, which never falls back, so a Router
-///   fallback behind it does not save the chain;
+/// - a local model the accepted node does not advertise — refused
+///   before spend with the exact fix, even though a model-shaped
+///   404 would now walk a Router fallback (ADR-199): pre-flight
+///   naming the unadvertised model beats discovering it mid-run;
 /// - a used role whose candidates are all local while no accepted
 ///   node answers — there is nothing to call.
 ///
@@ -2453,30 +2522,27 @@ fn execute_run(
     // Local targets validate against the accepted node's catalogue
     // instead, in both the mixed and the all-local shapes.
     let mut advertised: Vec<GatewayModel> = Vec::new();
+    // ADR-199 effective chains after pre-flight degradation; empty
+    // when the pre-flight is skipped (offline mock / all-local), in
+    // which case the planner config keeps the mapped chains verbatim.
+    let mut effective_chains: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut local_node: Option<LocalNodeStatus> = None;
     let mut local_problems: Vec<String> = Vec::new();
+    let mut dropped_candidates: Vec<(String, String, String)> = Vec::new();
     if !req.offline_mock && !roles_all_local_or_external(&req, &roles) {
         match fetch_v1_models_detailed_with_auth(&auth, models_timeout_ms) {
             Ok(list) => {
                 advertised = list;
-                let bad: Vec<String> = validate_against_router(&roles, &advertised)
-                    .into_iter()
-                    .filter_map(|v| match v {
-                        va_core::agent_roles::RoleValidation::UnknownModel { role, model } => {
-                            Some(format!(
-                            "role `{role}` maps to `{model}`, which the Router does not advertise"
-                        ))
-                        }
-                        va_core::agent_roles::RoleValidation::UnknownFallback { role, model } => {
-                            Some(format!(
-                                "role `{role}` fallback `{model}` is not advertised by the Router"
-                            ))
-                        }
-                        va_core::agent_roles::RoleValidation::Ok { .. }
-                        | va_core::agent_roles::RoleValidation::OkFallback { .. } => None,
-                    })
-                    .collect();
-                let mut bad = bad;
+                // ADR-199: degrade each chain to the candidates this
+                // Router advertises; refuse only a role left with
+                // none. Every drop is stated as a FallbackUsed event
+                // once the run is known to start (below), so a chain
+                // that prioritises a model this Router lacks is
+                // visible in the log, never a silent substitution.
+                let degradation = degrade_unadvertised_chains(&roles, &advertised);
+                let mut bad = degradation.problems;
+                dropped_candidates = degradation.dropped;
+                effective_chains = degradation.effective;
                 let (node, problems) = local_target_problems(root, &req, &roles);
                 local_node = node;
                 bad.extend(problems);
@@ -2623,6 +2689,20 @@ fn execute_run(
         return finalize_run(&state, &session, started, result);
     }
 
+    // ADR-199: state every pre-flight chain drop before any spend.
+    for (role, dropped_model, next_model) in &dropped_candidates {
+        emit(
+            AgentEventKind::FallbackUsed {
+                role: role.clone(),
+                failed_model: dropped_model.clone(),
+                reason: "not advertised by this Router; dropped at pre-flight, chain degraded to the advertised candidates (ADR-199)"
+                    .to_string(),
+                next_model: next_model.clone(),
+            },
+            &session,
+        );
+    }
+
     // Cost estimate, before any spend.
     let (estimate, basis) = estimate_cost(&req, &roles, &advertised);
     {
@@ -2675,6 +2755,16 @@ fn execute_run(
     // from it (dropping entries the current role map no longer
     // names) instead of re-paying the primary's refusal tax.
     config.initial_fallback_models = state.borrow().record.fallback_models.clone();
+    // ADR-199: a sticky model this Router no longer advertises was
+    // dropped from the effective chain; seeding it would re-call the
+    // dropped candidate first. Drop the seed, keep the chain head.
+    if !effective_chains.is_empty() {
+        config.initial_fallback_models.retain(|role, model| {
+            effective_chains
+                .get(role)
+                .is_none_or(|chain| chain.iter().any(|m| m == model))
+        });
+    }
     // Output cap (ADR-027): the per-call override rides in
     // `config.max_tokens`; per-role values ride in
     // `config.role_max_tokens`; the planner resolves the effective
@@ -2765,11 +2855,16 @@ fn execute_run(
         }
     }
     for (role, entry) in &roles.roles {
-        config.role_models.insert(role.clone(), entry.model.clone());
-        if !entry.fallbacks.is_empty() {
-            config
-                .role_fallbacks
-                .insert(role.clone(), entry.fallbacks.clone());
+        // ADR-199: the planner walks the effective (advertised)
+        // chain when pre-flight degraded it; the mapped chain
+        // verbatim otherwise.
+        let (primary, fallbacks): (String, Vec<String>) = match effective_chains.get(role) {
+            Some(chain) if !chain.is_empty() => (chain[0].clone(), chain[1..].to_vec()),
+            _ => (entry.model.clone(), entry.fallbacks.clone()),
+        };
+        config.role_models.insert(role.clone(), primary);
+        if !fallbacks.is_empty() {
+            config.role_fallbacks.insert(role.clone(), fallbacks);
         }
         if entry.effort != ReasoningEffort::Auto {
             config.role_effort.insert(role.clone(), entry.effort);
@@ -2810,8 +2905,13 @@ fn execute_run(
             used.entry(role.clone()).or_insert_with(|| model.clone());
         }
         for (role, entry) in &roles.roles {
-            used.entry(role.clone())
-                .or_insert_with(|| entry.model.clone());
+            // ADR-199: an unresolved role reports the effective
+            // chain head it would call, not a dropped primary.
+            let head = effective_chains
+                .get(role)
+                .and_then(|chain| chain.first().cloned())
+                .unwrap_or_else(|| entry.model.clone());
+            used.entry(role.clone()).or_insert(head);
         }
         used
     };
@@ -4478,6 +4578,90 @@ mod tests {
     }
 
     #[test]
+    fn preflight_degrades_chains_to_advertised_candidates() {
+        // ADR-199 (wave 114 mixed-model eval): the coder chain
+        // prioritises a promo model this Router does not advertise
+        // (`nararouter/mistral-5-0-nano` lives on the external
+        // Router, not the local one). Pre-flight must degrade to
+        // the advertised candidates and state the drop, not refuse
+        // the whole run. A role with no advertised candidate still
+        // refuses naming every unknown model; external and local:
+        // candidates are never judged against the Router list.
+        let roles = parse_agent_roles(
+            r#"{"version": 3, "roles": {
+                "boss": {"model": "external"},
+                "code": {"model": "nararouter/mistral-5-0-nano",
+                         "fallbacks": ["nararouter/glm-5.3-flash-free", "groq/openai/gpt-oss-120b", "gemini/gemini-3.5-flash-lite"]},
+                "debug": {"model": "local:qwen3-1.7b", "fallbacks": ["groq/openai/gpt-oss-20b"]}
+            }}"#,
+        )
+        .unwrap();
+        let advertised: Vec<GatewayModel> = [
+            "groq/openai/gpt-oss-120b",
+            "gemini/gemini-3.5-flash-lite",
+            "groq/openai/gpt-oss-20b",
+        ]
+        .iter()
+        .map(|id| GatewayModel {
+            id: id.to_string(),
+            ..Default::default()
+        })
+        .collect();
+        let out = degrade_unadvertised_chains(&roles, &advertised);
+        assert!(out.problems.is_empty(), "problems: {:?}", out.problems);
+        assert_eq!(
+            out.effective["code"],
+            vec![
+                "groq/openai/gpt-oss-120b".to_string(),
+                "gemini/gemini-3.5-flash-lite".to_string()
+            ],
+            "chain degrades in order to the advertised candidates"
+        );
+        assert_eq!(
+            out.dropped,
+            vec![
+                (
+                    "code".to_string(),
+                    "nararouter/mistral-5-0-nano".to_string(),
+                    "groq/openai/gpt-oss-120b".to_string()
+                ),
+                (
+                    "code".to_string(),
+                    "nararouter/glm-5.3-flash-free".to_string(),
+                    "groq/openai/gpt-oss-120b".to_string()
+                ),
+            ],
+            "every drop is stated with the surviving chain head"
+        );
+        assert_eq!(out.effective["boss"], vec!["external".to_string()]);
+        assert_eq!(
+            out.effective["debug"],
+            vec![
+                "local:qwen3-1.7b".to_string(),
+                "groq/openai/gpt-oss-20b".to_string()
+            ],
+            "local candidates are kept for the local catalogue check"
+        );
+
+        // No advertised candidate: refuse, naming primary and
+        // fallback exactly as the old all-or-nothing validation.
+        let typo = parse_agent_roles(
+            r#"{"version": 3, "roles": {"code": {"model": "nararouter/mistral-5-0-nano", "fallbacks": ["typo-model"]}}}"#,
+        )
+        .unwrap();
+        let out = degrade_unadvertised_chains(&typo, &advertised);
+        assert_eq!(
+            out.problems,
+            vec![
+                "role `code` maps to `nararouter/mistral-5-0-nano`, which the Router does not advertise"
+                    .to_string(),
+                "role `code` fallback `typo-model` is not advertised by the Router".to_string(),
+            ]
+        );
+        assert!(out.dropped.is_empty(), "a refused role states no drop");
+    }
+
+    #[test]
     fn auto_resume_retries_only_the_fallback_eligible_classes() {
         // The retryable set is the planner's fallback classifier, reused
         // (ADR-038) — transport/timeout/5xx/null-content, whatever the
@@ -4498,6 +4682,12 @@ mod tests {
             "read: Connection reset by peer (os error 104)",
             "write: Broken pipe (os error 32)",
             "chat completion contained no assistant content",
+            // ADR-199 per-model shapes: an exhausted chain is
+            // upstream_unavailable, and the same text under `other`
+            // auto-resumes (bounded) exactly as the chain walks.
+            r#"chat completion failed with HTTP 404: {"error":{"code":"model_not_found","message":"Model `x/y` not found: no provider `x` is configured"}}"#,
+            r#"gateway returned 403: {"error":{"code":"upstream_error","message":"Upstream provider `openrouter` returned an invalid response (upstream 403)"}}"#,
+            "chat completion failed with HTTP 413: Request too large on tokens per minute (TPM)",
         ] {
             assert!(
                 should_auto_resume(Some(text), Some("error")),
@@ -4527,7 +4717,8 @@ mod tests {
         // reserve wording), scope denial, cancellation, external role.
         for text in [
             "gateway returned 401 - set VIBE_ROUTER_TOKEN",
-            "chat completion failed with HTTP 404: model not found",
+            "gateway returned 403 - set VIBE_ROUTER_TOKEN",
+            r#"chat completion failed with HTTP 404: {"error":"not found"}"#,
             "cost cap exceeded",
             "run deadline exceeded after 5 step(s); the step cap was not reached",
             "run stopped before starting new work with 1000 ms left after 5 step(s); less than one per-call completion timeout remained before the deadline",

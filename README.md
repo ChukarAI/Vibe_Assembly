@@ -766,14 +766,19 @@ about them. The default is unchanged: boss stays a model unless you set
 it external.
 
 **Fallback chains.** Each role may list ordered `fallbacks` (up to 5).
-When the primary fails with a rate-limit / unreachable / 429-class error,
-the run tries the next model in the chain and emits a `fallback_used`
-event (role, failed model, reason, next model); only when the chain is
-exhausted does it fail closed. A fallback that succeeds is sticky for the
-rest of the run, and cost is tracked per model actually used. Fallbacks are
-validated against the Router pool exactly like primaries — an unknown model
-in the chain is rejected at set/validate time, never silently skipped at
-run time. Fallback never applies to `scope_denied`, `cost_exceeded`, or
+When the primary fails with a rate-limit / unreachable / 429-class error —
+or a per-model 4xx shape a live Router returns (model-not-found 404, a
+413 size/tokens-per-minute cap, a 403 relayed from one upstream provider) —
+the run tries the next model in the chain immediately and emits a
+`fallback_used` event (role, failed model, reason, next model); only when
+the chain is exhausted does it fail closed. Router auth failures, scope
+denials, and cost caps never fall back. A fallback that succeeds is sticky
+for the rest of the run, and cost is tracked per model actually used. At
+pre-flight a candidate this Router does not advertise is dropped from the
+effective chain (stated as a `fallback_used` event, never silently) when a
+later candidate is advertised, so one role map can prioritise a model that
+exists on one Router and not another; a role with no advertised candidate
+is still refused before spend, naming every unknown model. Fallback never applies to `scope_denied`, `cost_exceeded`, or
 validation errors. Transport retries and fallbacks together wait at most
 `limits.transport_retry_budget_ms` per step (default 180000, settable via
 `roles-set --transport-retry-budget-ms <10000..=600000>` or the MCP roles

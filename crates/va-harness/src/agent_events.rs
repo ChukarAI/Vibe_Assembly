@@ -197,7 +197,10 @@ pub enum AgentEventKind {
         succeeded: bool,
     },
     /// A role's primary model failed with a rate-limit / unreachable /
-    /// 5xx-class error — or repeated a provably-false missing-context
+    /// 5xx-class or per-model 4xx error (ADR-199), was dropped at
+    /// pre-flight because this Router does not advertise it while a
+    /// later candidate is advertised (ADR-199), or repeated a
+    /// provably-false missing-context
     /// abort after its re-prompt, a refusal loop (ADR-044) — and the
     /// run switched to the next model in the role's fallback chain.
     /// The run continues with the new model for the rest of the run

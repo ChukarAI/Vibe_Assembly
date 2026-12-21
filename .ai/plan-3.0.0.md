@@ -402,6 +402,15 @@ sync stays labelled beta and the bundle moves as a file.
   key refuses even carrying null. Slim tools/list 15,542 B,
   budget 16,000. Release notes and this plan current to
   ADR-198.
+- **Wave 114, DONE (ADR-199):** real eval/dogfood through the
+  local Router (20140): per-model 4xx fallback shapes (model 404,
+  413 TPM cap, upstream-relayed 403) walk the chain immediately,
+  pre-flight drops unadvertised candidates with a stated event
+  when a later candidate is advertised (promo-first role map runs
+  on both Routers). Matrix A-D on 2 fixtures: 2/2, 2/2, 1/2, 2/2;
+  best B/pass 39,386 (boss gemini-flash-lite, code gpt-oss-120b).
+  External nararouter promo not reachable from this host; proven
+  as chain head + drop/failover only.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

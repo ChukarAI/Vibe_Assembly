@@ -3950,11 +3950,13 @@ impl LiveRouterPlanner {
                         return Err(self.transport_retry_budget_error(role, &tried, &e, session));
                     }
                     // Fallback, and only for the failures it is for:
-                    // rate-limits, unreachable endpoints, 5xx. Auth
-                    // failures, other 4xx, scope denials and cost caps
-                    // never fall back — another model on the same
-                    // endpoint would fail the same way, or the failure
-                    // is about the run, not the model.
+                    // rate-limits, unreachable endpoints, 5xx, and the
+                    // ADR-199 per-model 4xx shapes (model 404, 413 cap,
+                    // upstream-relayed 403). Router auth failures, other
+                    // 4xx, scope denials and cost caps never fall back —
+                    // another model on the same endpoint would fail the
+                    // same way, or the failure is about the run, not
+                    // the model.
                     if emitted_chunks == 0
                         && completion_failure_is_fallback_eligible(&e)
                         && candidate + 1 < candidates.len()
@@ -11626,12 +11628,22 @@ impl Planner for LiveRouterPlanner {
 
 /// Whether a completion failure may try the next model in the role's
 /// fallback chain. Only the failures a different model could plausibly
-/// survive: rate-limits (HTTP 429), server errors (5xx), and transport
+/// survive: rate-limits (HTTP 429), server errors (5xx), transport
 /// failures (the Router unreachable mid-run, a reset connection, a
-/// timeout). Auth failures (401/403) and other 4xx never fall back — the
-/// same credentials and the same endpoint would fail the same way — and
-/// neither do scope denials or cost caps, which are about the run, not
-/// the model. Matched on the router client's error strings (see
+/// timeout), and the per-model/per-provider 4xx shapes a live Router
+/// actually returns (ADR-199, wave 114 mixed-model eval): a 404
+/// `model_not_found` (a promo model absent from this Router, its
+/// provider unconfigured, or no upstream endpoints for it), a 413
+/// request-too-large / tokens-per-minute cap (another candidate's
+/// limit admits the same prompt), and a 403 the Router relays from
+/// one upstream provider (blocked account/quota there; the healthy
+/// providers behind the same Router still answer). Router auth
+/// failures (401, and the 403 token hint) and other 4xx never fall
+/// back — the same credentials and the same endpoint would fail the
+/// same way — and neither do scope denials or cost caps, which are
+/// about the run, not the model. A bare 404 with no model evidence
+/// (a wrong chat path) also never falls back: every candidate would
+/// hit the same missing route. Matched on the router client's error strings (see
 /// `va-core::router_client`: `chat completion failed with HTTP {status}`
 /// and `connect: {io error}`). A read timeout matches in both spellings:
 /// the cross-platform `timed out`, and the Linux SO_RCVTIMEO spelling
@@ -11669,7 +11681,7 @@ pub fn completion_failure_is_timeout(err: &str) -> bool {
 }
 
 pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
-    err.contains("HTTP 429")
+    if err.contains("HTTP 429")
         || err.contains("HTTP 5")
         || err.contains("connect:")
         || err.contains("timed out")
@@ -11680,6 +11692,30 @@ pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
         || err.contains("Broken pipe")
         || err.contains("malformed HTTP response")
         || err.contains("no assistant content")
+    {
+        return true;
+    }
+    // ADR-199 per-model/per-provider 4xx shapes, matched on the
+    // evidence in the body, never on the status alone (except 413,
+    // whose meaning is already per-model: this candidate's size or
+    // tokens-per-minute cap refused a prompt another may admit).
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("http 413") {
+        return true;
+    }
+    if lower.contains("http 404")
+        && (lower.contains("model_not_found")
+            || lower.contains("no endpoints found")
+            || (lower.contains("model") && lower.contains("not found"))
+            || (lower.contains("no provider") && lower.contains("configured")))
+    {
+        return true;
+    }
+    // Upstream-relayed 403 only: `auth_status_error` quotes an
+    // upstream-shaped body after `gateway returned 403:` and keeps
+    // the token prescription (never eligible) otherwise.
+    (lower.contains("gateway returned 403:") || lower.contains("http 403"))
+        && lower.contains("upstream")
 }
 
 /// The exact patch JSON schema the Code/Debug roles must return. The
@@ -16725,16 +16761,39 @@ mod tests {
         assert!(completion_failure_is_fallback_eligible(
             "aborted: Vibe Router chat completion failed (tried minimaxai/minimax-m3.1-flash, nvidia/nemotron-3.5-super-vl-120b-a12b): chat completion contained no assistant content"
         ));
+        // ADR-199 live shapes (wave 114 mixed-model eval through the
+        // local Router; bodies verbatim in shape, identifiers cut):
+        // a promo model this Router has no provider for, one
+        // upstream provider blocked behind a healthy Router, and a
+        // per-model tokens-per-minute cap. Each had a healthy
+        // fallback configured and the run still aborted
+        // `unclassified` without trying it.
+        assert!(completion_failure_is_fallback_eligible(
+            r#"chat completion failed with HTTP 404: {"error":{"code":"model_not_found","message":"Model `nararouter/mistral-5-0-nano` not found: no provider `nararouter` is configured","type":"invalid_request_error"}}"#
+        ));
+        assert!(completion_failure_is_fallback_eligible(
+            r#"gateway returned 403: {"error":{"code":"upstream_error","message":"Upstream provider `openrouter` returned an invalid response: openrouter/z-ai/glm-5.3:free (upstream 403): Inference is blocked on this account."}}"#
+        ));
+        assert!(completion_failure_is_fallback_eligible(
+            r#"chat completion failed with HTTP 413: {"error":{"code":"upstream_error","message":"Request too large for model `openai/gpt-oss-20b` on tokens per minute (TPM): Limit 8000, Requested 9514"}}"#
+        ));
+        assert!(completion_failure_is_fallback_eligible(
+            "chat completion failed with HTTP 404: No endpoints found for some/model:free"
+        ));
         // Auth and other client errors: never fall back — another model
-        // on the same endpoint would fail the same way.
+        // on the same endpoint would fail the same way. A bare 404
+        // with no model evidence is a wrong route, not a dead model.
         assert!(!completion_failure_is_fallback_eligible(
             "gateway returned 401 - set VIBE_ROUTER_TOKEN"
+        ));
+        assert!(!completion_failure_is_fallback_eligible(
+            "gateway returned 403 - set VIBE_ROUTER_TOKEN, VIBE_ROUTER_API_KEY, or place .vibe_router_token in the workspace"
         ));
         assert!(!completion_failure_is_fallback_eligible(
             "provider returned 403 - check the API key saved for this provider"
         ));
         assert!(!completion_failure_is_fallback_eligible(
-            "chat completion failed with HTTP 404: model not found"
+            r#"chat completion failed with HTTP 404: {"error":"not found"}"#
         ));
         assert!(!completion_failure_is_fallback_eligible(
             "chat completion failed with HTTP 400: bad request"
@@ -17048,6 +17107,80 @@ mod tests {
             planner.models_used().get("code").map(|s| s.as_str()),
             Some("fallback-model")
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_falls_back_immediately_on_per_model_4xx_shapes() {
+        // ADR-199: each live shape is tried exactly once on the
+        // primary (no same-model retry burns the cap/cooldown) and
+        // the healthy fallback answers. The fake Router scripts
+        // exactly two responses, so a retry would connect to a
+        // closed listener and fail the test.
+        let ok_body = r#"{"choices":[{"message":{"content":"done"}}],"model":"fallback-model"}"#;
+        for (status, body) in [
+            (
+                404,
+                r#"{"error":{"code":"model_not_found","message":"Model `nararouter/mistral-5-0-nano` not found: no provider `nararouter` is configured"}}"#,
+            ),
+            (
+                403,
+                r#"{"error":{"code":"upstream_error","message":"Upstream provider `openrouter` returned an invalid response (upstream 403): Inference is blocked on this account."}}"#,
+            ),
+            (
+                413,
+                r#"{"error":{"code":"upstream_error","message":"Request too large for model `openai/gpt-oss-20b` on tokens per minute (TPM): Limit 8000, Requested 9514"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"message":"rate limited, retry after cooldown"}}"#,
+            ),
+        ] {
+            let root = temp_root(&format!("fallback-{status}"));
+            let (port, server) = run_fake_router(vec![(status, body), (200, ok_body)]);
+            let mut config = LivePlannerConfig::default_for(&root);
+            config.router_host = "127.0.0.1".to_string();
+            config.router_port = port;
+            config.timeout_ms = 5_000;
+            config
+                .role_models
+                .insert("code".to_string(), "primary-model".to_string());
+            config
+                .role_fallbacks
+                .insert("code".to_string(), vec!["fallback-model".to_string()]);
+            let mut planner = LiveRouterPlanner::with_config(config);
+            let session = Session::new();
+            let answer = planner
+                .complete("code", "do the thing", &session)
+                .unwrap_or_else(|e| panic!("status {status}: fallback answers: {e:?}"));
+            assert_eq!(answer, "done", "status {status}");
+            assert_eq!(planner.active_model("code"), "fallback-model");
+            server.join().expect("fake Router thread");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Negative control: a Router-auth 403 never walks the chain.
+        let root = temp_root("fallback-auth-403");
+        let (port, server) = run_fake_router(vec![(403, r#"{"error":"bad key"}"#)]);
+        let mut config = LivePlannerConfig::default_for(&root);
+        config.router_host = "127.0.0.1".to_string();
+        config.router_port = port;
+        config.timeout_ms = 5_000;
+        config
+            .role_models
+            .insert("code".to_string(), "primary-model".to_string());
+        config
+            .role_fallbacks
+            .insert("code".to_string(), vec!["fallback-model".to_string()]);
+        let mut planner = LiveRouterPlanner::with_config(config);
+        let session = Session::new();
+        let err = planner
+            .complete("code", "do the thing", &session)
+            .expect_err("auth 403 aborts without fallback");
+        assert!(
+            matches!(err, EngineError::Aborted(_)),
+            "auth failure stays a plain abort, not upstream_unavailable: {err:?}"
+        );
+        server.join().expect("fake Router thread");
         let _ = std::fs::remove_dir_all(&root);
     }
 

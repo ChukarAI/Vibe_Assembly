@@ -37,11 +37,16 @@
 //! model for it — a run step that would need that role's model fails
 //! closed with `role_external`, and validation skips the role entirely.
 //! Second, a role may declare an ordered `fallbacks` list: when the
-//! primary model fails with a rate-limit / unreachable / 5xx-class error,
-//! the run tries the next model in the list and only fails closed when
-//! the chain is exhausted. Fallbacks are validated against the Router
-//! pool exactly like primaries; auth failures (401/403), scope denials
-//! and cost caps never fall back. An external role cannot have fallbacks
+//! primary model fails with a rate-limit / unreachable / 5xx-class error
+//! (or a per-model 4xx shape: model-not-found 404, 413 size/TPM cap,
+//! upstream-relayed 403 — ADR-199), the run tries the next model in
+//! the list and only fails closed when the chain is exhausted.
+//! At pre-flight a candidate this Router does not advertise is
+//! dropped from the effective chain (stated, never silent) when a
+//! later candidate is advertised; a role with no advertised
+//! candidate refuses before spend. Router auth failures (401 and
+//! the 403 token hint), scope
+//! denials and cost caps never fall back. An external role cannot have fallbacks
 //! (there is no model call to fail). Third, a role may declare an
 //! optional `max_tokens` output cap for its model calls (ADR-027):
 //! validated 1..=131072, it wins over the 16384 default for that role
