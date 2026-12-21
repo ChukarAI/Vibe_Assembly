@@ -1,0 +1,1956 @@
+//! Live Computer Use drivers and the explicit-enable session gate
+//! (ADR-200, wave 115).
+//!
+//! Owner decision 2026-12-21 («computer use رو حتما درست کن»): make
+//! computer-use actually work, Windows GUI first, within hard
+//! bounds. The bounds are structural, not advisory:
+//!
+//! * **Dry-run is the default everywhere.** Nothing in this module
+//!   runs unless a caller constructs a [`LiveEnable`] with
+//!   `enabled: true` for this session and a non-empty app allowlist.
+//!   The CLI requires `--enable-live --allow-app <app>`; the MCP
+//!   tool requires `enable_live: true` plus `allowed_apps`.
+//! * **The driver proves the target.** [`run_live_batch`] reads the
+//!   actually-focused app/window from the driver and refuses
+//!   (fail-closed, zero actions) when it is unknown, when it does
+//!   not match the claimed target, or when it is not allowlisted.
+//!   A sensitive claimed or actual target (password/payment flag or
+//!   marker) returns takeover with zero execution and zero
+//!   screenshots: credential/payment fields are never typed into.
+//! * **Visible indicator.** While a live batch runs, a status file
+//!   (`.ai/computer_use_live.json` by convention) states
+//!   `{"state":"live", ...}`; it is rewritten to `stopped` when the
+//!   batch ends, including on error (drop guard).
+//! * **Emergency stop.** A stop file, when configured, is polled
+//!   during the batch and trips the runner's kill-switch between
+//!   actions; creating the file is the human's brake.
+//! * **Receipted.** Every mutating action is bracketed by real
+//!   before/after screenshots in the audit entries (hashes), typed
+//!   text and key chords are redacted in the durable audit log
+//!   (ADR-185), and the audit JSONL is appended when a path is set.
+//! * **Coordinates are physical pixels** at scale 1: the runner
+//!   validates against the driver's real screen bounds and the
+//!   driver injects exactly the validated points.
+//!
+//! Platform honesty: the Windows driver (Win32 `SendInput` + GDI
+//! capture, primary monitor) is compile-checked for
+//! `x86_64-pc-windows-msvc`; its live trial on a Windows host is
+//! still pending and is labelled as such, never claimed verified.
+//! The Linux driver speaks the X11 protocol directly (no new
+//! dependencies) with XTEST fake input and `GetImage` capture; it
+//! is trial-verified against a harmless Xvfb target. Wayland and
+//! macOS have no live driver: construction fails closed with that
+//! stated, and dry-run remains available.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crate::computer_use::{
+    append_audit_jsonl, is_sensitive_target, AuditEntry, BatchReport, ComputerAction,
+    ComputerUseError, ComputerUseRunner, DesktopDriver, MouseButton, PhysicalPoint, SafetyPolicy,
+    ScreenRect, ScreenshotFrame, ScreenshotScale, TargetContext,
+};
+
+/// Explicit per-session live enable. `enabled: false` (the default)
+/// refuses every live batch before any driver call.
+#[derive(Debug, Clone, Default)]
+pub struct LiveEnable {
+    /// The explicit enable for this session. Never defaulted on.
+    pub enabled: bool,
+    /// Apps the live batch may act on (case-insensitive, exact).
+    /// Empty refuses: there is no implicit allowlist.
+    pub allowed_apps: Vec<String>,
+    /// Domains the live batch may act on when the target names one.
+    pub allowed_domains: Vec<String>,
+    /// Who enabled live control; recorded as the audit approver.
+    pub approver: String,
+    /// Session identifier written to the indicator file.
+    pub session_id: String,
+    /// Status indicator file: `live` during the batch, `stopped`
+    /// after. `None` only for tests; CLI/MCP always set it.
+    pub indicator_path: Option<PathBuf>,
+    /// Emergency-stop file: creating it trips the kill-switch.
+    pub stop_file: Option<PathBuf>,
+    /// Append-only audit JSONL destination.
+    pub audit_path: Option<PathBuf>,
+}
+
+/// A finished live batch plus the proven target and bounds it ran
+/// against, so a caller never has to trust its own claim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveReport {
+    /// The runner report (executed, verified, audit, stop reason).
+    pub batch: BatchReport,
+    /// The target the driver actually saw focused.
+    pub actual_target: TargetContext,
+    /// Physical bounds coordinates validated against.
+    pub bounds: ScreenRect,
+    /// `allowed` / `takeover_required` / `denied`.
+    pub verdict: String,
+    /// Why a non-allowed verdict fired, when it did.
+    pub reasons: Vec<String>,
+}
+
+fn unknown_target(target: &TargetContext) -> bool {
+    let app = target.app_name.trim();
+    app.is_empty() || app.eq_ignore_ascii_case("unknown") || target.window_title.trim().is_empty()
+}
+
+/// Writes the `live` indicator on creation and the `stopped`
+/// indicator on drop, so an error path cannot leave a stale
+/// "live" claim behind.
+struct IndicatorGuard {
+    path: Option<PathBuf>,
+    session_id: String,
+    app_name: String,
+}
+
+impl IndicatorGuard {
+    fn write(&self, state: &str) {
+        if let Some(path) = &self.path {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            let body = serde_json::json!({
+                "state": state,
+                "session_id": self.session_id,
+                "app_name": self.app_name,
+                "note": "live computer-use control; create the stop file or kill the process to halt",
+            });
+            let _ = std::fs::write(path, body.to_string());
+        }
+    }
+}
+
+impl Drop for IndicatorGuard {
+    fn drop(&mut self) {
+        self.write("stopped");
+    }
+}
+
+/// Run one live batch through the same runner/policy gates as
+/// dry-run, behind the explicit enable. See the module docs for
+/// the gate order; every refusal is zero-execution.
+pub fn run_live_batch(
+    driver: &mut dyn DesktopDriver,
+    enable: &LiveEnable,
+    claimed_target: &TargetContext,
+    actions: &[ComputerAction],
+    aborted: &AtomicBool,
+) -> Result<LiveReport, ComputerUseError> {
+    if !enable.enabled {
+        return Err(ComputerUseError::PolicyDenied(
+            "live computer-use is not enabled for this session; dry-run is the default. Enable explicitly (CLI: --enable-live --allow-app <app>; MCP: enable_live:true with allowed_apps) to inject real OS input"
+                .to_string(),
+        ));
+    }
+    if enable.allowed_apps.iter().all(|a| a.trim().is_empty()) {
+        return Err(ComputerUseError::PolicyDenied(
+            "live computer-use needs a non-empty app allowlist (CLI: --allow-app <app>; MCP: allowed_apps); no app is implicitly allowed"
+                .to_string(),
+        ));
+    }
+    let actual = driver.active_target();
+    let bounds = driver.screen_bounds();
+    let refuse = |reason: String| -> Result<LiveReport, ComputerUseError> {
+        Ok(LiveReport {
+            batch: BatchReport {
+                executed: 0,
+                stopped_reason: Some("denied".to_string()),
+                audit: Vec::new(),
+                in_takeover: false,
+                verified_count: 0,
+            },
+            actual_target: actual.clone(),
+            bounds,
+            verdict: "denied".to_string(),
+            reasons: vec![reason],
+        })
+    };
+    if unknown_target(&actual) {
+        return refuse(format!(
+            "focused window is unknown (app `{}` title `{}`); live input fails closed until a named app window is focused",
+            actual.app_name, actual.window_title
+        ));
+    }
+    if !unknown_target(claimed_target)
+        && !claimed_target
+            .app_name
+            .trim()
+            .eq_ignore_ascii_case(actual.app_name.trim())
+    {
+        return refuse(format!(
+            "claimed target app `{}` does not match the focused app `{}`; refusing to act on a different window than the plan states",
+            claimed_target.app_name, actual.app_name
+        ));
+    }
+    if is_sensitive_target(claimed_target) || is_sensitive_target(&actual) {
+        // Credential/payment surface: human takeover, zero
+        // execution, zero screenshots (the runner's takeover path
+        // would also do this; stating it here keeps the driver
+        // untouched even for a screenshot-only batch).
+        let audit = actions
+            .first()
+            .map(|first| {
+                vec![AuditEntry {
+                    timestamp_ms: 0,
+                    action: format!("{first:?}"),
+                    target_app: actual.app_name.clone(),
+                    window_title: actual.window_title.clone(),
+                    coordinates: None,
+                    decision: "takeover_required".to_string(),
+                    approver: None,
+                    verified: false,
+                    before_hash: None,
+                    after_hash: None,
+                }]
+            })
+            .unwrap_or_default();
+        return Ok(LiveReport {
+            batch: BatchReport {
+                executed: 0,
+                stopped_reason: Some("takeover_required".to_string()),
+                audit,
+                in_takeover: true,
+                verified_count: 0,
+            },
+            actual_target: actual,
+            bounds,
+            verdict: "takeover_required".to_string(),
+            reasons: vec![
+                "sensitive credential/payment target requires human takeover; live input never types into password or payment fields"
+                    .to_string(),
+            ],
+        });
+    }
+    let policy = SafetyPolicy {
+        allowed_apps: enable.allowed_apps.clone(),
+        allowed_domains: enable.allowed_domains.clone(),
+        ..SafetyPolicy::default()
+    };
+    if !policy.app_allowed(&actual.app_name) {
+        return refuse(format!(
+            "focused app `{}` is not in the live allowlist {:?}; refusing",
+            actual.app_name, enable.allowed_apps
+        ));
+    }
+    // The proven target governs policy evaluation; the claimed
+    // domain/field hint ride along only when the driver cannot see
+    // them, and sensitivity was already checked on both.
+    let mut target = actual.clone();
+    if target.domain.is_none() {
+        target.domain = claimed_target.domain.clone();
+    }
+    if target.field_hint.is_none() {
+        target.field_hint = claimed_target.field_hint.clone();
+    }
+    target.is_password_or_payment =
+        claimed_target.is_password_or_payment || actual.is_password_or_payment;
+
+    if let Some(stop_file) = &enable.stop_file {
+        if stop_file.exists() {
+            aborted.store(true, Ordering::SeqCst);
+        }
+    }
+    let indicator = IndicatorGuard {
+        path: enable.indicator_path.clone(),
+        session_id: enable.session_id.clone(),
+        app_name: actual.app_name.clone(),
+    };
+    indicator.write("live");
+
+    // Emergency stop: poll the stop file and trip the runner's
+    // kill-switch between actions.
+    let watcher_done = AtomicBool::new(false);
+    let batch = std::thread::scope(|scope| {
+        if let Some(stop_file) = &enable.stop_file {
+            let done = &watcher_done;
+            scope.spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    if stop_file.exists() {
+                        aborted.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            });
+        }
+        let result = ComputerUseRunner::new().run_batch(
+            driver,
+            &policy,
+            actions,
+            &target,
+            true,
+            Some(if enable.approver.is_empty() {
+                "live-enable"
+            } else {
+                enable.approver.as_str()
+            }),
+            aborted,
+            &ScreenshotScale::uniform(1.0),
+            &bounds,
+        );
+        watcher_done.store(true, Ordering::SeqCst);
+        result
+    });
+    drop(indicator);
+    let batch = batch?;
+    if let Some(audit_path) = &enable.audit_path {
+        append_audit_jsonl(audit_path, &batch.audit)?;
+    }
+    let verdict = match batch.stopped_reason.as_deref() {
+        Some("takeover_required") => "takeover_required",
+        Some("needs_approval") => "needs_approval",
+        _ => "allowed",
+    };
+    Ok(LiveReport {
+        batch,
+        actual_target: actual,
+        bounds,
+        verdict: verdict.to_string(),
+        reasons: Vec::new(),
+    })
+}
+
+/// Encode top-down BGRA pixels as a 32-bpp BMP, so a captured
+/// frame is a viewable image receipt with zero dependencies.
+pub fn bmp_encode(width: u32, height: u32, bgra_top_down: &[u8]) -> Vec<u8> {
+    let row = (width as usize) * 4;
+    let pixels = row * (height as usize);
+    let mut out = Vec::with_capacity(54 + pixels);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + pixels) as u32).to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    // Negative height: top-down row order, matching the capture.
+    out.extend_from_slice(&(-(height as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixels as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]);
+    let take = pixels.min(bgra_top_down.len());
+    out.extend_from_slice(&bgra_top_down[..take]);
+    out.resize(54 + pixels, 0);
+    out
+}
+
+/// Normalised key name for the mapping tables: lowercase, with
+/// common aliases folded (`control` -> `ctrl`, `escape` -> `esc`).
+pub fn normalize_key_name(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "control" => "ctrl".to_string(),
+        "escape" => "esc".to_string(),
+        "return" => "enter".to_string(),
+        "del" => "delete".to_string(),
+        "pgup" => "pageup".to_string(),
+        "pgdn" => "pagedown".to_string(),
+        "win" | "meta" | "cmd" | "command" => "super".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Windows virtual-key code for a key name, `None` when unmapped
+/// (the live driver fails closed naming the key, never guesses).
+pub fn key_name_to_vk(name: &str) -> Option<u16> {
+    let name = normalize_key_name(name);
+    let vk = match name.as_str() {
+        "backspace" => 0x08,
+        "tab" => 0x09,
+        "enter" => 0x0D,
+        "shift" => 0x10,
+        "ctrl" => 0x11,
+        "alt" => 0x12,
+        "pause" => 0x13,
+        "capslock" => 0x14,
+        "esc" => 0x1B,
+        "space" => 0x20,
+        "pageup" => 0x21,
+        "pagedown" => 0x22,
+        "end" => 0x23,
+        "home" => 0x24,
+        "left" => 0x25,
+        "up" => 0x26,
+        "right" => 0x27,
+        "down" => 0x28,
+        "insert" => 0x2D,
+        "delete" => 0x2E,
+        "super" => 0x5B,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "f6" => 0x75,
+        "f7" => 0x76,
+        "f8" => 0x77,
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f11" => 0x7A,
+        "f12" => 0x7B,
+        _ => {
+            let mut chars = name.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii_alphanumeric() => c.to_ascii_uppercase() as u16,
+                _ => return None,
+            }
+        }
+    };
+    Some(vk)
+}
+
+/// X11 keysym for a key name, `None` when unmapped.
+pub fn key_name_to_keysym(name: &str) -> Option<u32> {
+    let trimmed = name.trim();
+    let mut chars = trimmed.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if c.is_ascii_graphic() {
+            return Some(c as u32);
+        }
+    }
+    let name = normalize_key_name(name);
+    let sym = match name.as_str() {
+        "backspace" => 0xFF08,
+        "tab" => 0xFF09,
+        "enter" => 0xFF0D,
+        "shift" => 0xFFE1,
+        "ctrl" => 0xFFE3,
+        "alt" => 0xFFE9,
+        "pause" => 0xFF13,
+        "capslock" => 0xFFE5,
+        "esc" => 0xFF1B,
+        "space" => 0x20,
+        "pageup" => 0xFF55,
+        "pagedown" => 0xFF56,
+        "end" => 0xFF57,
+        "home" => 0xFF50,
+        "left" => 0xFF51,
+        "up" => 0xFF52,
+        "right" => 0xFF53,
+        "down" => 0xFF54,
+        "insert" => 0xFF63,
+        "delete" => 0xFFFF,
+        "super" => 0xFFEB,
+        "f1" => 0xFFBE,
+        "f2" => 0xFFBF,
+        "f3" => 0xFFC0,
+        "f4" => 0xFFC1,
+        "f5" => 0xFFC2,
+        "f6" => 0xFFC3,
+        "f7" => 0xFFC4,
+        "f8" => 0xFFC5,
+        "f9" => 0xFFC6,
+        "f10" => 0xFFC7,
+        "f11" => 0xFFC8,
+        "f12" => 0xFFC9,
+        _ => {
+            let mut chars = name.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii_graphic() => c as u32,
+                _ => return None,
+            }
+        }
+    };
+    Some(sym)
+}
+
+/// Scroll notches for a delta: 1.0 is one wheel notch, capped so a
+/// validated-but-astronomical delta cannot spin a live surface
+/// forever. `None` past the live cap (fail closed).
+pub fn scroll_notches(delta: f64) -> Option<i32> {
+    if !delta.is_finite() || delta.abs() > 1000.0 {
+        return None;
+    }
+    Some(delta.round() as i32)
+}
+
+fn require_point(
+    point: Option<PhysicalPoint>,
+    action: &ComputerAction,
+) -> Result<PhysicalPoint, ComputerUseError> {
+    point.ok_or_else(|| {
+        ComputerUseError::DriverFailed(format!(
+            "live driver received {action:?} without a validated physical point"
+        ))
+    })
+}
+
+/// The platform live driver, or a fail-closed error naming why
+/// this platform/session has none (macOS/Wayland/no DISPLAY).
+pub fn live_driver() -> Result<Box<dyn DesktopDriver>, ComputerUseError> {
+    #[cfg(windows)]
+    {
+        Ok(Box::new(WindowsDriver::new()?))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Ok(Box::new(x11::X11Driver::connect_from_env()?))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Err(ComputerUseError::DriverFailed(
+            "live computer-use has no macOS driver yet (unverified platform); dry-run remains available"
+                .to_string(),
+        ))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Err(ComputerUseError::DriverFailed(
+            "live computer-use is not implemented for this platform; dry-run remains available"
+                .to_string(),
+        ))
+    }
+}
+
+/// Windows live driver: Win32 `SendInput` for mouse/keyboard and
+/// GDI `BitBlt` capture of the primary monitor. Zero dependencies:
+/// the handful of user32/gdi32/kernel32 entry points are declared
+/// directly. Compile-checked for `x86_64-pc-windows-msvc`; the
+/// live Windows trial is pending (no Windows host in the build
+/// environment) and is labelled as such wherever claimed.
+#[cfg(windows)]
+pub struct WindowsDriver {
+    width: i32,
+    height: i32,
+}
+
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    pub const INPUT_MOUSE: u32 = 0;
+    pub const INPUT_KEYBOARD: u32 = 1;
+    pub const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    pub const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    pub const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    pub const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    pub const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    pub const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    pub const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    pub const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+    pub const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+    pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+    pub const KEYEVENTF_KEYUP: u32 = 0x0002;
+    pub const KEYEVENTF_UNICODE: u32 = 0x0004;
+    pub const SM_CXSCREEN: i32 = 0;
+    pub const SM_CYSCREEN: i32 = 1;
+    pub const SRCCOPY: u32 = 0x00CC_0020;
+    pub const CAPTUREBLT: u32 = 0x4000_0000;
+    pub const DIB_RGB_COLORS: u32 = 0;
+    pub const BI_RGB: u32 = 0;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct MouseInput {
+        pub dx: i32,
+        pub dy: i32,
+        pub mouse_data: u32,
+        pub flags: u32,
+        pub time: u32,
+        pub extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct KeybdInput {
+        pub vk: u16,
+        pub scan: u16,
+        pub flags: u32,
+        pub time: u32,
+        pub extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub union InputUnion {
+        pub mouse: MouseInput,
+        pub keyboard: KeybdInput,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Input {
+        pub kind: u32,
+        pub union: InputUnion,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct BitmapInfoHeader {
+        pub size: u32,
+        pub width: i32,
+        pub height: i32,
+        pub planes: u16,
+        pub bit_count: u16,
+        pub compression: u32,
+        pub size_image: u32,
+        pub x_pels_per_meter: i32,
+        pub y_pels_per_meter: i32,
+        pub clr_used: u32,
+        pub clr_important: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
+        pub fn GetSystemMetrics(index: i32) -> i32;
+        pub fn GetForegroundWindow() -> Handle;
+        pub fn GetWindowTextW(window: Handle, text: *mut u16, max: i32) -> i32;
+        pub fn GetWindowThreadProcessId(window: Handle, process_id: *mut u32) -> u32;
+        pub fn GetDC(window: Handle) -> Handle;
+        pub fn ReleaseDC(window: Handle, dc: Handle) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        pub fn CreateCompatibleDC(dc: Handle) -> Handle;
+        pub fn CreateCompatibleBitmap(dc: Handle, width: i32, height: i32) -> Handle;
+        pub fn SelectObject(dc: Handle, object: Handle) -> Handle;
+        pub fn BitBlt(
+            dest: Handle,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            src: Handle,
+            src_x: i32,
+            src_y: i32,
+            rop: u32,
+        ) -> i32;
+        pub fn GetDIBits(
+            dc: Handle,
+            bitmap: Handle,
+            start: u32,
+            lines: u32,
+            bits: *mut u8,
+            info: *mut BitmapInfoHeader,
+            usage: u32,
+        ) -> i32;
+        pub fn DeleteObject(object: Handle) -> i32;
+        pub fn DeleteDC(dc: Handle) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> Handle;
+        pub fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            path: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        pub fn CloseHandle(handle: Handle) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+}
+
+#[cfg(windows)]
+impl WindowsDriver {
+    pub fn new() -> Result<Self, ComputerUseError> {
+        let (width, height) = unsafe {
+            (
+                win32::GetSystemMetrics(win32::SM_CXSCREEN),
+                win32::GetSystemMetrics(win32::SM_CYSCREEN),
+            )
+        };
+        if width <= 0 || height <= 0 {
+            return Err(ComputerUseError::DriverFailed(
+                "GetSystemMetrics reported no primary display".to_string(),
+            ));
+        }
+        Ok(Self { width, height })
+    }
+
+    fn send(&self, inputs: &[win32::Input]) -> Result<(), ComputerUseError> {
+        let sent = unsafe {
+            win32::SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<win32::Input>() as i32,
+            )
+        };
+        if sent as usize != inputs.len() {
+            return Err(ComputerUseError::DriverFailed(format!(
+                "SendInput injected {sent} of {} events (last error {})",
+                inputs.len(),
+                unsafe { win32::GetLastError() }
+            )));
+        }
+        Ok(())
+    }
+
+    fn mouse(&self, point: PhysicalPoint, flags: u32, data: u32) -> win32::Input {
+        // Absolute coordinates are normalised to 0..=65535 over the
+        // primary monitor.
+        let nx = ((point.x.max(0) as i64) * 65535 / (self.width.max(1) as i64)) as i32;
+        let ny = ((point.y.max(0) as i64) * 65535 / (self.height.max(1) as i64)) as i32;
+        win32::Input {
+            kind: win32::INPUT_MOUSE,
+            union: win32::InputUnion {
+                mouse: win32::MouseInput {
+                    dx: nx,
+                    dy: ny,
+                    mouse_data: data,
+                    flags: flags | win32::MOUSEEVENTF_ABSOLUTE,
+                    time: 0,
+                    extra_info: 0,
+                },
+            },
+        }
+    }
+
+    fn button_flags(button: MouseButton) -> (u32, u32) {
+        match button {
+            MouseButton::Left => (win32::MOUSEEVENTF_LEFTDOWN, win32::MOUSEEVENTF_LEFTUP),
+            MouseButton::Right => (win32::MOUSEEVENTF_RIGHTDOWN, win32::MOUSEEVENTF_RIGHTUP),
+            MouseButton::Middle => (win32::MOUSEEVENTF_MIDDLEDOWN, win32::MOUSEEVENTF_MIDDLEUP),
+        }
+    }
+
+    fn click(&self, button: MouseButton, point: PhysicalPoint) -> Result<(), ComputerUseError> {
+        let (down, up) = Self::button_flags(button);
+        self.send(&[
+            self.mouse(point, win32::MOUSEEVENTF_MOVE, 0),
+            self.mouse(point, down, 0),
+            self.mouse(point, up, 0),
+        ])
+    }
+
+    fn key(&self, vk: u16, up: bool) -> win32::Input {
+        win32::Input {
+            kind: win32::INPUT_KEYBOARD,
+            union: win32::InputUnion {
+                keyboard: win32::KeybdInput {
+                    vk,
+                    scan: 0,
+                    flags: if up { win32::KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    extra_info: 0,
+                },
+            },
+        }
+    }
+}
+
+#[cfg(windows)]
+impl DesktopDriver for WindowsDriver {
+    fn capture_screenshot(&mut self) -> Result<ScreenshotFrame, ComputerUseError> {
+        unsafe {
+            let screen_dc = win32::GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err(ComputerUseError::DriverFailed(
+                    "GetDC(NULL) failed".to_string(),
+                ));
+            }
+            let mem_dc = win32::CreateCompatibleDC(screen_dc);
+            let bitmap = win32::CreateCompatibleBitmap(screen_dc, self.width, self.height);
+            if mem_dc.is_null() || bitmap.is_null() {
+                if !bitmap.is_null() {
+                    win32::DeleteObject(bitmap);
+                }
+                if !mem_dc.is_null() {
+                    win32::DeleteDC(mem_dc);
+                }
+                win32::ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return Err(ComputerUseError::DriverFailed(
+                    "GDI capture allocation failed".to_string(),
+                ));
+            }
+            let previous = win32::SelectObject(mem_dc, bitmap);
+            let blitted = win32::BitBlt(
+                mem_dc,
+                0,
+                0,
+                self.width,
+                self.height,
+                screen_dc,
+                0,
+                0,
+                win32::SRCCOPY | win32::CAPTUREBLT,
+            );
+            let mut pixels = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
+            let mut info = win32::BitmapInfoHeader {
+                size: std::mem::size_of::<win32::BitmapInfoHeader>() as u32,
+                width: self.width,
+                height: -self.height,
+                planes: 1,
+                bit_count: 32,
+                compression: win32::BI_RGB,
+                ..Default::default()
+            };
+            let lines = if blitted != 0 {
+                win32::GetDIBits(
+                    mem_dc,
+                    bitmap,
+                    0,
+                    self.height as u32,
+                    pixels.as_mut_ptr(),
+                    &mut info,
+                    win32::DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+            win32::SelectObject(mem_dc, previous);
+            win32::DeleteObject(bitmap);
+            win32::DeleteDC(mem_dc);
+            win32::ReleaseDC(std::ptr::null_mut(), screen_dc);
+            if lines != self.height {
+                return Err(ComputerUseError::DriverFailed(format!(
+                    "GDI capture read {lines} of {} lines",
+                    self.height
+                )));
+            }
+            Ok(ScreenshotFrame {
+                width: self.width as u32,
+                height: self.height as u32,
+                bytes: bmp_encode(self.width as u32, self.height as u32, &pixels),
+            })
+        }
+    }
+
+    fn execute_action(&mut self, action: &ComputerAction) -> Result<(), ComputerUseError> {
+        self.execute_physical(action, None, None)
+    }
+
+    fn execute_physical(
+        &mut self,
+        action: &ComputerAction,
+        primary: Option<PhysicalPoint>,
+        secondary: Option<PhysicalPoint>,
+    ) -> Result<(), ComputerUseError> {
+        match action {
+            ComputerAction::Screenshot => Ok(()),
+            ComputerAction::Move { .. } => {
+                let point = require_point(primary, action)?;
+                self.send(&[self.mouse(point, win32::MOUSEEVENTF_MOVE, 0)])
+            }
+            ComputerAction::Click { button, .. } => {
+                self.click(*button, require_point(primary, action)?)
+            }
+            ComputerAction::DoubleClick { button, .. } => {
+                let point = require_point(primary, action)?;
+                self.click(*button, point)?;
+                self.click(*button, point)
+            }
+            ComputerAction::Drag { .. } => {
+                let from = require_point(primary, action)?;
+                let to = require_point(secondary, action)?;
+                let (down, up) = Self::button_flags(MouseButton::Left);
+                let mut inputs = vec![
+                    self.mouse(from, win32::MOUSEEVENTF_MOVE, 0),
+                    self.mouse(from, down, 0),
+                ];
+                for step in 1..=10 {
+                    let point = PhysicalPoint {
+                        x: from.x + (to.x - from.x) * step / 10,
+                        y: from.y + (to.y - from.y) * step / 10,
+                    };
+                    inputs.push(self.mouse(point, win32::MOUSEEVENTF_MOVE, 0));
+                }
+                inputs.push(self.mouse(to, up, 0));
+                self.send(&inputs)
+            }
+            ComputerAction::Scroll { dx, dy, .. } => {
+                let point = require_point(primary, action)?;
+                let vertical = scroll_notches(*dy).ok_or_else(|| {
+                    ComputerUseError::DriverFailed(format!(
+                        "live scroll dy {dy} exceeds the 1000-notch live cap"
+                    ))
+                })?;
+                let horizontal = scroll_notches(*dx).ok_or_else(|| {
+                    ComputerUseError::DriverFailed(format!(
+                        "live scroll dx {dx} exceeds the 1000-notch live cap"
+                    ))
+                })?;
+                let mut inputs = vec![self.mouse(point, win32::MOUSEEVENTF_MOVE, 0)];
+                if vertical != 0 {
+                    // Positive dy scrolls down in action space;
+                    // Win32 wheel data is positive up.
+                    inputs.push(self.mouse(
+                        point,
+                        win32::MOUSEEVENTF_WHEEL,
+                        (-vertical * 120) as u32,
+                    ));
+                }
+                if horizontal != 0 {
+                    inputs.push(self.mouse(
+                        point,
+                        win32::MOUSEEVENTF_HWHEEL,
+                        (horizontal * 120) as u32,
+                    ));
+                }
+                self.send(&inputs)
+            }
+            ComputerAction::Keypress { keys } => {
+                let mut vks = Vec::with_capacity(keys.len());
+                for key in keys {
+                    vks.push(key_name_to_vk(key).ok_or_else(|| {
+                        ComputerUseError::DriverFailed(format!(
+                            "unmapped key name `{key}` for Windows live input; refusing to guess"
+                        ))
+                    })?);
+                }
+                let mut inputs: Vec<win32::Input> =
+                    vks.iter().map(|vk| self.key(*vk, false)).collect();
+                inputs.extend(vks.iter().rev().map(|vk| self.key(*vk, true)));
+                self.send(&inputs)
+            }
+            ComputerAction::Type { text } => {
+                let mut inputs = Vec::new();
+                for unit in text.encode_utf16() {
+                    for up in [false, true] {
+                        inputs.push(win32::Input {
+                            kind: win32::INPUT_KEYBOARD,
+                            union: win32::InputUnion {
+                                keyboard: win32::KeybdInput {
+                                    vk: 0,
+                                    scan: unit,
+                                    flags: win32::KEYEVENTF_UNICODE
+                                        | if up { win32::KEYEVENTF_KEYUP } else { 0 },
+                                    time: 0,
+                                    extra_info: 0,
+                                },
+                            },
+                        });
+                    }
+                }
+                self.send(&inputs)
+            }
+            ComputerAction::Wait { ms } => {
+                std::thread::sleep(Duration::from_millis(*ms));
+                Ok(())
+            }
+            ComputerAction::Takeover { .. } => Ok(()),
+        }
+    }
+
+    fn active_target(&self) -> TargetContext {
+        unsafe {
+            let window = win32::GetForegroundWindow();
+            if window.is_null() {
+                return TargetContext {
+                    app_name: String::new(),
+                    window_title: String::new(),
+                    ..TargetContext::default()
+                };
+            }
+            let mut title_buf = [0u16; 512];
+            let title_len = win32::GetWindowTextW(window, title_buf.as_mut_ptr(), 512);
+            let title = if title_len > 0 {
+                String::from_utf16_lossy(&title_buf[..title_len as usize])
+            } else {
+                String::new()
+            };
+            let mut process_id = 0u32;
+            win32::GetWindowThreadProcessId(window, &mut process_id);
+            let mut app_name = String::new();
+            if process_id != 0 {
+                let process =
+                    win32::OpenProcess(win32::PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id);
+                if !process.is_null() {
+                    let mut path_buf = [0u16; 1024];
+                    let mut size = 1024u32;
+                    if win32::QueryFullProcessImageNameW(
+                        process,
+                        0,
+                        path_buf.as_mut_ptr(),
+                        &mut size,
+                    ) != 0
+                    {
+                        let path = String::from_utf16_lossy(&path_buf[..size as usize]);
+                        app_name = path
+                            .rsplit(['\\', '/'])
+                            .next()
+                            .unwrap_or_default()
+                            .trim_end_matches(".exe")
+                            .trim_end_matches(".EXE")
+                            .to_string();
+                    }
+                    win32::CloseHandle(process);
+                }
+            }
+            TargetContext {
+                app_name,
+                window_title: title,
+                domain: None,
+                field_hint: None,
+                // The driver cannot prove the focused field type;
+                // sensitivity gates on the claimed flag and on
+                // title/app markers in run_live_batch.
+                is_password_or_payment: false,
+            }
+        }
+    }
+
+    fn screen_bounds(&self) -> ScreenRect {
+        ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            width: self.width as f64,
+            height: self.height as f64,
+        }
+    }
+}
+
+/// Linux X11 live driver: the X11 wire protocol spoken directly
+/// over the display socket (zero dependencies), XTEST fake input
+/// for mouse/keyboard, `GetImage` for capture. Trial-verified
+/// against a harmless Xvfb target; Wayland has no XTEST surface
+/// and fails closed at connect (no DISPLAY / no XTEST).
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod x11 {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    const OP_INTERN_ATOM: u8 = 16;
+    const OP_GET_PROPERTY: u8 = 20;
+    const OP_GET_INPUT_FOCUS: u8 = 43;
+    const OP_WARP_POINTER: u8 = 41;
+    const OP_GET_IMAGE: u8 = 73;
+    const OP_QUERY_EXTENSION: u8 = 98;
+    const OP_GET_KEYBOARD_MAPPING: u8 = 101;
+    const ATOM_WM_NAME: u32 = 39;
+    const ATOM_WM_CLASS: u32 = 67;
+    const EVENT_KEY_PRESS: u8 = 2;
+    const EVENT_KEY_RELEASE: u8 = 3;
+    const EVENT_BUTTON_PRESS: u8 = 4;
+    const EVENT_BUTTON_RELEASE: u8 = 5;
+    const EVENT_MOTION: u8 = 6;
+
+    enum Stream {
+        Unix(UnixStream),
+        Tcp(std::net::TcpStream),
+    }
+
+    impl Read for Stream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self {
+                Stream::Unix(s) => s.read(buf),
+                Stream::Tcp(s) => s.read(buf),
+            }
+        }
+    }
+
+    impl Write for Stream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self {
+                Stream::Unix(s) => s.write(buf),
+                Stream::Tcp(s) => s.write(buf),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self {
+                Stream::Unix(s) => s.flush(),
+                Stream::Tcp(s) => s.flush(),
+            }
+        }
+    }
+
+    struct Conn {
+        stream: Stream,
+        sequence: u16,
+        root: u32,
+        width: u16,
+        height: u16,
+        min_keycode: u8,
+        max_keycode: u8,
+        xtest_opcode: u8,
+        keyboard: Option<(u8, Vec<Vec<u32>>)>,
+    }
+
+    fn fail(message: impl Into<String>) -> ComputerUseError {
+        ComputerUseError::DriverFailed(message.into())
+    }
+
+    fn pad4(len: usize) -> usize {
+        (4 - (len % 4)) % 4
+    }
+
+    impl Conn {
+        fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ComputerUseError> {
+            self.stream
+                .read_exact(buf)
+                .map_err(|e| fail(format!("X11 read failed: {e}")))
+        }
+
+        fn send(&mut self, request: &[u8]) -> Result<u16, ComputerUseError> {
+            self.stream
+                .write_all(request)
+                .and_then(|()| self.stream.flush())
+                .map_err(|e| fail(format!("X11 write failed: {e}")))?;
+            self.sequence = self.sequence.wrapping_add(1);
+            Ok(self.sequence)
+        }
+
+        /// Read packets until the reply for `sequence`; X errors
+        /// fail closed, events (our own injected input echoing to
+        /// other clients is not selected here) are discarded.
+        fn reply(&mut self, sequence: u16) -> Result<Vec<u8>, ComputerUseError> {
+            loop {
+                let mut head = [0u8; 32];
+                self.read_exact(&mut head)?;
+                match head[0] {
+                    0 => {
+                        return Err(fail(format!(
+                            "X11 error code {} (major opcode {}, minor {})",
+                            head[1],
+                            head[10],
+                            u16::from_le_bytes([head[8], head[9]])
+                        )));
+                    }
+                    1 => {
+                        let reply_sequence = u16::from_le_bytes([head[2], head[3]]);
+                        let extra =
+                            u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize * 4;
+                        let mut body = vec![0u8; extra];
+                        if extra > 0 {
+                            self.read_exact(&mut body)?;
+                        }
+                        if reply_sequence == sequence {
+                            let mut full = head.to_vec();
+                            full.extend_from_slice(&body);
+                            return Ok(full);
+                        }
+                    }
+                    _ => continue,
+                }
+            }
+        }
+
+        fn request_reply(&mut self, request: &[u8]) -> Result<Vec<u8>, ComputerUseError> {
+            let sequence = self.send(request)?;
+            self.reply(sequence)
+        }
+
+        fn intern_atom(&mut self, name: &str) -> Result<u32, ComputerUseError> {
+            let mut request = vec![OP_INTERN_ATOM, 1];
+            let length = (2 + (name.len() + pad4(name.len())) / 4) as u16;
+            request.extend_from_slice(&length.to_le_bytes());
+            request.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            request.extend_from_slice(&[0, 0]);
+            request.extend_from_slice(name.as_bytes());
+            request.resize(request.len() + pad4(name.len()), 0);
+            let reply = self.request_reply(&request)?;
+            Ok(u32::from_le_bytes([
+                reply[8], reply[9], reply[10], reply[11],
+            ]))
+        }
+
+        fn get_property(&mut self, window: u32, property: u32) -> Option<Vec<u8>> {
+            let mut request = vec![OP_GET_PROPERTY, 0];
+            request.extend_from_slice(&6u16.to_le_bytes());
+            request.extend_from_slice(&window.to_le_bytes());
+            request.extend_from_slice(&property.to_le_bytes());
+            request.extend_from_slice(&0u32.to_le_bytes()); // AnyPropertyType
+            request.extend_from_slice(&0u32.to_le_bytes()); // offset
+            request.extend_from_slice(&256u32.to_le_bytes()); // length (4-byte units)
+            let reply = self.request_reply(&request).ok()?;
+            let format = reply[1];
+            if format == 0 {
+                return None;
+            }
+            let value_len =
+                u32::from_le_bytes([reply[16], reply[17], reply[18], reply[19]]) as usize;
+            let bytes = value_len * (format as usize / 8);
+            Some(reply[32..32 + bytes.min(reply.len() - 32)].to_vec())
+        }
+
+        fn fake_input(
+            &mut self,
+            event_type: u8,
+            detail: u8,
+            point: Option<PhysicalPoint>,
+        ) -> Result<(), ComputerUseError> {
+            let mut request = vec![self.xtest_opcode, 2];
+            request.extend_from_slice(&9u16.to_le_bytes());
+            request.push(event_type);
+            request.push(detail);
+            request.extend_from_slice(&[0, 0]);
+            request.extend_from_slice(&0u32.to_le_bytes()); // CurrentTime
+            request.extend_from_slice(&self.root.to_le_bytes());
+            request.extend_from_slice(&[0u8; 8]);
+            let (x, y) = point.map(|p| (p.x as i16, p.y as i16)).unwrap_or((0, 0));
+            request.extend_from_slice(&x.to_le_bytes());
+            request.extend_from_slice(&y.to_le_bytes());
+            request.extend_from_slice(&[0u8; 8]);
+            debug_assert_eq!(request.len(), 36);
+            self.send(&request)?;
+            Ok(())
+        }
+
+        fn warp(&mut self, point: PhysicalPoint) -> Result<(), ComputerUseError> {
+            let mut request = vec![OP_WARP_POINTER, 0];
+            request.extend_from_slice(&6u16.to_le_bytes());
+            request.extend_from_slice(&0u32.to_le_bytes()); // src None
+            request.extend_from_slice(&self.root.to_le_bytes());
+            for value in [0i16, 0, 0, 0, point.x as i16, point.y as i16] {
+                request.extend_from_slice(&value.to_le_bytes());
+            }
+            self.send(&request)?;
+            Ok(())
+        }
+
+        fn keyboard(&mut self) -> Result<&(u8, Vec<Vec<u32>>), ComputerUseError> {
+            if self.keyboard.is_none() {
+                let count = self.max_keycode - self.min_keycode + 1;
+                // Wire shape: opcode, pad, length, first-keycode,
+                // count, pad (verified against Xvfb; first-keycode
+                // in byte 1 earns BadValue).
+                let mut request = vec![OP_GET_KEYBOARD_MAPPING, 0];
+                request.extend_from_slice(&2u16.to_le_bytes());
+                request.push(self.min_keycode);
+                request.push(count);
+                request.extend_from_slice(&[0, 0]);
+                let reply = self.request_reply(&request)?;
+                let per = reply[1] as usize;
+                if per == 0 || per > 16 || reply.len() < 32 + count as usize * per * 4 {
+                    return Err(fail(format!(
+                        "X11 keyboard mapping reply is malformed (per {per}, {} bytes); failing closed",
+                        reply.len()
+                    )));
+                }
+                let mut rows = Vec::with_capacity(count as usize);
+                for index in 0..count as usize {
+                    let mut row = Vec::with_capacity(per);
+                    for slot in 0..per {
+                        let at = 32 + (index * per + slot) * 4;
+                        row.push(u32::from_le_bytes([
+                            reply[at],
+                            reply[at + 1],
+                            reply[at + 2],
+                            reply[at + 3],
+                        ]));
+                    }
+                    rows.push(row);
+                }
+                self.keyboard = Some((self.min_keycode, rows));
+            }
+            Ok(self.keyboard.as_ref().expect("keyboard just loaded"))
+        }
+
+        /// Keycode + shift requirement for a keysym.
+        fn keycode_for(&mut self, keysym: u32) -> Result<(u8, bool), ComputerUseError> {
+            let (min, rows) = self.keyboard()?.clone();
+            for (index, row) in rows.iter().enumerate() {
+                if row.first() == Some(&keysym) {
+                    return Ok((min + index as u8, false));
+                }
+            }
+            for (index, row) in rows.iter().enumerate() {
+                if row.get(1) == Some(&keysym) {
+                    return Ok((min + index as u8, true));
+                }
+            }
+            Err(fail(format!(
+                "keysym {keysym:#x} has no keycode on this X11 keyboard; refusing to guess"
+            )))
+        }
+
+        fn press_keysym(
+            &mut self,
+            keysym: u32,
+            down: bool,
+            shift_held: &mut bool,
+        ) -> Result<(), ComputerUseError> {
+            let (keycode, needs_shift) = self.keycode_for(keysym)?;
+            if needs_shift && down && !*shift_held {
+                let (shift_code, _) = self.keycode_for(0xFFE1)?;
+                self.fake_input(EVENT_KEY_PRESS, shift_code, None)?;
+                *shift_held = true;
+            }
+            self.fake_input(
+                if down {
+                    EVENT_KEY_PRESS
+                } else {
+                    EVENT_KEY_RELEASE
+                },
+                keycode,
+                None,
+            )?;
+            if needs_shift && !down && *shift_held {
+                let (shift_code, _) = self.keycode_for(0xFFE1)?;
+                self.fake_input(EVENT_KEY_RELEASE, shift_code, None)?;
+                *shift_held = false;
+            }
+            Ok(())
+        }
+    }
+
+    /// Parse `DISPLAY` into (host, display number).
+    fn parse_display(value: &str) -> Option<(String, u32)> {
+        let (host, rest) = value.rsplit_once(':')?;
+        let number: u32 = rest.split('.').next()?.parse().ok()?;
+        Some((host.to_string(), number))
+    }
+
+    /// MIT-MAGIC-COOKIE-1 from `~/.Xauthority` for this display,
+    /// when present. Absent/unparseable means try without auth
+    /// (the common local/Xvfb case); the server decides.
+    fn xauthority_cookie(display: u32) -> Option<Vec<u8>> {
+        let home = std::env::var_os("HOME")?;
+        let path = std::env::var_os("XAUTHORITY")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(home).join(".Xauthority"));
+        let data = std::fs::read(path).ok()?;
+        let mut at = 0usize;
+        let read_u16 = |data: &[u8], at: &mut usize| -> Option<usize> {
+            let value = u16::from_be_bytes([*data.get(*at)?, *data.get(*at + 1)?]) as usize;
+            *at += 2;
+            Some(value)
+        };
+        let read_bytes = |data: &[u8], at: &mut usize| -> Option<Vec<u8>> {
+            let len = read_u16(data, at)?;
+            let bytes = data.get(*at..*at + len)?.to_vec();
+            *at += len;
+            Some(bytes)
+        };
+        while at < data.len() {
+            let _family = read_u16(&data, &mut at)?;
+            let _address = read_bytes(&data, &mut at)?;
+            let number = read_bytes(&data, &mut at)?;
+            let name = read_bytes(&data, &mut at)?;
+            let cookie = read_bytes(&data, &mut at)?;
+            if name == b"MIT-MAGIC-COOKIE-1"
+                && (number == display.to_string().as_bytes() || number.is_empty())
+            {
+                return Some(cookie);
+            }
+        }
+        None
+    }
+
+    pub struct X11Driver {
+        conn: RefCell<Conn>,
+    }
+
+    impl X11Driver {
+        pub fn connect_from_env() -> Result<Self, ComputerUseError> {
+            let display = std::env::var("DISPLAY").map_err(|_| {
+                fail("live computer-use on Linux needs an X11 DISPLAY (Wayland has no XTEST surface); none is set, failing closed")
+            })?;
+            Self::connect(&display)
+        }
+
+        pub fn connect(display: &str) -> Result<Self, ComputerUseError> {
+            let (host, number) = parse_display(display)
+                .ok_or_else(|| fail(format!("unparseable DISPLAY `{display}`; failing closed")))?;
+            let mut stream = if host.is_empty() || host == "unix" {
+                Stream::Unix(
+                    UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).map_err(|e| {
+                        fail(format!("cannot connect to X11 display {display}: {e}"))
+                    })?,
+                )
+            } else {
+                Stream::Tcp(
+                    std::net::TcpStream::connect((host.as_str(), 6000 + number as u16)).map_err(
+                        |e| fail(format!("cannot connect to X11 display {display}: {e}")),
+                    )?,
+                )
+            };
+            match &stream {
+                Stream::Unix(s) => {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
+                }
+                Stream::Tcp(s) => {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
+                }
+            }
+            let cookie = xauthority_cookie(number);
+            let (auth_name, auth_data): (&[u8], &[u8]) = match &cookie {
+                Some(cookie) => (b"MIT-MAGIC-COOKIE-1", cookie.as_slice()),
+                None => (b"", b""),
+            };
+            let mut setup = vec![b'l', 0];
+            setup.extend_from_slice(&11u16.to_le_bytes());
+            setup.extend_from_slice(&0u16.to_le_bytes());
+            setup.extend_from_slice(&(auth_name.len() as u16).to_le_bytes());
+            setup.extend_from_slice(&(auth_data.len() as u16).to_le_bytes());
+            setup.extend_from_slice(&[0, 0]);
+            setup.extend_from_slice(auth_name);
+            setup.resize(setup.len() + pad4(auth_name.len()), 0);
+            setup.extend_from_slice(auth_data);
+            setup.resize(setup.len() + pad4(auth_data.len()), 0);
+            stream
+                .write_all(&setup)
+                .and_then(|()| stream.flush())
+                .map_err(|e| fail(format!("X11 setup write failed: {e}")))?;
+            let mut head = [0u8; 8];
+            stream
+                .read_exact(&mut head)
+                .map_err(|e| fail(format!("X11 setup read failed: {e}")))?;
+            if head[0] != 1 {
+                let reason_len = head[1] as usize;
+                let extra = u16::from_le_bytes([head[6], head[7]]) as usize * 4;
+                let mut reason = vec![0u8; extra];
+                let _ = stream.read_exact(&mut reason);
+                return Err(fail(format!(
+                    "X11 display {display} refused the connection: {}",
+                    String::from_utf8_lossy(&reason[..reason_len.min(reason.len())])
+                )));
+            }
+            let extra = u16::from_le_bytes([head[6], head[7]]) as usize * 4;
+            let mut body = vec![0u8; extra];
+            stream
+                .read_exact(&mut body)
+                .map_err(|e| fail(format!("X11 setup body read failed: {e}")))?;
+            // Setup body: release(4) rid-base(4) rid-mask(4)
+            // motion(4) vendor-len(2) max-req(2) roots(1) formats(1)
+            // image-order(1) bitmap-order(1) scanline-unit(1)
+            // scanline-pad(1) min-keycode(1) max-keycode(1) pad(4),
+            // then vendor padded, formats*8, then roots.
+            if body.len() < 32 {
+                return Err(fail("X11 setup reply too short"));
+            }
+            let vendor_len = u16::from_le_bytes([body[16], body[17]]) as usize;
+            let roots = body[20] as usize;
+            let formats = body[21] as usize;
+            let min_keycode = body[26];
+            let max_keycode = body[27];
+            if roots == 0 {
+                return Err(fail("X11 display has no screens"));
+            }
+            let root_at = 32 + vendor_len + pad4(vendor_len) + formats * 8;
+            if body.len() < root_at + 40 {
+                return Err(fail("X11 setup root truncated"));
+            }
+            let root = u32::from_le_bytes([
+                body[root_at],
+                body[root_at + 1],
+                body[root_at + 2],
+                body[root_at + 3],
+            ]);
+            let width = u16::from_le_bytes([body[root_at + 20], body[root_at + 21]]);
+            let height = u16::from_le_bytes([body[root_at + 22], body[root_at + 23]]);
+            let mut conn = Conn {
+                stream,
+                sequence: 0,
+                root,
+                width,
+                height,
+                min_keycode,
+                max_keycode,
+                xtest_opcode: 0,
+                keyboard: None,
+            };
+            // XTEST is mandatory for live input; absent means fail
+            // closed, never a synthetic-event fallback apps ignore.
+            let name = b"XTEST";
+            let mut request = vec![OP_QUERY_EXTENSION, 0];
+            request.extend_from_slice(
+                &((2 + (name.len() + pad4(name.len())) / 4) as u16).to_le_bytes(),
+            );
+            request.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            request.extend_from_slice(&[0, 0]);
+            request.extend_from_slice(name);
+            request.resize(request.len() + pad4(name.len()), 0);
+            let reply = conn.request_reply(&request)?;
+            // QueryExtension reply: present at 8, major opcode at 9.
+            if reply[8] == 0 {
+                return Err(fail(
+                    "X11 display has no XTEST extension; live input fails closed",
+                ));
+            }
+            conn.xtest_opcode = reply[9];
+            Ok(Self {
+                conn: RefCell::new(conn),
+            })
+        }
+
+        fn click(
+            &self,
+            conn: &mut Conn,
+            button: MouseButton,
+            point: PhysicalPoint,
+        ) -> Result<(), ComputerUseError> {
+            let detail = match button {
+                MouseButton::Left => 1,
+                MouseButton::Middle => 2,
+                MouseButton::Right => 3,
+            };
+            conn.warp(point)?;
+            conn.fake_input(EVENT_BUTTON_PRESS, detail, Some(point))?;
+            conn.fake_input(EVENT_BUTTON_RELEASE, detail, Some(point))
+        }
+    }
+
+    impl DesktopDriver for X11Driver {
+        fn capture_screenshot(&mut self) -> Result<ScreenshotFrame, ComputerUseError> {
+            let mut conn = self.conn.borrow_mut();
+            let (root, width, height) = (conn.root, conn.width, conn.height);
+            let mut request = vec![OP_GET_IMAGE, 2]; // ZPixmap
+            request.extend_from_slice(&5u16.to_le_bytes());
+            request.extend_from_slice(&root.to_le_bytes());
+            request.extend_from_slice(&0i16.to_le_bytes());
+            request.extend_from_slice(&0i16.to_le_bytes());
+            request.extend_from_slice(&width.to_le_bytes());
+            request.extend_from_slice(&height.to_le_bytes());
+            request.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            let reply = conn.request_reply(&request)?;
+            let depth = reply[1];
+            if depth != 24 && depth != 32 {
+                return Err(fail(format!(
+                    "X11 capture depth {depth} is not 24/32; failing closed"
+                )));
+            }
+            let pixels = &reply[32..];
+            let expected = width as usize * height as usize * 4;
+            if pixels.len() < expected {
+                return Err(fail(format!(
+                    "X11 capture returned {} of {expected} pixel bytes",
+                    pixels.len()
+                )));
+            }
+            let mut bgra = pixels[..expected].to_vec();
+            for alpha in bgra.iter_mut().skip(3).step_by(4) {
+                *alpha = 255;
+            }
+            Ok(ScreenshotFrame {
+                width: width as u32,
+                height: height as u32,
+                bytes: bmp_encode(width as u32, height as u32, &bgra),
+            })
+        }
+
+        fn execute_action(&mut self, action: &ComputerAction) -> Result<(), ComputerUseError> {
+            self.execute_physical(action, None, None)
+        }
+
+        fn execute_physical(
+            &mut self,
+            action: &ComputerAction,
+            primary: Option<PhysicalPoint>,
+            secondary: Option<PhysicalPoint>,
+        ) -> Result<(), ComputerUseError> {
+            let mut conn = self.conn.borrow_mut();
+            match action {
+                ComputerAction::Screenshot => Ok(()),
+                ComputerAction::Move { .. } => conn.warp(require_point(primary, action)?),
+                ComputerAction::Click { button, .. } => {
+                    let point = require_point(primary, action)?;
+                    self.click(&mut conn, *button, point)
+                }
+                ComputerAction::DoubleClick { button, .. } => {
+                    let point = require_point(primary, action)?;
+                    self.click(&mut conn, *button, point)?;
+                    self.click(&mut conn, *button, point)
+                }
+                ComputerAction::Drag { .. } => {
+                    let from = require_point(primary, action)?;
+                    let to = require_point(secondary, action)?;
+                    conn.warp(from)?;
+                    conn.fake_input(EVENT_BUTTON_PRESS, 1, Some(from))?;
+                    for step in 1..=10 {
+                        let point = PhysicalPoint {
+                            x: from.x + (to.x - from.x) * step / 10,
+                            y: from.y + (to.y - from.y) * step / 10,
+                        };
+                        conn.warp(point)?;
+                        conn.fake_input(EVENT_MOTION, 0, Some(point))?;
+                    }
+                    conn.fake_input(EVENT_BUTTON_RELEASE, 1, Some(to))
+                }
+                ComputerAction::Scroll { dx, dy, .. } => {
+                    let point = require_point(primary, action)?;
+                    let vertical = scroll_notches(*dy).ok_or_else(|| {
+                        fail(format!(
+                            "live scroll dy {dy} exceeds the 1000-notch live cap"
+                        ))
+                    })?;
+                    let horizontal = scroll_notches(*dx).ok_or_else(|| {
+                        fail(format!(
+                            "live scroll dx {dx} exceeds the 1000-notch live cap"
+                        ))
+                    })?;
+                    conn.warp(point)?;
+                    // X11 wheel buttons: 4 up, 5 down, 6 left, 7 right.
+                    let wheel = |conn: &mut Conn, button: u8, count: i32| {
+                        for _ in 0..count {
+                            conn.fake_input(EVENT_BUTTON_PRESS, button, Some(point))?;
+                            conn.fake_input(EVENT_BUTTON_RELEASE, button, Some(point))?;
+                        }
+                        Ok::<(), ComputerUseError>(())
+                    };
+                    if vertical > 0 {
+                        wheel(&mut conn, 5, vertical)?;
+                    } else if vertical < 0 {
+                        wheel(&mut conn, 4, -vertical)?;
+                    }
+                    if horizontal > 0 {
+                        wheel(&mut conn, 7, horizontal)?;
+                    } else if horizontal < 0 {
+                        wheel(&mut conn, 6, -horizontal)?;
+                    }
+                    Ok(())
+                }
+                ComputerAction::Keypress { keys } => {
+                    let mut keysyms = Vec::with_capacity(keys.len());
+                    for key in keys {
+                        keysyms.push(key_name_to_keysym(key).ok_or_else(|| {
+                            fail(format!(
+                                "unmapped key name `{key}` for X11 live input; refusing to guess"
+                            ))
+                        })?);
+                    }
+                    let mut shift_held = false;
+                    for keysym in &keysyms {
+                        conn.press_keysym(*keysym, true, &mut shift_held)?;
+                    }
+                    for keysym in keysyms.iter().rev() {
+                        conn.press_keysym(*keysym, false, &mut shift_held)?;
+                    }
+                    Ok(())
+                }
+                ComputerAction::Type { text } => {
+                    let mut shift_held = false;
+                    for ch in text.chars() {
+                        let keysym = match ch {
+                            '\n' | '\r' => 0xFF0D,
+                            '\t' => 0xFF09,
+                            c if c.is_ascii_graphic() || c == ' ' => c as u32,
+                            c => {
+                                return Err(fail(format!(
+                                    "X11 live type cannot map character {c:?} to a keysym; failing closed instead of typing a guess"
+                                )));
+                            }
+                        };
+                        conn.press_keysym(keysym, true, &mut shift_held)?;
+                        conn.press_keysym(keysym, false, &mut shift_held)?;
+                    }
+                    Ok(())
+                }
+                ComputerAction::Wait { ms } => {
+                    std::thread::sleep(Duration::from_millis(*ms));
+                    Ok(())
+                }
+                ComputerAction::Takeover { .. } => Ok(()),
+            }
+        }
+
+        fn active_target(&self) -> TargetContext {
+            let unknown = TargetContext {
+                app_name: String::new(),
+                window_title: String::new(),
+                domain: None,
+                field_hint: None,
+                is_password_or_payment: false,
+            };
+            let mut conn = self.conn.borrow_mut();
+            let mut request = vec![OP_GET_INPUT_FOCUS, 0];
+            request.extend_from_slice(&1u16.to_le_bytes());
+            let Ok(reply) = conn.request_reply(&request) else {
+                return unknown;
+            };
+            let focus = u32::from_le_bytes([reply[8], reply[9], reply[10], reply[11]]);
+            // None (0), PointerRoot (1), and the root window itself
+            // prove no focused app window.
+            if focus <= 1 || focus == conn.root {
+                return unknown;
+            }
+            let title = conn
+                .intern_atom("_NET_WM_NAME")
+                .ok()
+                .and_then(|atom| conn.get_property(focus, atom))
+                .or_else(|| conn.get_property(focus, ATOM_WM_NAME))
+                .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+                .unwrap_or_default();
+            let app_name = conn
+                .get_property(focus, ATOM_WM_CLASS)
+                .map(|bytes| {
+                    let parts: Vec<String> = bytes
+                        .split(|b| *b == 0)
+                        .filter(|part| !part.is_empty())
+                        .map(|part| String::from_utf8_lossy(part).to_string())
+                        .collect();
+                    // WM_CLASS is "instance\0class\0"; the class is
+                    // the stable app identity.
+                    parts
+                        .get(1)
+                        .or_else(|| parts.first())
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            TargetContext {
+                app_name,
+                window_title: title,
+                domain: None,
+                field_hint: None,
+                is_password_or_payment: false,
+            }
+        }
+
+        fn screen_bounds(&self) -> ScreenRect {
+            let conn = self.conn.borrow();
+            ScreenRect {
+                x: 0.0,
+                y: 0.0,
+                width: conn.width as f64,
+                height: conn.height as f64,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::computer_use::DryRunDriver;
+
+    fn target(app: &str, title: &str) -> TargetContext {
+        TargetContext {
+            app_name: app.to_string(),
+            window_title: title.to_string(),
+            domain: None,
+            field_hint: None,
+            is_password_or_payment: false,
+        }
+    }
+
+    fn enable(apps: &[&str]) -> LiveEnable {
+        LiveEnable {
+            enabled: true,
+            allowed_apps: apps.iter().map(|a| a.to_string()).collect(),
+            approver: "test".to_string(),
+            session_id: "test-session".to_string(),
+            ..LiveEnable::default()
+        }
+    }
+
+    fn click() -> Vec<ComputerAction> {
+        vec![ComputerAction::Click {
+            button: MouseButton::Left,
+            x: 10.0,
+            y: 20.0,
+        }]
+    }
+
+    #[test]
+    fn live_refuses_without_explicit_enable_or_allowlist() {
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        let aborted = AtomicBool::new(false);
+        let err = run_live_batch(
+            &mut driver,
+            &LiveEnable::default(),
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--enable-live"), "{err}");
+        assert!(driver.executed.is_empty() && driver.captures == 0);
+
+        let no_apps = LiveEnable {
+            enabled: true,
+            ..LiveEnable::default()
+        };
+        let err = run_live_batch(
+            &mut driver,
+            &no_apps,
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("allowlist"), "{err}");
+        assert!(driver.executed.is_empty() && driver.captures == 0);
+    }
+
+    #[test]
+    fn live_refuses_unknown_mismatched_and_unlisted_focus() {
+        let aborted = AtomicBool::new(false);
+        // Unknown focus: driver cannot prove what is focused.
+        let mut driver = DryRunDriver::new(target("", ""));
+        let report = run_live_batch(
+            &mut driver,
+            &enable(&["notepad"]),
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.verdict, "denied");
+        assert!(
+            report.reasons[0].contains("unknown"),
+            "{:?}",
+            report.reasons
+        );
+        assert!(driver.executed.is_empty() && driver.captures == 0);
+
+        // Claimed app != focused app.
+        let mut driver = DryRunDriver::new(target("browser", "example"));
+        let report = run_live_batch(
+            &mut driver,
+            &enable(&["notepad", "browser"]),
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.verdict, "denied");
+        assert!(
+            report.reasons[0].contains("does not match"),
+            "{:?}",
+            report.reasons
+        );
+        assert!(driver.executed.is_empty());
+
+        // Focused app not allowlisted.
+        let mut driver = DryRunDriver::new(target("browser", "example"));
+        let report = run_live_batch(
+            &mut driver,
+            &enable(&["notepad"]),
+            &target("browser", "example"),
+            &click(),
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.verdict, "denied");
+        assert!(
+            report.reasons[0].contains("allowlist"),
+            "{:?}",
+            report.reasons
+        );
+        assert!(driver.executed.is_empty());
+    }
+
+    #[test]
+    fn live_sensitive_target_takeover_never_executes_or_screenshots() {
+        let aborted = AtomicBool::new(false);
+        for claimed in [
+            TargetContext {
+                is_password_or_payment: true,
+                ..target("browser", "sign in")
+            },
+            target("browser", "enter your password"),
+        ] {
+            let mut driver = DryRunDriver::new(target("browser", "sign in"));
+            let actions = vec![
+                ComputerAction::Screenshot,
+                ComputerAction::Type {
+                    text: "hunter2".to_string(),
+                },
+            ];
+            let report = run_live_batch(
+                &mut driver,
+                &enable(&["browser"]),
+                &claimed,
+                &actions,
+                &aborted,
+            )
+            .unwrap();
+            assert_eq!(report.verdict, "takeover_required");
+            assert_eq!(report.batch.executed, 0);
+            assert!(
+                driver.executed.is_empty(),
+                "no typing into credential fields"
+            );
+            assert_eq!(driver.captures, 0, "no screenshot of a sensitive surface");
+        }
+    }
+
+    #[test]
+    fn live_happy_path_receipts_indicator_and_audit() {
+        let dir = std::env::temp_dir().join(format!("va-cu-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let indicator = dir.join("computer_use_live.json");
+        let audit = dir.join("computer_use_audit.jsonl");
+        let mut enable = enable(&["notepad"]);
+        enable.indicator_path = Some(indicator.clone());
+        enable.audit_path = Some(audit.clone());
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        let actions = vec![
+            ComputerAction::Screenshot,
+            ComputerAction::Click {
+                button: MouseButton::Left,
+                x: 10.0,
+                y: 20.0,
+            },
+            ComputerAction::Type {
+                text: "hello".to_string(),
+            },
+        ];
+        let aborted = AtomicBool::new(false);
+        let report = run_live_batch(
+            &mut driver,
+            &enable,
+            &target("notepad", "notes"),
+            &actions,
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.verdict, "allowed");
+        assert_eq!(report.batch.executed, 3);
+        assert_eq!(report.batch.verified_count, 3);
+        assert_eq!(report.actual_target.app_name, "notepad");
+        // Before/after hashes bracket the mutating actions.
+        let click_entry = &report.batch.audit[1];
+        assert!(click_entry.before_hash.is_some() && click_entry.after_hash.is_some());
+        assert_ne!(click_entry.before_hash, click_entry.after_hash);
+        // Indicator ends stopped; audit is appended and redacted.
+        let status = std::fs::read_to_string(&indicator).unwrap();
+        assert!(status.contains("\"stopped\""), "{status}");
+        let audit_text = std::fs::read_to_string(&audit).unwrap();
+        assert_eq!(audit_text.lines().count(), 3);
+        assert!(
+            !audit_text.contains("hello"),
+            "typed text redacted: {audit_text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_emergency_stop_file_trips_kill_switch() {
+        let dir = std::env::temp_dir().join(format!("va-cu-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stop = dir.join("STOP");
+        std::fs::write(&stop, "stop").unwrap();
+        let mut enable = enable(&["notepad"]);
+        enable.stop_file = Some(stop);
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        let aborted = AtomicBool::new(false);
+        let report = run_live_batch(
+            &mut driver,
+            &enable,
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.batch.stopped_reason.as_deref(), Some("aborted"));
+        assert_eq!(report.batch.executed, 0);
+        assert!(driver.executed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_tables_and_bmp_and_scroll_caps() {
+        assert_eq!(key_name_to_vk("ctrl"), Some(0x11));
+        assert_eq!(key_name_to_vk("Control"), Some(0x11));
+        assert_eq!(key_name_to_vk("a"), Some(0x41));
+        assert_eq!(key_name_to_vk("f5"), Some(0x74));
+        assert_eq!(key_name_to_vk("banana"), None);
+        assert_eq!(key_name_to_keysym("enter"), Some(0xFF0D));
+        assert_eq!(key_name_to_keysym("A"), Some(0x41));
+        assert_eq!(key_name_to_keysym("banana"), None);
+        assert_eq!(scroll_notches(3.0), Some(3));
+        assert_eq!(scroll_notches(-2.4), Some(-2));
+        assert_eq!(scroll_notches(100_000.0), None);
+        assert_eq!(scroll_notches(f64::NAN), None);
+        let bmp = bmp_encode(2, 1, &[1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(bmp.len(), 54 + 8);
+        assert_eq!(u32::from_le_bytes([bmp[2], bmp[3], bmp[4], bmp[5]]), 62);
+    }
+}

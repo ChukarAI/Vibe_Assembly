@@ -9,7 +9,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](LICENSE)
 
 
-**v2.9.0 is the current release — the harness release: model-aware task sizing by coder strength tier, a live dependency graph that makes deterministic decisions (blast radius, test selection, ranked repomap), atomic multi-file steps, and a fixed-fixture eval with prompt-byte accounting. On `main`, unreleased, the 3.0.0 surface work is landing for the 1 Jan 2027 launch: desktop Chat mode (beta) beside Agent mode, an optional Vibe Local endpoint that is offered, never silently added (Assembly works fully without it, free APIs first), and a local-first sync bundle (beta) for moving conversations between devices — on top of a harness now dogfood-proven on real tasks. The agent binary (`vibe-assembly-agent`, MCP-first) ships alongside the human desktop GUI and CLI under one shared version. Pure Rust, zero new dependencies. Computer Use remains dry-run only: no mouse or keyboard input injection exists yet. Draft notes: [`.ai/release-notes-v3.0.0.md`](.ai/release-notes-v3.0.0.md).**
+**v2.9.0 is the current release — the harness release: model-aware task sizing by coder strength tier, a live dependency graph that makes deterministic decisions (blast radius, test selection, ranked repomap), atomic multi-file steps, and a fixed-fixture eval with prompt-byte accounting. On `main`, unreleased, the 3.0.0 surface work is landing for the 1 Jan 2027 launch: desktop Chat mode (beta) beside Agent mode, an optional Vibe Local endpoint that is offered, never silently added (Assembly works fully without it, free APIs first), and a local-first sync bundle (beta) for moving conversations between devices — on top of a harness now dogfood-proven on real tasks. The agent binary (`vibe-assembly-agent`, MCP-first) ships alongside the human desktop GUI and CLI under one shared version. Pure Rust, zero new dependencies. Computer Use is dry-run by default; live OS input (ADR-200) runs only behind an explicit per-session enable plus an app allowlist, with the focused window proven before anything is injected (Windows driver compile-checked, live Windows trial pending; Linux X11 trial-verified on Xvfb; macOS/Wayland fail closed). Draft notes: [`.ai/release-notes-v3.0.0.md`](.ai/release-notes-v3.0.0.md).**
 
 Vibe Assembly lets small, focused agents build and maintain large software
 projects without exhausting a single chat context. Roles communicate through a
@@ -316,10 +316,10 @@ are capped at 60 fps and idle state burns zero frames. Windows reduced-motion pr
 
 This phase is **visual-only**. It contains no `SendInput`, mouse synthesis, or
 keyboard synthesis. The Phase 3–4 protocol and safety foundation ships in
-the next section (dry-run only); live input injection and the Phase 5
-screenshot transcript stream are not implemented yet.
+the next section; live input injection (ADR-200) is described there. The
+Phase 5 screenshot transcript stream is not implemented yet.
 
-### Computer Use action protocol & safety core (Phases 3–4, dry-run only)
+### Computer Use action protocol, safety core & live input (Phases 3–4 + ADR-200)
 
 `va-harness::computer_use` implements the Computer Use action protocol and
 fail-closed safety policy from `DEEP_RESEARCH_COMPUTER_USE.md` as pure,
@@ -351,6 +351,35 @@ vibe-assembly computer-use policy --json
 # Validate + simulate a plan through the policy and the DryRunDriver
 vibe-assembly computer-use dry-run plan.json --json
 ```
+
+**Live input (ADR-200)** is real mouse/keyboard injection plus real
+screenshot capture, and it is off unless explicitly enabled for the
+session. The driver proves the actually-focused app/window first:
+unknown focus, a focused app that does not match the plan target, or
+an app outside the allowlist denies with zero execution; a
+password/payment target returns takeover with zero execution and zero
+screenshots. While live, `.ai/computer_use_live.json` states `live`
+(then `stopped`); creating `.ai/computer_use_stop` halts between
+actions; every mutating action is receipted with before/after
+screenshot hashes in `.ai/computer_use_audit.jsonl` (typed text
+redacted). Coordinates are physical pixels validated against the real
+screen; scroll deltas are wheel notches.
+
+```bash
+# Real OS input, this session only, one allowlisted app
+vibe-assembly computer-use live plan.json --enable-live --allow-app Notepad --json
+```
+
+Platform honesty: the Windows driver (`SendInput` + GDI capture,
+primary monitor) is compile-checked for `x86_64-pc-windows-msvc`; its
+live trial on a Windows host is still pending and is not claimed
+verified. The Linux driver speaks X11/XTEST directly (zero new
+dependencies) and is trial-verified against a harmless Xvfb target
+(screenshot/click/type/keypress/scroll/move received by the target
+window). macOS and Wayland have no live driver and fail closed;
+dry-run remains available everywhere. The MCP surface mirrors this as
+`vibe_assembly_computer_use_live` (`enable_live: true` plus
+`allowed_apps` required).
 
 A plan is either a bare array of actions, or an object with `target`,
 `actions`, `approved`, `scale`, `bounds`, and optional `policy` overrides
@@ -865,7 +894,7 @@ fallback chain — while per-role `max_tokens`, a per-call timeout knob, and a
 budget downgrade at 80% of the cost cap bound the run. Past runs teach the
 next plan through a run-experience section in the Boss prompt.
 
-The same surface exists as 26 MCP tools over stdio (`vibe-assembly-agent` with
+The same surface exists as 27 MCP tools over stdio (`vibe-assembly-agent` with
 no args, or `vibe-assembly mcp`); `tools/list` is a slim catalog (schema shape with machine-readable
 `minimum`/`maximum`/`default` kept, prose descriptions stripped) and
 `vibe_assembly_tool_detail` loads any tool's full description on demand
@@ -899,7 +928,8 @@ patching), `vibe_assembly_judge_diff` (deterministic diff gate),
 `vibe_assembly_propose_probe_compose` (propose-probe-compose step),
 `vibe_assembly_query_experience` (past-run experience lookup), and
 `vibe_assembly_computer_use_dry_run` (dry-run only, no OS input
-injection), plus the fixed
+injection), `vibe_assembly_computer_use_live` (real OS input, only
+with `enable_live: true` plus an app allowlist), plus the fixed
 `vibe_assembly_auto_combo` (now allocates from the real pool — live Router
 models, else `.ai/model_combo.txt`, plus Vibe Local when the Router is
 offline — and reports `source` + `models_available`) and

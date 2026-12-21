@@ -190,3 +190,41 @@ fn computer_use_dry_run_over_budget_wait_and_empty_batch_fail() {
     assert_eq!(value["verdict"], "denied");
     let _ = std::fs::remove_file(plan);
 }
+
+#[test]
+fn computer_use_live_refuses_without_explicit_enable() {
+    // ADR-200: dry-run is the default; live without --enable-live
+    // and --allow-app refuses before any driver exists.
+    let plan = write_plan(
+        "live-refused",
+        serde_json::json!({
+            "target": target(),
+            "actions": [{ "type": "click", "button": "left", "x": 10, "y": 10 }]
+        }),
+    );
+    for args in [
+        vec!["computer-use", "live", plan.to_str().unwrap()],
+        vec![
+            "computer-use",
+            "live",
+            plan.to_str().unwrap(),
+            "--enable-live",
+        ],
+        vec![
+            "computer-use",
+            "live",
+            plan.to_str().unwrap(),
+            "--allow-app",
+            "TestApp",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .output()
+            .expect("run vibe-assembly");
+        assert!(!output.status.success(), "args: {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--enable-live"), "stderr: {stderr}");
+    }
+    let _ = std::fs::remove_file(plan);
+}

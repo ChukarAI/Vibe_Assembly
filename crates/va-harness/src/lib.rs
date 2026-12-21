@@ -15,7 +15,9 @@
 //! * [`eval`] - harness eval: fixed fixtures, deterministic checks,
 //!   prompt-byte accounting (ADR-075).
 //! * [`computer_use`] - cross-platform Computer Use action protocol and
-//!   fail-closed safety policy core (dry-run only, no OS input injection).
+//!   fail-closed safety policy core (dry-run by default).
+//! * [`computer_use_live`] - live drivers (Windows SendInput/GDI,
+//!   Linux X11/XTEST) behind an explicit per-session enable (ADR-200).
 //! * [`baseline`] - gate baseline auto-detection (ADR-118): the canonical
 //!   check+test gate runs once before the first patch; pre-existing
 //!   failures are stated and excluded, new failures still fail.
@@ -32,6 +34,7 @@ pub mod chat_store;
 pub mod components;
 pub mod compress;
 pub mod computer_use;
+pub mod computer_use_live;
 pub mod diagnostics;
 pub mod edit_format;
 pub mod engine;

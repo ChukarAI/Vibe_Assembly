@@ -599,6 +599,15 @@ and the MCP-first agent binary.
   Measured on the local Router over two fixtures, four mixed
   boss/coder combinations passed 7/8 attempts; best measured
   39,386 prompt bytes per pass (small-n window measurement).
+- **Live computer-use (ADR-200):** real screenshot/click/type/
+  keypress/scroll/move behind an explicit per-session enable and
+  app allowlist (CLI `computer-use live --enable-live --allow-app`,
+  MCP `vibe_assembly_computer_use_live`), focused-window proof,
+  password/payment takeover with zero execution, visible live
+  indicator, emergency stop file, and before/after screenshot
+  receipts in the audit log. Windows `SendInput`/GDI driver
+  compile-checked (live Windows trial pending); Linux X11/XTEST
+  driver trial-verified on a harmless Xvfb target.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
@@ -646,8 +655,12 @@ and the MCP-first agent binary.
 - **Chat mode and sync are beta.** Chat awaits its on-device visual
   verdict; sync ships the bundle format without live transport or the
   phone app.
-- **Computer Use remains dry-run only** — protocol, safety policy, and
-  visual overlay exist; no OS input injection (`SendInput`) yet.
+- **Computer Use live input is opt-in per session** (ADR-200) —
+  dry-run is the default; live requires an explicit enable plus an
+  app allowlist, proves the focused window, and takes over on
+  password/payment targets. The Windows driver is compile-checked;
+  its live trial on a Windows host is still pending. Linux live is
+  X11-only (trial-verified on Xvfb); macOS/Wayland fail closed.
 - **Linux https fails closed by design** — direct https providers work
   on Windows through the OS WinHTTP TLS stack only; the Router path is
   plain http to a local endpoint.

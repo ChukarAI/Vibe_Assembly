@@ -34,6 +34,7 @@ use va_harness::computer_use::{
     DryRunDriver, PolicyDecision, SafetyPolicy, ScreenRect, ScreenshotScale, TargetContext,
     SENSITIVE_MARKERS,
 };
+use va_harness::computer_use_live::{live_driver, run_live_batch, LiveEnable};
 use va_harness::engine::{Engine, EngineError, StagnationPolicy};
 use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use va_harness::session::{ContextWindowConfig, NodeKind, Session};
@@ -438,6 +439,40 @@ enum ComputerUseCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Execute a JSON action batch with REAL OS input (ADR-200).
+    /// Dry-run is the default everywhere; live requires the explicit
+    /// per-session `--enable-live` plus at least one `--allow-app`,
+    /// the focused window must match the plan target and the
+    /// allowlist, sensitive (password/payment) targets take over
+    /// with zero execution, a status indicator is written to
+    /// `.ai/computer_use_live.json` while live, and creating the
+    /// stop file (default `.ai/computer_use_stop`) halts the batch
+    /// between actions. Coordinates are physical pixels (scale 1)
+    /// validated against the real screen. Plan format as dry-run;
+    /// `scale`/`bounds`/`policy` in the plan are refused here (the
+    /// live flags and the real screen govern).
+    Live {
+        /// Path to the plan JSON file
+        plan: PathBuf,
+        /// Explicit per-session enable for real OS input
+        #[arg(long)]
+        enable_live: bool,
+        /// App the batch may act on (repeatable, at least one)
+        #[arg(long = "allow-app")]
+        allow_app: Vec<String>,
+        /// Domain the batch may act on (repeatable)
+        #[arg(long = "allow-domain")]
+        allow_domain: Vec<String>,
+        /// Who enabled live control (recorded in the audit log)
+        #[arg(long, default_value = "cli")]
+        approver: String,
+        /// Emergency-stop file (creating it halts the batch)
+        #[arg(long)]
+        stop_file: Option<PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -668,7 +703,8 @@ fn real_main() -> ExitCode {
             return run_harness(&root, action);
         }
         Some(Command::ComputerUse { action }) => {
-            return run_computer_use(action);
+            let root = Workspace::discover(&start).unwrap_or(start);
+            return run_computer_use(&root, action);
         }
         Some(Command::Blocks { file }) => {
             return run_blocks(file);
@@ -3250,7 +3286,7 @@ fn run_profile(root: &Path, profile: Option<&str>, json: bool) -> ExitCode {
     }
 }
 
-fn run_computer_use(command: &ComputerUseCommand) -> ExitCode {
+fn run_computer_use(root: &Path, command: &ComputerUseCommand) -> ExitCode {
     match command {
         ComputerUseCommand::Policy { json } => {
             let policy = SafetyPolicy::default();
@@ -3272,7 +3308,7 @@ fn run_computer_use(command: &ComputerUseCommand) -> ExitCode {
                         },
                         "sensitive_markers": SENSITIVE_MARKERS,
                         "decisions": ["allowed", "needs_approval", "takeover_required", "denied"],
-                        "note": "Dry-run only: no OS input injection. Unknown apps/domains are denied by default; sensitive targets always require takeover."
+                        "note": "Dry-run by default. Live OS input (ADR-200) requires explicit per-session enable plus an app allowlist (computer-use live --enable-live --allow-app <app>); unknown apps/domains are denied by default; sensitive targets always require takeover."
                     }))
                     .unwrap_or_default()
                 );
@@ -3306,6 +3342,172 @@ fn run_computer_use(command: &ComputerUseCommand) -> ExitCode {
             ExitCode::SUCCESS
         }
         ComputerUseCommand::DryRun { plan, json } => run_computer_use_dry_run(plan, *json),
+        ComputerUseCommand::Live {
+            plan,
+            enable_live,
+            allow_app,
+            allow_domain,
+            approver,
+            stop_file,
+            json,
+        } => run_computer_use_live(
+            root,
+            plan,
+            *enable_live,
+            allow_app,
+            allow_domain,
+            approver,
+            stop_file.as_deref(),
+            *json,
+        ),
+    }
+}
+
+/// Live computer-use (ADR-200): explicit enable + allowlist or
+/// refusal before any driver is constructed; the harness gate
+/// then proves the focused window before injecting anything.
+#[allow(clippy::too_many_arguments)]
+fn run_computer_use_live(
+    root: &Path,
+    plan_path: &Path,
+    enable_live: bool,
+    allow_app: &[String],
+    allow_domain: &[String],
+    approver: &str,
+    stop_file: Option<&Path>,
+    json: bool,
+) -> ExitCode {
+    if !enable_live || allow_app.is_empty() {
+        eprintln!(
+            "❌ Live computer-use is off by default. Re-run with --enable-live --allow-app <app> for this session only; use `computer-use dry-run` to simulate without touching the OS."
+        );
+        return ExitCode::from(1);
+    }
+    const MAX_PLAN_BYTES: u64 = 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(plan_path) {
+        if meta.len() > MAX_PLAN_BYTES {
+            eprintln!(
+                "❌ Plan {} is {} bytes; the cap is {MAX_PLAN_BYTES}",
+                plan_path.display(),
+                meta.len()
+            );
+            return ExitCode::from(1);
+        }
+    }
+    let text = match std::fs::read_to_string(plan_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("❌ Cannot read plan {}: {e}", plan_path.display());
+            return ExitCode::from(1);
+        }
+    };
+    // Live plans state target + actions only; scale/bounds/policy
+    // belong to dry-run simulation and would misstate what governs.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Some(obj) = value.as_object() {
+            for key in obj.keys() {
+                if matches!(key.as_str(), "scale" | "bounds" | "policy") {
+                    eprintln!(
+                        "❌ Live plan field `{key}` is dry-run only; live coordinates are physical pixels validated against the real screen and the --allow-app flags govern"
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+    let plan = match parse_cu_plan(&text) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("❌ {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut driver = match live_driver() {
+        Ok(driver) => driver,
+        Err(e) => {
+            eprintln!("❌ {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let enable = LiveEnable {
+        enabled: true,
+        allowed_apps: allow_app.to_vec(),
+        allowed_domains: allow_domain.to_vec(),
+        approver: approver.to_string(),
+        session_id: format!("cli-{}", std::process::id()),
+        indicator_path: Some(root.join(".ai").join("computer_use_live.json")),
+        stop_file: Some(
+            stop_file
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| root.join(".ai").join("computer_use_stop")),
+        ),
+        audit_path: Some(root.join(".ai").join("computer_use_audit.jsonl")),
+    };
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+    let result = run_live_batch(&mut *driver, &enable, &plan.target, &plan.actions, &aborted);
+    match result {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "verdict": report.verdict,
+                        "reasons": report.reasons,
+                        "executed": report.batch.executed,
+                        "verified": report.batch.verified_count,
+                        "audit_entries": report.batch.audit.len(),
+                        "stopped_reason": report.batch.stopped_reason,
+                        "in_takeover": report.batch.in_takeover,
+                        "actual_target": {
+                            "app_name": report.actual_target.app_name,
+                            "window_title": report.actual_target.window_title,
+                        },
+                        "bounds": {
+                            "width": report.bounds.width,
+                            "height": report.bounds.height,
+                        },
+                        "dry_run": false
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!("Computer Use LIVE (real OS input)");
+                println!("  Verdict: {}", report.verdict);
+                for reason in &report.reasons {
+                    println!("  Reason: {reason}");
+                }
+                println!(
+                    "  Focused: {} / {}",
+                    report.actual_target.app_name, report.actual_target.window_title
+                );
+                println!(
+                    "  Executed: {} (verified: {})",
+                    report.batch.executed, report.batch.verified_count
+                );
+                if let Some(reason) = &report.batch.stopped_reason {
+                    println!("  Stopped: {reason}");
+                }
+            }
+            let stopped_early = matches!(
+                report.batch.stopped_reason.as_deref(),
+                Some(
+                    "duration_limit" | "cost_limit" | "verification_failed" | "aborted" | "denied"
+                )
+            ) || report
+                .batch
+                .stopped_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("driver_failed"));
+            if report.verdict == "denied" || stopped_early {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("❌ {e}");
+            ExitCode::from(1)
+        }
     }
 }
 

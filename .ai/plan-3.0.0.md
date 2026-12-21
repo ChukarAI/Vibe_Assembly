@@ -411,6 +411,8 @@ sync stays labelled beta and the bundle moves as a file.
   best B/pass 39,386 (boss gemini-flash-lite, code gpt-oss-120b).
   External nararouter promo not reachable from this host; proven
   as chain head + drop/failover only.
+- **Wave 115, DONE (ADR-200):** live computer-use (see scope
+  cuts). Slim tools/list 18,091 B, budget 19,000 measured.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a
@@ -441,7 +443,13 @@ Linux x86_64 + aarch64) follows GUI timing and stays open.
   labelled beta until phone Vibe Chat proves it end-to-end.
 - **Chat mode: beta label** if wave 26 lands without owner visual verdict on
   Windows; agent mode stays the proven surface.
-- Computer Use live injection stays out (dry-run only, as today).
+- Computer Use live injection: DONE wave 115 (ADR-200), owner
+  priority 2026-12-21, superseding the earlier dry-run-only cut.
+  Explicit per-session enable + allowlist, focused-window proof,
+  sensitive-target takeover, indicator + stop file, receipted
+  before/after. Windows compile-checked, live Windows trial
+  pending; Linux X11 Xvfb-trial-verified; macOS/Wayland fail
+  closed.
 
 ## Risks
 

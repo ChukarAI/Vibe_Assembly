@@ -99,6 +99,7 @@ use va_harness::computer_use::{
     parse_actions_value, parse_target_value, ComputerUseRunner, DryRunDriver, PolicyDecision,
     SafetyPolicy, ScreenRect, ScreenshotScale, TargetContext,
 };
+use va_harness::computer_use_live::{live_driver, run_live_batch, LiveEnable};
 use va_harness::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
 use va_harness::judge::{Judge, Verdict};
 use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
@@ -799,6 +800,53 @@ fn tool_catalog() -> Value {
             }
         }
     ]);
+    // ADR-200: the live computer-use tool reuses the dry-run
+    // actions/target schemas verbatim (cloned, never retyped) so
+    // the two surfaces cannot drift; only the enable/allowlist
+    // arguments and the physical-pixel semantics differ.
+    if let Some(entries) = catalog.as_array_mut() {
+        if let Some(dry) = entries
+            .iter()
+            .find(|e| e["name"].as_str() == Some("vibe_assembly_computer_use_dry_run"))
+            .cloned()
+        {
+            let mut actions = dry["inputSchema"]["properties"]["actions"].clone();
+            actions["description"] = json!("Ordered action batch (required, 1 to 50 actions; an empty or over-long batch is a denied verdict, not an error). Each item is one action object whose type fixes its exact key set. Coordinates are PHYSICAL screen pixels validated against the real display bounds; scroll dy/dx are wheel notches (positive dy scrolls down, live cap 1000 notches per axis); type/keypress never run on a password/payment target (takeover instead)");
+            let target = dry["inputSchema"]["properties"]["target"].clone();
+            entries.push(json!({
+                "name": "vibe_assembly_computer_use_live",
+                "description": "LIVE Computer Use (ADR-200): inject REAL OS mouse/keyboard input and capture real screenshots (Windows SendInput/GDI, Linux X11/XTEST; macOS/Wayland fail closed). Dry-run is the default everywhere: this tool refuses unless enable_live is true AND allowed_apps is a non-empty allowlist, the actually-focused window must match target.app_name and the allowlist (unknown/mismatched focus denies with zero execution), and a password/payment target returns takeover_required with zero execution and zero screenshots. While live, .ai/computer_use_live.json states live then stopped; creating .ai/computer_use_stop halts between actions; every mutating action is receipted with before/after screenshot hashes in .ai/computer_use_audit.jsonl (typed text redacted). Returns verdict allowed | takeover_required | denied with the proven focused target and screen bounds. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "actions": actions,
+                        "target": target,
+                        "enable_live": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Explicit per-session enable for real OS input (required, must be true, default false; false or omitted refuses and nothing touches the OS)"
+                        },
+                        "allowed_apps": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": { "type": "string" },
+                            "description": "App allowlist for this live session (required, at least one; the focused app must match an entry exactly, case-insensitive)"
+                        },
+                        "allowed_domains": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional domain allowlist when the target names a domain"
+                        },
+                        "approver": {
+                            "type": "string",
+                            "description": "Who enabled live control, recorded in the audit log (optional)"
+                        }
+                    },
+                    "required": ["actions", "target", "enable_live", "allowed_apps"]
+                }
+            }));
+        }
+    }
     // ADR-179: unknown arguments are refused server-side
     // (`validate_tool_args`), so the advertised schema says so.
     if let Some(entries) = catalog.as_array_mut() {
@@ -1205,6 +1253,9 @@ fn tool_summary(name: &str) -> &'static str {
         }
         "vibe_assembly_computer_use_dry_run" => {
             "Dry-run a Computer Use batch against the fail-closed safety policy; never touches the OS."
+        }
+        "vibe_assembly_computer_use_live" => {
+            "LIVE Computer Use: real OS input, only with enable_live:true + allowed_apps; focused window must match; sensitive targets take over. [workspace]"
         }
         "vibe_assembly_chat_list" => "List persisted chats, newest first. [workspace]",
         "vibe_assembly_chat_show" => "Show one persisted chat by id. [workspace]",
@@ -1627,6 +1678,7 @@ fn mcp_tool_requires_workspace(name: &str, args: &Value) -> bool {
         | "vibe_assembly_tournament_step"
         | "vibe_assembly_propose_probe_compose"
         | "vibe_assembly_query_experience"
+        | "vibe_assembly_computer_use_live"
         | "vibe_assembly_chat_list"
         | "vibe_assembly_chat_show"
         | "vibe_assembly_chat_ask"
@@ -3466,6 +3518,114 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 "isError": false
             }))
         }
+        "vibe_assembly_computer_use_live" => {
+            let r = workspace_root(root, start, name)?;
+            let actions_value = args.get("actions").cloned().ok_or_else(
+                || json!({"code": -32602, "message": "Missing required argument `actions`"}),
+            )?;
+            let actions = parse_actions_value(&actions_value).map_err(
+                |e| json!({"code": -32602, "message": format!("Invalid `actions`: {e}")}),
+            )?;
+            let target: TargetContext = match args.get("target") {
+                Some(t) => parse_target_value(t).map_err(
+                    |e| json!({"code": -32602, "message": format!("Invalid `target`: {e}")}),
+                )?,
+                None => {
+                    return Err(
+                        json!({"code": -32602, "message": "Missing required argument `target` (the claimed focused app/window; live input refuses without it)"}),
+                    );
+                }
+            };
+            let enable_live = match args.get("enable_live") {
+                Some(v) => v.as_bool().ok_or_else(
+                    || json!({"code": -32602, "message": "`enable_live` must be a boolean"}),
+                )?,
+                None => false,
+            };
+            let allowed_apps: Vec<String> = match args.get("allowed_apps") {
+                Some(v) => serde_json::from_value(v.clone()).map_err(
+                    |e| json!({"code": -32602, "message": format!("Invalid `allowed_apps`: {e}")}),
+                )?,
+                None => Vec::new(),
+            };
+            let allowed_domains: Vec<String> = match args.get("allowed_domains") {
+                Some(v) => serde_json::from_value(v.clone()).map_err(
+                    |e| json!({"code": -32602, "message": format!("Invalid `allowed_domains`: {e}")}),
+                )?,
+                None => Vec::new(),
+            };
+            let approver = args
+                .get("approver")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mcp")
+                .to_string();
+            // The verdict is the answer, not a tool error (same
+            // contract as dry-run): a refused enable/allowlist is
+            // a denied verdict with the exact fix, zero execution.
+            let denied = |reason: String| {
+                json!({
+                    "verdict": "denied",
+                    "reasons": [reason],
+                    "executed": 0,
+                    "verified": 0,
+                    "audit_entries": 0,
+                    "stopped_reason": "denied",
+                    "in_takeover": false,
+                    "dry_run": false
+                })
+            };
+            let payload = if !enable_live || allowed_apps.is_empty() {
+                denied(
+                    "live computer-use is off by default; pass enable_live:true with a non-empty allowed_apps for this session, or use vibe_assembly_computer_use_dry_run"
+                        .to_string(),
+                )
+            } else {
+                match live_driver() {
+                    Err(e) => denied(e.to_string()),
+                    Ok(mut driver) => {
+                        let enable = LiveEnable {
+                            enabled: true,
+                            allowed_apps,
+                            allowed_domains,
+                            approver,
+                            session_id: format!("mcp-{}", std::process::id()),
+                            indicator_path: Some(r.join(".ai").join("computer_use_live.json")),
+                            stop_file: Some(r.join(".ai").join("computer_use_stop")),
+                            audit_path: Some(r.join(".ai").join("computer_use_audit.jsonl")),
+                        };
+                        let aborted = std::sync::atomic::AtomicBool::new(false);
+                        match run_live_batch(&mut *driver, &enable, &target, &actions, &aborted) {
+                            Ok(report) => json!({
+                                "verdict": report.verdict,
+                                "reasons": report.reasons,
+                                "executed": report.batch.executed,
+                                "verified": report.batch.verified_count,
+                                "audit_entries": report.batch.audit.len(),
+                                "stopped_reason": report.batch.stopped_reason,
+                                "in_takeover": report.batch.in_takeover,
+                                "actual_target": {
+                                    "app_name": report.actual_target.app_name,
+                                    "window_title": report.actual_target.window_title,
+                                },
+                                "bounds": {
+                                    "width": report.bounds.width,
+                                    "height": report.bounds.height,
+                                },
+                                "dry_run": false
+                            }),
+                            Err(e) => denied(e.to_string()),
+                        }
+                    }
+                }
+            };
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                }],
+                "isError": false
+            }))
+        }
         // ADR-120: chat / sync / graph-health MCP surface. Every
         // handler reuses the harness store/bundle/graph code the
         // CLI and desktop already speak — no second implementation
@@ -4018,14 +4178,20 @@ mod tests {
         // by eliding redundant object/array types in the slim
         // projection; the alternative, a slim schema that
         // diverges from the enforced one, is a guess factory.
+        // Raised 16,000 -> 19,000 in ADR-200, measured 18,091:
+        // the live computer-use tool carries the same exact
+        // action/target shape as dry-run (cloned, never retyped)
+        // plus its enable/allowlist arguments; a live-input tool
+        // is the last surface whose slim schema may diverge from
+        // the enforced one.
         assert!(
-            resp_str.len() < 16_000,
-            "slim tools/list is {} bytes, budget 16000",
+            resp_str.len() < 19_000,
+            "slim tools/list is {} bytes, budget 19000",
             resp_str.len()
         );
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 26, "25 tools plus tool_detail");
+        assert_eq!(tools.len(), 27, "26 tools plus tool_detail");
         fn assert_no_property_descriptions(value: &Value) {
             match value {
                 Value::Object(map) => {
@@ -4103,6 +4269,80 @@ mod tests {
         assert_eq!(
             resp["error"]["data"]["kind"], "missing_tool_name",
             "resp: {resp}"
+        );
+    }
+
+    #[test]
+    fn mcp_computer_use_live_denied_without_enable() {
+        // ADR-200: live input is off by default on the MCP surface
+        // too; without enable_live:true + allowed_apps the verdict
+        // is denied with the exact fix and zero execution, and the
+        // catalog states the exact enable/allowlist shape.
+        let root = mcp_temp_root("cu-live");
+        let target = json!({
+            "app_name": "TestApp", "window_title": "Doc",
+            "domain": null, "field_hint": null, "is_password_or_payment": false
+        });
+        for args in [
+            json!({
+                "actions": [{ "type": "click", "button": "left", "x": 10, "y": 10 }],
+                "target": target,
+                "allowed_apps": ["TestApp"]
+            }),
+            json!({
+                "actions": [{ "type": "click", "button": "left", "x": 10, "y": 10 }],
+                "target": target,
+                "enable_live": true
+            }),
+            json!({
+                "actions": [{ "type": "click", "button": "left", "x": 10, "y": 10 }],
+                "target": target,
+                "enable_live": false,
+                "allowed_apps": ["TestApp"]
+            }),
+        ] {
+            let resp = call_tool(&root, "vibe_assembly_computer_use_live", args);
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text payload");
+            let body: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(body["verdict"], "denied", "resp: {resp}");
+            assert_eq!(body["executed"], 0);
+            assert_eq!(body["dry_run"], false);
+            assert!(
+                body["reasons"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("enable_live:true"),
+                "body: {body}"
+            );
+        }
+        let catalog = tool_catalog();
+        let live = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"].as_str() == Some("vibe_assembly_computer_use_live"))
+            .expect("live tool in catalog");
+        let required = live["inputSchema"]["required"].as_array().unwrap();
+        for key in ["actions", "target", "enable_live", "allowed_apps"] {
+            assert!(required.iter().any(|v| v.as_str() == Some(key)), "{key}");
+        }
+        // The live actions schema is the dry-run schema cloned:
+        // ten closed variants, identical shape.
+        let dry = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"].as_str() == Some("vibe_assembly_computer_use_dry_run"))
+            .unwrap();
+        assert_eq!(
+            live["inputSchema"]["properties"]["actions"]["items"],
+            dry["inputSchema"]["properties"]["actions"]["items"]
+        );
+        assert_eq!(
+            live["inputSchema"]["properties"]["target"],
+            dry["inputSchema"]["properties"]["target"]
         );
     }
 

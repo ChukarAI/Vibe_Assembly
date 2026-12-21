@@ -14,9 +14,11 @@
 //!   records actions without ever touching the OS, mandatory post-action
 //!   screenshot verification, and an append-only JSONL audit log.
 //!
-//! **Dry-run only.** No live OS input injection (`SendInput` or any
-//! equivalent) exists in this module or anywhere in v2.7.0; a live Win32
-//! capture/input driver is planned for a future release (not in v2.8.0).
+//! **Dry-run by default.** This module never touches the OS. Live
+//! drivers (Win32 `SendInput`/GDI capture on Windows, X11/XTEST on
+//! Linux) live in `computer_use_live` (ADR-200) and run only behind
+//! an explicit per-session enable, an app allowlist, a visible
+//! status indicator, and the same policy/runner gates as dry-run.
 //!
 //! **Prompt-injection boundary:** screen text, OCR payloads, and any other
 //! content observed through a driver can never mutate the safety policy or
@@ -929,15 +931,39 @@ impl ScreenshotFrame {
     }
 }
 
-/// The OS boundary for Computer Use. A live implementation (Win32 capture +
-/// input injection) is out of scope for v2.7.0; only [`DryRunDriver`] ships.
+/// The OS boundary for Computer Use. [`DryRunDriver`] ships here;
+/// live implementations are in `computer_use_live` (ADR-200).
 pub trait DesktopDriver {
     /// Capture the current screen.
     fn capture_screenshot(&mut self) -> Result<ScreenshotFrame, ComputerUseError>;
     /// Execute one already-validated, already-approved action.
     fn execute_action(&mut self, action: &ComputerAction) -> Result<(), ComputerUseError>;
-    /// The target the driver currently sees.
+    /// The target the driver currently sees. An empty/`unknown` app
+    /// name or an empty window title means the driver cannot prove
+    /// what is focused; live execution refuses on that (fail-closed).
     fn active_target(&self) -> TargetContext;
+    /// Physical screen bounds live coordinates validate against.
+    /// Dry-run keeps the historical 1920x1080 simulated screen.
+    fn screen_bounds(&self) -> ScreenRect {
+        ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        }
+    }
+    /// Execute with the runner-validated physical points (primary,
+    /// and the drag end point). Live drivers override this so the
+    /// exact coordinates the runner validated are the coordinates
+    /// injected; the default keeps dry-run behaviour identical.
+    fn execute_physical(
+        &mut self,
+        action: &ComputerAction,
+        _primary: Option<PhysicalPoint>,
+        _secondary: Option<PhysicalPoint>,
+    ) -> Result<(), ComputerUseError> {
+        self.execute_action(action)
+    }
 }
 
 /// Deterministic driver that records actions and **never touches the OS**.
@@ -1220,8 +1246,20 @@ impl ComputerUseRunner {
         }
         // Coordinate/structure validation for the whole batch, up front.
         let mut physical_points: Vec<Option<PhysicalPoint>> = Vec::with_capacity(actions.len());
+        let mut secondary_points: Vec<Option<PhysicalPoint>> = Vec::with_capacity(actions.len());
         for action in actions {
             physical_points.push(action.validate(scale, bounds)?);
+            // ADR-200: the drag end point is validated by
+            // `validate` above; recompute its physical form so a
+            // live driver injects exactly what was validated.
+            secondary_points.push(match action {
+                ComputerAction::Drag { to_x, to_y, .. } => Some(to_physical(
+                    ScreenPoint { x: *to_x, y: *to_y },
+                    scale,
+                    bounds,
+                )?),
+                _ => None,
+            });
         }
 
         let preflight = policy.preflight(actions, target);
@@ -1382,7 +1420,11 @@ impl ComputerUseRunner {
                         report.stopped_reason = Some("duration_limit".to_string());
                         break;
                     }
-                    if let Err(e) = driver.execute_action(action) {
+                    if let Err(e) = driver.execute_physical(
+                        action,
+                        physical_points[index],
+                        secondary_points[index],
+                    ) {
                         report.audit.push(self.entry(
                             action,
                             target,
@@ -1411,7 +1453,11 @@ impl ComputerUseRunner {
                 }
                 _ if action.tier() == ActionTier::ReadOnly => {
                     // Move: executed, no verification screenshot required.
-                    if let Err(e) = driver.execute_action(action) {
+                    if let Err(e) = driver.execute_physical(
+                        action,
+                        physical_points[index],
+                        secondary_points[index],
+                    ) {
                         report.audit.push(self.entry(
                             action,
                             target,
@@ -1443,7 +1489,11 @@ impl ComputerUseRunner {
                         Ok(frame) => Some(frame.hash()),
                         Err(_) => None,
                     };
-                    if let Err(e) = driver.execute_action(action) {
+                    if let Err(e) = driver.execute_physical(
+                        action,
+                        physical_points[index],
+                        secondary_points[index],
+                    ) {
                         report.audit.push(self.entry(
                             action,
                             target,
