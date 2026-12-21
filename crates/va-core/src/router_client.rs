@@ -1123,6 +1123,42 @@ pub(crate) fn response_framing(
     Ok(ResponseFraming::Close)
 }
 
+/// Whole-buffer body under its framing promise (ADR-249).
+/// A declared length is exact, not a prefix: a short body is
+/// truncated even when the prefix parses as JSON, and bytes
+/// past it were sliced away, so a second response smuggled
+/// behind the first was invisible (ADR-246's stated limit,
+/// the length-framed twin of its chunked trailing byte).
+/// The synchronous and local-node readers share this so the
+/// promise cannot be kept by one and waived by the other.
+pub(crate) fn framed_body(raw_body: &[u8], framing: ResponseFraming) -> Result<Vec<u8>, String> {
+    match framing {
+        ResponseFraming::Chunked => decode_chunked(raw_body),
+        ResponseFraming::Length(declared) => {
+            if raw_body.len() < declared {
+                return Err(format!(
+                    "malformed HTTP response: body truncated ({} of {declared} bytes)",
+                    raw_body.len()
+                ));
+            }
+            if raw_body.len() > declared {
+                return Err(trailing_past_length(raw_body.len(), declared));
+            }
+            Ok(raw_body.to_vec())
+        }
+        ResponseFraming::Close => Ok(raw_body.to_vec()),
+    }
+}
+
+/// The one trailing-bytes refusal (ADR-249), shared by the
+/// whole-buffer and streaming length-framed readers.
+fn trailing_past_length(received: usize, declared: usize) -> String {
+    format!(
+        "malformed HTTP response: {} trailing byte(s) past declared content-length {declared}",
+        received - declared
+    )
+}
+
 /// Split the final response head off `buf` (ADR-240), skipping
 /// interim 1xx heads (100/103 and kin; 101 is an upgrade this
 /// client never requested and refuses). `Ok(None)` means no
@@ -1287,23 +1323,7 @@ fn http_request_ex(
     let (status, headers, body_start) =
         split_response_head(&buf)?.ok_or_else(|| "malformed HTTP response".to_string())?;
     let raw_body = &buf[body_start..];
-    let decoded_bytes = match response_framing(&headers)? {
-        ResponseFraming::Chunked => decode_chunked(raw_body)?,
-        ResponseFraming::Length(declared) => {
-            // A declared length is a framing promise: a short
-            // body is a truncated response even when the
-            // prefix happens to parse as JSON, and bytes past
-            // it are not this response's body.
-            if raw_body.len() < declared {
-                return Err(format!(
-                    "malformed HTTP response: body truncated ({} of {declared} bytes)",
-                    raw_body.len()
-                ));
-            }
-            raw_body[..declared].to_vec()
-        }
-        ResponseFraming::Close => raw_body.to_vec(),
-    };
+    let decoded_bytes = framed_body(raw_body, response_framing(&headers)?)?;
     let decoded = String::from_utf8_lossy(&decoded_bytes).into_owned();
 
     Ok((status, headers, decoded))
@@ -2585,8 +2605,20 @@ pub fn chat_completion_streaming(
         }
     };
 
+    // ADR-249: observed bytes past a declared length refuse
+    // on every streaming sub-path, checked before the read
+    // that crossed the promise is decoded or emitted.
+    let check_trailing = |received: usize| -> Result<(), String> {
+        match declared_len {
+            Some(declared) if received > declared => Err(trailing_past_length(received, declared)),
+            _ => Ok(()),
+        }
+    };
+
     if !(200..300).contains(&status) {
         // Drain a bounded error body for the message.
+        check_trailing(body_rest.len())?;
+        let mut received_len = body_rest.len();
         let mut error_body = decode_body(&body_rest)?;
         let mut buf = [0u8; 8192];
         while error_body.len() < 64 * 1024 {
@@ -2601,7 +2633,11 @@ pub fn chat_completion_streaming(
             }
             match crate::process::read_retry_interrupted(&mut stream, &mut buf) {
                 Ok(0) => break,
-                Ok(read) => error_body.extend_from_slice(&decode_body(&buf[..read])?),
+                Ok(read) => {
+                    received_len = received_len.saturating_add(read);
+                    check_trailing(received_len)?;
+                    error_body.extend_from_slice(&decode_body(&buf[..read])?)
+                }
                 Err(_) => break,
             }
         }
@@ -2622,10 +2658,11 @@ pub fn chat_completion_streaming(
         // The provider answered synchronously. Read the whole
         // body and parse it as such — stated, never drip-fed.
         // Raw body bytes received against a declared length;
-        // bytes past the promise are not this response's body.
+        // bytes past the promise refuse (ADR-249), they are
+        // not sliced into a body some other parser framed.
+        check_trailing(body_rest.len())?;
         let mut received_len = body_rest.len();
-        let take = declared_len.map_or(body_rest.len(), |d| d.min(body_rest.len()));
-        let mut whole = decode_body(&body_rest[..take])?;
+        let mut whole = decode_body(&body_rest)?;
         let mut buf = [0u8; 8192];
         loop {
             stream
@@ -2636,9 +2673,9 @@ pub fn chat_completion_streaming(
             if read == 0 {
                 break;
             }
-            let take = declared_len.map_or(read, |d| d.saturating_sub(received_len).min(read));
             received_len = received_len.saturating_add(read);
-            whole.extend_from_slice(&decode_body(&buf[..take])?);
+            check_trailing(received_len)?;
+            whole.extend_from_slice(&decode_body(&buf[..read])?);
             if whole.len() > MAX_HTTP_RESPONSE_BYTES {
                 return Err("chat completion body over 16 MiB".to_string());
             }
@@ -2692,9 +2729,9 @@ pub fn chat_completion_streaming(
         }
         Ok(())
     };
+    check_trailing(body_rest.len())?;
     let mut received_len = body_rest.len();
-    let take = declared_len.map_or(body_rest.len(), |d| d.min(body_rest.len()));
-    let first = decode_body(&body_rest[..take])?;
+    let first = decode_body(&body_rest)?;
     handle_events(
         decoder.feed(&first),
         &mut content,
@@ -2711,9 +2748,9 @@ pub fn chat_completion_streaming(
         if read == 0 {
             break;
         }
-        let take = declared_len.map_or(read, |d| d.saturating_sub(received_len).min(read));
         received_len = received_len.saturating_add(read);
-        let decoded = decode_body(&buf[..take])?;
+        check_trailing(received_len)?;
+        let decoded = decode_body(&buf[..read])?;
         handle_events(
             decoder.feed(&decoded),
             &mut content,
@@ -6094,5 +6131,120 @@ mod tests {
             b": keepalive\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\ndata: [DONE]\n\n",
         );
         assert_eq!(events, vec![StreamEvent::Done]);
+    }
+
+    #[test]
+    fn trailing_bytes_past_content_length_fail_closed() {
+        use std::io::{Read, Write};
+        let serve = |response: &'static [u8]| -> u16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response);
+            });
+            port
+        };
+        let auth = RouterAuth::default();
+        let ctx = RequestContext::default();
+        let get = |response: &'static [u8]| {
+            http_get(
+                "127.0.0.1",
+                serve(response),
+                "/v1/assignment",
+                &auth,
+                &ctx,
+                Duration::from_millis(2000),
+            )
+        };
+        // ADR-246's stated limit: bytes past a declared
+        // length were sliced away, so a second response
+        // smuggled behind the first was invisible on every
+        // length-framed path. Any trailing byte refuses.
+        for (shape, response) in [
+            (
+                "sync trailing text",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra"[..],
+            ),
+            (
+                "sync smuggled second response",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"[..],
+            ),
+            (
+                "sync zero length with a byte",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nx"[..],
+            ),
+            (
+                "sync trailing CRLF",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}\r\n"[..],
+            ),
+        ] {
+            let err = get(response).unwrap_err();
+            assert!(err.contains("trailing"), "{shape}: {err}");
+        }
+        // Exact length and close framing survive.
+        let (status, _headers, body) =
+            get(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        assert_eq!((status, body.as_str()), (200, "{}"));
+        let (status, _headers, body) = get(b"HTTP/1.1 200 OK\r\n\r\n{}").unwrap();
+        assert_eq!((status, body.as_str()), (200, "{}"));
+
+        // The streaming reader sliced the same excess away
+        // on its synchronous-fallback, SSE, and error paths.
+        let messages = [ChatMessage::user("hi")];
+        let stream = |response: &'static [u8]| {
+            chat_completion_streaming(
+                "127.0.0.1",
+                serve(response),
+                "/v1/chat/completions",
+                &auth,
+                &ctx,
+                "m",
+                &messages,
+                None,
+                None,
+                5_000,
+                &mut |_| {},
+            )
+        };
+        let body = "{\"choices\":[{\"message\":{\"content\":\"whole\"}}]}";
+        let response: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}extra",
+                body.len()
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let err = stream(response).unwrap_err();
+        assert!(err.contains("trailing"), "{err}");
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: [DONE]\n\n";
+        let response: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse}extra",
+                sse.len()
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let err = stream(response).unwrap_err();
+        assert!(err.contains("trailing"), "{err}");
+        let err = stream(b"HTTP/1.1 500 Broken\r\nContent-Length: 2\r\n\r\n{}extra").unwrap_err();
+        assert!(err.contains("trailing"), "{err}");
+        // Exact-length SSE survivor.
+        let response: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse}",
+                sse.len()
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let streamed = stream(response).unwrap();
+        assert_eq!(streamed.completion.content, "a");
     }
 }

@@ -922,21 +922,13 @@ fn http_get_local(
     let (status, headers, body_start) = crate::router_client::split_response_head(&buf)?
         .ok_or_else(|| "malformed HTTP response".to_string())?;
     let raw_body = &buf[body_start..];
-    let body_bytes = match crate::router_client::response_framing(&headers)? {
-        crate::router_client::ResponseFraming::Chunked => {
-            crate::router_client::decode_chunked(raw_body)?
-        }
-        crate::router_client::ResponseFraming::Length(declared) => {
-            if raw_body.len() < declared {
-                return Err(format!(
-                    "malformed HTTP response: body truncated ({} of {declared} bytes)",
-                    raw_body.len()
-                ));
-            }
-            raw_body[..declared].to_vec()
-        }
-        crate::router_client::ResponseFraming::Close => raw_body.to_vec(),
-    };
+    // ADR-249: the shared whole-buffer framing, so a local
+    // endpoint's trailing bytes past its declared length
+    // refuse here exactly as on the Router path.
+    let body_bytes = crate::router_client::framed_body(
+        raw_body,
+        crate::router_client::response_framing(&headers)?,
+    )?;
     let body = String::from_utf8_lossy(&body_bytes).into_owned();
     Ok((status, headers, body))
 }
