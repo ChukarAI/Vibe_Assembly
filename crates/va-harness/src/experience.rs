@@ -1172,8 +1172,11 @@ fn bounded_chars(text: &str, max_chars: usize) -> String {
 /// error text, lessons, paths, and commands are operator/model
 /// text that can carry credentials, and a hint must never become
 /// the leak. Deterministic, no model: known credential prefixes,
-/// `Bearer` values, `key=value` / `key: value` pairs whose key
-/// names a secret, and long opaque tokens (32+ chars of
+/// `Bearer` values (including the `Authorization: Bearer` chain
+/// and any whitespace shape), `key=value` / `key:value` /
+/// `key = value` pairs whose key names a secret (cookie and
+/// session pairs included, semicolon lists segment by segment),
+/// URL userinfo, and long opaque tokens (32+ chars of
 /// token alphabet with a digit, or 32+ hex) are replaced with
 /// `[redacted]`. Ordinary identifiers — snake_case test names,
 /// error codes, file names — survive.
@@ -1217,11 +1220,59 @@ fn redact_token(token: &str, prefixes: &[&str]) -> String {
     if token.is_empty() {
         return String::new();
     }
+    // Cookie/header lists pack several pairs into one
+    // whitespace token (`session=...; token=...`): redact each
+    // segment on its own so a non-secret first pair cannot
+    // shield a secret later one (ADR-236).
+    if token.contains(';') {
+        return token
+            .split(';')
+            .map(|segment| redact_token(segment, prefixes))
+            .collect::<Vec<_>>()
+            .join(";");
+    }
+    // URL userinfo (`scheme://user:pass@host`) is a credential
+    // embedded in a token no pair rule reaches (ADR-236). Only
+    // the authority's userinfo span is replaced; host, path,
+    // and trailing punctuation survive.
+    if let Some(scheme_end) = token.find("://") {
+        let authority_start = scheme_end + 3;
+        let authority_end = token[authority_start..]
+            .find(['/', '?', '#'])
+            .map_or(token.len(), |at| authority_start + at);
+        if let Some(at) = token[authority_start..authority_end].rfind('@') {
+            if at > 0 {
+                return format!(
+                    "{}[redacted]{}",
+                    &token[..authority_start],
+                    &token[authority_start + at..]
+                );
+            }
+        }
+    }
     // `key=value`: a secret-naming key redacts its value, quotes
     // and trailing punctuation preserved around the marker.
     if let Some((key, value)) = token.split_once('=') {
         if secret_key_name(key) && !value.is_empty() {
             return format!("{key}=[redacted]");
+        }
+    }
+    // `key:value` with no space (ADR-236): same rule, but the
+    // head must be a bare key name — a path like
+    // `src/token.rs:12` contains a secret word yet is a file
+    // location, not a pair. `Authorization:Bearer` is left for
+    // the paired pass, which redacts the following token.
+    if let Some((key, value)) = token.split_once(':') {
+        let head = key.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '{' | '[' | '('));
+        let bare_key = !head.is_empty()
+            && head
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            && secret_key_name(head);
+        let value_core =
+            value.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        if bare_key && !value.is_empty() && !value_core.eq_ignore_ascii_case("bearer") {
+            return format!("{key}:[redacted]");
         }
     }
     let core = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
@@ -1249,27 +1300,86 @@ fn secret_key_name(key: &str) -> bool {
         "passwd",
         "auth",
         "credential",
+        "cookie",
+        "session",
     ]
     .iter()
     .any(|word| key.contains(word))
 }
 
-/// Second redaction pass for two-token shapes (ADR-156):
-/// `Bearer <value>` and `<secret-key>: <value>`.
+/// Second redaction pass for multi-token shapes (ADR-156,
+/// hardened ADR-236): `Bearer <value>`, `<secret-key>: <value>`,
+/// the chained `Authorization: Bearer <value>`, and spaced
+/// `<secret-key> = <value>`. Tokens are whitespace-delimited
+/// with separators preserved verbatim: the previous
+/// single-space split let tabs, newlines, and double spaces
+/// clear the pending flag, and spent its one redaction on the
+/// word `Bearer`, leaking the credential after it.
 fn redact_paired_values(text: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut redact_next = false;
-    for token in text.split(' ') {
-        if redact_next && !token.is_empty() {
-            out.push("[redacted]".to_string());
-            redact_next = false;
-            continue;
-        }
-        redact_next = token.eq_ignore_ascii_case("bearer")
-            || token.strip_suffix(':').is_some_and(secret_key_name);
-        out.push(token.to_string());
+    #[derive(Clone, Copy, PartialEq)]
+    enum Pending {
+        /// Next token is the secret value.
+        Value,
+        /// Next token is the value, or the word `Bearer`
+        /// chaining to the value after it.
+        ValueOrBearer,
+        /// Previous token was a bare secret key name; a
+        /// following `=` or `:` opens the value.
+        Separator,
     }
-    out.join(" ")
+    fn core(token: &str) -> &str {
+        token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pending: Option<Pending> = None;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(token_end);
+        let sep_end = tail
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(tail.len());
+        let (separator, next) = tail.split_at(sep_end);
+        let mut emit = token.to_string();
+        match pending {
+            Some(Pending::Value) => {
+                emit = "[redacted]".to_string();
+                pending = None;
+            }
+            Some(Pending::ValueOrBearer) => {
+                if core(token).eq_ignore_ascii_case("bearer") {
+                    pending = Some(Pending::Value);
+                } else {
+                    emit = "[redacted]".to_string();
+                    pending = None;
+                }
+            }
+            Some(Pending::Separator) if token == "=" || token == ":" => {
+                pending = Some(Pending::Value);
+            }
+            _ => {
+                pending = if core(token).eq_ignore_ascii_case("bearer") {
+                    Some(Pending::Value)
+                } else if token.strip_suffix(':').is_some_and(secret_key_name)
+                    || token.strip_suffix('=').is_some_and(secret_key_name)
+                {
+                    Some(Pending::ValueOrBearer)
+                } else if token.split_once(':').is_some_and(|(key, value)| {
+                    secret_key_name(key) && core(value).eq_ignore_ascii_case("bearer")
+                }) {
+                    Some(Pending::Value)
+                } else if secret_key_name(token) {
+                    Some(Pending::Separator)
+                } else {
+                    None
+                };
+            }
+        }
+        out.push_str(&emit);
+        out.push_str(separator);
+        rest = next;
+    }
+    out
 }
 
 /// One finished run as a single EXPERIENCE line (ADR-067).
@@ -2097,6 +2207,50 @@ mod tests {
         );
         assert!(redacted.contains("src/main.rs"), "{redacted}");
         assert!(redacted.contains("E0599"), "{redacted}");
+    }
+
+    #[test]
+    fn redaction_covers_paired_and_embedded_secret_shapes() {
+        // ADR-236: the paired-value pass split on single spaces
+        // only and spent its one redaction on the word `Bearer`
+        // itself, so the standard header shape leaked the actual
+        // credential whenever it was too short for the opaque
+        // rule; tabs, newlines, and double spaces cleared the
+        // pending flag the same way. Embedded shapes (no-space
+        // colon pair, URL userinfo, cookie pairs) never reached
+        // a rule at all.
+        let cases = [
+            "Authorization: Bearer abc123xyz",
+            "Authorization:Bearer abc123xyz",
+            "Bearer\tabc123xyz",
+            "Bearer\nabc123xyz",
+            "Bearer  abc123xyz",
+            "api_key:\tabc123xyz",
+            "api_key:abc123xyz",
+            "api_key = abc123xyz",
+            "api_key= abc123xyz",
+            "password: abc123xyz",
+            "clone https://user:abc123xyz@example.com/repo.git failed",
+            "Cookie: session=abc123xyz; theme=dark",
+            "session=abc123xyz; token=def456uvw",
+        ];
+        for case in cases {
+            let redacted = redact_secrets(case);
+            assert!(
+                !redacted.contains("abc123xyz"),
+                "{case:?} leaked: {redacted}"
+            );
+            assert!(
+                !redacted.contains("def456uvw"),
+                "{case:?} leaked: {redacted}"
+            );
+            assert!(redacted.contains("[redacted]"), "{case:?}: {redacted}");
+        }
+        // Ordinary prose and identifiers survive: a secret-naming
+        // word without a separator is not a pair, and non-secret
+        // pairs keep their values.
+        let prose = "the token is expired; session notes at src/main.rs:12 mode=fast";
+        assert_eq!(redact_secrets(prose), prose);
     }
 
     #[test]
