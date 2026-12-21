@@ -417,6 +417,13 @@ sync stays labelled beta and the bundle moves as a file.
   diagram spec export from the workspace manifests + CI drift
   guard; conceptual ecosystem diagram not generated (not in this
   repo's graph), Archify dependency/runtime stays rejected.
+- **Wave 117, DONE (ADR-202):** hostile hunt on the rebase
+  seam (wave 113 null semantics x wave 115 live tool) and the
+  diagram parser: nullable audit per-tool, live nested-null
+  parity, blank allowlist refuses before any driver, diagram
+  edges are path-only with renamed/table deps read, escaping
+  or colliding members fail closed. Rebase of waves 114-116
+  onto wave 113 verified; stale rebase notes corrected.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

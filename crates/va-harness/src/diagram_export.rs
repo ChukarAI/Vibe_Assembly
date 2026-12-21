@@ -101,6 +101,33 @@ pub fn read_workspace_crates(root: &Path) -> Result<Vec<CrateNode>, String> {
             workspace_manifest.display()
         ));
     }
+    // ADR-202 hostile shapes: a member must stay inside the
+    // workspace (no absolute path, no `..` escape, no glob the
+    // line parser cannot expand) and must not repeat; two
+    // members declaring one package name would draw duplicate
+    // component ids and collapse the layer map, so that fails
+    // closed too instead of publishing a false diagram.
+    let mut seen_members: Vec<&str> = Vec::new();
+    for member in &members {
+        let path = Path::new(member);
+        let escapes = path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+        if member.trim().is_empty() || escapes || member.contains(['*', '?']) {
+            return Err(format!(
+                "{}: workspace member {member:?} is not a plain relative path inside the workspace",
+                workspace_manifest.display()
+            ));
+        }
+        if seen_members.contains(&member.as_str()) {
+            return Err(format!(
+                "{}: workspace member {member:?} is listed twice",
+                workspace_manifest.display()
+            ));
+        }
+        seen_members.push(member);
+    }
     let mut crates = Vec::new();
     for member in &members {
         let manifest = root.join(member).join("Cargo.toml");
@@ -108,6 +135,16 @@ pub fn read_workspace_crates(root: &Path) -> Result<Vec<CrateNode>, String> {
             .map_err(|e| format!("read {}: {e}", manifest.display()))?;
         crates
             .push(parse_crate_manifest(&text).map_err(|e| format!("{}: {e}", manifest.display()))?);
+    }
+    let mut seen_names: Vec<&str> = Vec::new();
+    for krate in &crates {
+        if seen_names.contains(&krate.name.as_str()) {
+            return Err(format!(
+                "workspace declares package {:?} more than once; diagram component ids would collide",
+                krate.name
+            ));
+        }
+        seen_names.push(&krate.name);
     }
     // Keep only intra-workspace edges; external dependencies are
     // not drawn (they are not this workspace's architecture).
@@ -165,21 +202,43 @@ fn quoted_strings(text: &str) -> Vec<String> {
     out
 }
 
-/// Parse `name`/`description` from `[package]` and dependency
-/// names from `[dependencies]` (path or version form; the name is
-/// what matters, workspace filtering happens in the caller).
+/// Parse `name`/`description` from `[package]` and path
+/// dependency names from `[dependencies]` (ADR-202: only a
+/// `path = ...` dependency can be an intra-workspace edge, so a
+/// registry dependency that happens to share a workspace crate's
+/// name is never drawn as one; a renamed dependency
+/// `alias = { package = "va-core", path = ... }` draws the real
+/// package name, and the `[dependencies.<name>]` table form is
+/// read the same way). Duplicate or blank name/description keys
+/// fail closed instead of silently keeping the last value.
 fn parse_crate_manifest(text: &str) -> Result<CrateNode, String> {
     let mut section = "";
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
     let mut depends_on: Vec<String> = Vec::new();
+    // `[dependencies.<name>]` table being read: (dep name, saw path).
+    let mut dep_table: Option<(String, bool)> = None;
+    let flush_dep_table = |dep_table: &mut Option<(String, bool)>, depends_on: &mut Vec<String>| {
+        if let Some((dep, has_path)) = dep_table.take() {
+            if has_path {
+                depends_on.push(dep);
+            }
+        }
+    };
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if trimmed.starts_with('[') {
+            flush_dep_table(&mut dep_table, &mut depends_on);
             section = trimmed;
+            if let Some(dep) = trimmed
+                .strip_prefix("[dependencies.")
+                .and_then(|rest| rest.strip_suffix(']'))
+            {
+                dep_table = Some((dep.trim().trim_matches('"').to_string(), false));
+            }
             continue;
         }
         let Some((key, value)) = trimmed.split_once('=') else {
@@ -187,21 +246,74 @@ fn parse_crate_manifest(text: &str) -> Result<CrateNode, String> {
         };
         let key = key.trim().trim_matches('"');
         let value = value.trim();
+        if let Some((dep, has_path)) = &mut dep_table {
+            match key {
+                "path" => *has_path = true,
+                "package" => *dep = unquote(value, idx)?,
+                _ => {}
+            }
+            continue;
+        }
         match section {
             "[package]" => match key {
-                "name" => name = Some(unquote(value, idx)?),
-                "description" => description = Some(unquote(value, idx)?),
+                "name" | "description" => {
+                    let slot = if key == "name" {
+                        &mut name
+                    } else {
+                        &mut description
+                    };
+                    if slot.is_some() {
+                        return Err(format!("line {}: duplicate [package] {key}", idx + 1));
+                    }
+                    let parsed = unquote(value, idx)?;
+                    if parsed.trim().is_empty() {
+                        return Err(format!(
+                            "line {}: [package] {key} must not be blank",
+                            idx + 1
+                        ));
+                    }
+                    *slot = Some(parsed);
+                }
                 _ => {}
             },
-            "[dependencies]" => depends_on.push(key.to_string()),
+            "[dependencies]" => {
+                // Only path dependencies are workspace edges.
+                if inline_string_field(value, "path").is_some() {
+                    let dep = match inline_string_field(value, "package") {
+                        Some(package) => package,
+                        None => key.to_string(),
+                    };
+                    depends_on.push(dep);
+                }
+            }
             _ => {}
         }
     }
+    flush_dep_table(&mut dep_table, &mut depends_on);
     Ok(CrateNode {
         name: name.ok_or("missing [package] name")?,
         description: description.ok_or("missing [package] description")?,
         depends_on,
     })
+}
+
+/// Read `field = "value"` out of an inline table, if present.
+fn inline_string_field(table: &str, field: &str) -> Option<String> {
+    let mut rest = table;
+    while let Some(pos) = rest.find(field) {
+        let after = rest[pos + field.len()..].trim_start();
+        if let Some(after_eq) = after.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            if let Some(quoted) = after_eq.strip_prefix('"') {
+                if let Some(end) = quoted.find('"') {
+                    return Some(quoted[..end].to_string());
+                }
+            }
+            return None;
+        }
+        rest = &rest[pos + field.len()..];
+    }
+    None
 }
 
 fn unquote(value: &str, line_idx: usize) -> Result<String, String> {
@@ -260,6 +372,16 @@ fn layers(crates: &[CrateNode]) -> Result<BTreeMap<String, u32>, String> {
 pub fn render_candidate_json(crates: &[CrateNode]) -> Result<String, String> {
     if crates.is_empty() {
         return Err("no workspace crates to draw".to_string());
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for krate in crates {
+        if krate.name.trim().is_empty() || seen.contains(&krate.name.as_str()) {
+            return Err(format!(
+                "duplicate or blank crate name {:?}; diagram component ids would collide",
+                krate.name
+            ));
+        }
+        seen.push(&krate.name);
     }
     let depth = layers(crates)?;
     // Components ordered by layer then name; position is a pure
@@ -413,6 +535,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(krate.name, "va-cli");
-        assert_eq!(krate.depends_on, ["va-core", "serde"]);
+        // ADR-202: only path dependencies are edge candidates;
+        // the workspace-inherited serde is not drawn.
+        assert_eq!(krate.depends_on, ["va-core"]);
+    }
+
+    #[test]
+    fn manifest_parser_never_draws_false_or_missed_edges() {
+        // Registry dep sharing a workspace name: no edge.
+        // Renamed path dep: edge under the real package name.
+        // [dependencies.x] table form with path: edge; without
+        // path: no edge.
+        let krate = parse_crate_manifest(
+            "[package]\nname = \"va-cli\"\ndescription = \"CLI\"\n\n[dependencies]\nva-core = \"1.0\"\ncore = { package = \"va-harness\", path = \"../va-harness\" }\n\n[dependencies.va-agent]\npath = \"../va-agent\"\n\n[dependencies.serde]\nversion = \"1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(krate.depends_on, ["va-harness", "va-agent"]);
+        // Duplicate/blank package fields fail closed.
+        assert!(parse_crate_manifest(
+            "[package]\nname = \"a\"\nname = \"b\"\ndescription = \"x\"\n"
+        )
+        .unwrap_err()
+        .contains("duplicate"));
+        assert!(
+            parse_crate_manifest("[package]\nname = \" \"\ndescription = \"x\"\n")
+                .unwrap_err()
+                .contains("blank")
+        );
+    }
+
+    #[test]
+    fn workspace_reader_refuses_escaping_duplicate_and_colliding_members() {
+        let root = std::env::temp_dir().join(format!("va-diagram-hostile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("crates/a")).unwrap();
+        std::fs::create_dir_all(root.join("crates/b")).unwrap();
+        let member = |name: &str| format!("[package]\nname = \"{name}\"\ndescription = \"x\"\n");
+        std::fs::write(root.join("crates/a/Cargo.toml"), member("same")).unwrap();
+        std::fs::write(root.join("crates/b/Cargo.toml"), member("same")).unwrap();
+        for (members, needle) in [
+            ("[\"../outside\"]", "inside the workspace"),
+            ("[\"/abs/path\"]", "inside the workspace"),
+            ("[\"crates/*\"]", "inside the workspace"),
+            ("[\"crates/a\", \"crates/a\"]", "listed twice"),
+            ("[\"crates/a\", \"crates/b\"]", "more than once"),
+        ] {
+            std::fs::write(
+                root.join("Cargo.toml"),
+                format!("[workspace]\nmembers = {members}\n"),
+            )
+            .unwrap();
+            let err = read_workspace_crates(&root).unwrap_err();
+            assert!(err.contains(needle), "{members}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        // Direct render callers get the same collision guard.
+        let dup = vec![
+            CrateNode {
+                name: "a".into(),
+                description: "A".into(),
+                depends_on: vec![],
+            },
+            CrateNode {
+                name: "a".into(),
+                description: "A2".into(),
+                depends_on: vec![],
+            },
+        ];
+        assert!(render_candidate_json(&dup).unwrap_err().contains("collide"));
     }
 }

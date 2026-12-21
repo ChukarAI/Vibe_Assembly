@@ -613,6 +613,13 @@ and the MCP-first agent binary.
   `docs/architecture.candidate.json` from the workspace manifests;
   a drift guard fails CI when the committed spec and the code
   disagree.
+- **Hostile-hunt hardening (ADR-202):** blank live-computer-use
+  allowlist entries refuse before any driver is constructed,
+  the live MCP tool obeys the same null-argument rules as
+  dry-run, and the architecture diagram export only draws
+  path dependencies (renamed and table-form included) and
+  fails closed on escaping, repeated, or colliding workspace
+  members instead of publishing a false diagram.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

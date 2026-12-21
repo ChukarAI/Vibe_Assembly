@@ -3579,6 +3579,16 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     "live computer-use is off by default; pass enable_live:true with a non-empty allowed_apps for this session, or use vibe_assembly_computer_use_dry_run"
                         .to_string(),
                 )
+            } else if allowed_apps.iter().any(|a| a.trim().is_empty())
+                || allowed_domains.iter().any(|d| d.trim().is_empty())
+            {
+                // ADR-202: a blank entry is not an allowlist.
+                // Refuse here, before any driver is constructed,
+                // not after connecting to the display.
+                denied(
+                    "allowed_apps/allowed_domains must not contain blank entries; name each app/domain explicitly, or use vibe_assembly_computer_use_dry_run"
+                        .to_string(),
+                )
             } else {
                 match live_driver() {
                     Err(e) => denied(e.to_string()),
@@ -6685,6 +6695,42 @@ mod tests {
                 json!({"candidates": [{"id": null, "description": "d", "patches": []}]}),
                 "candidates[0].id",
             ),
+            // The live tool (ADR-200, cloned schemas) obeys the
+            // same nested-null rule as dry-run (ADR-202 rebase
+            // seam): no null smuggles past enable/allowlist.
+            (
+                "vibe_assembly_computer_use_live",
+                json!({"actions": [{"type": "click", "button": null, "x": 1, "y": 2}],
+                       "target": {"app_name": "TestApp", "window_title": "Doc",
+                                  "is_password_or_payment": false},
+                       "enable_live": true, "allowed_apps": ["TestApp"]}),
+                "actions[0].button",
+            ),
+            (
+                "vibe_assembly_computer_use_live",
+                json!({"actions": [{"type": "screenshot"}],
+                       "target": {"app_name": null, "window_title": "Doc",
+                                  "is_password_or_payment": false},
+                       "enable_live": true, "allowed_apps": ["TestApp"]}),
+                "target.app_name",
+            ),
+            (
+                "vibe_assembly_computer_use_live",
+                json!({"actions": [{"type": "screenshot"}],
+                       "target": {"app_name": "TestApp", "window_title": "Doc",
+                                  "is_password_or_payment": false},
+                       "enable_live": true, "allowed_apps": [null]}),
+                "allowed_apps[0]",
+            ),
+            (
+                "vibe_assembly_computer_use_live",
+                json!({"actions": [{"type": "screenshot"}],
+                       "target": {"app_name": "TestApp", "window_title": "Doc",
+                                  "is_password_or_payment": false},
+                       "enable_live": true, "allowed_apps": ["TestApp"],
+                       "bogus": null}),
+                "bogus",
+            ),
             // An unknown key refuses even carrying null, at top
             // level and nested: null never bypasses key closure.
             (
@@ -6739,6 +6785,50 @@ mod tests {
             json!({"action": "get", "roles": null, "limits": null}),
         );
         assert_eq!(resp["result"]["isError"], false, "{resp}");
+        // Top-level null on the live tool is omitted, so the
+        // enable gate sees no enable and no allowlist: denied
+        // verdict, zero execution, and no live indicator file
+        // (refusal before any driver exists).
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_computer_use_live",
+            json!({"actions": [{"type": "screenshot"}],
+                   "target": {"app_name": "TestApp", "window_title": "Doc",
+                              "domain": null, "field_hint": null,
+                              "is_password_or_payment": false},
+                   "enable_live": null, "allowed_apps": null,
+                   "allowed_domains": null, "approver": null}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("\"verdict\": \"denied\""), "{text}");
+        assert!(text.contains("\"executed\": 0"), "{text}");
+        assert!(
+            !root.join(".ai").join("computer_use_live.json").exists(),
+            "denied live call must not write the live indicator"
+        );
+        // Blank allowlist entries refuse before any driver too:
+        // a whitespace-only app is not an allowlist (ADR-202).
+        for apps in [json!([""]), json!(["  "]), json!(["TestApp", ""])] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_computer_use_live",
+                json!({"actions": [{"type": "screenshot"}],
+                       "target": {"app_name": "TestApp", "window_title": "Doc",
+                                  "is_password_or_payment": false},
+                       "enable_live": true, "allowed_apps": apps}),
+            );
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(text.contains("\"verdict\": \"denied\""), "{text}");
+            assert!(
+                text.contains("blank"),
+                "reason must name the blank entry: {text}"
+            );
+            assert!(
+                !root.join(".ai").join("computer_use_live.json").exists(),
+                "blank-allowlist refusal must not write the live indicator"
+            );
+        }
         // The two schema-nullable nested fields accept null as
         // absent, and they are the only nullable fields in the
         // catalog, so a new one is a deliberate schema change.
@@ -6770,16 +6860,31 @@ mod tests {
                 _ => {}
             }
         }
+        // Per-tool paths (ADR-202): the live tool clones the
+        // dry-run target schema verbatim (ADR-200), so the same
+        // two nullable fields appear once per computer-use tool.
+        // Naming the tool keeps the guard exact: a new nullable
+        // field anywhere, or a third tool cloning the target,
+        // still fails here deliberately.
         let mut nullable = Vec::new();
-        nullable_paths(&tool_catalog(), "", &mut nullable);
+        for entry in tool_catalog().as_array().expect("catalog array") {
+            let tool = entry["name"].as_str().unwrap_or("<unnamed>");
+            nullable_paths(entry, tool, &mut nullable);
+        }
         nullable.sort();
         assert_eq!(
             nullable,
             vec![
-                ".inputSchema.properties.target.properties.domain".to_string(),
-                ".inputSchema.properties.target.properties.field_hint".to_string(),
+                "vibe_assembly_computer_use_dry_run.inputSchema.properties.target.properties.domain"
+                    .to_string(),
+                "vibe_assembly_computer_use_dry_run.inputSchema.properties.target.properties.field_hint"
+                    .to_string(),
+                "vibe_assembly_computer_use_live.inputSchema.properties.target.properties.domain"
+                    .to_string(),
+                "vibe_assembly_computer_use_live.inputSchema.properties.target.properties.field_hint"
+                    .to_string(),
             ],
-            "only target domain/field_hint may be schema-nullable"
+            "only target domain/field_hint may be schema-nullable, on the two computer-use tools"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

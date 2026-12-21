@@ -147,6 +147,13 @@ pub fn run_live_batch(
                 .to_string(),
         ));
     }
+    if enable.allowed_apps.iter().any(|a| a.trim().is_empty())
+        || enable.allowed_domains.iter().any(|d| d.trim().is_empty())
+    {
+        return Err(ComputerUseError::PolicyDenied(
+            "live computer-use allowlists must not contain blank entries; name each app/domain explicitly (CLI: --allow-app <app>; MCP: allowed_apps)".to_string(),
+        ));
+    }
     if enable.allowed_apps.iter().all(|a| a.trim().is_empty()) {
         return Err(ComputerUseError::PolicyDenied(
             "live computer-use needs a non-empty app allowlist (CLI: --allow-app <app>; MCP: allowed_apps); no app is implicitly allowed"

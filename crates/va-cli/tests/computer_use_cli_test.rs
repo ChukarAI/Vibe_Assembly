@@ -226,5 +226,23 @@ fn computer_use_live_refuses_without_explicit_enable() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("--enable-live"), "stderr: {stderr}");
     }
+    // ADR-202: a blank --allow-app is not an allowlist and
+    // refuses before any driver is constructed.
+    for blank in ["", "  "] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args([
+                "computer-use",
+                "live",
+                plan.to_str().unwrap(),
+                "--enable-live",
+                "--allow-app",
+                blank,
+            ])
+            .output()
+            .expect("run vibe-assembly");
+        assert!(!output.status.success(), "blank allow-app must refuse");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("blank"), "stderr: {stderr}");
+    }
     let _ = std::fs::remove_file(plan);
 }

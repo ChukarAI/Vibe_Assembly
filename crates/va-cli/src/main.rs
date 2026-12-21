@@ -3445,6 +3445,16 @@ fn run_computer_use_live(
         );
         return ExitCode::from(1);
     }
+    if allow_app.iter().any(|a| a.trim().is_empty())
+        || allow_domain.iter().any(|d| d.trim().is_empty())
+    {
+        // ADR-202: a blank entry is not an allowlist; refuse
+        // before reading the plan or constructing any driver.
+        eprintln!(
+            "❌ --allow-app/--allow-domain must not be blank; name each app/domain explicitly, or use `computer-use dry-run` to simulate without touching the OS."
+        );
+        return ExitCode::from(1);
+    }
     const MAX_PLAN_BYTES: u64 = 1024 * 1024;
     if let Ok(meta) = std::fs::metadata(plan_path) {
         if meta.len() > MAX_PLAN_BYTES {
