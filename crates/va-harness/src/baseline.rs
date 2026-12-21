@@ -44,6 +44,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent_runs::{
+    read_registry_file, refuse_symlinked_registry_dirs, RegistryReadError, RUN_RECORD_MAX_BYTES,
+};
 use crate::experience::failure_core;
 use crate::sync_bundle::sha256_hex;
 
@@ -1033,7 +1036,15 @@ pub fn load_baseline_cache(
     commands: &[String],
 ) -> Result<GateBaseline, String> {
     let path = baseline_cache_path(root);
-    let text = std::fs::read_to_string(&path).map_err(|_| "no cached baseline".to_string())?;
+    // ADR-211: bounded regular-file read; a refused cache is a
+    // stated recapture reason, never followed outside.
+    let text = match read_registry_file(root, &path, RUN_RECORD_MAX_BYTES, "baseline cache") {
+        Ok(text) => text,
+        Err(RegistryReadError::Missing) => return Err("no cached baseline".to_string()),
+        Err(RegistryReadError::Refused(reason)) => {
+            return Err(format!("cached baseline is unreadable ({reason})"))
+        }
+    };
     let mut cached: GateBaseline =
         serde_json::from_str(&text).map_err(|e| format!("cached baseline is unreadable ({e})"))?;
     if cached.fingerprint != fingerprint {
@@ -1064,12 +1075,28 @@ pub fn load_baseline_cache(
 /// like the graph cache: a failed write costs a recapture
 /// next run, never correctness.
 pub fn store_baseline_cache(root: &Path, baseline: &GateBaseline) {
+    // ADR-211: never write through a symlinked registry or a
+    // symlinked cache file (the old plain write truncated the
+    // symlink target outside the workspace). Best-effort as
+    // before: refusal costs a recapture, never correctness.
+    if refuse_symlinked_registry_dirs(root, None).is_err() {
+        return;
+    }
     let path = baseline_cache_path(root);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    if refuse_symlinked_registry_dirs(root, None).is_err() {
+        return;
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return,
+        _ => {}
+    }
     if let Ok(text) = serde_json::to_string_pretty(baseline) {
-        let _ = std::fs::write(path, text);
+        if text.len() as u64 <= RUN_RECORD_MAX_BYTES {
+            let _ = va_core::runtime::AtomicStateSync::write_atomic(&path, text.as_bytes());
+        }
     }
 }
 

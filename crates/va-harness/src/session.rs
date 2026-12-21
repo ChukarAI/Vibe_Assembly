@@ -45,6 +45,14 @@ pub fn hash_str(s: &str) -> u64 {
 
 pub type NodeId = u64;
 
+/// Bounds for a parsed session (ADR-211): a checkpoint file is
+/// byte-capped by its reader, but millions of tiny nodes — or
+/// one node listing millions of parents, whose duplicate check
+/// is quadratic — still hang resume. Real trajectories carry
+/// far fewer nodes and merge parents than these caps.
+pub const SESSION_MAX_NODES: usize = 100_000;
+pub const SESSION_MAX_PARENTS: usize = 64;
+
 /// What kind of trajectory entry a node represents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -604,7 +612,19 @@ impl Session {
             if line.is_empty() {
                 continue;
             }
+            if session.nodes.len() >= SESSION_MAX_NODES {
+                return Err(SessionError::JsonlParseError(format!(
+                    "session carries over {SESSION_MAX_NODES} nodes; refusing to load it"
+                )));
+            }
             if let Ok(node) = serde_json::from_str::<Node>(line) {
+                if node.parents.len() > SESSION_MAX_PARENTS {
+                    return Err(SessionError::JsonlParseError(format!(
+                        "node {} lists {} parents, over the {SESSION_MAX_PARENTS} cap; refusing",
+                        node.id,
+                        node.parents.len()
+                    )));
+                }
                 if session.nodes.contains_key(&node.id) {
                     return Err(SessionError::DuplicateNode(node.id));
                 }
@@ -664,6 +684,12 @@ impl Session {
             let id = field_u64(line, "id")?;
             let label = field_string(line, "label")?;
             let parents = field_u64_list(line, "parents")?;
+            if parents.len() > SESSION_MAX_PARENTS {
+                return Err(SessionError::JsonlParseError(format!(
+                    "node {id} lists {} parents, over the {SESSION_MAX_PARENTS} cap; refusing",
+                    parents.len()
+                )));
+            }
 
             if session.nodes.contains_key(&id) {
                 return Err(SessionError::DuplicateNode(id));

@@ -4320,16 +4320,14 @@ pub struct GraphCache {
 }
 
 pub fn load_graph_cache(root: &Path, fingerprint: u64) -> Option<Vec<RepoEdge>> {
-    // ADR-184: the cache lives in the workspace, so a hostile
-    // repo can plant a huge or symlinked one; bound it before
-    // reading and cap the edge count it may hand back.
+    // ADR-184/211: the cache lives in the workspace, so a
+    // hostile repo can plant a huge or symlinked one (or a
+    // symlinked registry holding it); the shared bounded
+    // registry reader refuses all three, and the edge count
+    // it may hand back is capped below.
     let path = graph_cache_path(root);
-    let metadata = std::fs::symlink_metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 16 * 1024 * 1024
-    {
-        return None;
-    }
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text =
+        crate::agent_runs::read_registry_file(root, &path, 16 * 1024 * 1024, "graph cache").ok()?;
     let cache: GraphCache = serde_json::from_str(&text).ok()?;
     if cache.fingerprint == fingerprint && cache.edges.len() <= 200_000 {
         Some(cache.edges)
@@ -4339,16 +4337,31 @@ pub fn load_graph_cache(root: &Path, fingerprint: u64) -> Option<Vec<RepoEdge>> 
 }
 
 pub fn store_graph_cache(root: &Path, fingerprint: u64, edges: &[RepoEdge]) {
+    // ADR-211: never write through a symlinked registry or
+    // cache file (the old plain write truncated the symlink
+    // target outside the workspace). Best-effort as before.
+    if crate::agent_runs::refuse_symlinked_registry_dirs(root, None).is_err() {
+        return;
+    }
     let path = graph_cache_path(root);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+    }
+    if crate::agent_runs::refuse_symlinked_registry_dirs(root, None).is_err() {
+        return;
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return,
+        _ => {}
     }
     let cache = GraphCache {
         fingerprint,
         edges: edges.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&cache) {
-        let _ = std::fs::write(path, text);
+        if text.len() as u64 <= 16 * 1024 * 1024 {
+            let _ = va_core::runtime::AtomicStateSync::write_atomic(&path, text.as_bytes());
+        }
     }
 }
 

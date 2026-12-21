@@ -445,6 +445,185 @@ pub fn snapshots_path(root: &Path, run_id: &str) -> PathBuf {
         .join(format!("{run_id}.json"))
 }
 
+/// Bounds for registry files (ADR-211): a stranger checkout can
+/// seed `.ai/agent_runs/` before first run, and status / logs /
+/// resume / list / sync-export / experience read it. Without caps
+/// one crafted file (or a FIFO, or a symlink to a huge outside
+/// file) hangs or OOMs first touch, and a symlinked registry
+/// reads run state from — and appends events to — outside the
+/// workspace. Caps are generous for real runs: a 16 MiB record
+/// or plan (baseline failing-test lists included), 64 MiB of
+/// events or checkpoint session, 100,000 events.
+pub const RUN_RECORD_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const RUN_EVENTS_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const RUN_SESSION_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const RUN_EVENTS_MAX_COUNT: usize = 100_000;
+/// Record-shape count caps (ADR-211): the file cap alone still
+/// lets a crafted record carry millions of tiny entries into
+/// diff/summary loops. Real runs touch far fewer files, steps,
+/// and roles than these bounds.
+pub const RUN_RECORD_MAX_FILES_TOUCHED: usize = 10_000;
+pub const RUN_RECORD_MAX_CHECKPOINTS: usize = 10_000;
+pub const RUN_RECORD_MAX_MAP_ENTRIES: usize = 1_000;
+/// Registry entries examined at most by `list_run_ids`
+/// (ADR-211), so a seeded directory of millions of names cannot
+/// make every listing allocate without bound.
+const RUN_REGISTRY_MAX_ENTRIES_SCANNED: usize = 100_000;
+
+/// Why a registry read produced no text: the file is absent
+/// (callers keep their missing-file semantics), or it refused
+/// (symlink, non-regular, over cap, unreadable) with the reason.
+pub(crate) enum RegistryReadError {
+    Missing,
+    Refused(String),
+}
+
+/// Refuse a symlinked `.ai` or `.ai/agent_runs` below the
+/// workspace root (ADR-211), mirroring ADR-210 for chats: the
+/// root itself may be a symlink (a legitimately linked
+/// checkout); only the state directories below it are held.
+/// `extra` holds one more directory below the registry (the
+/// snapshots subdirectory) to the same rule.
+pub(crate) fn refuse_symlinked_registry_dirs(
+    root: &Path,
+    extra: Option<&Path>,
+) -> Result<(), String> {
+    let mut parts = vec![root.join(".ai"), runs_dir(root)];
+    if let Some(extra) = extra {
+        parts.push(extra.to_path_buf());
+    }
+    for part in parts {
+        match std::fs::symlink_metadata(&part) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "{} is a symlink; run records must live inside the workspace - replace it with a real directory",
+                    part.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!(
+                    "{} is not a directory; refusing to use it for run records",
+                    part.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot stat {}: {e}", part.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Bounded regular-file read for one registry file (ADR-211):
+/// symlinked state directories, a symlinked/FIFO/device file,
+/// and over-cap files refuse naming the path instead of
+/// hanging, following outside the workspace, or reading
+/// unbounded into memory. The read itself is capped too, so a
+/// file growing between stat and read cannot exceed the bound.
+pub(crate) fn read_registry_file(
+    root: &Path,
+    path: &Path,
+    cap: u64,
+    what: &str,
+) -> Result<String, RegistryReadError> {
+    let extra = path.parent().filter(|parent| *parent != runs_dir(root));
+    refuse_symlinked_registry_dirs(root, extra).map_err(RegistryReadError::Refused)?;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(RegistryReadError::Missing)
+        }
+        Err(e) => {
+            return Err(RegistryReadError::Refused(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(RegistryReadError::Refused(format!(
+            "{} is a symlink; refusing to read a {what} through it - replace it with a real file",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(RegistryReadError::Refused(format!(
+            "{} is not a regular file; refusing to read it as a {what}",
+            path.display()
+        )));
+    }
+    if meta.len() > cap {
+        return Err(RegistryReadError::Refused(format!(
+            "{} is {} bytes, over the {cap}-byte {what} cap; refusing to load it",
+            path.display(),
+            meta.len()
+        )));
+    }
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)
+        .map_err(|e| RegistryReadError::Refused(format!("cannot read {}: {e}", path.display())))?;
+    let mut raw = String::new();
+    file.take(cap + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| RegistryReadError::Refused(format!("cannot read {}: {e}", path.display())))?;
+    if raw.len() as u64 > cap {
+        return Err(RegistryReadError::Refused(format!(
+            "{} grew past the {cap}-byte {what} cap while reading; refusing",
+            path.display()
+        )));
+    }
+    Ok(raw)
+}
+
+/// Shape bounds every run record must satisfy, wherever it came
+/// from: a file on disk, a sync-bundle payload, or a caller
+/// about to persist one (ADR-211). One validator so the writer
+/// can never persist a record the loader would refuse.
+pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
+    if !valid_run_id(&record.run_id) {
+        return Err(format!("invalid run id `{}`", record.run_id));
+    }
+    if record.files_touched.len() > RUN_RECORD_MAX_FILES_TOUCHED {
+        return Err(format!(
+            "run record lists {} touched files, over the {RUN_RECORD_MAX_FILES_TOUCHED} cap; refusing",
+            record.files_touched.len()
+        ));
+    }
+    if record.checkpoints.len() > RUN_RECORD_MAX_CHECKPOINTS {
+        return Err(format!(
+            "run record lists {} checkpoints, over the {RUN_RECORD_MAX_CHECKPOINTS} cap; refusing",
+            record.checkpoints.len()
+        ));
+    }
+    for (name, len) in [
+        ("cost_by_role", record.cost_by_role.len()),
+        ("models_used", record.models_used.len()),
+        ("fallback_models", record.fallback_models.len()),
+        (
+            "usage_by_role",
+            record.usage_by_role.as_ref().map_or(0, |m| m.len()),
+        ),
+    ] {
+        if len > RUN_RECORD_MAX_MAP_ENTRIES {
+            return Err(format!(
+                "run record {name} carries {len} entries, over the {RUN_RECORD_MAX_MAP_ENTRIES} cap; refusing"
+            ));
+        }
+    }
+    if let Some(baseline) = &record.gate_baseline {
+        if baseline.failing_tests.len() > RUN_RECORD_MAX_FILES_TOUCHED
+            || baseline.failing_test_fingerprints.len() > RUN_RECORD_MAX_FILES_TOUCHED
+            || baseline.commands.len() > RUN_RECORD_MAX_MAP_ENTRIES
+        {
+            return Err(
+                "run record gate baseline carries more entries than the record caps allow; refusing"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Snapshot bounds (ADR-062): a before-image is observability, so
 /// it is capped hard — per file, in total per run, and in file
 /// count. A file beyond a bound records *why* no image was kept,
@@ -488,15 +667,13 @@ const SNAPSHOT_STORE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// over-cap before-image, or over-cap total content). An
 /// unreadable store is never overwritten and never diffed
 /// from — its images may still be recoverable by hand.
-fn load_snapshot_store(path: &Path) -> (RunSnapshots, bool) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return (RunSnapshots::default(), false);
-    };
-    if !meta.is_file() || meta.len() > SNAPSHOT_STORE_MAX_BYTES {
-        return (RunSnapshots::default(), true);
-    }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (RunSnapshots::default(), true);
+fn load_snapshot_store(root: &Path, path: &Path) -> (RunSnapshots, bool) {
+    // ADR-211: the shared bounded reader — a symlinked store
+    // or snapshots directory is unreadable, never followed.
+    let text = match read_registry_file(root, path, SNAPSHOT_STORE_MAX_BYTES, "snapshot store") {
+        Ok(text) => text,
+        Err(RegistryReadError::Missing) => return (RunSnapshots::default(), false),
+        Err(RegistryReadError::Refused(_)) => return (RunSnapshots::default(), true),
     };
     let Ok(data) = serde_json::from_str::<RunSnapshots>(&text) else {
         return (RunSnapshots::default(), true);
@@ -554,7 +731,7 @@ impl SnapshotStore {
             };
         }
         let path = snapshots_path(root, run_id);
-        let (data, unreadable) = load_snapshot_store(&path);
+        let (data, unreadable) = load_snapshot_store(root, &path);
         let stored_bytes = data
             .files
             .values()
@@ -628,10 +805,12 @@ impl SnapshotStore {
             return Err("snapshot store is unreadable; not overwriting it".to_string());
         }
         let path = snapshots_path(&self.root, &self.run_id);
+        refuse_symlinked_registry_dirs(&self.root, path.parent())?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
+        refuse_symlinked_registry_dirs(&self.root, path.parent())?;
         let text = serde_json::to_string(&self.data)
             .map_err(|e| format!("cannot serialize snapshots: {e}"))?;
         va_core::runtime::AtomicStateSync::write_atomic(&path, text.as_bytes())
@@ -671,7 +850,7 @@ pub fn run_diff(root: &Path, run_id: &str) -> Result<RunDiff, AgentError> {
             notes.push(text);
         }
     };
-    let (snapshots, store_unreadable) = load_snapshot_store(&snapshots_path(root, run_id));
+    let (snapshots, store_unreadable) = load_snapshot_store(root, &snapshots_path(root, run_id));
     if store_unreadable {
         note(
             &mut notes,
@@ -997,21 +1176,35 @@ fn diff_ops(before: &[&str], after: &[&str]) -> Vec<DiffOp> {
 }
 
 /// Ids of all known runs (record files present), sorted.
+/// A symlinked registry lists nothing (ADR-211): ids read from
+/// outside the workspace must not drive loads, exports, or
+/// experience. Only regular files count — a symlinked record
+/// is refused by `load_record`, not listed as a run — and the
+/// registry's own cache files (`gate-baseline.json`,
+/// `graph-cache.json`) are not runs: listing them made sync
+/// export and savings load a cache as a corrupt record.
 pub fn list_run_ids(root: &Path) -> Vec<String> {
+    if refuse_symlinked_registry_dirs(root, None).is_err() {
+        return Vec::new();
+    }
     let dir = runs_dir(root);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
     let mut ids: Vec<String> = entries
+        .take(RUN_REGISTRY_MAX_ENTRIES_SCANNED)
         .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             name.strip_suffix(".json")
                 .filter(|id| valid_run_id(id))
+                .filter(|id| !matches!(*id, "gate-baseline" | "graph-cache"))
                 .map(str::to_string)
         })
         .collect();
     ids.sort();
+    ids.dedup();
     ids
 }
 
@@ -1020,17 +1213,19 @@ pub fn load_record(root: &Path, run_id: &str) -> Result<RunRecord, AgentError> {
         return Err(invalid_run_id_error(run_id));
     }
     let path = record_path(root, run_id);
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            unknown_run_error(run_id, &list_run_ids(root))
-        } else {
-            AgentError::new(
-                "run_record_unreadable",
-                format!("cannot read {}: {e}", path.display()),
-                "check the workspace .ai directory is readable",
-            )
+    let text = match read_registry_file(root, &path, RUN_RECORD_MAX_BYTES, "run record") {
+        Ok(text) => text,
+        Err(RegistryReadError::Missing) => {
+            return Err(unknown_run_error(run_id, &list_run_ids(root)))
         }
-    })?;
+        Err(RegistryReadError::Refused(reason)) => {
+            return Err(AgentError::new(
+                "run_record_unreadable",
+                reason,
+                "check the workspace .ai directory is a real directory holding regular files",
+            ))
+        }
+    };
     let record: RunRecord = serde_json::from_str(&text).map_err(|e| {
         AgentError::new(
             "run_record_corrupt",
@@ -1055,6 +1250,13 @@ pub fn load_record(root: &Path, run_id: &str) -> Result<RunRecord, AgentError> {
             "the record is corrupt; the run cannot be resumed from it",
         ));
     }
+    validate_record_shape(&record).map_err(|reason| {
+        AgentError::new(
+            "run_record_corrupt",
+            format!("run record {run_id} is corrupt: {reason}"),
+            "the record is corrupt; the run cannot be resumed from it",
+        )
+    })?;
     Ok(record)
 }
 
@@ -1062,10 +1264,19 @@ pub fn save_record(root: &Path, record: &RunRecord) -> Result<(), String> {
     if !valid_run_id(&record.run_id) {
         return Err(invalid_run_id_error(&record.run_id).to_string());
     }
+    validate_record_shape(record)?;
+    refuse_symlinked_registry_dirs(root, None)?;
     let dir = runs_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    refuse_symlinked_registry_dirs(root, None)?;
     let text = serde_json::to_string_pretty(record)
         .map_err(|e| format!("cannot serialize run record: {e}"))?;
+    if text.len() as u64 > RUN_RECORD_MAX_BYTES {
+        return Err(format!(
+            "run record is {} bytes, over the {RUN_RECORD_MAX_BYTES}-byte cap; refusing to persist a record the loader would refuse",
+            text.len()
+        ));
+    }
     va_core::runtime::AtomicStateSync::write_atomic(
         &record_path(root, &record.run_id),
         text.as_bytes(),
@@ -1080,16 +1291,33 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
         return;
     }
     use std::io::Write;
-    let dir = runs_dir(root);
-    if std::fs::create_dir_all(&dir).is_err() {
+    // ADR-211: never append through a symlinked registry or
+    // event file, and never grow the log past the read cap —
+    // a log the reader refuses helps no one. Best-effort as
+    // before: refusal is silent, the run continues.
+    if refuse_symlinked_registry_dirs(root, None).is_err() {
         return;
+    }
+    let dir = runs_dir(root);
+    if std::fs::create_dir_all(&dir).is_err() || refuse_symlinked_registry_dirs(root, None).is_err()
+    {
+        return;
+    }
+    let path = events_path(root, run_id);
+    let line = event.to_json_line();
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return,
+        Ok(meta) if meta.len() + line.len() as u64 + 1 > RUN_EVENTS_MAX_BYTES => return,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
     }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(events_path(root, run_id))
+        .open(&path)
     {
-        let _ = writeln!(file, "{}", event.to_json_line());
+        let _ = writeln!(file, "{line}");
     }
 }
 
@@ -1100,26 +1328,39 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
         return Err(invalid_run_id_error(run_id));
     }
     let path = events_path(root, run_id);
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            AgentError::new(
+    let text = match read_registry_file(root, &path, RUN_EVENTS_MAX_BYTES, "event log") {
+        Ok(text) => text,
+        Err(RegistryReadError::Missing) => {
+            return Err(AgentError::new(
                 "run_log_missing",
                 format!("no event log for run `{run_id}`"),
                 "the run may predate event logging; use `agent status` for its record",
-            )
-        } else {
-            AgentError::new(
-                "run_log_unreadable",
-                format!("cannot read {}: {e}", path.display()),
-                "check the workspace .ai directory is readable",
-            )
+            ))
         }
-    })?;
+        Err(RegistryReadError::Refused(reason)) => {
+            return Err(AgentError::new(
+                "run_log_unreadable",
+                reason,
+                "check the workspace .ai directory is a real directory holding regular files",
+            ))
+        }
+    };
     let mut events = Vec::new();
-    let mut skipped = 0;
+    let mut skipped = 0usize;
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
+        }
+        // ADR-211: the byte cap alone still allows millions of
+        // tiny lines; the count cap bounds the parsed vec.
+        if events.len() + skipped >= RUN_EVENTS_MAX_COUNT {
+            return Err(AgentError::new(
+                "run_log_unreadable",
+                format!(
+                    "event log for run `{run_id}` carries over {RUN_EVENTS_MAX_COUNT} lines; refusing to load it"
+                ),
+                "the log is corrupt or was appended to by hand; inspect it outside Assembly",
+            ));
         }
         match serde_json::from_str::<AgentEvent>(line) {
             Ok(event) => events.push(event),
@@ -1134,13 +1375,19 @@ pub fn save_checkpoint_session(root: &Path, run_id: &str, session: &Session) -> 
     if !valid_run_id(run_id) {
         return Err(invalid_run_id_error(run_id).to_string());
     }
+    refuse_symlinked_registry_dirs(root, None)?;
     let dir = runs_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    va_core::runtime::AtomicStateSync::write_atomic(
-        &session_path(root, run_id),
-        session.to_jsonl().as_bytes(),
-    )
-    .map_err(|e| format!("cannot write run checkpoint: {e}"))
+    refuse_symlinked_registry_dirs(root, None)?;
+    let text = session.to_jsonl();
+    if text.len() as u64 > RUN_SESSION_MAX_BYTES {
+        return Err(format!(
+            "session checkpoint is {} bytes, over the {RUN_SESSION_MAX_BYTES}-byte cap; refusing to persist a checkpoint the loader would refuse",
+            text.len()
+        ));
+    }
+    va_core::runtime::AtomicStateSync::write_atomic(&session_path(root, run_id), text.as_bytes())
+        .map_err(|e| format!("cannot write run checkpoint: {e}"))
 }
 
 pub fn load_checkpoint_session(root: &Path, run_id: &str) -> Result<Session, AgentError> {
@@ -1148,21 +1395,23 @@ pub fn load_checkpoint_session(root: &Path, run_id: &str) -> Result<Session, Age
         return Err(invalid_run_id_error(run_id));
     }
     let path = session_path(root, run_id);
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            AgentError::new(
+    let text = match read_registry_file(root, &path, RUN_SESSION_MAX_BYTES, "session checkpoint") {
+        Ok(text) => text,
+        Err(RegistryReadError::Missing) => {
+            return Err(AgentError::new(
                 "run_checkpoint_missing",
                 format!("no session checkpoint for run `{run_id}`"),
                 "the run never reached a checkpoint; start a fresh run instead",
-            )
-        } else {
-            AgentError::new(
-                "run_checkpoint_unreadable",
-                format!("cannot read {}: {e}", path.display()),
-                "check the workspace .ai directory is readable",
-            )
+            ))
         }
-    })?;
+        Err(RegistryReadError::Refused(reason)) => {
+            return Err(AgentError::new(
+                "run_checkpoint_unreadable",
+                reason,
+                "check the workspace .ai directory is a real directory holding regular files",
+            ))
+        }
+    };
     let session = Session::from_jsonl(&text).map_err(|e| {
         AgentError::new(
             "run_checkpoint_corrupt",
@@ -1445,6 +1694,11 @@ pub fn plan_lock_path(root: &Path, plan_id: &str) -> PathBuf {
 /// acquisition (the arbiter) distinguishes malformed from
 /// absent and refuses instead of stealing it (ADR-192).
 pub fn read_run_lock(root: &Path) -> Option<RunLockInfo> {
+    // ADR-211: a symlinked registry's lock is outside state,
+    // not a holder to report.
+    if refuse_symlinked_registry_dirs(root, None).is_err() {
+        return None;
+    }
     let contents = va_core::lock::read_lock_contents(&run_lock_path(root))
         .ok()
         .flatten()?;
@@ -1585,18 +1839,15 @@ fn acquire_lock_file(
     busy_fix: &dyn Fn(&str) -> String,
 ) -> Result<FileLockGuard, AgentError> {
     let runs = runs_dir(root);
-    if let Ok(meta) = std::fs::symlink_metadata(&runs) {
-        if meta.file_type().is_symlink() {
-            return Err(AgentError::new(
-                "run_record_unreadable",
-                format!(
-                    "run registry {} is a symlink; replace it with a real directory",
-                    runs.display()
-                ),
-                "check the workspace .ai directory is a real directory",
-            ));
-        }
-    }
+    // ADR-211: `.ai` itself held to the same rule as the
+    // registry below it.
+    refuse_symlinked_registry_dirs(root, None).map_err(|reason| {
+        AgentError::new(
+            "run_record_unreadable",
+            reason,
+            "check the workspace .ai directory is a real directory",
+        )
+    })?;
     std::fs::create_dir_all(&runs).map_err(|e| {
         AgentError::new(
             "run_record_unreadable",
@@ -2928,6 +3179,154 @@ mod tests {
         assert!(!root.join("escape2.json").exists());
         assert!(!root.join(".ai/escape-run.json").exists());
         assert_eq!(list_run_ids(&root), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_or_oversize_registry_state_fails_closed() {
+        // ADR-211: a seeded .ai/agent_runs symlink must not
+        // read or write run state outside the workspace.
+        let root = temp_root("registry-symlink-dir");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, runs_dir(&root)).unwrap();
+        let record = RunRecord::new("run-x", "task", "code");
+        assert!(save_record(&root, &record).unwrap_err().contains("symlink"));
+        assert_eq!(
+            load_record(&root, "run-x").unwrap_err().code,
+            "run_record_unreadable"
+        );
+        assert!(list_run_ids(&root).is_empty());
+        append_event(
+            &root,
+            "run-x",
+            &AgentEvent::new(
+                "run-x",
+                0,
+                now_ms(),
+                AgentEventKind::RunResumed {
+                    from_step: 0,
+                    reason: "test".to_string(),
+                },
+            ),
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Symlinked record/events/session files refuse; append
+        // never writes through to the victim; caches are not
+        // listed as runs.
+        let root = temp_root("registry-symlink-file");
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, "keep me\n").unwrap();
+        for path in [
+            record_path(&root, "run-y"),
+            events_path(&root, "run-y"),
+            session_path(&root, "run-y"),
+        ] {
+            std::os::unix::fs::symlink(&victim, &path).unwrap();
+        }
+        assert!(load_record(&root, "run-y")
+            .unwrap_err()
+            .message
+            .contains("symlink"));
+        assert_eq!(
+            read_events(&root, "run-y").unwrap_err().code,
+            "run_log_unreadable"
+        );
+        assert_eq!(
+            load_checkpoint_session(&root, "run-y").unwrap_err().code,
+            "run_checkpoint_unreadable"
+        );
+        append_event(
+            &root,
+            "run-y",
+            &AgentEvent::new(
+                "run-y",
+                0,
+                now_ms(),
+                AgentEventKind::RunResumed {
+                    from_step: 0,
+                    reason: "test".to_string(),
+                },
+            ),
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
+        std::fs::write(runs_dir(&root).join("gate-baseline.json"), "{}").unwrap();
+        std::fs::write(runs_dir(&root).join("graph-cache.json"), "{}").unwrap();
+        assert!(list_run_ids(&root).is_empty(), "caches/symlinks not runs");
+
+        // Oversize (sparse) and FIFO records refuse by shape,
+        // without reading or hanging.
+        let big = record_path(&root, "run-big");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(RUN_RECORD_MAX_BYTES + 1).unwrap();
+        drop(file);
+        assert!(load_record(&root, "run-big")
+            .unwrap_err()
+            .message
+            .contains("cap"));
+        let fifo = record_path(&root, "run-fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(load_record(&root, "run-fifo")
+            .unwrap_err()
+            .message
+            .contains("not a regular file"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn registry_shape_caps_refuse_on_save_and_load() {
+        // ADR-211: count caps bind writer and loader alike.
+        let root = temp_root("registry-shape");
+        let mut record = RunRecord::new("run-cap", "task", "code");
+        record.files_touched = vec!["a.rs".to_string(); RUN_RECORD_MAX_FILES_TOUCHED + 1];
+        assert!(save_record(&root, &record).is_err());
+        record.files_touched.clear();
+        save_record(&root, &record).unwrap();
+        let path = record_path(&root, "run-cap");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["checkpoints"] = serde_json::json!(vec![
+            serde_json::json!({"step": 1, "session_head": null, "at_ms": 1});
+            RUN_RECORD_MAX_CHECKPOINTS + 1
+        ]);
+        std::fs::write(&path, value.to_string()).unwrap();
+        assert_eq!(
+            load_record(&root, "run-cap").unwrap_err().code,
+            "run_record_corrupt"
+        );
+
+        // Event count cap: tiny lines past the count refuse.
+        std::fs::write(
+            events_path(&root, "run-cap"),
+            "x\n".repeat(RUN_EVENTS_MAX_COUNT + 1),
+        )
+        .unwrap();
+        assert_eq!(
+            read_events(&root, "run-cap").unwrap_err().code,
+            "run_log_unreadable"
+        );
+
+        // Session parent cap: one node listing over-cap parents
+        // refuses instead of running the quadratic dup check.
+        let parents: Vec<u64> = (0..=(crate::session::SESSION_MAX_PARENTS as u64)).collect();
+        let line = serde_json::json!({
+            "id": 1, "parents": parents,
+            "kind": {"type": "thought", "text": "x"},
+            "content_hash": 0, "state_hash": 0
+        });
+        std::fs::write(session_path(&root, "run-cap"), format!("{line}\n")).unwrap();
+        assert_eq!(
+            load_checkpoint_session(&root, "run-cap").unwrap_err().code,
+            "run_checkpoint_corrupt"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -88,7 +88,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::agent_runs::{list_run_ids, load_record, now_ms, record_path, save_record, RunRecord};
+use crate::agent_runs::{
+    list_run_ids, load_record, now_ms, record_path, save_record, validate_record_shape, RunRecord,
+};
 use crate::chat_store::{
     append_message, chats_dir, create_conversation, list_conversations, load_conversation,
     valid_conversation_id, validate_conversation_shape, ChatMessage, Conversation,
@@ -1087,6 +1089,9 @@ fn parse_run_payload(id: &str, payload: &Value) -> Result<RunRecord, SyncError> 
             record.run_id
         )));
     }
+    // Same shape bounds as the on-disk store (ADR-211), at
+    // parse time so a crafted bundle fails before any write.
+    validate_record_shape(&record).map_err(|e| invalid(format!("{context}: {e}")))?;
     Ok(record)
 }
 
