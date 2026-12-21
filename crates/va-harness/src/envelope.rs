@@ -710,7 +710,9 @@ fn parse_stringified_json(text: &str) -> Option<Value> {
 /// Keys compare decoded, so `"\u0064one"` duplicates `"done"`,
 /// and key-shaped text inside a string value is content, never a
 /// key. Depth is capped where serde's own recursion limit sits.
-fn has_duplicate_keys(text: &str) -> bool {
+/// Shared with the MCP request boundary, whose `params` value
+/// would otherwise last-wins a repeated tool name or argument.
+pub fn has_duplicate_keys(text: &str) -> bool {
     struct Scanner<'a> {
         bytes: &'a [u8],
         pos: usize,

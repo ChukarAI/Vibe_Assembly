@@ -101,6 +101,7 @@ use va_harness::computer_use::{
 };
 use va_harness::computer_use_live::{live_driver, run_live_batch, LiveEnable};
 use va_harness::diagnostics::{DiagnosticPinpointer, PinnedDiagnostic};
+use va_harness::envelope::has_duplicate_keys;
 use va_harness::judge::{Judge, Verdict};
 use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use va_harness::patcher::{apply_patch, segment_blocks, short_hash, PatchOp};
@@ -1486,6 +1487,22 @@ fn slim_tool_catalog() -> Value {
 /// `start` is the launch directory the workspace is discovered from.
 pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
     let req: JsonRpcRequest = match serde_json::from_str(raw) {
+        // Duplicate keys fail closed, never last-wins: serde's
+        // derive already rejects a repeated top-level field, but
+        // `params` is a free-form value, so a repeated tool
+        // `name` or argument silently swapped what the caller
+        // asked for (the ADR-242 envelope census, MCP side).
+        Ok(_) if has_duplicate_keys(raw) => {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32700,
+                    "message": "Parse error: duplicate object key in request; send each field once"
+                }
+            });
+            return Some(err_resp.to_string());
+        }
         Ok(r) => r,
         Err(e) => {
             let err_resp = json!({
@@ -4408,6 +4425,50 @@ mod tests {
             resp["result"]["serverInfo"]["version"],
             env!("CARGO_PKG_VERSION")
         );
+    }
+
+    /// Duplicate keys in an MCP request must fail closed, never
+    /// last-wins: a repeated `method`, `id`, tool `name`, or
+    /// argument silently swapped what the caller asked for.
+    #[test]
+    fn mcp_duplicate_request_keys_fail_closed_never_last_wins() {
+        let bare = mcp_bare_root("dup-keys");
+        let cases = [
+            // Repeated method: second copy must not win.
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","method":"tools/list"}"#,
+            // Escaped spelling duplicates the plain key.
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","meth\u006fd":"tools/list"}"#,
+            // Repeated id misroutes the response.
+            r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"initialize"}"#,
+            // Repeated tool name swaps the tool that runs.
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vibe_assembly_tool_detail","name":"nope","arguments":{"tools":["vibe_assembly_tool_detail"]}}}"#,
+            // Repeated argument drops the first value sent.
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vibe_assembly_tool_detail","arguments":{"tools":["vibe_assembly_tool_detail"],"tools":["nope"]}}}"#,
+            // A duplicate-key notification earns a parse error,
+            // not silence.
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","method":"tools/list"}"#,
+        ];
+        for raw in cases {
+            let resp_str = handle_mcp_request(raw, &bare)
+                .unwrap_or_else(|| panic!("duplicate keys must answer: {raw}"));
+            let resp: Value = serde_json::from_str(&resp_str).unwrap();
+            assert_eq!(resp["id"], Value::Null, "case {raw}: {resp_str}");
+            assert_eq!(resp["error"]["code"], -32700, "case {raw}: {resp_str}");
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("duplicate"),
+                "case {raw}: {resp_str}"
+            );
+        }
+        // Key-shaped text inside a string value is content, not
+        // a key: this reaches the tool and fails there instead.
+        let raw = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"vibe_assembly_tool_detail","arguments":{"tools":["{\"a\":1,\"a\":2}"]}}}"#;
+        let resp: Value = serde_json::from_str(&handle_mcp_request(raw, &bare).unwrap()).unwrap();
+        assert_eq!(resp["id"], 7);
+        assert_ne!(resp["error"]["code"], -32700, "{resp}");
+        let _ = std::fs::remove_dir_all(&bare);
     }
 
     #[test]
