@@ -1717,6 +1717,14 @@ pub struct SseDecoder {
     pub model: Option<String>,
     /// Last non-null `finish_reason`/`stop_reason`, when present.
     pub finish_reason: Option<String>,
+    /// A reasoning delta arrived (`reasoning_content` /
+    /// `reasoning` / Anthropic `thinking_delta`, ADR-241):
+    /// the text is never emitted, but its presence is what
+    /// separates a reasoning-only reply from an empty one.
+    pub saw_reasoning: bool,
+    /// `[DONE]`/`message_stop` dispatched: terminal, later
+    /// frames in the same read are not part of the answer.
+    done: bool,
 }
 
 impl SseDecoder {
@@ -1728,14 +1736,14 @@ impl SseDecoder {
     /// them, in order.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<StreamEvent> {
         let mut events = Vec::new();
-        if self.failed {
+        if self.failed || self.done {
             return events;
         }
         for &byte in bytes {
             if byte == b'\n' {
                 let line = std::mem::take(&mut self.partial_line);
                 self.handle_line(&line, &mut events);
-                if self.failed {
+                if self.failed || self.done {
                     break;
                 }
             } else {
@@ -1759,6 +1767,11 @@ impl SseDecoder {
     /// frame with no trailing blank line still count.
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         let mut events = Vec::new();
+        if self.done {
+            self.partial_line.clear();
+            self.data_lines.clear();
+            return events;
+        }
         if !self.partial_line.is_empty() {
             let line = std::mem::take(&mut self.partial_line);
             self.handle_line(&line, &mut events);
@@ -1768,6 +1781,9 @@ impl SseDecoder {
     }
 
     fn handle_line(&mut self, raw: &[u8], events: &mut Vec<StreamEvent>) {
+        if self.done {
+            return;
+        }
         let line = String::from_utf8_lossy(raw);
         let line = line.strip_suffix('\r').unwrap_or(&line);
         if line.is_empty() {
@@ -1790,6 +1806,10 @@ impl SseDecoder {
     }
 
     fn dispatch(&mut self, events: &mut Vec<StreamEvent>) {
+        if self.done {
+            self.data_lines.clear();
+            return;
+        }
         if self.data_lines.is_empty() {
             return;
         }
@@ -1799,6 +1819,7 @@ impl SseDecoder {
             return;
         }
         if payload == "[DONE]" {
+            self.done = true;
             events.push(StreamEvent::Done);
             return;
         }
@@ -1835,10 +1856,19 @@ impl SseDecoder {
                 return;
             }
             Some("message_stop") => {
+                self.done = true;
                 events.push(StreamEvent::Done);
                 return;
             }
             Some("content_block_delta") => {
+                if value
+                    .get("delta")
+                    .and_then(|d| d.get("thinking"))
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|text| !text.trim().is_empty())
+                {
+                    self.saw_reasoning = true;
+                }
                 if let Some(text) = value
                     .get("delta")
                     .and_then(|d| d.get("text"))
@@ -1861,6 +1891,21 @@ impl SseDecoder {
             .or_else(|| value.get("stop_reason").and_then(|r| r.as_str()))
         {
             self.finish_reason = Some(reason.to_string());
+        }
+        if value
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("delta"))
+            .is_some_and(|d| {
+                ["reasoning_content", "reasoning"].iter().any(|key| {
+                    d.get(key)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+            })
+        {
+            self.saw_reasoning = true;
         }
         let delta = value
             .get("choices")
@@ -2330,7 +2375,13 @@ pub fn chat_completion_streaming(
         }
         handle_events(decoder.finish(), &mut content, &mut chunks, &mut saw_done)?;
     }
-    if content.is_empty() {
+    // ADR-241: ADR-140 parity for the streaming path. A
+    // stream that only reasoned is the flagged reasoning-only
+    // reply the planner re-prompts on and escalates from, not
+    // a transport error; no content and no reasoning keeps
+    // the hard error (ADR-032).
+    let reasoning_only = decoder.saw_reasoning && content.trim().is_empty();
+    if content.is_empty() && !reasoning_only {
         return Err("chat completion stream contained no assistant content".to_string());
     }
     Ok(StreamedCompletion {
@@ -2340,7 +2391,7 @@ pub fn chat_completion_streaming(
             finish_reason: decoder.finish_reason.clone(),
             telemetry: extract_telemetry(&resp_headers),
             raw: serde_json::Value::Null,
-            reasoning_only: false,
+            reasoning_only,
         },
         streamed: true,
         chunks,
@@ -3622,6 +3673,97 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("application/json"));
+    }
+
+    #[test]
+    fn streaming_reasoning_only_matches_sync_and_done_is_terminal() {
+        use std::io::{Read, Write};
+        let serve = |response: &'static [u8]| -> u16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response);
+            });
+            port
+        };
+        let auth = RouterAuth::default();
+        let ctx = RequestContext::default();
+        let messages = [ChatMessage::user("hi")];
+        let stream = |response: &'static [u8], deltas: &mut Vec<String>| {
+            chat_completion_streaming(
+                "127.0.0.1",
+                serve(response),
+                "/v1/chat/completions",
+                &auth,
+                &ctx,
+                "m",
+                &messages,
+                None,
+                None,
+                5_000,
+                &mut |text| deltas.push(text.to_string()),
+            )
+        };
+        // ADR-140 parity: a stream that only reasons (budget
+        // spent thinking) is the flagged reasoning-only reply
+        // the planner re-prompts on, not a transport error.
+        // Reasoning text itself never reaches the callback.
+        let mut deltas = Vec::new();
+        let only = stream(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+            &mut deltas,
+        )
+        .unwrap();
+        assert!(only.streamed);
+        assert!(only.completion.reasoning_only);
+        assert_eq!(only.completion.content, "");
+        assert_eq!(only.completion.finish_reason.as_deref(), Some("length"));
+        assert!(
+            deltas.is_empty(),
+            "reasoning must not drip-feed: {deltas:?}"
+        );
+        // The Anthropic thinking-delta shape counts the same.
+        let mut deltas = Vec::new();
+        let only = stream(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"thinking\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            &mut deltas,
+        )
+        .unwrap();
+        assert!(only.completion.reasoning_only);
+        assert!(deltas.is_empty());
+        // Reasoning beside real content is an ordinary answer.
+        let mut deltas = Vec::new();
+        let answer = stream(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\",\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+            &mut deltas,
+        )
+        .unwrap();
+        assert!(!answer.completion.reasoning_only);
+        assert_eq!(answer.completion.content, "hi");
+        assert_eq!(deltas, vec!["hi".to_string()]);
+        // Nothing at all keeps the hard error (ADR-032).
+        let mut deltas = Vec::new();
+        assert!(stream(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: [DONE]\n\n",
+            &mut deltas,
+        )
+        .is_err());
+        // [DONE] is terminal: frames after it in the same read
+        // neither append content the provider already closed
+        // nor turn a completed stream into an error.
+        let mut deltas = Vec::new();
+        let done = stream(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\ndata: {\"error\":{\"message\":\"late\"}}\n\n",
+            &mut deltas,
+        )
+        .unwrap();
+        assert_eq!(done.completion.content, "hi");
+        assert_eq!(deltas, vec!["hi".to_string()]);
     }
 
     #[test]
