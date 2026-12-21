@@ -16,7 +16,14 @@
 //!   Two action-bearing envelopes are ambiguous and reject exactly
 //!   as before — the JSON-repair re-prompt decides, not a guess.
 //!   The retained value is the candidate as sent, so repair below
-//!   still logs every coercion it applies.
+//!   still logs every coercion it applies. One bounded extension
+//!   (ADR-217): an envelope whose content is complete but whose
+//!   final closing brace(s) are missing (the wave-121 eval loss)
+//!   has at most four closers appended in stack order and is then
+//!   judged by the same repair + strict-decoding candidacy;
+//!   truncation inside a string, a trailing comma/colon, a
+//!   mismatched closer, or a second competing envelope still
+//!   rejects exactly as before.
 //!
 //! * **Input repair (ADR-084, empty shapes ADR-089):** safe,
 //!   semantics-preserving coercions weak models commonly need —
@@ -379,17 +386,29 @@ const MAX_CANDIDATE_OBJECTS: usize = 32;
 /// candidate is retained as-is for interpretation (a lone
 /// `{"done":true}` with prose around it, an empty action).
 /// Anything else — two action-bearing envelopes, an empty
-/// action plus a `done` marker, no candidate — is
-/// `Unparseable`, exactly today's rejection path.
+/// action plus a `done` marker — is `Unparseable`, exactly
+/// today's rejection path. When no candidate exists, one
+/// bounded closing repair is tried (ADR-217): the first
+/// unclosed object after any discarded balanced objects may
+/// have at most [`MAX_MISSING_CLOSERS`] missing closers
+/// appended, only when the scan ends outside any string on a
+/// complete value boundary (never after `,`, `:`, `{`, or `[`,
+/// so no member or empty container is invented), no closer is
+/// mismatched, and the repaired value passes the same repair +
+/// strict-decoding candidacy. A retained balanced candidate
+/// followed by a repair-parseable action-bearing envelope is
+/// ambiguous and rejects instead of silently keeping the
+/// first; a trailing bare `done` marker still never competes.
 pub fn parse_envelope_reply(kind: EnvelopeKind, text: &str) -> ReplyParse {
     let trimmed = text.trim();
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
         return ReplyParse::Strict(value);
     }
     let spans = balanced_object_spans(trimmed);
-    if spans.is_empty() || spans.len() > MAX_CANDIDATE_OBJECTS {
+    if spans.len() > MAX_CANDIDATE_OBJECTS {
         return ReplyParse::Unparseable;
     }
+    let last_span_end = spans.last().map(|(_, end)| *end).unwrap_or(0);
     struct Candidate {
         value: Value,
         start: usize,
@@ -421,6 +440,7 @@ pub fn parse_envelope_reply(kind: EnvelopeKind, text: &str) -> ReplyParse {
             end,
         });
     }
+    let candidate_count = candidates.len();
     let retained = if candidates.len() == 1 {
         candidates.into_iter().next()
     } else {
@@ -443,8 +463,52 @@ pub fn parse_envelope_reply(kind: EnvelopeKind, text: &str) -> ReplyParse {
         }
     };
     let Some(retained) = retained else {
-        return ReplyParse::Unparseable;
+        // No retained balanced candidate. Ambiguous balanced
+        // candidates (two action-bearing, empty action plus a
+        // marker) reject as before; only a reply with no
+        // candidate at all may use the bounded closing repair,
+        // searched after any discarded balanced objects so a
+        // discarded example is never merged into the envelope.
+        if candidate_count > 0 {
+            return ReplyParse::Unparseable;
+        }
+        let Some(repaired) = closing_repair_candidate(kind, trimmed, last_span_end) else {
+            return ReplyParse::Unparseable;
+        };
+        let mut detail = format!(
+            "missing closing brace(s) appended ({} closer(s): {})",
+            repaired.closers.len(),
+            repaired.closers
+        );
+        if repaired.start > 0 {
+            detail.push_str("; leading data discarded");
+        }
+        if repaired.discarded_bytes > repaired.start {
+            detail.push_str("; trailing fence discarded");
+        }
+        if discarded_objects > 0 {
+            detail.push_str(&format!(
+                "; {discarded_objects} non-envelope object(s) discarded"
+            ));
+        }
+        return ReplyParse::Extracted(TolerantExtraction {
+            value: repaired.value,
+            discarded_bytes: repaired.discarded_bytes,
+            detail,
+        });
     };
+    // A repair-parseable action-bearing envelope trailing the
+    // retained candidate is a second competing envelope whose
+    // only defect is the missing closer(s): ambiguous, never a
+    // silent keep-the-first guess (ADR-217). Bare markers and
+    // unjudgeable tails keep ADR-092 behaviour.
+    if let Some(competitor) = closing_repair_candidate(kind, trimmed, retained.end) {
+        let mut judged = competitor.value.clone();
+        repair_envelope(kind, &mut judged);
+        if is_action_bearing(&judged) {
+            return ReplyParse::Unparseable;
+        }
+    }
     let discarded_bytes = trimmed.len() - (retained.end - retained.start);
     let mut detail = match (retained.start > 0, retained.end < trimmed.len()) {
         (true, true) => "leading and trailing data discarded".to_string(),
@@ -461,6 +525,107 @@ pub fn parse_envelope_reply(kind: EnvelopeKind, text: &str) -> ReplyParse {
         value: retained.value,
         discarded_bytes,
         detail,
+    })
+}
+
+/// Most missing closers the bounded closing repair appends
+/// (ADR-217). Envelope nesting is shallow (root, array, item);
+/// four covers a patch item missing `}]}` plus one level, and
+/// anything deeper is truncation, not a dropped brace.
+const MAX_MISSING_CLOSERS: usize = 4;
+
+/// Deepest container nesting the closing-repair scan tracks.
+/// Past this the reply is not an envelope shape and repair
+/// refuses instead of scanning without bound.
+const MAX_REPAIR_DEPTH: usize = 16;
+
+struct ClosingRepair {
+    value: Value,
+    start: usize,
+    closers: String,
+    discarded_bytes: usize,
+}
+
+/// One bounded missing-closer repair (ADR-217): find the first
+/// `{` at or after `from`, scan its container stack (string-
+/// and escape-aware), and append the missing closers in stack
+/// order only when the text ends outside any string, on a
+/// complete value boundary, with at most
+/// [`MAX_MISSING_CLOSERS`] closers missing and no mismatched
+/// or extra closer anywhere in the object. A single trailing
+/// markdown fence line is discarded first. The repaired value
+/// must pass the same repair + strict-decoding candidacy as a
+/// balanced candidate, so an unknown field is never laundered
+/// by the appended braces. `None` is fail-closed: the caller
+/// keeps the existing rejection / re-prompt path.
+fn closing_repair_candidate(
+    kind: EnvelopeKind,
+    trimmed: &str,
+    from: usize,
+) -> Option<ClosingRepair> {
+    // Discard one trailing fence line (``` on its own line).
+    let body = match trimmed.strip_suffix("```") {
+        Some(head) if head.ends_with('\n') => head.trim_end(),
+        _ => trimmed,
+    };
+    let from = from.min(body.len());
+    let start = body[from..].find('{')? + from;
+    let text = &body[start..];
+    let bytes = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in bytes {
+        if escaped {
+            escaped = false;
+        } else if in_string {
+            match byte {
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' => {
+                    stack.push(b'}');
+                    if stack.len() > MAX_REPAIR_DEPTH {
+                        return None;
+                    }
+                }
+                b'[' => {
+                    stack.push(b']');
+                    if stack.len() > MAX_REPAIR_DEPTH {
+                        return None;
+                    }
+                }
+                b'}' | b']' if stack.pop() != Some(byte) => return None,
+                _ => {}
+            }
+        }
+    }
+    if in_string || stack.is_empty() || stack.len() > MAX_MISSING_CLOSERS {
+        return None;
+    }
+    // Complete value boundary only: after `,` or `:` a member
+    // is unfinished, after `{` or `[` appending closers would
+    // invent an empty container the model never sent.
+    let last = bytes.iter().rev().find(|b| !b.is_ascii_whitespace())?;
+    if matches!(last, b',' | b':' | b'{' | b'[') {
+        return None;
+    }
+    let closers: String = stack.iter().rev().map(|b| *b as char).collect();
+    let value: Value = serde_json::from_str(&format!("{text}{closers}")).ok()?;
+    let mut judged = value.clone();
+    repair_envelope(kind, &mut judged);
+    if check_envelope(kind, &judged).is_err() {
+        return None;
+    }
+    Some(ClosingRepair {
+        value,
+        start,
+        closers,
+        discarded_bytes: trimmed.len() - text.len(),
     })
 }
 
@@ -1095,21 +1260,151 @@ mod tests {
             ),
             ReplyParse::Unparseable
         );
-        // A truncated outer envelope never promotes its inner
-        // patch item (which is shaped like the single-patch
-        // form) to an envelope.
-        assert_eq!(
-            parse_envelope_reply(
-                EnvelopeKind::CodePatch,
-                r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}],"done":false"#
-            ),
-            ReplyParse::Unparseable
+        // ADR-217 supersedes the old expectation here: this
+        // exact shape (complete content, one missing closing
+        // brace) is the wave-121 eval loss and now extracts via
+        // the bounded closing repair — the outer envelope, never
+        // its inner patch item promoted alone. Deeper truncation
+        // still rejects; see the closing-repair test below.
+        let ReplyParse::Extracted(extraction) = parse_envelope_reply(
+            EnvelopeKind::CodePatch,
+            r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}],"done":false"#,
+        ) else {
+            panic!("missing closing brace must extract");
+        };
+        assert_eq!(extraction.value["patches"][0]["file"], json!("a.rs"));
+        assert_eq!(extraction.value["done"], json!(false));
+        assert!(
+            extraction.detail.contains("missing closing brace"),
+            "detail: {}",
+            extraction.detail
         );
         // No object at all stays unparseable.
         assert_eq!(
             parse_envelope_reply(EnvelopeKind::BossPlan, "I cannot do that."),
             ReplyParse::Unparseable
         );
+    }
+
+    #[test]
+    fn missing_closing_braces_repair_bounded_and_fail_closed() {
+        // ADR-217 accept matrix: complete content, only final
+        // closers missing (1, 2, and 3), across all three kinds,
+        // with prose/fence around it. Braces inside a string
+        // never count toward the stack.
+        let cases: &[(EnvelopeKind, &str)] = &[
+            (
+                EnvelopeKind::CodePatch,
+                r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"fn f() { }"}],"done":false"#,
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}"#,
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x""#,
+            ),
+            (
+                EnvelopeKind::BossPlan,
+                r#"{"targets":[{"file":"a.rs"}],"done":false"#,
+            ),
+            (
+                EnvelopeKind::CompletionReview,
+                r#"{"complete":true,"missing":[]"#,
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                "patch:\n```json\n{\"done\":true,\"patches\":[]\n```",
+            ),
+        ];
+        for (kind, reply) in cases {
+            let ReplyParse::Extracted(extraction) = parse_envelope_reply(*kind, reply) else {
+                panic!("must repair: {reply}");
+            };
+            assert!(
+                extraction.detail.contains("missing closing brace"),
+                "detail: {}",
+                extraction.detail
+            );
+            let mut judged = extraction.value.clone();
+            repair_envelope(*kind, &mut judged);
+            assert!(check_envelope(*kind, &judged).is_ok(), "reply: {reply}");
+        }
+
+        // Reject matrix: truncation or ambiguity is never
+        // guessed into an envelope.
+        let rejects: &[(EnvelopeKind, &str)] = &[
+            // Cut inside a string.
+            (
+                EnvelopeKind::CodePatch,
+                r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"#,
+            ),
+            // Unfinished member: trailing comma / colon / literal.
+            (EnvelopeKind::CodePatch, r#"{"done":false,"#),
+            (EnvelopeKind::CodePatch, r#"{"done":"#),
+            (EnvelopeKind::CodePatch, r#"{"done":tru"#),
+            // Appending closers would invent an empty container.
+            (EnvelopeKind::CodePatch, r#"{"patches":[{"#),
+            (EnvelopeKind::CodePatch, r#"{"read":{"#),
+            // Unknown field is not laundered by appended braces.
+            (
+                EnvelopeKind::CodePatch,
+                r#"{"thought":"hmm","patches":[],"done":false"#,
+            ),
+            // Mismatched closer is rewritten never.
+            (
+                EnvelopeKind::CodePatch,
+                r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}}"#,
+            ),
+            // More than four missing closers is truncation.
+            (
+                EnvelopeKind::CompletionReview,
+                r#"{"complete":false,"missing":[[[[["x""#,
+            ),
+            // Two envelopes, the second missing its brace:
+            // ambiguous, the first is not silently kept.
+            (
+                EnvelopeKind::CodePatch,
+                concat!(
+                    r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}],"done":false}"#,
+                    "\n",
+                    r#"{"patches":[{"file":"b.rs","target_hash":"3C4D","replacement":"y"}],"done":false"#
+                ),
+            ),
+            // A bare marker plus a repair-parseable action
+            // envelope contradicts itself the same way.
+            (
+                EnvelopeKind::CodePatch,
+                "{\"done\":true}\n{\"patches\":[{\"file\":\"b.rs\",\"target_hash\":\"3C4D\",\"replacement\":\"y\"}],\"done\":false",
+            ),
+            // Missing brace plus trailing prose is not repaired
+            // by discarding the prose.
+            (
+                EnvelopeKind::CodePatch,
+                "{\"patches\":[],\"done\":false and more",
+            ),
+        ];
+        for (kind, reply) in rejects {
+            assert_eq!(
+                parse_envelope_reply(*kind, reply),
+                ReplyParse::Unparseable,
+                "must reject: {reply}"
+            );
+        }
+
+        // A trailing bare marker missing its brace still never
+        // competes with a retained action envelope (ADR-092).
+        let reply = concat!(
+            r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}],"done":false}"#,
+            "\n{\"done\":true"
+        );
+        let ReplyParse::Extracted(extraction) =
+            parse_envelope_reply(EnvelopeKind::CodePatch, reply)
+        else {
+            panic!("bare trailing marker must not compete");
+        };
+        assert_eq!(extraction.value["done"], json!(false));
     }
 
     #[test]
