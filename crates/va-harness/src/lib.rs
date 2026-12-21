@@ -93,20 +93,35 @@ pub(crate) fn display_rel_path(path: &Path) -> String {
 /// over every path component, so `.ssh/config` and
 /// `credentials/prod.json` are refused as surely as `.env` itself.
 /// The exact list: any component named `.ssh`, `.aws`, `.gnupg`,
-/// `.git`, `.hg`, or `.svn`; any component starting with `.env`,
-/// `credentials`, `id_rsa`, `id_ed25519`, `id_ecdsa`, or `id_dsa`;
-/// a component named exactly `.netrc`, `.npmrc`, `.pypirc`,
-/// `.git-credentials`, or `secrets`, or starting with `secrets.`;
+/// `.git`, `.hg`, `.svn`, or `.kube`; any component starting with
+/// `.env`, `credentials`, `id_rsa`, `id_ed25519`, `id_ecdsa`, or
+/// `id_dsa`; a component named exactly `.netrc`, `.npmrc`,
+/// `.pypirc`, `.git-credentials`, `.vibe_router_token` (this
+/// product's own gateway token, whose documented placement is
+/// the workspace root), `.vault-token`, `kubeconfig`,
+/// `.terraformrc`, or `secrets`, or starting with `secrets.`;
 /// and any component ending with `.key`, `.pem`, `.p12`, `.pfx`,
-/// `.ppk`, `.keystore`, `.jks`, `.kdbx`, or `.secret`. It is a
-/// denylist of obvious shapes, not a proof: a
-/// secret under an unlisted name can still be inlined if asked.
+/// `.ppk`, `.keystore`, `.jks`, `.kdbx`, `.secret`, `.token`,
+/// `.keytab`, `.p8`, or `.tfstate` (Terraform state carries
+/// plaintext secrets), or containing `.tfstate.` (its backups).
+/// Matching first folds the Windows alias spellings of a name:
+/// trailing dots and spaces are stripped by that filesystem and
+/// `name:stream` opens an alternate data stream of `name`, so
+/// `.netrc.` and `key.pem:ads` match the denied base name. It
+/// is a denylist of obvious shapes, not a proof: a secret under
+/// an unlisted name can still be inlined if asked.
 pub fn is_secret_path(relative: &Path) -> bool {
     relative.components().any(|component| {
-        let name = component.as_os_str().to_string_lossy().to_lowercase();
+        let lowered = component.as_os_str().to_string_lossy().to_lowercase();
+        // Windows alias folding: an alternate-data-stream suffix
+        // (`name:stream`, `name::$DATA`) names a stream of the
+        // base file, and trailing dots/spaces are stripped
+        // before the name resolves.
+        let base = lowered.split(':').next().unwrap_or("");
+        let name = base.trim_end_matches(['.', ' ']);
         matches!(
-            name.as_str(),
-            ".ssh" | ".aws" | ".gnupg" | ".git" | ".hg" | ".svn"
+            name,
+            ".ssh" | ".aws" | ".gnupg" | ".git" | ".hg" | ".svn" | ".kube"
         ) || name.starts_with(".env")
             || name.starts_with("credentials")
             || name.starts_with("id_rsa")
@@ -114,10 +129,19 @@ pub fn is_secret_path(relative: &Path) -> bool {
             || name.starts_with("id_ecdsa")
             || name.starts_with("id_dsa")
             || matches!(
-                name.as_str(),
-                ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "secrets"
+                name,
+                ".netrc"
+                    | ".npmrc"
+                    | ".pypirc"
+                    | ".git-credentials"
+                    | ".vibe_router_token"
+                    | ".vault-token"
+                    | "kubeconfig"
+                    | ".terraformrc"
+                    | "secrets"
             )
             || name.starts_with("secrets.")
+            || name.contains(".tfstate.")
             || [
                 ".key",
                 ".pem",
@@ -128,6 +152,10 @@ pub fn is_secret_path(relative: &Path) -> bool {
                 ".jks",
                 ".kdbx",
                 ".secret",
+                ".token",
+                ".keytab",
+                ".p8",
+                ".tfstate",
             ]
             .iter()
             .any(|suffix| name.ends_with(suffix))
@@ -201,6 +229,59 @@ mod tests {
         // Already-normalized and separator-free names pass through.
         assert_eq!(normalize_path_separators("src/model.rs"), "src/model.rs");
         assert_eq!(normalize_path_separators("Cargo.toml"), "Cargo.toml");
+    }
+
+    #[test]
+    fn secret_denylist_covers_own_token_and_filesystem_alias_spellings() {
+        // The documented workspace placement of the gateway token
+        // must never inline into a prompt or ride a sync bundle,
+        // in any of its candidate directories or cases.
+        for secret in [
+            ".vibe_router_token",
+            ".ai/.vibe_router_token",
+            "portable_data/.vibe_router_token",
+            ".VIBE_ROUTER_TOKEN",
+            // Well-known credential shapes the denylist missed.
+            ".vault-token",
+            ".kube/config",
+            "kubeconfig",
+            "prod.tfstate",
+            "prod.tfstate.backup",
+            ".terraformrc",
+            "api.token",
+            "krb5.keytab",
+            "AuthKey_ABC123.p8",
+            // Windows alias spellings of already-denied names:
+            // trailing dots/spaces are stripped by the filesystem
+            // and `name:stream` opens an alternate data stream of
+            // `name`, so both must match the denied base name.
+            ".netrc.",
+            ".npmrc ",
+            "cert.key.",
+            "key.pem:ads",
+            "key.pem::$DATA",
+            ".env:ads",
+        ] {
+            assert!(is_secret_path(Path::new(secret)), "secret: {secret}");
+        }
+        // Ordinary source and design files stay readable.
+        for survivor in [
+            "src/token.rs",
+            "src/tokens.rs",
+            "design/tokens.json",
+            "src/secretary.rs",
+            "src/keyboard.rs",
+            "src/env.rs",
+            "src/vault.rs",
+            "main.tf",
+            "variables.tf",
+            "kubeconfig.example",
+            "notes:todo.md",
+            "archive.pem.md",
+            "monkey",
+        ] {
+            assert!(!is_secret_path(Path::new(survivor)), "survivor: {survivor}");
+        }
     }
 
     #[test]
