@@ -22,15 +22,17 @@
 //! operator opt-in ([`EDIT_FORMAT_ENV`]), so its landed rate
 //! can be measured on our fixtures per model before any
 //! default is even proposed. An unrecognised opt-in value
-//! falls back to the tier default — and the eval report
-//! always names the format actually dispatched, so a typo
-//! can never silently mislabel a measurement.
+//! refuses at run/eval entry (ADR-207) instead of falling
+//! back to the tier default, so a typo can never silently
+//! run a different A/B arm than the operator named; the
+//! eval report still names the format actually dispatched.
 
 use va_core::model_profile::StrengthTier;
 
 /// Operator opt-in for the dispatched edit format
 /// (ADR-145): `hashline`, `block`, or `whole_file`. Absent
-/// or unrecognised means the tier registry decides.
+/// or blank means the tier registry decides; a set-but-
+/// unrecognised value refuses (ADR-207).
 pub const EDIT_FORMAT_ENV: &str = "VIBE_ASSEMBLY_EDIT_FORMAT";
 
 /// The edit format a coder is asked to produce.
@@ -95,12 +97,53 @@ pub fn edit_format_for(_model: &str, tier: StrengthTier) -> EditFormat {
 
 /// Resolve the dispatched format: an explicit operator
 /// opt-in wins over the tier registry (that is what makes
-/// per-model A/B measurement possible); absent or
-/// unrecognised opt-in keeps the registry answer.
+/// per-model A/B measurement possible); absent opt-in
+/// keeps the registry answer. Kept for callers that have
+/// already validated the value; entry points use
+/// [`resolve_edit_format_checked`].
 pub fn resolve_edit_format(model: &str, tier: StrengthTier, opt_in: Option<&str>) -> EditFormat {
     opt_in
         .and_then(EditFormat::parse_opt_in)
         .unwrap_or_else(|| edit_format_for(model, tier))
+}
+
+/// Checked opt-in resolution (ADR-207): absent or blank
+/// means no opt-in; a set-but-unrecognised or non-UTF8
+/// value is an error naming the variable, never a silent
+/// registry fallback that would mislabel an A/B arm.
+pub fn resolve_edit_format_checked(
+    model: &str,
+    tier: StrengthTier,
+    opt_in: Option<&std::ffi::OsStr>,
+) -> Result<EditFormat, String> {
+    let Some(value) = opt_in else {
+        return Ok(edit_format_for(model, tier));
+    };
+    let Some(text) = value.to_str() else {
+        return Err(format!(
+            "{EDIT_FORMAT_ENV} is set to a non-UTF8 value; unset it or set block|whole_file|hashline"
+        ));
+    };
+    if text.trim().is_empty() {
+        return Ok(edit_format_for(model, tier));
+    }
+    EditFormat::parse_opt_in(text).ok_or_else(|| {
+        format!(
+            "{EDIT_FORMAT_ENV}: unknown edit format `{}`, expected block|whole_file|hashline",
+            va_core::runtime::bounded_value_echo(text.trim())
+        )
+    })
+}
+
+/// Validate [`EDIT_FORMAT_ENV`] in the process environment
+/// before a run or eval spends anything (ADR-207).
+pub fn validate_edit_format_env() -> Result<(), String> {
+    resolve_edit_format_checked(
+        "",
+        StrengthTier::Standard,
+        std::env::var_os(EDIT_FORMAT_ENV).as_deref(),
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -135,10 +178,9 @@ mod tests {
                 resolve_edit_format("any/model", tier, Some("hashline")),
                 EditFormat::Hashline
             );
-            // No opt-in and a typo'd opt-in both keep the
-            // registry answer; the eval report names the
-            // dispatched format, so neither can mislabel a
-            // measurement run.
+            // No opt-in keeps the registry answer; a typo'd
+            // opt-in refuses on the checked path below
+            // (ADR-207), so it cannot mislabel a run.
             assert_eq!(
                 resolve_edit_format("any/model", tier, None),
                 edit_format_for("any/model", tier)
@@ -153,5 +195,39 @@ mod tests {
             Some(EditFormat::Hashline)
         );
         assert_eq!(EditFormat::parse_opt_in(""), None);
+    }
+
+    #[test]
+    fn checked_opt_in_refuses_typo_and_non_utf8() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            resolve_edit_format_checked("m", StrengthTier::Weak, None).unwrap(),
+            EditFormat::WholeFile
+        );
+        assert_eq!(
+            resolve_edit_format_checked("m", StrengthTier::Weak, Some(OsStr::new(" "))).unwrap(),
+            EditFormat::WholeFile
+        );
+        assert_eq!(
+            resolve_edit_format_checked("m", StrengthTier::Weak, Some(OsStr::new("hashline")))
+                .unwrap(),
+            EditFormat::Hashline
+        );
+        let err =
+            resolve_edit_format_checked("m", StrengthTier::Weak, Some(OsStr::new("hashlien")))
+                .unwrap_err();
+        assert!(err.contains("VIBE_ASSEMBLY_EDIT_FORMAT"), "{err}");
+        assert!(err.contains("hashlien"), "{err}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let err = resolve_edit_format_checked(
+                "m",
+                StrengthTier::Weak,
+                Some(OsStr::from_bytes(&[0xff])),
+            )
+            .unwrap_err();
+            assert!(err.contains("non-UTF8"), "{err}");
+        }
     }
 }

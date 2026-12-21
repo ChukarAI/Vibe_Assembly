@@ -649,6 +649,22 @@ pub fn run_agent_task_with_sink(
             return r;
         }
     };
+    // ADR-207: a malformed edit-format opt-in refuses before
+    // the run exists, never silently dispatching the
+    // registry format under the operator's intended arm.
+    if let Err(e) = crate::edit_format::validate_edit_format_env() {
+        let mut r = AgentRunResult::refused_err(
+            mode.as_str(),
+            &run_id,
+            AgentError::new(
+                "invalid_configuration",
+                e,
+                "unset VIBE_ASSEMBLY_EDIT_FORMAT or set block|whole_file|hashline, then re-run",
+            ),
+        );
+        r.duration_ms = started.elapsed().as_millis() as u64;
+        return r;
+    }
     // The raised depth lives only for this run: the guard restores the
     // previous value on every return path. Without it, a long-lived MCP
     // server process would refuse every run after the first as "nested".
@@ -931,6 +947,19 @@ pub fn resume_agent_run(
             return r;
         }
     };
+    if let Err(e) = crate::edit_format::validate_edit_format_env() {
+        let mut r = AgentRunResult::refused_err(
+            mode.as_str(),
+            run_id,
+            AgentError::new(
+                "invalid_configuration",
+                e,
+                "unset VIBE_ASSEMBLY_EDIT_FORMAT or set block|whole_file|hashline, then resume",
+            ),
+        );
+        r.duration_ms = started.elapsed().as_millis() as u64;
+        return r;
+    }
     let depth_guard = EnvDepthGuard::raise(child_depth);
     // Workspace run lock (ADR-026), acquired before the record flips
     // back to Running so a refused resume leaves the record untouched.

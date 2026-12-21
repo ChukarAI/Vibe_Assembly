@@ -40,11 +40,62 @@ impl std::str::FromStr for HardwareProfile {
             "vps" => Ok(HardwareProfile::Vps),
             "portable" => Ok(HardwareProfile::Portable),
             "workstation" => Ok(HardwareProfile::Workstation),
+            // ADR-207: the echoed value is bounded and
+            // control-free; a hostile --profile / env value
+            // must not forge terminal lines in the refusal.
             other => Err(format!(
-                "unknown hardware profile `{other}`, expected auto|vps|portable|workstation"
+                "unknown hardware profile `{}`, expected auto|vps|portable|workstation",
+                bounded_value_echo(other)
             )),
         }
     }
+}
+
+/// Environment variable forcing the hardware profile
+/// (ADR-207). A set-but-malformed value is named, never
+/// silently read as auto.
+pub const PROFILE_ENV: &str = "VIBE_ASSEMBLY_PROFILE";
+
+/// Bounded, control-free echo of an operator-supplied value
+/// for refusal text: at most 32 chars, controls and
+/// backticks replaced, truncation marked.
+pub fn bounded_value_echo(value: &str) -> String {
+    let mut out: String = value
+        .chars()
+        .take(32)
+        .map(|c| if c.is_control() || c == '`' { '?' } else { c })
+        .collect();
+    if value.chars().count() > 32 {
+        out.push('…');
+    }
+    out
+}
+
+/// Resolve the profile environment value (ADR-207): absent
+/// or blank means unset; a malformed or non-UTF8 value is
+/// an error naming the variable, never a silent auto.
+pub fn resolve_profile_env_value(
+    value: Option<&std::ffi::OsStr>,
+) -> Result<Option<HardwareProfile>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(text) = value.to_str() else {
+        return Err(format!(
+            "{PROFILE_ENV} is set to a non-UTF8 value; unset it or set auto|vps|portable|workstation"
+        ));
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    text.parse::<HardwareProfile>()
+        .map(Some)
+        .map_err(|e| format!("{PROFILE_ENV}: {e}"))
+}
+
+/// Resolve [`PROFILE_ENV`] from the process environment.
+pub fn resolve_profile_env() -> Result<Option<HardwareProfile>, String> {
+    resolve_profile_env_value(std::env::var_os(PROFILE_ENV).as_deref())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +125,13 @@ pub struct SystemSpecs {
     pub active_profile: HardwareProfile,
     pub storage_mode: StorageMode,
     pub worker_threads: usize,
+    /// ADR-207: set when [`PROFILE_ENV`] was set but
+    /// malformed, so the auto resolution beside it is never
+    /// mistaken for the operator's intent. Absent in JSON
+    /// when the environment was clean or an explicit
+    /// profile won (the environment is then not consulted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_env_error: Option<String>,
 }
 
 impl SystemSpecs {
@@ -190,15 +248,22 @@ pub fn detect_system_specs(
     let cores = detect_cpu_cores();
     let is_portable = detect_portable_mode(exe_dir, workspace_root);
 
-    let profile = requested
-        .or_else(|| {
-            std::env::var("VIBE_ASSEMBLY_PROFILE")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
-        .unwrap_or(HardwareProfile::Auto);
+    // ADR-207: an explicit profile wins and the
+    // environment is not consulted behind it; a malformed
+    // environment value resolves auto but is recorded on
+    // the specs, never silently dropped.
+    let (profile, profile_env_error) = match requested {
+        Some(profile) => (profile, None),
+        None => match resolve_profile_env() {
+            Ok(Some(profile)) => (profile, None),
+            Ok(None) => (HardwareProfile::Auto, None),
+            Err(e) => (HardwareProfile::Auto, Some(e)),
+        },
+    };
 
-    resolve_specs(profile, total_ram, avail_ram, cores, is_portable)
+    let mut specs = resolve_specs(profile, total_ram, avail_ram, cores, is_portable);
+    specs.profile_env_error = profile_env_error;
+    specs
 }
 
 /// Resolve profile and storage mode deterministically given hardware figures.
@@ -277,6 +342,7 @@ pub fn resolve_specs(
         active_profile,
         storage_mode,
         worker_threads,
+        profile_env_error: None,
     }
 }
 
@@ -422,6 +488,35 @@ impl AtomicStateSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_env_malformed_is_named_never_silent_auto() {
+        use std::ffi::OsStr;
+        assert_eq!(resolve_profile_env_value(None).unwrap(), None);
+        assert_eq!(
+            resolve_profile_env_value(Some(OsStr::new("  "))).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_profile_env_value(Some(OsStr::new(" VPS "))).unwrap(),
+            Some(HardwareProfile::Vps)
+        );
+        let err = resolve_profile_env_value(Some(OsStr::new("vps2"))).unwrap_err();
+        assert!(err.contains("VIBE_ASSEMBLY_PROFILE"), "{err}");
+        assert!(err.contains("vps2"), "{err}");
+        // Hostile echo: controls and length are bounded.
+        let hostile = format!("bad\u{1b}[31m{}", "x".repeat(200));
+        let err = resolve_profile_env_value(Some(OsStr::new(&hostile))).unwrap_err();
+        assert!(!err.contains('\u{1b}'), "{err}");
+        assert!(err.chars().count() < 140, "{err}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let err =
+                resolve_profile_env_value(Some(OsStr::from_bytes(&[0xff, 0xfe]))).unwrap_err();
+            assert!(err.contains("non-UTF8"), "{err}");
+        }
+    }
 
     #[test]
     fn test_vps_mode_selected_for_low_ram() {

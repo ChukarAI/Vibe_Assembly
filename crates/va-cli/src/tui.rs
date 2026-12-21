@@ -224,6 +224,9 @@ fn render_dashboard(
         "   {}Concurrency:{}  {} CPU core(s)  ·  {} worker thread(s) configured",
         p.dim, p.reset, specs.cpu_cores, specs.worker_threads
     );
+    if let Some(error) = &specs.profile_env_error {
+        println!("   {}Profile Env:{}  {}", p.dim, p.reset, error);
+    }
     if specs.is_portable {
         println!(
             "   {}Zero-Wear:{}    {}ACTIVE (in-memory hydration from USB flash drive){}",

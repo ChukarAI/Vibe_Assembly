@@ -591,6 +591,10 @@ pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalRepor
     // that lacks e.g. cargo burns every attempt (and its model
     // calls) on `sh: cargo: not found` stagnation instead of
     // refusing before the first attempt (wave 35).
+    // ADR-207: refuse a malformed edit-format opt-in before
+    // any attempt, so an A/B arm is never silently the
+    // registry format.
+    crate::edit_format::validate_edit_format_env()?;
     preflight_check_programs(fixtures, std::env::var_os("PATH").as_deref())?;
     let mut fixture_reports = Vec::new();
     for fixture in fixtures {

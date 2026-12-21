@@ -2117,8 +2117,9 @@ impl LiveRouterPlanner {
     /// ADR-145) wins over the registry — that is the only
     /// way Hashline is ever dispatched, and what makes
     /// per-model A/B measurement possible. The eval report
-    /// names this resolved format, so a typo'd opt-in (which
-    /// falls back to the registry) cannot mislabel a run.
+    /// names this resolved format; a typo'd opt-in refuses
+    /// at run/eval entry (ADR-207), so it cannot mislabel
+    /// a run.
     pub fn code_edit_format(&self) -> crate::edit_format::EditFormat {
         let model = self
             .models
@@ -2374,10 +2375,26 @@ impl LiveRouterPlanner {
         }
         self.graph_attempted_fingerprint = Some(fingerprint);
         self.resolved_edges.clear();
-        let timeout_ms: u64 = std::env::var("VIBE_RUST_ANALYZER_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(15_000);
+        // ADR-207: a malformed timeout disables the attempt
+        // with the reason stated; it never silently defaults
+        // into spawning the tool the operator meant to bound
+        // or disable.
+        let timeout_ms: u64 = match crate::repomap::resolve_rust_analyzer_timeout_ms(
+            std::env::var_os(crate::repomap::RUST_ANALYZER_TIMEOUT_ENV).as_deref(),
+            15_000,
+        ) {
+            Ok(ms) => ms,
+            Err(reason) => {
+                self.emit(
+                    AgentEventKind::GraphSource {
+                        source: "text".to_string(),
+                        note: format!("rust-analyzer not attempted: {reason}"),
+                    },
+                    session,
+                );
+                return;
+            }
+        };
         if timeout_ms == 0 {
             self.emit(
                 AgentEventKind::GraphSource {

@@ -1990,6 +1990,7 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
                 "available_ram_bytes": specs.available_ram_bytes,
                 "cpu_cores": specs.cpu_cores,
                 "worker_threads": specs.worker_threads,
+                "profile_env_error": specs.profile_env_error,
                 "is_portable": specs.is_portable,
                 "tournament": tournament,
                 "live": live
@@ -3129,20 +3130,46 @@ fn run_graph(root: &Path, json: bool, resolved: bool, action: Option<&GraphActio
         return run_export_diagram(root, out.as_deref(), check.as_deref());
     }
     use va_harness::repomap::{
-        load_graph_cache, render_graph_text, rust_analyzer_edges, store_graph_cache, RepoMap,
+        load_graph_cache, render_graph_text, resolve_rust_analyzer_timeout_ms, rust_analyzer_edges,
+        store_graph_cache, RepoMap, RUST_ANALYZER_TIMEOUT_ENV,
     };
     let repomap = RepoMap::scan(root);
     let fingerprint = repomap.fingerprint();
     let mut resolved_edges = Vec::new();
     if resolved {
-        if let Some(cached) = load_graph_cache(root, fingerprint) {
+        // ADR-207: the operator timeout/disable applies here
+        // too; a malformed value spawns nothing and says why.
+        let ra_timeout_ms = match resolve_rust_analyzer_timeout_ms(
+            std::env::var_os(RUST_ANALYZER_TIMEOUT_ENV).as_deref(),
+            30_000,
+        ) {
+            Ok(ms) => ms,
+            Err(reason) => {
+                eprintln!("graph: rust-analyzer not attempted: {reason}; text edges shown");
+                0
+            }
+        };
+        if ra_timeout_ms == 0 {
+            if std::env::var_os(RUST_ANALYZER_TIMEOUT_ENV)
+                .as_deref()
+                .is_some_and(|v| v.to_str().is_some_and(|t| t.trim() == "0"))
+            {
+                eprintln!(
+                    "graph: rust-analyzer disabled by {RUST_ANALYZER_TIMEOUT_ENV}=0; text edges shown"
+                );
+            }
+        } else if let Some(cached) = load_graph_cache(root, fingerprint) {
             eprintln!(
                 "graph: {} resolved edges from fingerprint cache",
                 cached.len()
             );
             resolved_edges = cached;
         } else {
-            match rust_analyzer_edges(root, &repomap, std::time::Duration::from_secs(30)) {
+            match rust_analyzer_edges(
+                root,
+                &repomap,
+                std::time::Duration::from_millis(ra_timeout_ms),
+            ) {
                 Ok(edges) => {
                     eprintln!(
                         "graph: {} resolved edges via rust-analyzer SCIP",
@@ -3314,7 +3341,13 @@ fn run_profile(root: &Path, profile: Option<&str>, json: bool) -> ExitCode {
         match serde_json::to_string_pretty(&specs) {
             Ok(s) => {
                 println!("{s}");
-                ExitCode::SUCCESS
+                // ADR-207: malformed profile env is in the
+                // JSON and in the exit code, never silent.
+                if specs.profile_env_error.is_some() {
+                    ExitCode::from(2)
+                } else {
+                    ExitCode::SUCCESS
+                }
             }
             Err(e) => {
                 eprintln!("❌ Serialization error: {e}");
@@ -3365,6 +3398,11 @@ fn run_profile(root: &Path, profile: Option<&str>, json: bool) -> ExitCode {
             p.reset,
             specs.is_zero_wear_active()
         );
+        if let Some(error) = &specs.profile_env_error {
+            println!("   {}Profile Env:{}      {}", p.dim, p.reset, error);
+            println!();
+            return ExitCode::from(2);
+        }
         println!();
         ExitCode::SUCCESS
     }

@@ -3969,6 +3969,58 @@ pub fn probe_rust_analyzer() -> bool {
         .unwrap_or(false)
 }
 
+/// Environment variable bounding the rust-analyzer SCIP
+/// attempt (ADR-207): `0` disables it.
+pub const RUST_ANALYZER_TIMEOUT_ENV: &str = "VIBE_RUST_ANALYZER_TIMEOUT_MS";
+
+/// Largest accepted rust-analyzer timeout. A larger value
+/// would let one graph attempt eat a whole run deadline.
+pub const RUST_ANALYZER_TIMEOUT_MAX_MS: u64 = 600_000;
+
+/// Resolve the rust-analyzer timeout (ADR-207): absent or
+/// blank means `default_ms`; `0` disables; a malformed,
+/// signed, non-UTF8, or over-cap value is an error naming
+/// the variable. Callers fail closed on the error (no
+/// rust-analyzer spawn, text edges, reason stated) instead
+/// of silently using the default, which ran the tool an
+/// operator who typed a malformed disable meant to stop.
+pub fn resolve_rust_analyzer_timeout_ms(
+    value: Option<&std::ffi::OsStr>,
+    default_ms: u64,
+) -> Result<u64, String> {
+    let Some(value) = value else {
+        return Ok(default_ms);
+    };
+    let Some(text) = value.to_str() else {
+        return Err(format!(
+            "{RUST_ANALYZER_TIMEOUT_ENV} is set to a non-UTF8 value; unset it or set 0..={RUST_ANALYZER_TIMEOUT_MAX_MS}"
+        ));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(default_ms);
+    }
+    let parsed: u64 = if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        trimmed.parse().map_err(|_| {
+            format!(
+                "{RUST_ANALYZER_TIMEOUT_ENV} value `{}` is too large; set 0..={RUST_ANALYZER_TIMEOUT_MAX_MS}",
+                va_core::runtime::bounded_value_echo(trimmed)
+            )
+        })?
+    } else {
+        return Err(format!(
+            "{RUST_ANALYZER_TIMEOUT_ENV} value `{}` is not a millisecond count; set 0..={RUST_ANALYZER_TIMEOUT_MAX_MS} (0 disables)",
+            va_core::runtime::bounded_value_echo(trimmed)
+        ));
+    };
+    if parsed > RUST_ANALYZER_TIMEOUT_MAX_MS {
+        return Err(format!(
+            "{RUST_ANALYZER_TIMEOUT_ENV} value {parsed} exceeds the {RUST_ANALYZER_TIMEOUT_MAX_MS} ms cap; set 0..={RUST_ANALYZER_TIMEOUT_MAX_MS}"
+        ));
+    }
+    Ok(parsed)
+}
+
 /// Time-boxed SCIP export + parse. `Err(reason)` is the fallback note.
 pub fn rust_analyzer_edges(
     root: &Path,
@@ -4303,6 +4355,48 @@ pub fn store_graph_cache(root: &Path, fingerprint: u64, edges: &[RepoEdge]) {
 #[cfg(test)]
 mod edge_tests {
     use super::*;
+
+    #[test]
+    fn rust_analyzer_timeout_malformed_refuses_never_defaults() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            resolve_rust_analyzer_timeout_ms(None, 15_000).unwrap(),
+            15_000
+        );
+        assert_eq!(
+            resolve_rust_analyzer_timeout_ms(Some(OsStr::new(" ")), 15_000).unwrap(),
+            15_000
+        );
+        assert_eq!(
+            resolve_rust_analyzer_timeout_ms(Some(OsStr::new("0")), 15_000).unwrap(),
+            0
+        );
+        assert_eq!(
+            resolve_rust_analyzer_timeout_ms(Some(OsStr::new(" 2000 ")), 15_000).unwrap(),
+            2_000
+        );
+        for bad in [
+            "0ms",
+            "-1",
+            "+5",
+            "1.5",
+            "600001",
+            "99999999999999999999999",
+        ] {
+            let err = resolve_rust_analyzer_timeout_ms(Some(OsStr::new(bad)), 15_000).unwrap_err();
+            assert!(
+                err.contains("VIBE_RUST_ANALYZER_TIMEOUT_MS"),
+                "{bad}: {err}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let err = resolve_rust_analyzer_timeout_ms(Some(OsStr::from_bytes(&[0xff])), 15_000)
+                .unwrap_err();
+            assert!(err.contains("non-UTF8"), "{err}");
+        }
+    }
 
     fn fixture_map() -> RepoMap {
         let mut map = RepoMap::new(Path::new("/ws"));
