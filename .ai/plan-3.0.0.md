@@ -424,6 +424,16 @@ sync stays labelled beta and the bundle moves as a file.
   edges are path-only with renamed/table deps read, escaping
   or colliding members fail closed. Rebase of waves 114-116
   onto wave 113 verified; stale rebase notes corrected.
+- **Wave 118, DONE (ADR-203):** full eval repeat 3 measured
+  70/72, only failure category criterion_unmet=2; fix landed:
+  gate exclusions reported to the planner, verification
+  summary states excluded tests still FAIL, TASK-stated
+  tests-must-pass makes a still-failing excluded test a
+  deterministic rejection, and exact-output `label: ` prefixes
+  require the separator constructed in non-test code.
+  Targeted rerun 4/6, both failures transport, zero
+  criterion_unmet. Release notes and this plan current to
+  ADR-203.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

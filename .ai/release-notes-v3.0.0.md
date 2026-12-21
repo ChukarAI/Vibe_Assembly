@@ -620,6 +620,12 @@ and the MCP-first agent binary.
   path dependencies (renamed and table-form included) and
   fails closed on escaping, repeated, or colliding workspace
   members instead of publishing a false diagram.
+- **Completion honesty (ADR-203):** a gate pass by baseline
+  exclusion no longer reads as tests passing to the completion
+  reviewer; still-failing excluded tests are named, and when
+  the task states its tests must pass they deterministically
+  block completion. Exact-output lines demanding `label: `
+  prefixes require the separator built in non-test code.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

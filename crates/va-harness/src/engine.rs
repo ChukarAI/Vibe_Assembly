@@ -49,6 +49,13 @@ pub trait Planner {
         false
     }
 
+    /// Called after a verification gate result is judged
+    /// (ADR-203): `excluded` names baseline/known-failing tests
+    /// that still fail but were excluded from the verdict, so a
+    /// planner that later judges completion never claims those
+    /// tests pass. Empty on a clean pass. Default ignores it.
+    fn on_gate_result(&mut self, _command: &str, _excluded: &[String]) {}
+
     /// Called instead of [`Planner::on_failure`] when the *same*
     /// normalized failure repeats (verification core, ADR-117;
     /// write patch shape, ADR-125)
@@ -2437,6 +2444,10 @@ impl Engine {
                     );
                     let passed = judgement.passed;
                     let excluded = judgement.excluded.clone();
+                    // ADR-203: the completion reviewer must hear
+                    // about still-failing excluded tests from the
+                    // gate that judged them, not infer a pass.
+                    planner.on_gate_result(&command, &excluded);
                     let baseline_note = judgement.note.clone();
                     // A full test gate that no longer reports a
                     // baseline failure notes it fixed (ADR-118),

@@ -872,6 +872,15 @@ pub struct LiveRouterPlanner {
     /// ADR-099: graph-selected tests already ran since the
     /// last patch. Reset wherever the gate flags reset.
     selected_test_emitted: bool,
+    /// ADR-203: tests the last judged gate excluded as
+    /// baseline/known-failing while they still fail, reported
+    /// by the engine via `on_gate_result`. The completion
+    /// review must never be told these tests pass (wave-118
+    /// full eval: `fix-blocked-comment-stub` finished complete
+    /// over its still-failing target test, excluded because
+    /// the identical failure was the baseline). Reset wherever
+    /// the gate flags reset.
+    gate_excluded_failures: Vec<String>,
     /// Files patched in this task (ADR-099): the changed set
     /// test selection connects tests to. Reset by begin_task.
     changed_files: BTreeSet<PathBuf>,
@@ -1556,6 +1565,7 @@ impl LiveRouterPlanner {
             canonical_verification_emitted: false,
             canonical_test_emitted: false,
             selected_test_emitted: false,
+            gate_excluded_failures: Vec::new(),
             changed_files: BTreeSet::new(),
             test_selection_force_full: false,
             last_test_selection: None,
@@ -2241,6 +2251,7 @@ impl LiveRouterPlanner {
         self.canonical_verification_emitted = false;
         self.canonical_test_emitted = false;
         self.selected_test_emitted = false;
+        self.gate_excluded_failures.clear();
         self.changed_files.clear();
         self.test_selection_force_full = false;
         self.last_test_selection = None;
@@ -7493,6 +7504,7 @@ impl LiveRouterPlanner {
             self.canonical_verification_emitted = false;
             self.canonical_test_emitted = false;
             self.selected_test_emitted = false;
+            self.gate_excluded_failures.clear();
             for action in &queued {
                 if let Action::Patch { path, .. }
                 | Action::Rewrite { path, .. }
@@ -8257,7 +8269,7 @@ impl LiveRouterPlanner {
                 self.canonical_verification_emitted = false;
                 self.canonical_test_emitted = false;
                 self.selected_test_emitted = false;
-                self.selected_test_emitted = false;
+                self.gate_excluded_failures.clear();
                 for action in &patches {
                     if let Action::Patch { path, .. } | Action::Rewrite { path, .. } | Action::Hashline { path, .. } = action {
                         self.changed_files.insert(path.clone());
@@ -10004,6 +10016,22 @@ impl LiveRouterPlanner {
             &self.task_text(),
             &self.config.repo_root,
         ));
+        // ADR-203: demanded `label: ` prefixes on exact-output
+        // lines, and still-failing baseline-excluded tests when
+        // the TASK itself states tests must pass. Both finished
+        // complete in the wave-118 full eval (70/72, both
+        // failures criterion_unmet) because no deterministic
+        // item named them and the reviewer was told tests pass.
+        deterministic_missing.extend(missing_task_output_label_criteria(
+            &self.task_text(),
+            &self.config.repo_root,
+        ));
+        if !self.gate_excluded_failures.is_empty() && task_demands_tests_pass(&self.task_text()) {
+            deterministic_missing.push(format!(
+                "the TASK states its tests must pass, but these tests still FAIL (excluded by the gate baseline as pre-existing, not passing): {} — fix shape: make the named test(s) pass; a baseline exclusion is not a pass",
+                self.gate_excluded_failures.join(", ")
+            ));
+        }
         let mut expanded = false;
         let (complete, missing) = loop {
             self.completion_reviews += 1;
@@ -10345,7 +10373,7 @@ impl LiveRouterPlanner {
              VERIFICATION RESULTS\n{}\n\n\
              {}\
              Rules:\n\
-             - Judge only whether the TASK's stated requirements are present in the workspace. The verification results prove the code compiles and its tests pass; they do not prove the TASK is complete.\n\
+             - Judge only whether the TASK's stated requirements are present in the workspace. The verification results prove the code compiles and its tests pass, except any baseline-excluded tests named above, which still fail; they do not prove the TASK is complete.\n\
              - Use the symbol index and file heads as evidence, not only the counts: the symbol index covers the whole file, so an implementation or test named there is present even when it sits below the head. A placeholder/stub head named by the TASK (for example a TODO/placeholder comment, an empty body, or a 1-line `fn main() {{}}` where the TASK demands a CLI) means the task is incomplete even if its byte/line counts look plausible, and evidence showing the TASK's demanded behaviour is evidence it is present. A truncated or omitted head or symbol index proves nothing by itself — never reject solely because evidence was cut; judge by the counts, symbols, verification, and the rest of the inventory, and name a concrete missing requirement if you reject.\n\
              - Do not demand quality, features, or tests beyond what the TASK states. A small file is complete when the TASK only asks for something small.\n\
              - Reply with JSON only, no prose, using exactly this schema:\n\
@@ -10398,6 +10426,16 @@ impl LiveRouterPlanner {
                 "- canonical test: none for this language lens; the check alone stands"
                     .to_string(),
             ),
+            Some(test) if self.canonical_test_emitted && !self.gate_excluded_failures.is_empty() => {
+                // ADR-203: never tell the reviewer these tests
+                // pass — they still fail; the gate excluded them
+                // as pre-existing. Whether that blocks completion
+                // is the TASK's call, judged below.
+                lines.push(format!(
+                    "- canonical test `{test}`: passed only by baseline exclusion; these tests still FAIL: {}. If the TASK requires that behaviour or those tests to pass, the task is incomplete; an unrelated pre-existing failure does not block completion",
+                    self.gate_excluded_failures.join(", ")
+                ));
+            }
             Some(test) if self.canonical_test_emitted => {
                 lines.push(format!("- canonical test `{test}`: passed"));
             }
@@ -10949,6 +10987,18 @@ impl Planner for LiveRouterPlanner {
         self.action_role.as_deref()
     }
 
+    /// ADR-203: record still-failing baseline-excluded tests
+    /// from the judged gate. A clean test-gate pass clears the
+    /// record; a non-test gate (check) neither sets nor clears
+    /// it, so gate order cannot erase the evidence.
+    fn on_gate_result(&mut self, command: &str, excluded: &[String]) {
+        if !excluded.is_empty() {
+            self.gate_excluded_failures = excluded.to_vec();
+        } else if command.contains("cargo test") || command.contains("pytest") {
+            self.gate_excluded_failures.clear();
+        }
+    }
+
     /// ADR-147: the in-flight slice's declared retry policy;
     /// no spec in flight (chat, review, done) is standard.
     fn slice_retry_policy(&self) -> RetryPolicy {
@@ -11407,6 +11457,7 @@ impl Planner for LiveRouterPlanner {
         self.verification_emitted = false;
         self.canonical_verification_emitted = false;
         self.canonical_test_emitted = false;
+        self.gate_excluded_failures.clear();
         true
     }
 
@@ -11604,6 +11655,7 @@ impl Planner for LiveRouterPlanner {
         self.canonical_verification_emitted = false;
         self.canonical_test_emitted = false;
         self.selected_test_emitted = false;
+        self.gate_excluded_failures.clear();
         self.repomap_dirty = true;
         let core = crate::experience::failure_core(&failure.detail);
         self.pending_checkpoint_restore = Some(crate::diagnostics::truncate_observation(
@@ -13449,6 +13501,138 @@ fn missing_task_format_criteria(task: &str, root: &Path) -> Vec<String> {
             Some(format!("exact output `{}` needs fixed {p}-decimal formatting;{suspect_note} fix shape: change that print in place to `{float_snippet}` (float), or for integer cents `{cents_snippet}` — every line printing this value, not an unused specifier elsewhere; a plain print drops trailing zeros (30.0 for 30.00)", criterion.example))
         })
         .collect()
+}
+
+/// ADR-203: whether the TASK itself states that tests must
+/// pass (`The tests in src/lib.rs must pass`). Only then is a
+/// still-failing baseline-excluded test deterministically
+/// incomplete; without that statement an unrelated
+/// pre-existing failure is the reviewer's judgment, stated in
+/// the verification summary, never a silent pass.
+fn task_demands_tests_pass(task: &str) -> bool {
+    // Sentence-ish chunks: `. ` ends one, but `src/lib.rs`
+    // must not split `tests in src/lib.rs must pass` apart.
+    task.split(['\n', ';'])
+        .flat_map(|chunk| chunk.split(". "))
+        .any(|sentence| {
+            let lower = sentence.to_lowercase();
+            lower.contains("test")
+                && (lower.contains("must pass")
+                    || lower.contains("tests pass")
+                    || lower.contains("all tests"))
+        })
+}
+
+/// ADR-203: exact-output label criteria. Wave-114 full eval,
+/// `multi-file-expense-report` attempt 2 finished complete
+/// printing bare amounts (`12.50` / `30.00` / `42.50`): the
+/// ADR-160 precision machinery was present, so no deterministic
+/// item fired, and the reviewer accepted output with every
+/// demanded `label: ` prefix missing. When every demanded
+/// exact-output line carries the same `label: value` shape, the
+/// separator must be constructed by non-test code: a string
+/// literal containing `: ` (or ending in `:`), or a `':'` char.
+/// A comment or test-only assertion does not count. Shapes
+/// that build the separator without a literal (`push(':')`
+/// counts; `format!("{}:{}{}", label, ' ', value)` does not)
+/// stay the reviewer's judgment only when no literal exists —
+/// the fix shape names the literal spelling.
+fn missing_task_output_label_criteria(task: &str, root: &Path) -> Vec<String> {
+    let lines = task_exact_output_lines(task);
+    if lines.len() < 2 {
+        return Vec::new();
+    }
+    let mut labels: Vec<String> = Vec::new();
+    for line in &lines {
+        let Some((label, value)) = line.split_once(": ") else {
+            return Vec::new();
+        };
+        if label.is_empty()
+            || label.len() > 40
+            || value.trim().is_empty()
+            || !label
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+        {
+            return Vec::new();
+        }
+        labels.push(label.to_string());
+    }
+    let mut present = false;
+    scan_workspace_source(root, &mut |rel, content| {
+        let rel_text = display_rel_path(rel);
+        if rel_text.contains("/tests/")
+            || rel_text.starts_with("tests/")
+            || rel_text.ends_with("_test.rs")
+        {
+            return false;
+        }
+        let with_strings = strip_comments(content, true);
+        let no_strings = strip_comments(content, false);
+        let spans = test_module_spans(&no_strings);
+        let code = blank_char_spans(&with_strings, &spans);
+        present = string_literals(&code).iter().any(|literal| {
+            literal.contains(": ")
+                || literal == ":"
+                || literal.ends_with(':')
+                || labels
+                    .iter()
+                    .any(|label| literal.contains(&format!("{label}:")))
+        });
+        present
+    });
+    if present {
+        return Vec::new();
+    }
+    vec![format!(
+        "exact output lines `{}` each demand a `label: ` prefix, but no non-test code constructs the `: ` separator (a comment or test-only mention does not count) — fix shape: print each line with its label, e.g. `format!(\"{{}}: {{}}\", label, value)` per line and the demanded total label verbatim",
+        lines.join("`, `")
+    )]
+}
+
+/// Quoted literal contents (double, single, backtick) in
+/// comment-stripped code, bounded; escapes kept verbatim so a
+/// `\"` never ends a literal early.
+fn string_literals(code: &str) -> Vec<String> {
+    let chars: Vec<char> = code.chars().collect();
+    let mut literals = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() && literals.len() < 4096 {
+        let quote = chars[i];
+        if !matches!(quote, '"' | '\'' | '`') {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut literal = String::new();
+        let mut closed = false;
+        while j < chars.len() && j - i <= 512 {
+            if chars[j] == '\\' && quote != '`' {
+                if j + 1 < chars.len() {
+                    literal.push(chars[j + 1]);
+                    j += 2;
+                    continue;
+                }
+                break;
+            }
+            if chars[j] == quote {
+                closed = true;
+                break;
+            }
+            if chars[j] == '\n' && quote != '`' {
+                break;
+            }
+            literal.push(chars[j]);
+            j += 1;
+        }
+        if closed {
+            literals.push(literal);
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    literals
 }
 
 /// ADR-134: deterministic applied-flag evidence for flags the
@@ -30465,6 +30649,108 @@ mod tests {
             std::fs::write(&report, ok).unwrap();
             assert!(missing_task_format_criteria(task, &root).is_empty(), "{ok}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_output_labels_need_separator_constructed_in_non_test_code() {
+        // ADR-203, wave-118 expense shape: precision machinery
+        // present, every `label: ` prefix missing, run finished
+        // complete printing bare amounts.
+        let task = "Implement the report so src/main.rs prints exactly:\n\
+                    food: 12.50\ntravel: 30.00\ntotal: 42.50\n\
+                    `format_report` prints one line per expense.";
+        let root = temp_root("label-criteria");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let report = root.join("src/report.rs");
+        std::fs::write(
+            &report,
+            "pub fn f(c: i64) -> String { format!(\"{}.{:02}\\n\", c / 100, c % 100) }\n\
+             // food: 12.50 in a comment does not count\n\
+             #[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(\"food: 12.50\", \"food: 12.50\"); } }\n",
+        )
+        .unwrap();
+        let missing = missing_task_output_label_criteria(task, &root);
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].contains("food: 12.50"), "{missing:?}");
+        assert!(missing[0].contains("label: "), "{missing:?}");
+        // The demanded shape constructed in non-test code counts,
+        // in each common spelling.
+        for code in [
+            "pub fn f(l: &str, c: i64) -> String { format!(\"{}: {}.{:02}\\n\", l, c / 100, c % 100) }",
+            "pub fn f(c: i64) -> String { format!(\"total: {}.{:02}\\n\", c / 100, c % 100) }",
+            "pub fn f(l: &str) -> String { let mut s = l.to_string(); s.push(':'); s }",
+        ] {
+            std::fs::write(&report, code).unwrap();
+            assert!(
+                missing_task_output_label_criteria(task, &root).is_empty(),
+                "{code}"
+            );
+        }
+        // Unlabelled or single-line exact output is not a
+        // criterion: no separator was demanded of every line.
+        std::fs::write(&report, "pub fn f() -> String { String::new() }").unwrap();
+        assert!(
+            missing_task_output_label_criteria("prints exactly:\ncat 2\nthe 2", &root).is_empty()
+        );
+        assert!(
+            missing_task_output_label_criteria("prints exactly:\nfood: 12.50", &root).is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_demands_tests_pass_only_when_stated() {
+        // ADR-203: the blocked-stub fixture states it; a task
+        // that never mentions tests passing does not turn an
+        // unrelated baseline exclusion into a deterministic
+        // rejection.
+        assert!(task_demands_tests_pass(
+            "Implement `parse_duration`. The tests in src/lib.rs must pass."
+        ));
+        assert!(task_demands_tests_pass("Make all tests green."));
+        assert!(!task_demands_tests_pass(
+            "Implement `parse_duration` in src/lib.rs."
+        ));
+        assert!(!task_demands_tests_pass(
+            "Add a test for the parser. It must pass review."
+        ));
+    }
+
+    #[test]
+    fn verification_summary_never_calls_excluded_tests_passed() {
+        // ADR-203, wave-118 blocked-stub shape: the gate passed
+        // only by baseline exclusion and the reviewer was told
+        // `canonical test: passed` over a still-failing target
+        // test. The summary must state the exclusion truthfully.
+        let root = temp_root("excluded-summary");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let mut planner = LiveRouterPlanner::new(&root);
+        planner.canonical_test_emitted = true;
+        planner.on_gate_result("cargo test", &["tests::parses_units".to_string()]);
+        let summary = planner.verification_summary();
+        assert!(
+            summary.contains("still FAIL: tests::parses_units"),
+            "{summary}"
+        );
+        assert!(
+            !summary.contains("canonical test `cargo test`: passed\n"),
+            "{summary}"
+        );
+        // A check gate neither sets nor clears the record; a
+        // clean test pass clears it.
+        planner.on_gate_result("cargo check --all-targets", &[]);
+        assert!(planner
+            .verification_summary()
+            .contains("still FAIL: tests::parses_units"));
+        planner.on_gate_result("cargo test", &[]);
+        assert!(planner
+            .verification_summary()
+            .contains("canonical test `cargo test`: passed"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
