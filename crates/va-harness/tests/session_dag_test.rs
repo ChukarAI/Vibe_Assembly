@@ -340,3 +340,41 @@ fn jsonl_load_rejects_tampered_text_and_max_node_id() {
     let max_id = raw.replacen("\"id\":1", &format!("\"id\":{}", u64::MAX), 1);
     assert!(Session::from_jsonl(&max_id).is_err());
 }
+
+#[test]
+fn jsonl_legacy_fallback_cannot_downgrade_a_modern_node() {
+    // ADR-238: any line the strict Node parser rejected fell
+    // into substring field extraction, so a modern node with a
+    // broken `kind` plus an injected `label` loaded with its
+    // hashes unverified, and even non-JSON text carrying the
+    // field spellings loaded as a node. Genuine legacy lines
+    // (the initial label-only format) still load; nothing else
+    // may take that path.
+    let legacy =
+        "{\"id\":1,\"parents\":[],\"label\":\"thought\",\"content_hash\":11,\"state_hash\":22}\n";
+    let restored = Session::from_jsonl(legacy).unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored.kind_labels(), vec!["thought".to_string()]);
+
+    for hostile in [
+        // Modern shape, broken kind, injected label: the old
+        // fallback loaded this unverified.
+        "{\"id\":1,\"parents\":[],\"kind\":123,\"label\":\"thought\",\"content_hash\":11,\"state_hash\":22}\n",
+        // Not JSON at all; the field spellings are substrings.
+        "garbage \"id\":1,\"parents\":[],\"label\":\"thought\",\"content_hash\":11,\"state_hash\":22\n",
+        // Legacy shape with an extra field is not the legacy format.
+        "{\"id\":1,\"parents\":[],\"label\":\"thought\",\"content_hash\":11,\"state_hash\":22,\"extra\":true}\n",
+        // A label the legacy writer never emitted.
+        "{\"id\":1,\"parents\":[],\"label\":\"rm -rf\",\"content_hash\":11,\"state_hash\":22}\n",
+        // Non-integer parent used to be silently dropped by
+        // filter_map, rewriting the ancestry.
+        "{\"id\":2,\"parents\":[1,\"x\"],\"label\":\"thought\",\"content_hash\":11,\"state_hash\":22}\n",
+        // Duplicate parents were only checked on the modern path.
+        "{\"id\":1,\"parents\":[],\"label\":\"thought\",\"content_hash\":11,\"state_hash\":22}\n{\"id\":2,\"parents\":[1,1],\"label\":\"thought\",\"content_hash\":33,\"state_hash\":44}\n",
+    ] {
+        assert!(
+            Session::from_jsonl(hostile).is_err(),
+            "hostile line must refuse: {hostile}"
+        );
+    }
+}

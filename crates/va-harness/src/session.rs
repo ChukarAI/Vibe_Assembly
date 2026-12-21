@@ -602,8 +602,18 @@ impl Session {
     }
 
     /// Parse the `to_jsonl` form back.
-    /// Uses serde_json for strict RFC-8259 parsing, and falls back to
-    /// legacy field parsing if a line is from an older version.
+    ///
+    /// Two line shapes, chosen by structure, never by parse
+    /// failure (ADR-238): a line carrying `kind` is a modern
+    /// node and must deserialize and verify exactly, and a
+    /// line without it must be the exact legacy label-only
+    /// shape the initial writer emitted. The old fallback ran
+    /// substring field extraction on any line the strict
+    /// parser rejected, so a modern node with a broken `kind`
+    /// plus an injected `label` (or even non-JSON text
+    /// carrying the field spellings) loaded with its hashes
+    /// unverified, and a non-integer parent was silently
+    /// dropped, rewriting the ancestry.
     pub fn from_jsonl(raw: &str) -> Result<Session, SessionError> {
         let mut session = Session::new();
 
@@ -617,33 +627,51 @@ impl Session {
                     "session carries over {SESSION_MAX_NODES} nodes; refusing to load it"
                 )));
             }
-            if let Ok(node) = serde_json::from_str::<Node>(line) {
-                if node.parents.len() > SESSION_MAX_PARENTS {
+            let value: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+                SessionError::JsonlParseError(format!("session line is not JSON: {e}"))
+            })?;
+            let Some(object) = value.as_object() else {
+                return Err(SessionError::JsonlParseError(
+                    "session line is not a JSON object; refusing to load it".to_string(),
+                ));
+            };
+            let (node, verify) = if object.contains_key("kind") {
+                let node: Node = serde_json::from_value(value).map_err(|e| {
+                    SessionError::JsonlParseError(format!(
+                        "modern session node does not parse: {e}"
+                    ))
+                })?;
+                (node, true)
+            } else {
+                (parse_legacy_node(object)?, false)
+            };
+            if node.parents.len() > SESSION_MAX_PARENTS {
+                return Err(SessionError::JsonlParseError(format!(
+                    "node {} lists {} parents, over the {SESSION_MAX_PARENTS} cap; refusing",
+                    node.id,
+                    node.parents.len()
+                )));
+            }
+            if session.nodes.contains_key(&node.id) {
+                return Err(SessionError::DuplicateNode(node.id));
+            }
+            for (index, parent) in node.parents.iter().enumerate() {
+                if node.parents[..index].contains(parent) {
                     return Err(SessionError::JsonlParseError(format!(
-                        "node {} lists {} parents, over the {SESSION_MAX_PARENTS} cap; refusing",
-                        node.id,
-                        node.parents.len()
+                        "node {} lists parent {parent} twice",
+                        node.id
                     )));
                 }
-                if session.nodes.contains_key(&node.id) {
-                    return Err(SessionError::DuplicateNode(node.id));
+                if !session.nodes.contains_key(parent) {
+                    return Err(SessionError::MissingParent(*parent));
                 }
-                for (index, parent) in node.parents.iter().enumerate() {
-                    if node.parents[..index].contains(parent) {
-                        return Err(SessionError::JsonlParseError(format!(
-                            "node {} lists parent {parent} twice",
-                            node.id
-                        )));
-                    }
-                    if !session.nodes.contains_key(parent) {
-                        return Err(SessionError::MissingParent(*parent));
-                    }
-                }
+            }
+            if verify {
                 // Integrity is verified on load (ADR-182), not
                 // only when a caller remembers to ask: a
                 // checkpoint edited out of band used to resume
                 // with the edited trajectory and stale hashes.
-                // Legacy lines below keep their stored hashes
+                // Legacy lines keep their stored hashes
                 // unverified (their hash input is not the
                 // modern node shape); a modern descendant still
                 // verifies against the stored parent state.
@@ -668,55 +696,16 @@ impl Session {
                         actual: node.state_hash,
                     });
                 }
-                let id = node.id;
-                // u64::MAX used to overflow `id + 1` here: a
-                // crafted checkpoint panicked the loader.
-                let next = id.checked_add(1).ok_or_else(|| {
-                    SessionError::JsonlParseError(format!("node id {id} has no successor"))
-                })?;
-                session.next_id = session.next_id.max(next);
-                session.head = Some(id);
-                session.nodes.insert(id, node);
-                continue;
             }
-
-            // Legacy line fallback
-            let id = field_u64(line, "id")?;
-            let label = field_string(line, "label")?;
-            let parents = field_u64_list(line, "parents")?;
-            if parents.len() > SESSION_MAX_PARENTS {
-                return Err(SessionError::JsonlParseError(format!(
-                    "node {id} lists {} parents, over the {SESSION_MAX_PARENTS} cap; refusing",
-                    parents.len()
-                )));
-            }
-
-            if session.nodes.contains_key(&id) {
-                return Err(SessionError::DuplicateNode(id));
-            }
-            for parent in &parents {
-                if !session.nodes.contains_key(parent) {
-                    return Err(SessionError::MissingParent(*parent));
-                }
-            }
-            session.nodes.insert(
-                id,
-                Node {
-                    id,
-                    parents,
-                    kind: NodeKind::Thought { text: label },
-                    content_hash: field_u64(line, "content_hash")?,
-                    state_hash: field_u64(line, "state_hash")?,
-                    cost_micros: None,
-                    latency_ms: None,
-                    judge_verified_hash: None,
-                },
-            );
+            let id = node.id;
+            // u64::MAX used to overflow `id + 1` here: a
+            // crafted checkpoint panicked the loader.
             let next = id.checked_add(1).ok_or_else(|| {
                 SessionError::JsonlParseError(format!("node id {id} has no successor"))
             })?;
             session.next_id = session.next_id.max(next);
             session.head = Some(id);
+            session.nodes.insert(id, node);
         }
         Ok(session)
     }
@@ -735,52 +724,69 @@ impl Session {
     }
 }
 
-// ---- minimal field extraction (avoids a serde_json dependency here) -------
-
-fn find_field(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\":", key);
-    let start = line.find(&needle)? + needle.len();
-    Some(line[start..].to_string())
-}
-
-fn field_u64(line: &str, key: &str) -> Result<u64, SessionError> {
-    let raw = find_field(line, key).ok_or(SessionError::UnknownNode(0))?;
-    // find_field returns everything to end-of-line, so take only the digits up
-    // to the first delimiter rather than trimming trailing punctuation.
-    let digits: String = raw
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits
-        .parse::<u64>()
-        .map_err(|_| SessionError::UnknownNode(0))
-}
-
-fn field_string(line: &str, key: &str) -> Result<String, SessionError> {
-    let raw = find_field(line, key).ok_or(SessionError::UnknownNode(0))?;
-    // Everything up to the first `"` after the opening quote is the value.
-    let inner = raw
-        .trim_start()
-        .strip_prefix('"')
-        .unwrap_or(raw.trim_start());
-    let value: String = inner.chars().take_while(|c| *c != '"').collect();
-    Ok(value)
-}
-
-fn field_u64_list(line: &str, key: &str) -> Result<Vec<u64>, SessionError> {
-    let raw = find_field(line, key).ok_or(SessionError::UnknownNode(0))?;
-    // Take only the bracketed group; anything after `]` belongs to later fields.
-    let trimmed = raw.trim_start();
-    let after_open = trimmed.strip_prefix('[').unwrap_or(trimmed);
-    let inner: String = after_open.chars().take_while(|c| *c != ']').collect();
-    if inner.trim().is_empty() {
-        return Ok(Vec::new());
+/// The exact legacy line shape (ADR-238): the initial writer
+/// emitted `id`, `parents`, `label`, `content_hash`, and
+/// `state_hash`, with `label` one of the node-kind labels.
+/// Anything else without a `kind` is not a legacy line and
+/// refuses, instead of being substring-mined into a node.
+fn parse_legacy_node(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Node, SessionError> {
+    let refuse = |why: &str| {
+        SessionError::JsonlParseError(format!(
+            "session line is neither a modern node nor a legacy label line: {why}"
+        ))
+    };
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    if keys != ["content_hash", "id", "label", "parents", "state_hash"] {
+        return Err(refuse(
+            "legacy lines carry exactly id, parents, label, content_hash, state_hash",
+        ));
     }
-    Ok(inner
-        .split(',')
-        .filter_map(|p| p.trim().parse::<u64>().ok())
-        .collect())
+    let u64_field = |key: &str| {
+        object[key]
+            .as_u64()
+            .ok_or_else(|| refuse("legacy id and hashes are non-negative integers"))
+    };
+    let label = object["label"]
+        .as_str()
+        .ok_or_else(|| refuse("legacy label is a string"))?;
+    if !matches!(
+        label,
+        "prompt"
+            | "thought"
+            | "tool_call"
+            | "observation"
+            | "patch"
+            | "verification"
+            | "fork"
+            | "compacted"
+    ) {
+        return Err(refuse("legacy label is a node-kind label"));
+    }
+    let parents = object["parents"]
+        .as_array()
+        .ok_or_else(|| refuse("legacy parents is an array"))?
+        .iter()
+        .map(|parent| {
+            parent
+                .as_u64()
+                .ok_or_else(|| refuse("legacy parents are non-negative integers"))
+        })
+        .collect::<Result<Vec<u64>, SessionError>>()?;
+    Ok(Node {
+        id: u64_field("id")?,
+        parents,
+        kind: NodeKind::Thought {
+            text: label.to_string(),
+        },
+        content_hash: u64_field("content_hash")?,
+        state_hash: u64_field("state_hash")?,
+        cost_micros: None,
+        latency_ms: None,
+        judge_verified_hash: None,
+    })
 }
 
 // ---- ContextSurface view layer ----------------------------------------------
