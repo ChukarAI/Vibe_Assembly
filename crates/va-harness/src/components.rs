@@ -390,7 +390,7 @@ impl HarnessLayers {
                     meta.len()
                 ));
             }
-            let content = std::fs::read_to_string(&path)
+            let content = va_core::router::read_bounded_text(&path, OVERLAY_MAX_BYTES as u64)
                 .map_err(|e| format!("overlay `{id}` ({}): cannot read: {e}", path.display()))?;
             layers.set(id, content)?;
         }

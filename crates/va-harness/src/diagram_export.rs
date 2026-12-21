@@ -87,8 +87,9 @@ struct Card {
 /// member manifest. Fails closed with the exact file/line problem.
 pub fn read_workspace_crates(root: &Path) -> Result<Vec<CrateNode>, String> {
     let workspace_manifest = root.join("Cargo.toml");
-    let text = std::fs::read_to_string(&workspace_manifest)
-        .map_err(|e| format!("read {}: {e}", workspace_manifest.display()))?;
+    let text =
+        va_core::router::read_workspace_text(root, std::path::Path::new("Cargo.toml"), 1024 * 1024)
+            .map_err(|e| format!("read {}: {e}", workspace_manifest.display()))?;
     let members = parse_members(&text).ok_or_else(|| {
         format!(
             "{}: no [workspace] members list found",
@@ -145,8 +146,12 @@ pub fn read_workspace_crates(root: &Path) -> Result<Vec<CrateNode>, String> {
     let mut crates = Vec::new();
     for member in &members {
         let manifest = root.join(member).join("Cargo.toml");
-        let text = std::fs::read_to_string(&manifest)
-            .map_err(|e| format!("read {}: {e}", manifest.display()))?;
+        let text = va_core::router::read_workspace_text(
+            root,
+            &std::path::Path::new(member).join("Cargo.toml"),
+            1024 * 1024,
+        )
+        .map_err(|e| format!("read {}: {e}", manifest.display()))?;
         crates
             .push(parse_crate_manifest(&text).map_err(|e| format!("{}: {e}", manifest.display()))?);
     }

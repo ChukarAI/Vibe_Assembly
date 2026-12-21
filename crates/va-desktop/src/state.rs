@@ -615,14 +615,25 @@ impl WorkbenchState {
             return Ok(());
         }
 
-        let content = std::fs::read_to_string(&absolute)
+        // ADR-214: canonicalize the operator/tree-named path
+        // and read bounded before constructing a buffer; the
+        // old whole-file read enforced the editor limit only
+        // after slurping, so a FIFO/huge file hung or OOMed.
+        let canonical = absolute
+            .canonicalize()
             .map_err(|err| format!("Cannot open {}: {err}", self.rel_path(&absolute)))?;
-        if content.len() > 1_048_576 {
-            return Err(format!(
-                "{} is larger than the 1 MiB editor limit",
-                self.rel_path(&absolute)
-            ));
-        }
+        let content = va_core::router::read_bounded_text(&canonical, 1_048_576).map_err(|err| {
+            if err.contains("over the 1048576-byte cap")
+                || err.contains("grew past the 1048576-byte cap")
+            {
+                format!(
+                    "{} is larger than the 1 MiB editor limit",
+                    self.rel_path(&absolute)
+                )
+            } else {
+                format!("Cannot open {}: {err}", self.rel_path(&absolute))
+            }
+        })?;
         if content.contains('\0') {
             return Err(format!(
                 "{} looks binary; the workbench only opens UTF-8 text",
@@ -1370,12 +1381,19 @@ impl WorkbenchState {
         let Some((path, op)) = self.pending_patch.take() else {
             return Err("no staged patch to accept".to_string());
         };
-        let source = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        // ADR-214: a staged path outside the root, or through
+        // an escaping/symlinked component, patches nothing.
+        let (relative, target) = desktop_confined_target(&self.root, &path)?;
+        let source = va_harness::read_model_source(
+            &self.root,
+            &relative,
+            va_core::router::SOURCE_MAX_BYTES,
+        )?;
         if find_blocks_by_hash(&source, op.target_hash()).len() > 1 {
             return Err("duplicate anchor: refusing to apply".to_string());
         }
         let patched = apply_patch(&source, &op).map_err(|e| e.to_string())?;
-        AtomicStateSync::write_atomic(&path, patched.as_bytes()).map_err(|e| e.to_string())?;
+        AtomicStateSync::write_atomic(&target, patched.as_bytes()).map_err(|e| e.to_string())?;
         self.push_session(NodeKind::Patch {
             path: self.rel_path(&path),
             summary: format!("accepted block {}", hash8(op.target_hash())),
@@ -1397,10 +1415,15 @@ impl WorkbenchState {
             .rollback_to_last_verified()
             .map_err(|e| e.to_string())?;
         if let Some(path) = self.active_file_path() {
-            let rel = self.rel_path(&path);
-            if let Ok(original) = read_git_file(&self.root, &rel) {
-                let _ = AtomicStateSync::write_atomic(&path, original.as_bytes());
-                let _ = self.open_file(&path);
+            // ADR-214: rollback writes only through the
+            // confined target; an outside-root active buffer
+            // is left untouched.
+            if let Ok((relative, target)) = desktop_confined_target(&self.root, &path) {
+                let rel = relative.to_string_lossy().replace('\\', "/");
+                if let Ok(original) = read_git_file(&self.root, &rel) {
+                    let _ = AtomicStateSync::write_atomic(&target, original.as_bytes());
+                    let _ = self.open_file(&path);
+                }
             }
         }
         self.pending_patch = None;
@@ -2803,6 +2826,59 @@ fn first_file(nodes: &[FileNode]) -> Option<PathBuf> {
     None
 }
 
+/// Workspace-relative spelling for a desktop buffer/staged
+/// path (ADR-214): lexical under the root, or canonical under
+/// the canonical root for a symlinked checkout spelling.
+/// Anything else is outside and refuses.
+fn desktop_workspace_relative(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "{} is outside the workspace; refusing",
+            path.display()
+        ));
+    }
+    if let Ok(relative) = candidate.strip_prefix(root) {
+        if !relative.as_os_str().is_empty() {
+            return Ok(relative.to_path_buf());
+        }
+    }
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve workspace root {}: {e}", root.display()))?;
+    if let Ok(relative) = candidate.strip_prefix(&canonical_root) {
+        if !relative.as_os_str().is_empty() {
+            return Ok(relative.to_path_buf());
+        }
+    }
+    if let Ok(canonical) = candidate.canonicalize() {
+        if let Ok(relative) = canonical.strip_prefix(&canonical_root) {
+            if !relative.as_os_str().is_empty() {
+                return Ok(relative.to_path_buf());
+            }
+        }
+    }
+    Err(format!(
+        "{} is outside the workspace; refusing",
+        path.display()
+    ))
+}
+
+/// Confined bounded source read + validated write target for
+/// a staged desktop patch/rollback (ADR-214).
+fn desktop_confined_target(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let relative = desktop_workspace_relative(root, path)?;
+    let target = va_core::router::workspace_write_target(root, &relative)?;
+    Ok((relative, target))
+}
+
 fn load_session(root: &Path) -> Session {
     // ADR-212: bounded, symlink-refusing session read.
     va_core::router::read_ai_text(root, "session.jsonl", va_core::router::AI_SESSION_MAX_BYTES)
@@ -2813,8 +2889,15 @@ fn load_session(root: &Path) -> Session {
 }
 
 fn read_git_branch(root: &Path) -> String {
-    std::fs::read_to_string(root.join(".git").join("HEAD"))
+    // ADR-214: bounded regular-file read. `.git` may
+    // legitimately be a worktree file or linked directory, so
+    // canonicalize first instead of imposing source
+    // confinement; a FIFO/huge HEAD simply yields no branch.
+    root.join(".git")
+        .join("HEAD")
+        .canonicalize()
         .ok()
+        .and_then(|head| va_core::router::read_bounded_text(&head, 64 * 1024).ok())
         .and_then(|head| {
             let head = head.trim();
             head.strip_prefix("ref: refs/heads/")
@@ -2938,8 +3021,10 @@ fn model_choices(root: &Path, current: &str) -> Vec<String> {
         "gemini-flash".to_string(),
         "qwen-coder".to_string(),
     ];
-    for file in [".ai/model_combo.txt", ".ai/model_combo.example.txt"] {
-        if let Ok(raw) = std::fs::read_to_string(root.join(file)) {
+    for file in ["model_combo.txt", "model_combo.example.txt"] {
+        if let Ok(Some(raw)) =
+            va_core::router::read_ai_text(root, file, va_core::router::MAX_COMBO_BYTES)
+        {
             for line in raw.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') || line.contains('=') {
@@ -3539,6 +3624,37 @@ mod tests {
         assert!(state.current_block_hash().is_some());
         drop(state);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_patch_through_escaping_symlink_refuses() {
+        // ADR-214: desktop staged writes use the confined
+        // target; an escaping parent patches nothing outside.
+        let dir = temp_workspace("staged-escape");
+        let outside = std::env::temp_dir().join(format!(
+            "va-desktop-outside-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&outside).unwrap();
+        let victim = "pub fn victim() {\n    let x = 1;\n}\n";
+        fs::write(outside.join("victim.rs"), victim).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("escape")).unwrap();
+        let mut state = state_for(&dir);
+        let hash = segment_blocks(victim)[0].hash;
+        state.pending_patch = Some((
+            dir.join("escape/victim.rs"),
+            PatchOp::new(hash, "pub fn victim() {\n    let x = 2;\n}"),
+        ));
+        assert!(state.apply_staged_patch().is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("victim.rs")).unwrap(),
+            victim
+        );
+        drop(state);
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(outside);
     }
 
     #[test]

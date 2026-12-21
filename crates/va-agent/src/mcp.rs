@@ -1846,23 +1846,150 @@ fn chat_call_json(call: &ChatCall) -> Value {
     })
 }
 
-/// Resolve a sync bundle path for the MCP tools: confined to the
-/// workspace like every other MCP file path, and never a
-/// secret-denied path (ADR-042) in either direction — a bundle is
-/// not read from `.env`, and export never overwrites one.
-fn resolve_bundle_path(path_arg: &str, root: &Path) -> Result<PathBuf, Value> {
-    let path = resolve_path(path_arg, Some(root))?;
-    let relative = path.strip_prefix(root).unwrap_or(&path);
-    if va_harness::is_secret_path(relative) {
+/// Convert an MCP-supplied path to a workspace-relative path
+/// (ADR-214). Relative spellings stay lexical so the confined
+/// readers/writers below can judge symlinks themselves;
+/// absolute spellings are accepted only when they name a path
+/// under the lexical or canonical workspace root (a symlinked
+/// checkout root must not make its own files "outside").
+fn workspace_relative_path(path_arg: &str, root: &Path) -> Result<PathBuf, Value> {
+    let bad = || json!({"code": -32602, "message": format!("path must stay inside the workspace: {path_arg}")});
+    let path = PathBuf::from(path_arg);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(bad());
+    }
+    if !path.is_absolute() {
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::Prefix(_)))
+            || path_arg.contains(':')
+            || path.as_os_str().is_empty()
+        {
+            return Err(bad());
+        }
+        return Ok(path);
+    }
+    if let Ok(relative) = path.strip_prefix(root) {
+        if !relative.as_os_str().is_empty() {
+            return Ok(relative.to_path_buf());
+        }
+        return Err(bad());
+    }
+    let canonical_root = root.canonicalize().map_err(|_| bad())?;
+    if let Ok(relative) = path.strip_prefix(&canonical_root) {
+        if !relative.as_os_str().is_empty() {
+            return Ok(relative.to_path_buf());
+        }
+        return Err(bad());
+    }
+    // Existing file under a symlinked spelling of the root, or
+    // a not-yet-created file whose parent is spelled that way.
+    if let Ok(canonical) = path.canonicalize() {
+        if let Ok(relative) = canonical.strip_prefix(&canonical_root) {
+            if !relative.as_os_str().is_empty() {
+                return Ok(relative.to_path_buf());
+            }
+        }
+        return Err(bad());
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canonical_parent) = parent.canonicalize() {
+            if let Ok(relative) = canonical_parent.strip_prefix(&canonical_root) {
+                return Ok(relative.join(name));
+            }
+        }
+    }
+    Err(bad())
+}
+
+fn secret_bundle_error(path_arg: &str) -> Value {
+    structured_error(
+        "secret_path",
+        format!(
+            "bundle path `{path_arg}` matches the ADR-042 secret denylist and is never read or written as a sync bundle"
+        ),
+        Some("choose a bundle path outside secret-looking locations, e.g. `sync.va-sync.jsonl`"),
+    )
+}
+
+/// Resolve a sync bundle path for reading (inspect/import,
+/// ADR-214): confined to the workspace, canonical target
+/// secret-checked, so a parent symlink out of the workspace
+/// or an innocent alias to `.env` reads nothing. An
+/// in-workspace alias to an in-workspace bundle resolves by
+/// design (ADR-213).
+fn resolve_bundle_read_path(path_arg: &str, root: &Path) -> Result<PathBuf, Value> {
+    let relative = workspace_relative_path(path_arg, root)?;
+    if va_harness::is_secret_path(&relative) {
+        return Err(secret_bundle_error(path_arg));
+    }
+    let canonical = va_core::router::resolve_workspace_file(root, &relative).map_err(|e| {
+        sync_error_json(&SyncError {
+            kind: "io".to_string(),
+            message: format!("cannot read bundle {path_arg}: {e}"),
+        })
+    })?;
+    let canonical_root = root.canonicalize().map_err(|e| {
+        sync_error_json(&SyncError {
+            kind: "io".to_string(),
+            message: format!("cannot resolve workspace root {}: {e}", root.display()),
+        })
+    })?;
+    let canonical_relative = canonical.strip_prefix(&canonical_root).map_err(|_| {
+        json!({"code": -32602, "message": format!("path must stay inside the workspace: {path_arg}")})
+    })?;
+    if va_harness::is_secret_path(canonical_relative) {
+        return Err(secret_bundle_error(path_arg));
+    }
+    Ok(canonical)
+}
+
+/// Resolve a sync bundle path for export (ADR-214): the
+/// parent must resolve inside the workspace and outside
+/// `.ai/`, the final component must not be a symlink, and
+/// neither the requested nor the canonical spelling may be
+/// secret-looking. The old lexical check let a symlinked
+/// parent write the bundle outside the workspace (or into
+/// `.ai/`) with a plain truncating write.
+fn resolve_bundle_write_path(path_arg: &str, root: &Path) -> Result<PathBuf, Value> {
+    let relative = workspace_relative_path(path_arg, root)?;
+    if va_harness::is_secret_path(&relative) {
+        return Err(secret_bundle_error(path_arg));
+    }
+    let target = va_core::router::workspace_write_target(root, &relative).map_err(|e| {
+        structured_error(
+            "invalid_bundle_path",
+            format!("bundle path `{path_arg}` is not a confined workspace write target: {e}"),
+            Some("choose a bundle path inside the workspace, e.g. `sync.va-sync.jsonl`"),
+        )
+    })?;
+    let canonical_root = root.canonicalize().map_err(|e| {
+        sync_error_json(&SyncError {
+            kind: "io".to_string(),
+            message: format!("cannot resolve workspace root {}: {e}", root.display()),
+        })
+    })?;
+    let canonical_relative = target.strip_prefix(&canonical_root).map_err(|_| {
+        json!({"code": -32602, "message": format!("path must stay inside the workspace: {path_arg}")})
+    })?;
+    if va_harness::is_secret_path(canonical_relative) {
+        return Err(secret_bundle_error(path_arg));
+    }
+    if canonical_relative
+        .components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == ".ai")
+    {
         return Err(structured_error(
-            "secret_path",
-            format!(
-                "bundle path `{path_arg}` matches the ADR-042 secret denylist and is never read or written as a sync bundle"
-            ),
-            Some("choose a bundle path outside secret-looking locations, e.g. `sync.va-sync.jsonl`"),
+            "invalid_bundle_path",
+            format!("bundle path `{path_arg}` is inside .ai/, the workspace agent-state tree; export refuses to write there"),
+            Some("choose a bundle path outside .ai/, e.g. `sync.va-sync.jsonl`"),
         ));
     }
-    Ok(path)
+    Ok(target)
 }
 
 /// Read one bundle file for inspect/import, with the CLI's
@@ -2007,10 +2134,18 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             let file_str = args.get("file").and_then(|v| v.as_str()).ok_or_else(
                 || json!({"code": -32602, "message": "Missing required argument `file`"}),
             )?;
-            let path = resolve_path(file_str, root)?;
-            let content = std::fs::read_to_string(&path).map_err(|e| {
-                json!({"code": -32000, "message": format!("Cannot read file {}: {e}", path.display())})
-            })?;
+            let r = workspace_root(root, start, name)?;
+            let relative = workspace_relative_path(file_str, r)?;
+            // ADR-214: confined, bounded, secret-refusing read;
+            // a symlink escape or secret alias lists nothing.
+            let content = va_harness::read_model_source(
+                r,
+                &relative,
+                va_core::router::SOURCE_MAX_BYTES,
+            )
+            .map_err(
+                |e| json!({"code": -32000, "message": format!("Cannot read file {file_str}: {e}")}),
+            )?;
             let blocks = segment_blocks(&content);
             let items: Vec<Value> = blocks
                 .iter()
@@ -2045,10 +2180,23 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             })?;
             let expected_file_hash = args.get("expected_file_hash").and_then(|v| v.as_u64());
 
-            let path = resolve_path(file_str, root)?;
-            let content = std::fs::read_to_string(&path).map_err(|e| {
-                json!({"code": -32000, "message": format!("Cannot read file {}: {e}", path.display())})
+            let r = workspace_root(root, start, name)?;
+            let relative = workspace_relative_path(file_str, r)?;
+            // ADR-214: same confined secret-refusing read as
+            // list_blocks, and the write target is validated
+            // before anything is applied, so a symlinked
+            // parent/final component patches nothing outside.
+            let path = va_core::router::workspace_write_target(r, &relative).map_err(|e| {
+                json!({"code": -32000, "message": format!("Cannot write file {file_str}: {e}")})
             })?;
+            let content = va_harness::read_model_source(
+                r,
+                &relative,
+                va_core::router::SOURCE_MAX_BYTES,
+            )
+            .map_err(
+                |e| json!({"code": -32000, "message": format!("Cannot read file {file_str}: {e}")}),
+            )?;
 
             let target_hash = parse_hash_val(target_str, &content).ok_or_else(
                 || json!({"code": -32602, "message": format!("Invalid or ambiguous target hash: {target_str}")}),
@@ -3305,18 +3453,18 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         )?;
 
                     let file_path = PathBuf::from(file_str);
-                    // Only read inside the workspace to resolve
-                    // a short hash; the tournament itself
-                    // re-validates containment before any write.
-                    let content = if file_path.is_absolute()
-                        || file_path
-                            .components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir))
-                    {
-                        String::new()
-                    } else {
-                        std::fs::read_to_string(r.join(&file_path)).unwrap_or_default()
-                    };
+                    // ADR-214: only a confined, bounded,
+                    // non-secret workspace source resolves a
+                    // short hash; anything else stays
+                    // unresolved instead of reading through a
+                    // symlink escape or secret alias. The
+                    // tournament re-validates before any write.
+                    let content = va_harness::read_model_source(
+                        r,
+                        &file_path,
+                        va_core::router::SOURCE_MAX_BYTES,
+                    )
+                    .unwrap_or_default();
                     let target_hash = parse_hash_val(target_str, &content).ok_or_else(|| {
                         json!({"code": -32602, "message": format!("Patch target_hash `{target_str}` does not resolve to one block in `{file_str}`")})
                     })?;
@@ -3882,24 +4030,10 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             )?;
             let include_contents = mcp_bool_arg(args, "include_contents")?;
             let force = mcp_bool_arg(args, "force")?;
-            let path = resolve_bundle_path(path_arg, r)?;
-            // Export never writes into `.ai/`: that tree is the
-            // workspace's own agent state (chats, runs, role
-            // map), and an external caller overwriting it with a
-            // bundle — force or not — is exactly the footgun the
-            // denylist exists to prevent.
-            let relative = path.strip_prefix(r).unwrap_or(&path);
-            if relative
-                .components()
-                .next()
-                .is_some_and(|c| c.as_os_str() == ".ai")
-            {
-                return Err(structured_error(
-                    "invalid_bundle_path",
-                    format!("bundle path `{path_arg}` is inside .ai/, the workspace agent-state tree; export refuses to write there"),
-                    Some("choose a bundle path outside .ai/, e.g. `sync.va-sync.jsonl`"),
-                ));
-            }
+            // Export never writes into `.ai/` (checked on the
+            // canonical spelling inside the resolver, ADR-214):
+            // that tree is the workspace's own agent state.
+            let path = resolve_bundle_write_path(path_arg, r)?;
             if path.exists() && !force {
                 return Err(sync_error_json(&SyncError {
                     kind: "io".to_string(),
@@ -3917,7 +4051,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 },
             )
             .map_err(|e| sync_error_json(&e))?;
-            std::fs::write(&path, &bundle).map_err(|e| {
+            AtomicStateSync::write_atomic(&path, bundle.as_bytes()).map_err(|e| {
                 sync_error_json(&SyncError {
                     kind: "io".to_string(),
                     message: format!("cannot write bundle {}: {e}", path.display()),
@@ -3933,7 +4067,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             let path_arg = args.get("path").and_then(|v| v.as_str()).ok_or_else(
                 || json!({"code": -32602, "message": "Missing required argument `path`"}),
             )?;
-            let path = resolve_bundle_path(path_arg, r)?;
+            let path = resolve_bundle_read_path(path_arg, r)?;
             let text = read_bundle_for_tool(&path)?;
             let report = inspect_bundle(&text).map_err(|e| sync_error_json(&e))?;
             let mut doc = serde_json::to_value(&report).unwrap_or(Value::Null);
@@ -3965,7 +4099,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 || json!({"code": -32602, "message": "Missing required argument `path`"}),
             )?;
             let apply_contents = mcp_bool_arg(args, "apply_contents")?;
-            let path = resolve_bundle_path(path_arg, r)?;
+            let path = resolve_bundle_read_path(path_arg, r)?;
             let text = read_bundle_for_tool(&path)?;
             let report = import_bundle(r, &text, &ImportOptions { apply_contents })
                 .map_err(|e| sync_error_json(&e))?;
@@ -4036,42 +4170,6 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             "code": -32601,
             "message": format!("Unknown tool: {unknown}")
         })),
-    }
-}
-
-/// Resolve a tool-supplied file path strictly inside the workspace. MCP
-/// callers get the same confinement the engine enforces: no `..` traversal,
-/// no drive-relative prefixes, no NTFS alternate data streams, and absolute
-/// paths only when they already sit under the root.
-fn resolve_path(p: &str, root: Option<&Path>) -> Result<PathBuf, Value> {
-    let bad =
-        || json!({"code": -32602, "message": format!("path must stay inside the workspace: {p}")});
-    let base = match root {
-        Some(r) => r.to_path_buf(),
-        None => std::env::current_dir().map_err(|_| bad())?,
-    };
-    let path = PathBuf::from(p);
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(bad());
-    }
-    if path.is_absolute() {
-        if path.starts_with(&base) {
-            Ok(path)
-        } else {
-            Err(bad())
-        }
-    } else {
-        if path
-            .components()
-            .any(|c| matches!(c, std::path::Component::Prefix(_)))
-            || p.contains(':')
-        {
-            return Err(bad());
-        }
-        Ok(base.join(path))
     }
 }
 
@@ -5994,6 +6092,92 @@ mod tests {
         );
         assert_eq!(resp["error"]["data"]["kind"], "checksum_mismatch");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_seeded_symlinks_cannot_read_patch_or_export_outside() {
+        // ADR-214: MCP is agent-facing, so workspace-seeded
+        // symlinks get the ADR-213 boundary, not lexical trust.
+        let root = mcp_temp_root("seeded-symlinks");
+        let outside = mcp_bare_root("seeded-outside");
+        std::fs::write(
+            root.join(".env"),
+            "pub fn secret_marker() -> u32 {\n    7\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("victim.rs"),
+            "pub fn victim() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        std::fs::write(outside.join("victim.txt"), "outside victim\n").unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("alias.rs")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(root.join(".ai"), root.join("ai-link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("victim.txt"), root.join("bundle-link.jsonl"))
+            .unwrap();
+
+        for file in ["alias.rs", "escape/victim.rs", ".env"] {
+            let resp = call_tool(&root, "vibe_assembly_list_blocks", json!({"file": file}));
+            assert!(resp.get("error").is_some(), "{file}: {resp}");
+            assert!(
+                !resp.to_string().contains("pub fn secret_marker"),
+                "{file} leaked secret content: {resp}"
+            );
+            assert!(
+                !resp.to_string().contains("pub fn victim"),
+                "{file} leaked outside content: {resp}"
+            );
+        }
+        for file in ["alias.rs", "escape/victim.rs"] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_patch_block",
+                json!({
+                    "file": file,
+                    "target_hash": "0000",
+                    "replacement": "pub fn pwned() {}"
+                }),
+            );
+            assert!(resp.get("error").is_some(), "{file}: {resp}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim.rs")).unwrap(),
+            "pub fn victim() -> u32 {\n    1\n}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".env")).unwrap(),
+            "pub fn secret_marker() -> u32 {\n    7\n}\n"
+        );
+
+        for path in [
+            "escape/bundle.va-sync.jsonl",
+            "bundle-link.jsonl",
+            "ai-link/bundle.va-sync.jsonl",
+        ] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_sync_export",
+                json!({"path": path, "force": true}),
+            );
+            assert!(resp.get("error").is_some(), "{path}: {resp}");
+        }
+        assert!(!outside.join("bundle.va-sync.jsonl").exists());
+        assert!(!root.join(".ai").join("bundle.va-sync.jsonl").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim.txt")).unwrap(),
+            "outside victim\n"
+        );
+
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_sync_inspect",
+            json!({"path": "alias.rs"}),
+        );
+        assert_eq!(resp["error"]["data"]["kind"], "secret_path", "{resp}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

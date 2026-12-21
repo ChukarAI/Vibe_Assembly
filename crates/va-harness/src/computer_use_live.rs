@@ -1488,16 +1488,13 @@ pub mod x11 {
         let path = std::env::var_os("XAUTHORITY")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(home).join(".Xauthority"));
-        // Bounded (ADR-209): a crafted XAUTHORITY must not be
-        // read whole into memory; real files are kilobytes.
-        if std::fs::metadata(&path)
-            .map(|m| m.len())
-            .unwrap_or(u64::MAX)
-            > 1024 * 1024
-        {
-            return None;
-        }
-        let data = std::fs::read(path).ok()?;
+        // Bounded (ADR-209/214): a crafted XAUTHORITY must
+        // not be read whole into memory; real files are
+        // kilobytes. Canonicalize the operator/env-named path
+        // and growth-cap the regular-file read (a FIFO
+        // reports length 0 to the old metadata check).
+        let canonical = path.canonicalize().ok()?;
+        let data = va_core::router::read_bounded_bytes(&canonical, 1024 * 1024).ok()?;
         let mut at = 0usize;
         let read_u16 = |data: &[u8], at: &mut usize| -> Option<usize> {
             let value = u16::from_be_bytes([*data.get(*at)?, *data.get(*at + 1)?]) as usize;

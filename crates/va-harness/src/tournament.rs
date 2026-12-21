@@ -213,7 +213,7 @@ impl SpeculativeTournament {
             // before the next candidate is touched.
             let mut write_error: Option<String> = None;
             for (rel_path, (_original, final_content)) in &files {
-                if let Err(e) = std::fs::write(self.repo_root.join(rel_path), final_content) {
+                if let Err(e) = write_tournament_file(&self.repo_root, rel_path, final_content) {
                     write_error = Some(format!(
                         "cannot write {}: {e}",
                         crate::display_rel_path(rel_path)
@@ -313,8 +313,12 @@ impl SpeculativeTournament {
             // (verification side effect, external edit), landing
             // the winner would overwrite that change blind.
             for (rel_path, (original, _final)) in files {
-                let current = std::fs::read_to_string(self.repo_root.join(rel_path))
-                    .map_err(TournamentError::Io)?;
+                let current = va_core::router::read_workspace_text(
+                    &self.repo_root,
+                    rel_path,
+                    crate::repomap::MAX_GRAPH_FILE_BYTES,
+                )
+                .map_err(|e| TournamentError::Io(std::io::Error::other(e)))?;
                 if current != *original {
                     return Err(TournamentError::PatchFailed(format!(
                         "{} changed during the tournament; winner not applied over drift",
@@ -323,7 +327,7 @@ impl SpeculativeTournament {
                 }
             }
             for (rel_path, (_original, final_content)) in files {
-                if let Err(e) = std::fs::write(self.repo_root.join(rel_path), final_content) {
+                if let Err(e) = write_tournament_file(&self.repo_root, rel_path, final_content) {
                     // Best-effort rollback, then fail loud: no
                     // winner is claimed for bytes that did not land.
                     let _ = self.restore_originals(files);
@@ -471,10 +475,26 @@ impl SpeculativeTournament {
                         crate::display_rel_path(&normalized)
                     ));
                 }
+                // ADR-214: an innocent alias to a secret file
+                // is a secret patch target, whatever its name.
+                if canonical
+                    .strip_prefix(canonical_root)
+                    .map(crate::is_secret_path)
+                    .unwrap_or(true)
+                {
+                    return Err(format!(
+                        "patch target {} is a secret-looking path",
+                        crate::display_rel_path(&normalized)
+                    ));
+                }
                 // Binary/non-UTF-8 targets refuse: treating an
                 // unreadable file as empty used to destroy it
                 // with no original to restore.
-                let original = std::fs::read_to_string(&full).map_err(|e| {
+                let original = va_core::router::read_bounded_text(
+                    &canonical,
+                    crate::repomap::MAX_GRAPH_FILE_BYTES,
+                )
+                .map_err(|e| {
                     format!(
                         "patch target {} is unreadable or non-UTF-8: {e}",
                         crate::display_rel_path(&normalized)
@@ -499,7 +519,7 @@ impl SpeculativeTournament {
     ) -> Result<(), TournamentError> {
         let mut failures = Vec::new();
         for (rel_path, (original, _final)) in files {
-            if let Err(e) = std::fs::write(self.repo_root.join(rel_path), original) {
+            if let Err(e) = write_tournament_file(&self.repo_root, rel_path, original) {
                 failures.push(format!("{}: {e}", crate::display_rel_path(rel_path)));
             }
         }
@@ -512,6 +532,16 @@ impl SpeculativeTournament {
             )))
         }
     }
+}
+
+/// Write one tournament file through the ADR-213 boundary
+/// (ADR-214): confined parent, no symlinked final component,
+/// atomic rename instead of a truncating `fs::write` that
+/// follows a swapped symlink outside.
+fn write_tournament_file(root: &Path, rel: &Path, content: &str) -> std::io::Result<()> {
+    let target =
+        va_core::router::workspace_write_target(root, rel).map_err(std::io::Error::other)?;
+    va_core::runtime::AtomicStateSync::write_atomic(&target, content.as_bytes())
 }
 
 pub struct TournamentScorer;

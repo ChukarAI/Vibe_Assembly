@@ -988,14 +988,19 @@ pub fn workspace_fingerprint(root: &Path, commands: &[String]) -> String {
                 // Hash at most 8 MiB of a manifest; the length
                 // still rides in the material, so a change past
                 // the cap that keeps the length is the only
-                // (stated) blind spot.
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                let hashed = &bytes[..bytes.len().min(8 * 1024 * 1024)];
-                manifests.push(format!(
-                    "manifest {rel} {} {}",
-                    bytes.len(),
-                    sha256_hex(hashed)
-                ));
+                // (stated) blind spot. ADR-214: stream the
+                // prefix instead of slurping a huge manifest
+                // whole just to hash its head.
+                let (len, hashed) = {
+                    use std::io::Read as _;
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    let mut prefix = Vec::new();
+                    if let Ok(file) = std::fs::File::open(&path) {
+                        let _ = file.take(8 * 1024 * 1024).read_to_end(&mut prefix);
+                    }
+                    (len, prefix)
+                };
+                manifests.push(format!("manifest {rel} {} {}", len, sha256_hex(&hashed)));
             }
             if is_test_bearing(&rel) {
                 test_files.push(format!("file {rel}"));
@@ -1413,7 +1418,9 @@ fn normalize_member_dir(dir: &str) -> String {
 /// cargo might narrow on its own.
 pub fn resolve_gate_scope(root: &Path, config_excludes: &[String]) -> GateScope {
     let configured = !config_excludes.is_empty();
-    let Ok(manifest) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+    let Ok(manifest) =
+        va_core::router::read_workspace_text(root, std::path::Path::new("Cargo.toml"), 1024 * 1024)
+    else {
         let note = if configured {
             "gate_exclude_packages ignored: no readable Cargo.toml at the workspace root, so the gate runs unscoped".to_string()
         } else {
@@ -1471,6 +1478,11 @@ pub fn resolve_gate_scope(root: &Path, config_excludes: &[String]) -> GateScope 
                 return uncertain("unsupported workspace member glob");
             }
             let prefix = normalize_member_dir(prefix);
+            // ADR-214: a member glob escaping the workspace
+            // must not list outside directories as members.
+            if prefix.split('/').any(|part| part == "..") || prefix.starts_with('/') {
+                return uncertain("workspace member glob escapes the workspace");
+            }
             let base = if prefix == "." {
                 root.to_path_buf()
             } else {
@@ -1517,10 +1529,14 @@ pub fn resolve_gate_scope(root: &Path, config_excludes: &[String]) -> GateScope 
         let name = if dir == "." {
             root_package.clone()
         } else {
-            std::fs::read_to_string(root.join(dir).join("Cargo.toml"))
-                .ok()
-                .and_then(|text| toml_section_value(&text, "package", "name"))
-                .and_then(|value| toml_quoted_strings(&value).into_iter().next())
+            va_core::router::read_workspace_text(
+                root,
+                &std::path::Path::new(dir).join("Cargo.toml"),
+                1024 * 1024,
+            )
+            .ok()
+            .and_then(|text| toml_section_value(&text, "package", "name"))
+            .and_then(|value| toml_quoted_strings(&value).into_iter().next())
         };
         let Some(name) = name.filter(|n| !n.is_empty()) else {
             return uncertain("a workspace member manifest has no readable package name");

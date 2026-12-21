@@ -173,7 +173,7 @@ fn load_fixture(root: &Path, name: &str) -> Result<Fixture, String> {
             "fixture `{name}`: fixture.json must be a regular file of at most 256 KiB"
         ));
     }
-    let text = std::fs::read_to_string(&file)
+    let text = va_core::router::read_bounded_text(&file, 256 * 1024)
         .map_err(|e| format!("fixture `{name}`: cannot read {}: {e}", file.display()))?;
     let parsed: FixtureFile = serde_json::from_str(&text)
         .map_err(|e| format!("fixture `{name}`: invalid fixture.json: {e}"))?;

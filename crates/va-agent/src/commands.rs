@@ -388,23 +388,25 @@ fn read_plan_input(
     json: bool,
 ) -> Result<Vec<va_harness::agent_plan::PlanStepRecord>, ExitCode> {
     let value: serde_json::Value = match (file, steps) {
-        (Some(f), None) => match std::fs::read_to_string(f) {
-            Ok(text) => match serde_json::from_str(&text) {
-                Ok(v) => v,
+        (Some(f), None) => {
+            match va_core::router::read_operator_text(f, va_core::router::SOURCE_MAX_BYTES) {
+                Ok(text) => match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Err(agent_error(
+                            &format!("plan file {} is not valid JSON: {e}", f.display()),
+                            json,
+                        ))
+                    }
+                },
                 Err(e) => {
                     return Err(agent_error(
-                        &format!("plan file {} is not valid JSON: {e}", f.display()),
+                        &format!("cannot read {}: {e}", f.display()),
                         json,
                     ))
                 }
-            },
-            Err(e) => {
-                return Err(agent_error(
-                    &format!("cannot read {}: {e}", f.display()),
-                    json,
-                ))
             }
-        },
+        }
         (None, Some(s)) => match serde_json::from_str(s) {
             Ok(v) => v,
             Err(e) => {
@@ -1801,7 +1803,7 @@ fn run_eval_command(
         fixtures.retain(|f| wanted.contains(&f.name.as_str()));
     }
     let roles = match roles_file {
-        Some(path) => match std::fs::read_to_string(path)
+        Some(path) => match va_core::router::read_operator_text(path, 1024 * 1024)
             .map_err(|e| format!("cannot read roles file {}: {e}", path.display()))
             .and_then(|text| parse_agent_roles(&text))
         {
@@ -1815,16 +1817,17 @@ fn run_eval_command(
     };
     let offline_script = match offline_script_file {
         Some(path) => {
-            let parsed = std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read offline script {}: {e}", path.display()))
-                .and_then(|text| {
-                    serde_json::from_str::<Vec<String>>(&text).map_err(|e| {
-                        format!(
+            let parsed =
+                va_core::router::read_operator_text(path, va_core::router::SOURCE_MAX_BYTES)
+                    .map_err(|e| format!("cannot read offline script {}: {e}", path.display()))
+                    .and_then(|text| {
+                        serde_json::from_str::<Vec<String>>(&text).map_err(|e| {
+                            format!(
                             "invalid offline script {} (want a JSON array of reply strings): {e}",
                             path.display()
                         )
-                    })
-                });
+                        })
+                    });
             match parsed {
                 Ok(script) => Some(script),
                 Err(e) => return agent_error(&e, json),
@@ -1845,7 +1848,7 @@ fn run_eval_command(
     };
     if let Some(path) = out {
         let text = serde_json::to_string_pretty(&report).unwrap_or_default();
-        if let Err(e) = std::fs::write(path, text) {
+        if let Err(e) = va_core::router::write_operator_text(path, &text) {
             return agent_error(
                 &format!("cannot write eval report {}: {e}", path.display()),
                 json,
@@ -2436,12 +2439,15 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
         } => {
             let task_text = match (task.as_deref(), file.as_deref()) {
                 (Some(t), None) => t.to_string(),
-                (None, Some(f)) => match std::fs::read_to_string(f) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        return agent_error(&format!("cannot read {}: {e}", f.display()), *json)
+                (None, Some(f)) => {
+                    match va_core::router::read_operator_text(f, va_core::router::SOURCE_MAX_BYTES)
+                    {
+                        Ok(t) => t,
+                        Err(e) => {
+                            return agent_error(&format!("cannot read {}: {e}", f.display()), *json)
+                        }
                     }
-                },
+                }
                 (Some(_), Some(_)) => {
                     return agent_error("pass exactly one of --task or --file", *json);
                 }
@@ -3797,16 +3803,30 @@ gemini-2.0-flash
 /// when it does not exist yet. Public so the human CLI's `run --auto-combo`
 /// path can use the same seed as the agent `init`.
 pub fn seed_model_combo(root: &Path) {
-    let ai = root.join(".ai");
-    let combo = ai.join("model_combo.txt");
-    if combo.exists() {
-        return;
+    // ADR-214: seeded state only through the bounded
+    // symlink-refusing .ai boundary. The old shape read the
+    // example through any symlink and, because a dangling
+    // combo symlink fails `exists()`, plain-wrote through it
+    // to wherever it pointed, outside the workspace.
+    match va_core::router::read_ai_text(root, "model_combo.txt", va_core::router::MAX_COMBO_BYTES) {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(_) => return,
     }
-    let example = ai.join("model_combo.example.txt");
-    let body =
-        std::fs::read_to_string(&example).unwrap_or_else(|_| DEFAULT_MODEL_COMBO.to_string());
-    let _ = std::fs::create_dir_all(&ai);
-    let _ = std::fs::write(&combo, body);
+    let body = va_core::router::read_ai_text(
+        root,
+        "model_combo.example.txt",
+        va_core::router::MAX_COMBO_BYTES,
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| DEFAULT_MODEL_COMBO.to_string());
+    let _ = va_core::router::write_ai_text(
+        root,
+        "model_combo.txt",
+        &body,
+        va_core::router::MAX_COMBO_BYTES,
+    );
 }
 
 #[cfg(test)]
@@ -3829,6 +3849,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ai")).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_model_combo_never_writes_through_dangling_symlink() {
+        // ADR-214: a dangling combo symlink used to fail
+        // `exists()` and then receive the seed write outside
+        // the workspace; a symlinked example was read whole.
+        let root = temp_root("seed-symlink");
+        let outside = std::env::temp_dir().join(format!("va-seed-outside-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        std::os::unix::fs::symlink(&outside, root.join(".ai/model_combo.txt")).unwrap();
+        seed_model_combo(&root);
+        assert!(!outside.exists(), "seed wrote through dangling symlink");
+        assert!(
+            std::fs::symlink_metadata(root.join(".ai/model_combo.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "seed must leave the seeded symlink untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A terminal result with the given error text/kind, for driving

@@ -141,7 +141,7 @@ pub fn is_secret_path(relative: &Path) -> bool {
 /// symlink to `.env` (or a parent-directory symlink out of
 /// the workspace) inlines nothing. An in-workspace symlink
 /// to a non-secret in-workspace file resolves by design.
-pub(crate) fn read_model_source(root: &Path, rel: &Path, cap: u64) -> Result<String, String> {
+pub fn read_model_source(root: &Path, rel: &Path, cap: u64) -> Result<String, String> {
     if is_secret_path(rel) {
         return Err(format!(
             "{} is secret-looking; secret files are never inlined",

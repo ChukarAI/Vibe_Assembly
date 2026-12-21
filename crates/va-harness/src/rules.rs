@@ -233,7 +233,7 @@ pub fn discover_rules(repo_root: &Path) -> Result<Vec<Rule>, String> {
                 meta.len()
             ));
         }
-        let text = std::fs::read_to_string(&path)
+        let text = va_core::router::read_bounded_text(&path, RULE_FILE_MAX_BYTES)
             .map_err(|e| format!("rule {label}: cannot read: {e}"))?;
         rules.push(parse_rule(&text, &label)?);
     }

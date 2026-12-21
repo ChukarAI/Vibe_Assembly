@@ -338,11 +338,8 @@ pub fn load_template_catalog(templates_dir: &Path) -> Vec<TemplateInfo> {
     let catalog_path = templates_dir.join("catalog.json");
     // ADR-212: bounded regular-file read; a symlinked/FIFO/
     // huge catalog is no catalog, never a hang or OOM.
-    let bounded = fs::symlink_metadata(&catalog_path)
-        .ok()
-        .filter(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= 1024 * 1024)
-        .and_then(|_| fs::read_to_string(&catalog_path).ok())
-        .filter(|c| c.len() <= 1024 * 1024);
+    // ADR-214: growth-capped too, not metadata-then-slurp.
+    let bounded = crate::router::read_bounded_text(&catalog_path, 1024 * 1024).ok();
     if let Some(c) = bounded {
         #[derive(serde::Deserialize)]
         struct Cat {

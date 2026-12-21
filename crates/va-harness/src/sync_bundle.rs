@@ -794,8 +794,8 @@ pub fn export_bundle(
                 content_omitted.push(format!("{rel_text}: {reason}"));
                 payload.insert("content_omitted".into(), Value::String(reason));
             } else {
-                let bytes = std::fs::read(path)
-                    .map_err(|e| io_error(&format!("cannot read {rel_text}"), &e))?;
+                let bytes = va_core::router::read_bounded_bytes(path, MAX_CONTENT_FILE_BYTES)
+                    .map_err(|e| SyncError::new("io", format!("cannot read {rel_text}: {e}")))?;
                 if bytes.len() as u64 != size || sha256_hex(&bytes) != payload["sha256"] {
                     return Err(SyncError::new(
                         "corrupt_workspace",

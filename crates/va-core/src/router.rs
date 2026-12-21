@@ -515,6 +515,77 @@ pub fn workspace_write_target(root: &Path, rel: &Path) -> Result<std::path::Path
     Ok(canonical_parent.join(file_name))
 }
 
+/// Read an operator-named text file bounded (ADR-214). The
+/// operator's explicit path keeps its authority — a symlink
+/// they named is honoured by canonicalizing first — but the
+/// target must be a regular file within the cap, so a FIFO
+/// or multi-GB plan/task/source file refuses instead of
+/// hanging or OOMing the command.
+pub fn read_operator_text(path: &Path, cap: u64) -> Result<String, String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    read_bounded_text(&canonical, cap)
+}
+
+/// Write an operator-named text file atomically (ADR-214).
+/// An existing regular file (or a named symlink to one) is
+/// written at its canonical target; a dangling symlink, a
+/// directory, or a special file refuses instead of the old
+/// plain write creating/truncating through it. A missing
+/// file is created in its canonical parent directory.
+pub fn write_operator_text(path: &Path, text: &str) -> Result<(), String> {
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => {
+            let canonical = path
+                .canonicalize()
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            let target_meta = fs::metadata(&canonical)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            if !target_meta.is_file() {
+                return Err(format!(
+                    "{} is not a regular file; refusing to write it",
+                    path.display()
+                ));
+            }
+            canonical
+        }
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a regular file; refusing to write it",
+                path.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+            let canonical_parent = match parent {
+                Some(parent) => parent
+                    .canonicalize()
+                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
+                None => std::env::current_dir()
+                    .and_then(|cwd| cwd.canonicalize())
+                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
+            };
+            if !canonical_parent.is_dir() {
+                return Err(format!(
+                    "{} does not name a file in a directory; refusing to write it",
+                    path.display()
+                ));
+            }
+            let Some(name) = path.file_name() else {
+                return Err(format!(
+                    "{} does not name a file; refusing to write it",
+                    path.display()
+                ));
+            };
+            canonical_parent.join(name)
+        }
+        Err(e) => return Err(format!("cannot write {}: {e}", path.display())),
+    };
+    crate::runtime::AtomicStateSync::write_atomic(&target, text.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 /// Parse `.ai/model_combo.txt`: plain model ids plus
 /// `mode=model` locks. Fail-closed (ADR-192): a blank lock
 /// model, an unknown lock mode, a duplicate lock (including

@@ -434,7 +434,12 @@ impl LanguageLens {
                 }
             }
             LanguageLens::TypeScript => {
-                let manifest = std::fs::read_to_string(root.join("package.json")).ok()?;
+                let manifest = crate::router::read_workspace_text(
+                    root,
+                    std::path::Path::new("package.json"),
+                    1024 * 1024,
+                )
+                .ok()?;
                 let value: serde_json::Value = serde_json::from_str(&manifest).ok()?;
                 match value
                     .get("scripts")
@@ -458,7 +463,11 @@ impl LanguageLens {
             return true;
         }
         for manifest in ["pyproject.toml", "setup.cfg"] {
-            if let Ok(body) = std::fs::read_to_string(root.join(manifest)) {
+            if let Ok(body) = crate::router::read_workspace_text(
+                root,
+                std::path::Path::new(manifest),
+                1024 * 1024,
+            ) {
                 if body.contains("pytest") {
                     return true;
                 }

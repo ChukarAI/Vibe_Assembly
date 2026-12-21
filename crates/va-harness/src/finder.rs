@@ -273,7 +273,8 @@ pub fn sweep_candidates(root: &Path, terms: &[String]) -> FinderSweep {
         if meta.len() > MAX_SWEEP_FILE_BYTES {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = va_core::router::read_workspace_bytes(root, rel, MAX_SWEEP_FILE_BYTES)
+        else {
             continue;
         };
         if bytes.contains(&0) {
@@ -535,7 +536,9 @@ pub fn verify_locations(
             dropped += 1;
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(&canonical) else {
+        let Ok(content) =
+            va_core::router::read_bounded_text(&canonical, crate::repomap::MAX_GRAPH_FILE_BYTES)
+        else {
             dropped += 1;
             continue;
         };

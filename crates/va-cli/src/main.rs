@@ -1575,8 +1575,11 @@ fn run_doctor(
         ));
     }
 
-    // Contract consistency
-    if let Ok(raw) = std::fs::read_to_string(ai.join("active_task.md")) {
+    // Contract consistency (ADR-214: bounded symlink-refusing
+    // .ai read; a seeded symlink/FIFO is simply unreadable here)
+    if let Ok(Some(raw)) =
+        va_core::router::read_ai_text(root, "active_task.md", va_core::router::AI_STATE_MAX_BYTES)
+    {
         let at = parse_active_task(&raw);
         match validate_contract(&at) {
             None => checks.push((
@@ -1592,8 +1595,12 @@ fn run_doctor(
     }
 
     // Fresh-template detection
-    match std::fs::read_to_string(ai.join("project_config.md")) {
-        Ok(c) => {
+    match va_core::router::read_ai_text(
+        root,
+        "project_config.md",
+        va_core::router::AI_STATE_MAX_BYTES,
+    ) {
+        Ok(Some(c)) => {
             let fresh = c.contains("CHANGE_ME_");
             checks.push((
                 !fresh,
@@ -1605,7 +1612,7 @@ fn run_doctor(
                 },
             ));
         }
-        Err(_) => checks.push((
+        _ => checks.push((
             false,
             ".ai/project_config.md present".to_string(),
             "missing".to_string(),
@@ -1720,7 +1727,8 @@ fn run_summary(root: &Path) -> ExitCode {
 /// Print every block in a file with its hash and line range - the discovery
 /// step an agent performs before patching.
 fn run_blocks(file: &Path) -> ExitCode {
-    let source = match std::fs::read_to_string(file) {
+    let source = match va_core::router::read_operator_text(file, va_core::router::SOURCE_MAX_BYTES)
+    {
         Ok(s) => s,
         Err(e) => {
             eprintln!("❌ Could not read {}: {e}", file.display());
@@ -1759,7 +1767,8 @@ fn run_patch(file: &Path, target: &str, replacement: Option<&str>, list: bool) -
     if list {
         return run_blocks(file);
     }
-    let source = match std::fs::read_to_string(file) {
+    let source = match va_core::router::read_operator_text(file, va_core::router::SOURCE_MAX_BYTES)
+    {
         Ok(s) => s,
         Err(e) => {
             eprintln!("❌ Could not read {}: {e}", file.display());
@@ -1771,9 +1780,16 @@ fn run_patch(file: &Path, target: &str, replacement: Option<&str>, list: bool) -
         Some(r) => r.to_string(),
         None => {
             use std::io::Read;
+            // ADR-214: stdin is unbounded input; cap it like
+            // the source file instead of slurping forever.
             let mut buf = String::new();
-            if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+            let cap = va_core::router::SOURCE_MAX_BYTES;
+            if let Err(e) = std::io::stdin().take(cap + 1).read_to_string(&mut buf) {
                 eprintln!("❌ Could not read replacement from stdin: {e}");
+                return ExitCode::from(1);
+            }
+            if buf.len() as u64 > cap {
+                eprintln!("❌ Replacement from stdin is over the {cap}-byte cap; refusing");
                 return ExitCode::from(1);
             }
             buf
@@ -1830,7 +1846,13 @@ fn run_patch(file: &Path, target: &str, replacement: Option<&str>, list: bool) -
     let op = va_harness::patcher::PatchOp::new(block.hash, text).with_signature(&block.signature);
 
     match va_harness::patcher::apply_patch(&source, &op) {
-        Ok(updated) => match std::fs::write(file, &updated) {
+        Ok(updated) => match file
+            .canonicalize()
+            .map_err(|e| e.to_string())
+            .and_then(|target| {
+                va_core::runtime::AtomicStateSync::write_atomic(&target, updated.as_bytes())
+                    .map_err(|e| e.to_string())
+            }) {
             Ok(()) => {
                 println!(
                     "✅ Patched {} (lines {}-{} → {} bytes)",
@@ -1910,16 +1932,32 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
     }
 
     if models.is_empty() {
-        let combo = root.join(".ai").join("model_combo.txt");
-        let example = root.join(".ai").join("model_combo.example.txt");
-        let path_to_read = if combo.exists() {
-            source = ".ai/model_combo.txt".to_string();
-            combo
-        } else {
-            source = ".ai/model_combo.example.txt".to_string();
-            example
+        // ADR-214: bounded symlink-refusing .ai reads; a
+        // symlinked combo/example contributes no models.
+        let combo_text = va_core::router::read_ai_text(
+            root,
+            "model_combo.txt",
+            va_core::router::MAX_COMBO_BYTES,
+        )
+        .ok()
+        .flatten();
+        let text = match combo_text {
+            Some(text) => {
+                source = ".ai/model_combo.txt".to_string();
+                Some(text)
+            }
+            None => {
+                source = ".ai/model_combo.example.txt".to_string();
+                va_core::router::read_ai_text(
+                    root,
+                    "model_combo.example.txt",
+                    va_core::router::MAX_COMBO_BYTES,
+                )
+                .ok()
+                .flatten()
+            }
         };
-        if let Ok(text) = std::fs::read_to_string(&path_to_read) {
+        if let Some(text) = text {
             for line in text.lines() {
                 let l = line.trim();
                 if l.is_empty() || l.starts_with('#') {
@@ -2591,7 +2629,7 @@ fn run_sync(root: Option<&Path>, action: &SyncAction) -> ExitCode {
                 Ok(pair) => pair,
                 Err(error) => return sync_error_exit(&error, *json),
             };
-            if let Err(e) = std::fs::write(path, &bundle) {
+            if let Err(e) = va_core::router::write_operator_text(path, &bundle) {
                 return sync_error_exit(
                     &SyncError {
                         kind: "io".to_string(),
@@ -3226,7 +3264,10 @@ fn run_export_diagram(root: &Path, out: Option<&Path>, check: Option<&Path>) -> 
         }
     };
     if let Some(check_path) = check {
-        return match std::fs::read_to_string(check_path) {
+        return match va_core::router::read_operator_text(
+            check_path,
+            va_core::router::SOURCE_MAX_BYTES,
+        ) {
             Ok(existing) if existing == generated => {
                 println!("diagram spec up to date: {}", check_path.display());
                 ExitCode::SUCCESS
@@ -3246,7 +3287,7 @@ fn run_export_diagram(root: &Path, out: Option<&Path>, check: Option<&Path>) -> 
         };
     }
     match out {
-        Some(out_path) => match std::fs::write(out_path, &generated) {
+        Some(out_path) => match va_core::router::write_operator_text(out_path, &generated) {
             Ok(()) => {
                 println!("diagram spec written: {}", out_path.display());
                 ExitCode::SUCCESS
@@ -3522,17 +3563,10 @@ fn run_computer_use_live(
         return ExitCode::from(1);
     }
     const MAX_PLAN_BYTES: u64 = 1024 * 1024;
-    if let Ok(meta) = std::fs::metadata(plan_path) {
-        if meta.len() > MAX_PLAN_BYTES {
-            eprintln!(
-                "❌ Plan {} is {} bytes; the cap is {MAX_PLAN_BYTES}",
-                plan_path.display(),
-                meta.len()
-            );
-            return ExitCode::from(1);
-        }
-    }
-    let text = match std::fs::read_to_string(plan_path) {
+    // ADR-214: growth-capped regular-file read; the old
+    // metadata check followed symlinks and a FIFO reported
+    // length 0, then the plain read hung.
+    let text = match va_core::router::read_operator_text(plan_path, MAX_PLAN_BYTES) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("❌ Cannot read plan {}: {e}", plan_path.display());
@@ -3752,17 +3786,10 @@ fn run_computer_use_dry_run(plan_path: &Path, json: bool) -> ExitCode {
     // ADR-185: a plan is a small JSON document; refuse an unbounded
     // read (a multi-GB file used to be slurped whole before parsing).
     const MAX_PLAN_BYTES: u64 = 1024 * 1024;
-    if let Ok(meta) = std::fs::metadata(plan_path) {
-        if meta.len() > MAX_PLAN_BYTES {
-            eprintln!(
-                "❌ Plan {} is {} bytes; the cap is {MAX_PLAN_BYTES}",
-                plan_path.display(),
-                meta.len()
-            );
-            return ExitCode::from(1);
-        }
-    }
-    let text = match std::fs::read_to_string(plan_path) {
+    // ADR-214: growth-capped regular-file read; the old
+    // metadata check followed symlinks and a FIFO reported
+    // length 0, then the plain read hung.
+    let text = match va_core::router::read_operator_text(plan_path, MAX_PLAN_BYTES) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("❌ Cannot read plan {}: {e}", plan_path.display());

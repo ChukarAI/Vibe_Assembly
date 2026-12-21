@@ -109,8 +109,8 @@ pub fn load_knowledge(root: &Path) -> Result<ModelKnowledge, String> {
             MAX_KNOWLEDGE_BYTES
         ));
     }
-    let content =
-        fs::read_to_string(&p).map_err(|e| format!("Could not read {}: {}", p.display(), e))?;
+    let content = crate::router::read_bounded_text(&p, MAX_KNOWLEDGE_BYTES)
+        .map_err(|e| format!("Could not read {}: {}", p.display(), e))?;
     let mut knowledge: ModelKnowledge = serde_json::from_str(&content)
         .map_err(|e| format!("Could not parse {}: {}", p.display(), e))?;
     validate_knowledge(&mut knowledge).map_err(|e| format!("Invalid {}: {}", p.display(), e))?;

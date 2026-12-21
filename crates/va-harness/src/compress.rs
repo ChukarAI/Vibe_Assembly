@@ -218,7 +218,7 @@ fn write_spill_file(path: &Path, text: &str) -> SpillWrite {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return SpillWrite::Refused;
         }
-        return match std::fs::read_to_string(path) {
+        return match va_core::router::read_bounded_text(path, text.len() as u64) {
             Ok(existing) if existing == text => SpillWrite::AlreadySame,
             Ok(_) => SpillWrite::Collision,
             // Unreadable or invalid UTF-8: never truncate it.
@@ -239,7 +239,7 @@ fn write_spill_file(path: &Path, text: &str) -> SpillWrite {
         },
         // Lost a create race: re-check what landed there.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            match std::fs::read_to_string(path) {
+            match va_core::router::read_bounded_text(path, text.len() as u64) {
                 Ok(existing) if existing == text => SpillWrite::AlreadySame,
                 _ => SpillWrite::Refused,
             }

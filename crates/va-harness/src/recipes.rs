@@ -260,7 +260,7 @@ pub fn discover_recipes(repo_root: &Path) -> Result<Vec<Recipe>, String> {
                     meta.len()
                 ));
             }
-            let text = std::fs::read_to_string(&path)
+            let text = va_core::router::read_bounded_text(&path, RECIPE_FILE_MAX_BYTES)
                 .map_err(|e| format!("recipe {label}: cannot read: {e}"))?;
             let recipe = parse_recipe(&text, &label)?;
             if workspace_names.contains(&recipe.name) {

@@ -247,13 +247,36 @@ impl DiagnosticPinpointer {
         let mut pinned = Vec::new();
 
         for raw in raw_list {
-            let full_path = if raw.file_path.is_absolute() {
-                raw.file_path.clone()
+            // ADR-214: diagnostic paths come from tool output a
+            // workspace can seed; snippets ride into model
+            // prompts, so only confined non-secret source pins.
+            let rel = if raw.file_path.is_absolute() {
+                let stripped = raw
+                    .file_path
+                    .strip_prefix(repo_root)
+                    .map(|rel| rel.to_path_buf())
+                    .ok()
+                    .or_else(|| {
+                        let canonical_root = repo_root.canonicalize().ok()?;
+                        raw.file_path
+                            .canonicalize()
+                            .ok()?
+                            .strip_prefix(&canonical_root)
+                            .map(|rel| rel.to_path_buf())
+                            .ok()
+                    });
+                match stripped {
+                    Some(rel) => rel,
+                    None => continue,
+                }
             } else {
-                repo_root.join(&raw.file_path)
+                raw.file_path.clone()
             };
-
-            let content = match std::fs::read_to_string(&full_path) {
+            let content = match crate::read_model_source(
+                repo_root,
+                &rel,
+                va_core::router::SOURCE_MAX_BYTES,
+            ) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -283,11 +306,7 @@ impl DiagnosticPinpointer {
 
             if let Some(b) = matched_block {
                 let snippet = extract_block_snippet(&content, b);
-                let rel_path = raw
-                    .file_path
-                    .strip_prefix(repo_root)
-                    .unwrap_or(&raw.file_path)
-                    .to_path_buf();
+                let rel_path = rel.clone();
 
                 pinned.push(PinnedDiagnostic {
                     file_path: rel_path,
@@ -523,6 +542,56 @@ mod tests {
         assert!(out.contains("remove the unused item"), "{out}");
         assert!(out.contains("smallest change"), "{out}");
         assert!(out.contains("(block abc123)"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pin_diagnostics_never_inlines_secret_or_outside_files() {
+        // ADR-214: compiler-output paths are workspace-seeded;
+        // only confined non-secret source may pin a snippet.
+        let root = std::env::temp_dir().join(format!("va-diag-seeded-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("va-diag-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            root.join(".env"),
+            "pub fn secret_marker() -> u32 {\n    7\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("victim.rs"),
+            "pub fn victim() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("real.rs"), "pub fn real() -> u32 {\n    2\n}\n").unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("alias.rs")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        let raw = |file_path: PathBuf| RawDiagnostic {
+            file_path,
+            line_start: 1,
+            line_end: 1,
+            error_code: None,
+            level: "error".to_string(),
+            message: "boom".to_string(),
+        };
+        let pinned = DiagnosticPinpointer::pin_diagnostics(
+            &root,
+            &[
+                raw(PathBuf::from("alias.rs")),
+                raw(PathBuf::from("escape/victim.rs")),
+                raw(outside.join("victim.rs")),
+                raw(PathBuf::from(".env")),
+                raw(PathBuf::from("real.rs")),
+            ],
+        );
+        assert_eq!(pinned.len(), 1, "{pinned:?}");
+        assert_eq!(pinned[0].file_path, PathBuf::from("real.rs"));
+        assert!(!pinned[0].snippet.contains("secret_marker"));
+        assert!(!pinned[0].snippet.contains("victim"));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

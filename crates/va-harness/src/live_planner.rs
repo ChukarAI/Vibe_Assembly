@@ -2642,8 +2642,17 @@ impl LiveRouterPlanner {
         if let Some(prompt) = &self.config.task_prompt {
             return prompt.clone();
         }
-        let path = self.config.repo_root.join(".ai").join("active_task.md");
-        std::fs::read_to_string(path).unwrap_or_else(|_| {
+        // ADR-214: task text rides into every prompt; the
+        // bounded non-symlink .ai read, not a plain slurp a
+        // seeded symlink/FIFO could hang or redirect.
+        va_core::router::read_ai_text(
+            &self.config.repo_root,
+            "active_task.md",
+            va_core::router::AI_STATE_MAX_BYTES,
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
             "No .ai/active_task.md found. Inspect the repository and report done.".to_string()
         })
     }
@@ -2674,8 +2683,14 @@ impl LiveRouterPlanner {
         if let Some(prompt) = &self.config.task_prompt {
             return !prompt.trim().is_empty();
         }
-        let path = self.config.repo_root.join(".ai").join("active_task.md");
-        std::fs::read_to_string(path).is_ok_and(|text| !text.trim().is_empty())
+        va_core::router::read_ai_text(
+            &self.config.repo_root,
+            "active_task.md",
+            va_core::router::AI_STATE_MAX_BYTES,
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|text| !text.trim().is_empty())
     }
 
     /// Fresh working set from every patch on the current branch.
@@ -2874,22 +2889,22 @@ impl LiveRouterPlanner {
         // This lets an operator pin a different model for Code/Web/Chat/Debug
         // without touching the global combo or the router assignment.
         let mode = self.config.mode.as_str();
-        for candidate in [
-            self.config
-                .repo_root
-                .join(".ai")
-                .join("models")
-                .join(format!("{mode}.txt")),
-            self.config
-                .repo_root
-                .join(".ai")
-                .join(format!("model_{mode}.txt")),
-        ] {
-            if let Ok(raw) = std::fs::read_to_string(candidate) {
-                if let Some(model) = first_model_line(&raw) {
-                    self.models.insert(role.to_string(), model.clone());
-                    return model;
-                }
+        // ADR-214: per-mode model files are workspace-seeded;
+        // bounded regular-file reads, symlinked .ai/models
+        // refused, never a FIFO/huge slurp on model resolution.
+        let per_mode = read_ai_models_file(&self.config.repo_root, mode).or_else(|| {
+            va_core::router::read_ai_text(
+                &self.config.repo_root,
+                &format!("model_{mode}.txt"),
+                va_core::router::MAX_COMBO_BYTES,
+            )
+            .ok()
+            .flatten()
+        });
+        if let Some(raw) = per_mode {
+            if let Some(model) = first_model_line(&raw) {
+                self.models.insert(role.to_string(), model.clone());
+                return model;
             }
         }
         let ctx = RequestContext {
@@ -2955,14 +2970,12 @@ impl LiveRouterPlanner {
                 return first.model.clone();
             }
         }
-        let combo = self.config.repo_root.join(".ai").join("model_combo.txt");
-        let example = self
-            .config
-            .repo_root
-            .join(".ai")
-            .join("model_combo.example.txt");
-        for path in [combo, example] {
-            if let Ok(raw) = std::fs::read_to_string(path) {
+        for name in ["model_combo.txt", "model_combo.example.txt"] {
+            if let Ok(Some(raw)) = va_core::router::read_ai_text(
+                &self.config.repo_root,
+                name,
+                va_core::router::MAX_COMBO_BYTES,
+            ) {
                 if let Some(model) = first_model_line(&raw) {
                     return model;
                 }
@@ -11948,10 +11961,25 @@ fn orientation_units_cap(tier: StrengthTier, largest_file_bytes: usize) -> u32 {
 /// Boss graph queries per planning round (ADR-096).
 const MAX_BOSS_GRAPH_QUERIES: u32 = 4;
 
-/// Parse a `graph_query` envelope field. `Ok(None)` = absent
-/// or null; `Err(detail)` names the sanctioned shape for the
-/// denial re-prompt. Depth defaults to 1, range 1..=2
-/// fail-closed (never clamped silently).
+/// Read `.ai/models/<mode>.txt` bounded (ADR-214): a
+/// symlinked `.ai` or `models` directory, or a
+/// symlinked/special/oversize file, yields nothing instead
+/// of following workspace-seeded state outside.
+fn read_ai_models_file(root: &Path, mode: &str) -> Option<String> {
+    va_core::router::refuse_symlinked_ai_dir(root).ok()?;
+    let dir = root.join(".ai").join("models");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return None,
+        Ok(_) => {}
+        Err(_) => return None,
+    }
+    va_core::router::read_bounded_text(
+        &dir.join(format!("{mode}.txt")),
+        va_core::router::MAX_COMBO_BYTES,
+    )
+    .ok()
+}
+
 /// A plan path as the planner compares it: forward slashes,
 /// no leading `./` (ADR-098 atomic files and targets must
 /// compare equal however the Boss spelled them).

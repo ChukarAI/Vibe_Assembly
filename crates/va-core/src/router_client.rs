@@ -2566,7 +2566,9 @@ pub fn available_model_pool(root: &Path) -> (Vec<String>, String) {
     } else {
         let mut models: Vec<String> = Vec::new();
         let mut source = String::new();
-        if let Ok(text) = std::fs::read_to_string(root.join(".ai").join("model_combo.txt")) {
+        if let Ok(Some(text)) =
+            crate::router::read_ai_text(root, "model_combo.txt", crate::router::MAX_COMBO_BYTES)
+        {
             for line in text.lines() {
                 let l = line.trim();
                 if l.is_empty() || l.starts_with('#') {

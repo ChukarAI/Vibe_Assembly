@@ -782,11 +782,8 @@ fn read_preferences() -> Option<String> {
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > PREFERENCES_MAX_BYTES {
         return None;
     }
-    let raw = std::fs::read_to_string(&path).ok()?;
-    if raw.len() as u64 > PREFERENCES_MAX_BYTES {
-        return None;
-    }
-    Some(raw)
+    // ADR-214: growth-capped regular-file read.
+    va_core::router::read_bounded_text(&path, PREFERENCES_MAX_BYTES).ok()
 }
 
 /// The one value for `key` (ADR-208): a duplicated key is
@@ -1558,7 +1555,15 @@ fn load_workspace_file(path: &Path) -> WorkspaceFileView {
         total_blocks: 0,
         error: None,
     };
-    let Ok(bytes) = std::fs::read(path) else {
+    // ADR-214: bounded canonical read; a FIFO/huge indexed
+    // file is an honest error view, never a hang/OOM.
+    let Ok(bytes) = path
+        .canonicalize()
+        .map_err(|e| e.to_string())
+        .and_then(|canonical| {
+            va_core::router::read_bounded_bytes(&canonical, va_core::router::SOURCE_MAX_BYTES)
+        })
+    else {
         view.error = Some(
             "This file could not be read — it may have moved or been deleted since the workspace was indexed."
                 .to_string(),

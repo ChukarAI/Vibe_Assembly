@@ -191,13 +191,8 @@ fn read_indexable(full: &Path) -> Result<(String, (u64, u128)), String> {
         ));
     }
     let stamp = file_stamp(&metadata);
-    let content =
-        std::fs::read_to_string(full).map_err(|e| format!("unreadable or non-UTF-8: {e}"))?;
-    if content.len() as u64 > MAX_GRAPH_FILE_BYTES {
-        return Err(format!(
-            "grew past the {MAX_GRAPH_FILE_BYTES}-byte graph file cap while reading"
-        ));
-    }
+    let content = va_core::router::read_bounded_text(full, MAX_GRAPH_FILE_BYTES)
+        .map_err(|e| format!("unreadable or non-UTF-8: {e}"))?;
     Ok((content, stamp))
 }
 
@@ -878,7 +873,7 @@ fn scan_exclusions(root: &Path) -> HashSet<String> {
         .map(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= 1024 * 1024)
         .unwrap_or(false);
     if bounded {
-        if let Ok(content) = std::fs::read_to_string(&gitignore) {
+        if let Ok(content) = va_core::router::read_bounded_text(&gitignore, 1024 * 1024) {
             for line in content.lines() {
                 let l = line.trim();
                 if l.is_empty() || l.starts_with('#') {
@@ -4068,8 +4063,16 @@ pub fn rust_analyzer_edges(
         }
     };
     // Older builds ignore --output and write ./index.scip in cwd.
-    let bytes = std::fs::read(&index_path)
-        .or_else(|_| std::fs::read(root.join("index.scip")))
+    // ADR-214: a seeded index.scip symlink/FIFO/huge file is
+    // not an index; bounded regular-file reads only.
+    let bytes = va_core::router::read_bounded_bytes(&index_path, 64 * 1024 * 1024)
+        .or_else(|_| {
+            va_core::router::read_workspace_bytes(
+                root,
+                std::path::Path::new("index.scip"),
+                64 * 1024 * 1024,
+            )
+        })
         .map_err(|e| format!("rust-analyzer scip produced no index (status {status}): {e}"))?;
     let _ = std::fs::remove_dir_all(&scratch);
     parse_scip_edges(&bytes, map)

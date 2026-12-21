@@ -919,60 +919,25 @@ pub fn run_diff(root: &Path, run_id: &str) -> Result<RunDiff, AgentError> {
             unavailable(&mut notes, "snapshot entry carries no content".to_string());
             continue;
         };
-        let full = root.join(rel);
-        let (current, deleted) = match std::fs::symlink_metadata(&full) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    // A symlink swapped in after the run must not
-                    // pull outside content into the diff.
-                    let inside = match (std::fs::canonicalize(&full), std::fs::canonicalize(root)) {
-                        (Ok(target), Ok(base)) => target.starts_with(&base),
-                        _ => false,
-                    };
-                    if !inside {
+        // ADR-214: confined bounded read. The old shape
+        // checked only a symlinked final component (a parent
+        // symlink escaped) and capped by symlink length (a
+        // short link to a huge file read whole).
+        let (current, deleted) =
+            match crate::read_model_source(root, rel, SNAPSHOT_MAX_FILE_BYTES as u64) {
+                Ok(text) => (text, false),
+                Err(reason) => {
+                    if std::fs::symlink_metadata(root.join(rel))
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        (String::new(), true)
+                    } else {
                         files_unavailable += 1;
-                        unavailable(
-                            &mut notes,
-                            "current path is a symlink leaving the workspace".to_string(),
-                        );
+                        unavailable(&mut notes, format!("current file unavailable: {reason}"));
                         continue;
                     }
                 }
-                if !meta.is_file() && !meta.file_type().is_symlink() {
-                    files_unavailable += 1;
-                    unavailable(&mut notes, "current path is not a regular file".to_string());
-                    continue;
-                }
-                if meta.len() > SNAPSHOT_MAX_FILE_BYTES as u64 {
-                    files_unavailable += 1;
-                    unavailable(
-                        &mut notes,
-                        format!(
-                            "current file is {} bytes, over the {SNAPSHOT_MAX_FILE_BYTES}-byte diff cap",
-                            meta.len()
-                        ),
-                    );
-                    continue;
-                }
-                match std::fs::read_to_string(&full) {
-                    Ok(text) => (text, false),
-                    Err(_) => {
-                        files_unavailable += 1;
-                        unavailable(
-                            &mut notes,
-                            "current file is not readable UTF-8 text".to_string(),
-                        );
-                        continue;
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), true),
-            Err(e) => {
-                files_unavailable += 1;
-                unavailable(&mut notes, format!("current file cannot be read: {e}"));
-                continue;
-            }
-        };
+            };
         if !deleted && current == *before {
             // Touched but back to its before-image (or the write
             // never landed): no hunk, honestly absent.
