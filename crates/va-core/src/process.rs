@@ -454,6 +454,15 @@ pub fn git_command(root: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
+        // The worktree is pinned by environment and global
+        // option, not only `-c core.worktree`: worktree
+        // discovery reads the local config before command
+        // config applies (measured on CI git 2.56, where a
+        // seeded core.worktree redirected status outside
+        // despite the -c override), while GIT_WORK_TREE
+        // outranks local config during setup.
+        .env("GIT_WORK_TREE", &worktree)
+        .arg(format!("--work-tree={}", worktree.display()))
         .arg("-c")
         .arg("core.fsmonitor=false")
         .arg("-c")
@@ -734,20 +743,21 @@ mod tests {
         // ADR-168: a launcher PATH without ~/.cargo/bin still
         // resolves cargo for gate children; inherited order is
         // never rewritten and duplicates never repeat.
-        let cargo_bin = PathBuf::from("/home/op").join(".cargo").join("bin");
+        // Absolute on every platform: "/usr/bin" has no drive
+        // letter on Windows, so ADR-221 drops it there.
+        let base = std::env::temp_dir().join("va-adr168-path");
+        let cargo_bin = base.join("home-op").join(".cargo").join("bin");
+        let usr_bin = base.join("usr").join("bin");
+        let bin = base.join("bin");
         let extra = vec![cargo_bin.clone()];
-        let inherited_two = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let inherited_two = std::env::join_paths([&usr_bin, &bin]).unwrap();
         let joined = augmented_path(Some(&inherited_two), &extra);
         assert_eq!(
             std::env::split_paths(&joined).collect::<Vec<_>>(),
-            vec![
-                PathBuf::from("/usr/bin"),
-                PathBuf::from("/bin"),
-                cargo_bin.clone()
-            ]
+            vec![usr_bin.clone(), bin, cargo_bin.clone()]
         );
         // Already present: byte-identical, no duplicate.
-        let inherited = std::env::join_paths([&cargo_bin, Path::new("/usr/bin")]).unwrap();
+        let inherited = std::env::join_paths([&cargo_bin, &usr_bin]).unwrap();
         assert_eq!(augmented_path(Some(&inherited), &extra), inherited);
         // No inherited PATH at all: toolchain dirs alone.
         assert_eq!(
