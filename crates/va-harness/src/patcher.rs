@@ -636,6 +636,115 @@ pub fn apply_patch_with_tier(source: &str, op: &PatchOp) -> Result<(String, Edit
     })
 }
 
+/// The line ending a replacement should carry: the ending of
+/// the source's first terminated line (CRLF files stay CRLF,
+/// LF files stay LF; a file with no terminated line is LF).
+fn source_line_ending(source: &str) -> &'static str {
+    match source.find('\n') {
+        Some(i) if i > 0 && source.as_bytes()[i - 1] == b'\r' => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// Adapt a model-supplied replacement to the source file's
+/// line endings for the substring anchor tiers: every line
+/// terminator becomes the source's ending, and the span's
+/// trailing-terminator presence is preserved (an anchor that
+/// ended with a newline is replaced by text ending with one,
+/// so the following line is never glued on or split off).
+fn adapt_replacement_endings(source: &str, anchor: &str, replacement: &str) -> String {
+    let ending = source_line_ending(source);
+    let mut adapted = replacement.replace("\r\n", "\n");
+    if ending == "\r\n" {
+        adapted = adapted.replace('\n', "\r\n");
+    }
+    if anchor.ends_with('\n') && !adapted.ends_with('\n') {
+        adapted.push_str(ending);
+    } else if !anchor.ends_with('\n') && adapted.ends_with('\n') {
+        let keep = adapted.len() - ending.len().min(adapted.len());
+        adapted.truncate(keep);
+    }
+    adapted
+}
+
+/// Splice replacement lines over the 0-based line range
+/// `start..end`, preserving every untouched line byte-exact
+/// (content and terminator), giving replaced lines the
+/// ending of the range they replace, and preserving the
+/// file's final-newline presence exactly: a patch never
+/// strips the trailing newline, invents one, or rewrites a
+/// CRLF file to LF (or the reverse) outside its own lines.
+fn splice_lines(source: &str, start: usize, end: usize, replacement: &str) -> String {
+    let mut lines: Vec<(&str, &str)> = Vec::new();
+    let mut rest = source;
+    while !rest.is_empty() {
+        match rest.find('\n') {
+            Some(i) => {
+                let (line, tail) = rest.split_at(i + 1);
+                let term = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+                lines.push((&line[..line.len() - term.len()], term));
+                rest = tail;
+            }
+            None => {
+                lines.push((rest, ""));
+                break;
+            }
+        }
+    }
+    let start = start.min(lines.len());
+    let end = end.clamp(start, lines.len());
+    let ending = lines
+        .get(start)
+        .map(|(_, term)| *term)
+        .filter(|term| !term.is_empty())
+        .or_else(|| {
+            lines[..start]
+                .iter()
+                .rev()
+                .find_map(|(_, term)| (!term.is_empty()).then_some(*term))
+        })
+        .unwrap_or_else(|| source_line_ending(source));
+    let at_eof = end == lines.len();
+    let final_term = if at_eof {
+        lines.last().map(|(_, term)| *term).unwrap_or("")
+    } else {
+        ending
+    };
+    let replacement_lines: Vec<&str> = replacement.lines().collect();
+    let mut out = String::with_capacity(source.len() + replacement.len());
+    for (content, term) in &lines[..start] {
+        out.push_str(content);
+        out.push_str(term);
+    }
+    if replacement_lines.is_empty() {
+        // Deleting the final unterminated line(s) takes the
+        // separator before them too; deleting terminated
+        // lines leaves the preceding terminator as the
+        // file's final newline, exactly as it was.
+        if at_eof && final_term.is_empty() && out.ends_with('\n') {
+            let strip = if out.ends_with("\r\n") { 2 } else { 1 };
+            out.truncate(out.len() - strip);
+        }
+    } else {
+        if start == end && start > 0 && lines[start - 1].1.is_empty() {
+            out.push_str(ending);
+        }
+        for (i, line) in replacement_lines.iter().enumerate() {
+            out.push_str(line.strip_suffix('\r').unwrap_or(line));
+            out.push_str(if i + 1 == replacement_lines.len() {
+                final_term
+            } else {
+                ending
+            });
+        }
+    }
+    for (content, term) in &lines[end..] {
+        out.push_str(content);
+        out.push_str(term);
+    }
+    out
+}
+
 /// Tier: exact anchor substring, unique. `Ok(None)` = no match,
 /// fall through; ambiguity is the occurrence-count error.
 fn anchor_exact(
@@ -648,9 +757,10 @@ fn anchor_exact(
         0 => Ok(None),
         1 => {
             let start = starts[0];
+            let replacement = adapt_replacement_endings(source, anchor, replacement);
             let mut updated = String::with_capacity(source.len() + replacement.len());
             updated.push_str(&source[..start]);
-            updated.push_str(replacement);
+            updated.push_str(&replacement);
             updated.push_str(&source[start + anchor.len()..]);
             Ok(Some(updated))
         }
@@ -705,9 +815,10 @@ fn anchor_typographic(
             let mut char_bytes: Vec<usize> = source.char_indices().map(|(i, _)| i).collect();
             char_bytes.push(source.len());
             let (start, end) = (char_bytes[start_char], char_bytes[end_char]);
+            let replacement = adapt_replacement_endings(source, &source[start..end], replacement);
             let mut updated = String::with_capacity(source.len() + replacement.len());
             updated.push_str(&source[..start]);
-            updated.push_str(replacement);
+            updated.push_str(&replacement);
             updated.push_str(&source[end..]);
             Ok(Some(updated))
         }
@@ -746,19 +857,12 @@ fn anchor_trailing_whitespace(
         0 => Ok(None),
         1 => {
             let start = starts[0];
-            let mut out: Vec<String> = Vec::with_capacity(source_lines.len() + 4);
-            out.extend(source_lines[..start].iter().map(|s| s.to_string()));
-            out.extend(replacement.lines().map(|s| s.to_string()));
-            out.extend(
-                source_lines[start + anchor_lines.len()..]
-                    .iter()
-                    .map(|s| s.to_string()),
-            );
-            let mut updated = out.join("\n");
-            if source.ends_with('\n') {
-                updated.push('\n');
-            }
-            Ok(Some(updated))
+            Ok(Some(splice_lines(
+                source,
+                start,
+                start + anchor_lines.len(),
+                replacement,
+            )))
         }
         count => Err(PatchError::AmbiguousFallback {
             tier: EditTier::TrailingWhitespace.as_str(),
@@ -896,13 +1000,12 @@ fn replace_lines(source: &str, block: &Block, replacement: &str) -> Result<Strin
             lines: lines.len(),
         });
     }
-    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 4);
-    out.extend(lines[..block.start_line - 1].iter().map(|s| s.to_string()));
-    out.extend(replacement.lines().map(|s| s.to_string()));
-    if block.end_line < lines.len() {
-        out.extend(lines[block.end_line..].iter().map(|s| s.to_string()));
-    }
-    Ok(out.join("\n"))
+    Ok(splice_lines(
+        source,
+        block.start_line - 1,
+        block.end_line,
+        replacement,
+    ))
 }
 
 /// Apply several patches in sequence, stopping at the first failure.
@@ -1102,14 +1205,7 @@ pub fn apply_hashline(source: &str, op: &HashlineOp) -> Result<String, PatchErro
             });
         }
     }
-    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 4);
-    out.extend(lines[..op.start.line - 1].iter().map(|s| s.to_string()));
-    out.extend(op.replacement.lines().map(|s| s.to_string()));
-    out.extend(lines[op.end.line..].iter().map(|s| s.to_string()));
-    let mut updated = out.join("\n");
-    if source.ends_with('\n') && !updated.is_empty() {
-        updated.push('\n');
-    }
+    let updated = splice_lines(source, op.start.line - 1, op.end.line, &op.replacement);
     let target = Block {
         start_line: op.start.line,
         end_line: op.end.line,
@@ -1472,6 +1568,62 @@ mod tests {
             text.contains(&format!("now lives at 3#{:04X}", anchor.hash)),
             "drift home named: {text}"
         );
+    }
+
+    #[test]
+    fn patch_preserves_line_endings_and_final_newline_across_tiers() {
+        // Exact-hash path: LF file keeps its final newline, a
+        // file without one does not gain one, and a CRLF file
+        // stays CRLF on every line (untouched and replaced)
+        // instead of being rewritten whole-file to LF.
+        let block = segment_blocks(SAMPLE)
+            .into_iter()
+            .find(|b| b.signature == "fn beta() {")
+            .unwrap();
+        let op = PatchOp::new(block.hash, "fn beta() {\n    let y = 99;\n    y\n}");
+        let out = apply_patch(SAMPLE, &op).unwrap();
+        assert!(out.ends_with("}\n"), "final newline kept: {out:?}");
+        let no_final = SAMPLE.trim_end_matches('\n');
+        let out = apply_patch(no_final, &op).unwrap();
+        assert!(!out.ends_with('\n'), "no final newline invented: {out:?}");
+
+        let crlf = SAMPLE.replace('\n', "\r\n");
+        let block = segment_blocks(&crlf)
+            .into_iter()
+            .find(|b| b.signature == "fn beta() {")
+            .unwrap();
+        let op = PatchOp::new(block.hash, "fn beta() {\n    let y = 99;\n    y\n}");
+        let out = apply_patch(&crlf, &op).unwrap();
+        assert_eq!(
+            out,
+            crlf.replace("let y = 2;", "let y = 99;"),
+            "CRLF preserved byte-exact outside the change"
+        );
+
+        // Hashline and the anchor fallback tiers keep CRLF too.
+        let anchor = line_anchor(&crlf, 7).unwrap();
+        let out = apply_hashline(
+            &crlf,
+            &HashlineOp {
+                start: anchor,
+                end: anchor,
+                replacement: "    let y = 7;".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(out, crlf.replace("let y = 2;", "let y = 7;"));
+
+        let op = PatchOp::new(u64::MAX, "    let y = 8;").with_anchor("    let y = 2;\r\n");
+        let (out, tier) = apply_patch_with_tier(&crlf, &op).unwrap();
+        assert_eq!(tier, EditTier::ExactAnchor);
+        assert_eq!(out, crlf.replace("let y = 2;", "let y = 8;"));
+
+        let spaced = crlf.replace("let y = 2;", "let y = 2;   ");
+        let op = PatchOp::new(u64::MAX, "fn beta() {\n    let y = 9;\n    y\n}")
+            .with_anchor("fn beta() {\n    let y = 2;\n    y\n}");
+        let (out, tier) = apply_patch_with_tier(&spaced, &op).unwrap();
+        assert_eq!(tier, EditTier::TrailingWhitespace);
+        assert_eq!(out, crlf.replace("let y = 2;", "let y = 9;"));
     }
 
     #[test]

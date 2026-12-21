@@ -1036,6 +1036,7 @@ pub fn validate_manifest_path(path: &str) -> Result<(), SyncError> {
             .iter()
             .any(|reserved| stem.eq_ignore_ascii_case(reserved))
             || (stem.len() == 4
+                && stem.is_ascii()
                 && (stem[..3].eq_ignore_ascii_case("com") || stem[..3].eq_ignore_ascii_case("lpt"))
                 && matches!(stem.as_bytes()[3], b'1'..=b'9'))
         {
@@ -2403,6 +2404,9 @@ mod tests {
             "docs/auxiliary.md",
             "src/com10.log",
             ".ai-notes/x.md",
+            // 4-byte non-ASCII stem: the COM/LPT slice must
+            // not panic on a non-char-boundary.
+            "src/\u{e9}\u{e9}.txt",
         ] {
             assert!(
                 validate_manifest_path(path).is_ok(),
