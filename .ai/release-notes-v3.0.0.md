@@ -572,6 +572,11 @@ and the MCP-first agent binary.
   running the exact Boss model warns in doctor and the
   summary. Offline A/B on an 8-file fixture: Boss prompt
   2,550 B vs direct-Boss baseline 18,498 B measured bytes.
+- **ARM64 CLI + agent (ADR-196):** the CLI and agent binary now ship
+  for Windows ARM64 and Linux aarch64 beside the x64 builds, built
+  and `--version`-smoked on native ARM runners in CI and in the
+  release pipeline (nine assets + SHA256SUMS). The desktop GUI stays
+  Windows x64 for now; its ARM64 build follows the GUI's own timing.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
@@ -609,9 +614,12 @@ and the MCP-first agent binary.
 
 ## Known limits (honest labels)
 
-- **Desktop GUI is Windows-only in 3.0.0.** Linux ships the CLI and the
-  agent binary (chat included, headless); the Linux GUI is *coming
-  soon*. macOS has no signed/notarized assets yet — *coming soon*, build
+- **Desktop GUI is Windows x64-only in 3.0.0.** Linux ships the CLI and
+  the agent binary (chat included, headless) for x86_64 and aarch64,
+  and Windows ARM64 ships the CLI and agent binary; the Linux and
+  Windows ARM64 GUIs are *coming soon*. The ARM64 binaries build and
+  smoke-test on native ARM CI runners; no owner ARM hardware test yet.
+  macOS has no signed/notarized assets yet — *coming soon*, build
   from source in the meantime.
 - **Chat mode and sync are beta.** Chat awaits its on-device visual
   verdict; sync ships the bundle format without live transport or the
@@ -644,10 +652,14 @@ bare cargo commands skip the desktop crate, ADR-154:
 `cargo build --release -p va-cli -p va-agent` on Linux, plus
 `-p va-desktop` on Windows):
 
-- Windows: `vibe-assembly-windows-x64.exe` (desktop GUI + chat),
+- Windows x64: `vibe-assembly-windows-x64.exe` (desktop GUI + chat),
   `vibe-assembly-cli-windows-x64.exe`, `vibe-assembly-agent-windows-x64.exe`
+- Windows ARM64: `vibe-assembly-cli-windows-arm64.exe`,
+  `vibe-assembly-agent-windows-arm64.exe` (desktop GUI coming soon)
 - Linux x86_64: `vibe-assembly-cli-linux-x64`,
   `vibe-assembly-agent-linux-x64` (GUI coming soon)
+- Linux aarch64: `vibe-assembly-cli-linux-arm64`,
+  `vibe-assembly-agent-linux-arm64` (GUI coming soon)
 - macOS: coming soon (no signed assets yet; source build only)
 - `vibe-assembly-v3.0.0-SHA256SUMS.txt` — SHA-256 checksums for all assets
 

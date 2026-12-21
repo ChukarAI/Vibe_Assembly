@@ -131,11 +131,17 @@ build from source as above):
 | Platform | Desktop GUI | CLI | Agent (MCP) |
 |---|---|---|---|
 | Windows x64 | `vibe-assembly-windows-x64.exe` | `vibe-assembly-cli-windows-x64.exe` | `vibe-assembly-agent-windows-x64.exe` |
+| Windows ARM64 | coming soon | `vibe-assembly-cli-windows-arm64.exe` | `vibe-assembly-agent-windows-arm64.exe` |
 | Linux x86_64 | coming soon | `vibe-assembly-cli-linux-x64` | `vibe-assembly-agent-linux-x64` |
+| Linux aarch64 | coming soon | `vibe-assembly-cli-linux-arm64` | `vibe-assembly-agent-linux-arm64` |
 | macOS | coming soon | coming soon | coming soon |
 
 Honest labels: the GPUI desktop (including Chat mode, beta) and the Win32
-computer-use overlay are Windows-only today; Linux ships the headless CLI
+computer-use overlay are Windows x64-only today (the ARM64 desktop is
+coming soon, not shipped); the CLI and agent binary ship for Windows
+x64 + ARM64 and Linux x86_64 + aarch64, the ARM64 builds compiled and
+smoke-tested on native ARM CI runners (no owner ARM hardware test yet);
+Linux ships the headless CLI
 and agent binary (chat included via `chat list|show|handoff`); macOS has
 no signed/notarized assets yet, so source build only. Every release also
 carries a `vibe-assembly-v<version>-SHA256SUMS.txt` checksum file

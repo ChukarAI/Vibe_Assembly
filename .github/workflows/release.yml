@@ -1,7 +1,10 @@
 name: Release
 
 # Tag-driven releases: pushing a tag like v2.7.0 builds the Windows
-# desktop + CLI + agent binary and the Linux CLI + agent binary, names
+# desktop (x64) + CLI + agent binary and the Linux CLI + agent binary
+# for x64 and ARM64 (ADR-196: the ARM64 CLI/agent build and smoke on
+# native ARM runners, windows-11-arm and ubuntu-24.04-arm; the desktop
+# GUI stays Windows x64 until its own ARM timing), names
 # the files with the locked scheme (vibe-assembly-<platform>-<arch> for
 # the desktop, vibe-assembly-cli-<platform>-<arch> for the CLI,
 # vibe-assembly-agent-<platform>-<arch> for the agent binary), and
@@ -14,7 +17,7 @@ name: Release
 #
 # Rehearsal (ADR-174): workflow_dispatch runs the whole pipeline as a
 # dry run — verify (against the workspace version as the would-be tag),
-# both platform builds, staging, checksums, and a combined
+# all four platform/arch builds, staging, checksums, and a combined
 # release-dry-run artifact — and publishes nothing. Publishing is
 # gated on a tag ref, so a dispatch can never create a release, and a
 # re-run of a tag whose release already exists (partial publish,
@@ -146,8 +149,75 @@ jobs:
             dist/vibe-assembly-agent-linux-x64
           if-no-files-found: error
 
+  windows-arm64:
+    needs: verify-version
+    # Native ARM64 runner: the staged binaries are built and
+    # --version-smoked on real ARM64 Windows, never cross-compiled
+    # and hoped. CLI + agent only; the desktop GUI is x64 for now.
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries (Windows ARM64)
+        run: ulimit -s unlimited && cargo build --release -p va-cli -p va-agent -j 2
+      - name: Stage Windows ARM64 assets
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/vibe-assembly.exe dist/vibe-assembly-cli-windows-arm64.exe
+          cp target/release/vibe-assembly-agent.exe dist/vibe-assembly-agent-windows-arm64.exe
+          test -f dist/vibe-assembly-cli-windows-arm64.exe
+          test -f dist/vibe-assembly-agent-windows-arm64.exe
+          version="$(awk '/^\[workspace\.package\]/{f=1; next} /^\[/{f=0} f && /^version *=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
+          test "$(./dist/vibe-assembly-cli-windows-arm64.exe --version)" = "vibe-assembly $version"
+          test "$(./dist/vibe-assembly-agent-windows-arm64.exe --version)" = "vibe-assembly-agent $version"
+      - name: Upload Windows ARM64 assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-arm64
+          path: |
+            dist/vibe-assembly-cli-windows-arm64.exe
+            dist/vibe-assembly-agent-windows-arm64.exe
+          if-no-files-found: error
+
+  linux-arm64:
+    needs: verify-version
+    # Native aarch64 runner, same reasoning as windows-arm64 above.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI (Linux ARM64)
+        run: cargo build --release -p va-cli -p va-agent -j 2
+      - name: Stage Linux ARM64 assets
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/vibe-assembly dist/vibe-assembly-cli-linux-arm64
+          chmod +x dist/vibe-assembly-cli-linux-arm64
+          cp target/release/vibe-assembly-agent dist/vibe-assembly-agent-linux-arm64
+          chmod +x dist/vibe-assembly-agent-linux-arm64
+          test -x dist/vibe-assembly-cli-linux-arm64
+          test -x dist/vibe-assembly-agent-linux-arm64
+          version="$(awk '/^\[workspace\.package\]/{f=1; next} /^\[/{f=0} f && /^version *=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
+          test "$(./dist/vibe-assembly-cli-linux-arm64 --version)" = "vibe-assembly $version"
+          test "$(./dist/vibe-assembly-agent-linux-arm64 --version)" = "vibe-assembly-agent $version"
+      - name: Upload Linux ARM64 assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm64
+          path: |
+            dist/vibe-assembly-cli-linux-arm64
+            dist/vibe-assembly-agent-linux-arm64
+          if-no-files-found: error
+
   release:
-    needs: [windows, linux]
+    needs: [windows, windows-arm64, linux, linux-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -158,10 +228,20 @@ jobs:
         with:
           name: release-windows
           path: dist
+      - name: Download Windows ARM64 assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows-arm64
+          path: dist
       - name: Download Linux asset
         uses: actions/download-artifact@v4
         with:
           name: release-linux
+          path: dist
+      - name: Download Linux ARM64 assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux-arm64
           path: dist
       - name: Generate checksums
         shell: bash
@@ -174,13 +254,13 @@ jobs:
             tag="v$version"
           fi
           sums="vibe-assembly-${tag}-SHA256SUMS.txt"
-          for f in vibe-assembly-windows-x64.exe vibe-assembly-cli-windows-x64.exe vibe-assembly-agent-windows-x64.exe vibe-assembly-cli-linux-x64 vibe-assembly-agent-linux-x64; do
+          for f in vibe-assembly-windows-x64.exe vibe-assembly-cli-windows-x64.exe vibe-assembly-agent-windows-x64.exe vibe-assembly-cli-linux-x64 vibe-assembly-agent-linux-x64 vibe-assembly-cli-windows-arm64.exe vibe-assembly-agent-windows-arm64.exe vibe-assembly-cli-linux-arm64 vibe-assembly-agent-linux-arm64; do
             if [ ! -f "dist/$f" ]; then
               echo "::error::missing staged asset dist/$f"
               exit 1
             fi
           done
-          (cd dist && sha256sum vibe-assembly-windows-x64.exe vibe-assembly-cli-windows-x64.exe vibe-assembly-agent-windows-x64.exe vibe-assembly-cli-linux-x64 vibe-assembly-agent-linux-x64 > "$sums")
+          (cd dist && sha256sum vibe-assembly-windows-x64.exe vibe-assembly-cli-windows-x64.exe vibe-assembly-agent-windows-x64.exe vibe-assembly-cli-linux-x64 vibe-assembly-agent-linux-x64 vibe-assembly-cli-windows-arm64.exe vibe-assembly-agent-windows-arm64.exe vibe-assembly-cli-linux-arm64 vibe-assembly-agent-linux-arm64 > "$sums")
           cat "dist/$sums"
           (cd dist && sha256sum -c "$sums")
           notes=".ai/release-notes-${tag}.md"
@@ -211,6 +291,10 @@ jobs:
             "dist/vibe-assembly-agent-windows-x64.exe"
             "dist/vibe-assembly-cli-linux-x64"
             "dist/vibe-assembly-agent-linux-x64"
+            "dist/vibe-assembly-cli-windows-arm64.exe"
+            "dist/vibe-assembly-agent-windows-arm64.exe"
+            "dist/vibe-assembly-cli-linux-arm64"
+            "dist/vibe-assembly-agent-linux-arm64"
             "dist/${RELEASE_SUMS}"
           )
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then

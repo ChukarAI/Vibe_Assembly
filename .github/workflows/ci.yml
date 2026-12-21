@@ -70,3 +70,63 @@ jobs:
             dist/vibe-assembly-cli-linux-x64
             dist/vibe-assembly-agent-linux-x64
           if-no-files-found: error
+
+  # ADR-196: the ARM64 CLI/agent assets build and smoke on native ARM
+  # runners in the release workflow; these jobs prove the same code on
+  # every push, so launch day is never the first ARM run. Headless
+  # scope only: the desktop GUI stays Windows x64 for now.
+  windows-arm64-headless:
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run strict Clippy for headless crates (Windows ARM64)
+        run: ulimit -s unlimited && cargo clippy -p va-core -p va-harness -p va-cli -p va-agent --all-targets -j 2 -- -D warnings
+      - name: Test headless crates (Windows ARM64)
+        run: ulimit -s unlimited && cargo test -p va-core -p va-harness -p va-cli -p va-agent -j 2
+      - name: Build release CLI (Windows ARM64)
+        run: ulimit -s unlimited && cargo build --release -p va-cli -p va-agent -j 2
+      - name: Smoke-test Windows ARM64 binaries
+        run: |
+          ./target/release/vibe-assembly.exe --version
+          ./target/release/vibe-assembly-agent.exe --version
+
+  linux-arm64-headless:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run strict Clippy for headless crates (Linux ARM64)
+        run: cargo clippy -p va-core -p va-harness -p va-cli -p va-agent --all-targets -j 2 -- -D warnings
+      - name: Test headless crates (Linux ARM64)
+        run: cargo test -p va-core -p va-harness -p va-cli -p va-agent -j 2
+      - name: Build release CLI (Linux ARM64)
+        run: cargo build --release -p va-cli -p va-agent -j 2
+      - name: Smoke-test Linux ARM64 CLI
+        run: |
+          ./target/release/vibe-assembly --version
+          ./target/release/vibe-assembly-agent --version
+      - name: Package Linux ARM64 CLI
+        run: |
+          mkdir -p dist
+          cp target/release/vibe-assembly "dist/vibe-assembly-cli-linux-arm64"
+          chmod +x "dist/vibe-assembly-cli-linux-arm64"
+          cp target/release/vibe-assembly-agent "dist/vibe-assembly-agent-linux-arm64"
+          chmod +x "dist/vibe-assembly-agent-linux-arm64"
+      - name: Upload Linux ARM64 CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vibe-assembly-linux-arm64
+          path: |
+            dist/vibe-assembly-cli-linux-arm64
+            dist/vibe-assembly-agent-linux-arm64
+          if-no-files-found: error

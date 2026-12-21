@@ -360,13 +360,40 @@ sync stays labelled beta and the bundle moves as a file.
   2,199 B (budget 2,400), same-model-as-Boss warning in
   doctor + summary. Release notes and this plan current to
   ADR-195.
+- **Wave 111, DONE (ADR-196):** agent/CLI ARM arch gap closed:
+  Windows ARM64 + Linux aarch64 CLI/agent assets build and
+  `--version`-smoke on native ARM runners (`windows-11-arm`,
+  `ubuntu-24.04-arm`) in both CI (headless clippy + tests +
+  release build per push) and the release pipeline (nine assets +
+  SHA256SUMS, release job gated on all four platform/arch builds).
+  Local proof: headless crates `cargo check --all-targets` clean
+  for `aarch64-unknown-linux-gnu` and `aarch64-pc-windows-msvc`,
+  release CLI/agent linked for `aarch64-unknown-linux-musl`
+  (ELF aarch64 verified; no qemu/owner ARM hardware, so native CI
+  is the run proof, first exercised on push + dry-run dispatch).
+  Desktop GUI stays Windows x64; GUI ARM follows GUI timing.
+  Release notes and this plan current to ADR-196.
+- **Next proof wave (owner 2026-12-21):** external Router server
+  live with 4 keyed providers (groq/openrouter/gemini/nararouter),
+  completions verified, assignment roles ready; local loopback
+  gateways also up. Use it for real eval/dogfood through the
+  Router path: B/pass and Boss-vs-coder bytes with the savings
+  meter on real runs, model-aware sizing from real tier/latency,
+  failure-shape fixtures from real upstream errors (429 cooldown,
+  404 model, reasoning-empty). Rotate mixed boss/coder
+  combinations (mistral-5-0-nano promo first while it lasts,
+  glm-5.3-flash-free, mistral-medium-free, gpt-oss-120b/20b,
+  gemini flash-lite), fail over immediately on 429/cap, respect
+  byNara free limits (30 RPM / 3M tok/day unless promo raises
+  them; observe, do not hammer), log which combination exposed
+  which failure. No public exposure, no raw keys in repo/logs.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a
   dry run and inspect the
-  `release-dry-run` bundle (5 assets + SHA256SUMS), then tag v3.0.0
+  `release-dry-run` bundle (9 assets + SHA256SUMS), then tag v3.0.0
   (release workflow verify job requires tag == workspace version ==
-  notes file), CI + release workflow green, 6 assets verified.
+  notes file), CI + release workflow green, 10 files verified.
 
 ## Scope cuts / labels
 
@@ -378,12 +405,14 @@ visual language handed over with a real visual check; packaging
 AppImage + deb + rpm minimum across distros, Flatpak evaluated.
 Architectures ARM and x86 both: Windows GUI x64 + ARM64,
 agent/CLI Windows x64 + ARM64 and Linux x86_64 + aarch64, Linux
-GUI later x86_64 + aarch64. Current `release.yml` builds only
-Windows x64 (GUI + CLI + agent) and Linux x64 (CLI + agent):
-the ARM64/aarch64 assets are the open gap. Closing the
-agent/CLI arch gaps fits proof/launch (cross-compile + smoke
-where CI runners allow; label honestly where no native test
-hardware exists); GUI arch follows GUI timing.
+GUI later x86_64 + aarch64. Wave 111 (ADR-196) closed the
+agent/CLI arch gap: `release.yml` builds Windows x64 (GUI + CLI +
+agent), Windows ARM64 (CLI + agent), Linux x64 and Linux ARM64
+(CLI + agent), the ARM builds on native ARM runners with
+`--version` smoke, and CI proves the headless crates on ARM per
+push. Honest label: no owner ARM hardware test yet; native CI +
+the launch dry run are the run proof. GUI arch (Windows ARM64,
+Linux x86_64 + aarch64) follows GUI timing and stays open.
 - **Sync transport: beta.** Bundle export/import ships; live Grid sync
   labelled beta until phone Vibe Chat proves it end-to-end.
 - **Chat mode: beta label** if wave 26 lands without owner visual verdict on

@@ -21,6 +21,17 @@ fn read(rel: &str) -> String {
 
 /// The locked asset scheme (ADR-024): desktop, CLI, and agent per
 /// platform, one shared version.
+/// ADR-196: ARM64 CLI/agent assets, built and --version-smoked on
+/// native ARM runners. They first ship in v3.0.0, so the v2.9.0
+/// notes (the last x64-only release) do not name them; every later
+/// version's notes must.
+const ARM_ASSETS: [&str; 4] = [
+    "vibe-assembly-cli-windows-arm64.exe",
+    "vibe-assembly-agent-windows-arm64.exe",
+    "vibe-assembly-cli-linux-arm64",
+    "vibe-assembly-agent-linux-arm64",
+];
+
 const ASSETS: [&str; 5] = [
     "vibe-assembly-windows-x64.exe",
     "vibe-assembly-cli-windows-x64.exe",
@@ -84,6 +95,26 @@ fn release_assets_agree_across_workflow_readme_and_notes() {
             "release notes for v{version} must name {asset}"
         );
     }
+    for asset in ARM_ASSETS {
+        assert!(
+            checksum_step.contains(asset),
+            "checksum step must cover {asset}"
+        );
+        assert!(
+            publish_step.contains(&format!("dist/{asset}")),
+            "publish step must upload dist/{asset}"
+        );
+        assert!(
+            readme.contains(asset),
+            "README install table must name {asset}"
+        );
+        if version != "2.9.0" {
+            assert!(
+                notes.contains(asset),
+                "release notes for v{version} must name {asset}"
+            );
+        }
+    }
     assert!(
         notes.contains(&sums),
         "release notes for v{version} must name {sums}"
@@ -130,7 +161,7 @@ fn next_release_draft_and_binary_versions_are_guarded() {
     let workflow = read(".github/workflows/release.yml");
     let version = workspace_version();
     let draft = read(".ai/release-notes-v3.0.0.md");
-    for asset in ASSETS {
+    for asset in ASSETS.iter().chain(ARM_ASSETS.iter()) {
         assert!(
             draft.contains(asset),
             "v3.0.0 draft notes must name {asset}"
@@ -362,5 +393,52 @@ fn plan_wave_order_and_single_launch_day() {
     assert!(
         pos("**Wave 101,") < pos("**Launch day (owner):**"),
         "launch day after the last wave"
+    );
+}
+
+#[test]
+fn arm_assets_build_on_native_arm_runners_and_ci_proves_them() {
+    // ADR-196: the ARM64 gap closes with native runners, not
+    // cross-compiled hope. The release jobs must run on the ARM
+    // labels, stage exactly the ARM asset names, and gate the
+    // release job on all four platform/arch builds; CI must prove
+    // the headless crates on ARM on every push, so launch day is
+    // never the first ARM run. The desktop GUI stays Windows x64:
+    // no ARM desktop asset may be staged or promised.
+    let workflow = read(".github/workflows/release.yml");
+    let ci = read(".github/workflows/ci.yml");
+    let readme = read("README.md");
+    for label in ["windows-11-arm", "ubuntu-24.04-arm"] {
+        assert!(
+            workflow.contains(&format!("runs-on: {label}")),
+            "release workflow must build ARM assets on the native {label} runner"
+        );
+        assert!(
+            ci.contains(&format!("runs-on: {label}")),
+            "CI must prove the headless crates on the native {label} runner"
+        );
+    }
+    assert!(
+        workflow.contains("needs: [windows, windows-arm64, linux, linux-arm64]"),
+        "the release job must wait for all four platform/arch builds"
+    );
+    for asset in ARM_ASSETS {
+        assert!(
+            workflow.contains(&format!("dist/{asset}")),
+            "release workflow must stage dist/{asset}"
+        );
+    }
+    assert!(
+        !workflow.contains("vibe-assembly-windows-arm64.exe"),
+        "no ARM desktop asset until the GUI's own ARM timing"
+    );
+    assert!(
+        readme.contains("| Windows ARM64 | coming soon |"),
+        "README must label the Windows ARM64 desktop coming soon, not shipped"
+    );
+    assert!(
+        ci.contains("vibe-assembly-cli-linux-arm64")
+            && ci.contains("vibe-assembly-agent-linux-arm64"),
+        "CI must package the Linux ARM64 assets it smoke-tests"
     );
 }
