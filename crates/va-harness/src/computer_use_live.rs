@@ -1345,7 +1345,7 @@ pub mod x11 {
             }
             let value_len =
                 u32::from_le_bytes([reply[16], reply[17], reply[18], reply[19]]) as usize;
-            let bytes = value_len * (format as usize / 8);
+            let bytes = value_len.saturating_mul(format as usize / 8);
             Some(reply[32..32 + bytes.min(reply.len() - 32)].to_vec())
         }
 
@@ -1519,7 +1519,11 @@ pub mod x11 {
         home.is_absolute().then(|| home.join(".Xauthority"))
     }
 
-    fn xauthority_cookie(display: u32, local: bool, addrs: &[std::net::IpAddr]) -> Option<Vec<u8>> {
+    fn xauthority_cookie(
+        display: u32,
+        local_unix: bool,
+        peer: Option<std::net::IpAddr>,
+    ) -> Option<Vec<u8>> {
         let path = xauthority_path_from(
             std::env::var_os("XAUTHORITY").as_deref(),
             std::env::var_os("HOME").as_deref(),
@@ -1531,7 +1535,7 @@ pub mod x11 {
         // reports length 0 to the old metadata check).
         let canonical = path.canonicalize().ok()?;
         let data = va_core::router::read_bounded_bytes(&canonical, 1024 * 1024).ok()?;
-        select_xauthority_cookie(&data, display, local, addrs)
+        select_xauthority_cookie(&data, display, local_unix, peer)
     }
 
     /// Pick the cookie for exactly this display and transport
@@ -1542,17 +1546,31 @@ pub mod x11 {
     /// DISPLAY named, including a remote TCP server. Now the
     /// number must match exactly and the entry must be
     /// FamilyWild (65535), FamilyLocal (256) for the unix
-    /// socket, or FamilyInternet/Internet6 (0/6) whose address
-    /// is one of the resolved DISPLAY addresses. The local
-    /// hostname inside a FamilyLocal address is not checked
-    /// (no dependency-free hostname source); the socket itself
-    /// is local, so that entry class cannot leak off-box.
+    /// socket or a loopback TCP peer (the SSH-forwarded
+    /// `localhost:10` display, whose entry is `unix:10`), or
+    /// FamilyInternet/Internet6 (0/6) whose address is the
+    /// actually connected peer. Matching any resolved address
+    /// instead would let a multi-address answer steer a
+    /// cookie minted for one address to a server at another.
+    /// The local hostname inside a FamilyLocal address is not
+    /// checked (no dependency-free hostname source); that
+    /// entry class is only presented over the unix socket or
+    /// to a loopback peer, so it cannot leak off-box.
     pub(crate) fn select_xauthority_cookie(
         data: &[u8],
         display: u32,
-        local: bool,
-        addrs: &[std::net::IpAddr],
+        local_unix: bool,
+        peer: Option<std::net::IpAddr>,
     ) -> Option<Vec<u8>> {
+        // A v4-mapped peer is the v4 peer: canonicalise so
+        // loopback and FamilyInternet matching see it as such.
+        let peer = peer.map(|addr| match addr {
+            std::net::IpAddr::V6(ip) => ip
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(addr),
+            std::net::IpAddr::V4(_) => addr,
+        });
         let mut at = 0usize;
         let read_u16 = |data: &[u8], at: &mut usize| -> Option<usize> {
             let value = u16::from_be_bytes([*data.get(*at)?, *data.get(*at + 1)?]) as usize;
@@ -1571,15 +1589,19 @@ pub mod x11 {
             let number = read_bytes(data, &mut at)?;
             let name = read_bytes(data, &mut at)?;
             let cookie = read_bytes(data, &mut at)?;
-            if name != b"MIT-MAGIC-COOKIE-1" || number != display.to_string().as_bytes() {
+            if name != b"MIT-MAGIC-COOKIE-1"
+                || number != display.to_string().as_bytes()
+                || cookie.is_empty()
+            {
                 continue;
             }
             let scoped = family == 65535
-                || (local && family == 256)
-                || addrs.iter().any(|addr| match addr {
-                    std::net::IpAddr::V4(ip) => family == 0 && address == ip.octets(),
-                    std::net::IpAddr::V6(ip) => family == 6 && address == ip.octets(),
-                });
+                || ((local_unix || peer.is_some_and(|addr| addr.is_loopback())) && family == 256)
+                || match peer {
+                    Some(std::net::IpAddr::V4(ip)) => family == 0 && address == ip.octets(),
+                    Some(std::net::IpAddr::V6(ip)) => family == 6 && address == ip.octets(),
+                    None => false,
+                };
             if scoped {
                 return Some(cookie);
             }
@@ -1613,7 +1635,7 @@ pub mod x11 {
             // itself is the std resolver and stays unbounded;
             // everything after it is not.
             let local = host.is_empty() || host == "unix";
-            let mut addrs: Vec<std::net::IpAddr> = Vec::new();
+            let mut peer: Option<std::net::IpAddr> = None;
             let mut stream = if local {
                 Stream::Unix(
                     UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).map_err(|e| {
@@ -1633,7 +1655,6 @@ pub mod x11 {
                         "X11 display {display} resolved to no addresses; failing closed"
                     )));
                 }
-                addrs = resolved.iter().map(|addr| addr.ip()).collect();
                 let deadline = std::time::Instant::now() + Duration::from_secs(15);
                 let mut last_error = None;
                 let mut connected = None;
@@ -1644,20 +1665,24 @@ pub mod x11 {
                     }
                     match std::net::TcpStream::connect_timeout(addr, remaining) {
                         Ok(tcp) => {
-                            connected = Some(tcp);
+                            connected = Some((tcp, addr.ip()));
                             break;
                         }
                         Err(e) => last_error = Some(e),
                     }
                 }
-                Stream::Tcp(connected.ok_or_else(|| {
-                    fail(format!(
-                        "cannot connect to X11 display {display}: {}",
-                        last_error
-                            .map(|e| e.to_string())
-                            .unwrap_or_else(|| "connect deadline exceeded".to_string())
-                    ))
-                })?)
+                Stream::Tcp({
+                    let (tcp, ip) = connected.ok_or_else(|| {
+                        fail(format!(
+                            "cannot connect to X11 display {display}: {}",
+                            last_error
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| "connect deadline exceeded".to_string())
+                        ))
+                    })?;
+                    peer = Some(ip);
+                    tcp
+                })
             };
             let timeout = Some(Duration::from_secs(15));
             let armed = match &stream {
@@ -1673,7 +1698,7 @@ pub mod x11 {
                     "cannot arm X11 socket timeouts for {display}: {e}; failing closed"
                 ))
             })?;
-            let cookie = xauthority_cookie(number, local, &addrs);
+            let cookie = xauthority_cookie(number, local, peer);
             let (auth_name, auth_data): (&[u8], &[u8]) = match &cookie {
                 Some(cookie) => (b"MIT-MAGIC-COOKIE-1", cookie.as_slice()),
                 None => (b"", b""),
@@ -2100,32 +2125,55 @@ mod tests {
         let mut data = entry(0, &[192, 0, 2, 1], b"0", b"other-host");
         data.extend(entry(0, &[203, 0, 113, 7], b"", b"empty-number"));
         data.extend(entry(256, b"somehost", b"0", b"local-cookie"));
-        // Remote: only an exact internet entry for the
-        // resolved address counts; local/empty/other-host do not.
+        // Remote peer: only an exact internet entry for the
+        // connected peer counts; local/empty/other-host do
+        // not, even if the other host was also resolved.
         assert_eq!(
-            super::x11::select_xauthority_cookie(&data, 0, false, &[remote]),
+            super::x11::select_xauthority_cookie(&data, 0, false, Some(remote)),
             None
         );
         let mut data2 = data.clone();
         data2.extend(entry(0, &[203, 0, 113, 7], b"0", b"right-cookie"));
         assert_eq!(
-            super::x11::select_xauthority_cookie(&data2, 0, false, &[remote]),
+            super::x11::select_xauthority_cookie(&data2, 0, false, Some(remote)),
             Some(b"right-cookie".to_vec())
         );
         // Wrong display number never matches.
         assert_eq!(
-            super::x11::select_xauthority_cookie(&data2, 1, false, &[remote]),
+            super::x11::select_xauthority_cookie(&data2, 1, false, Some(remote)),
             None
         );
         // Unix socket: the FamilyLocal entry is the scoped one.
         assert_eq!(
-            super::x11::select_xauthority_cookie(&data, 0, true, &[]),
+            super::x11::select_xauthority_cookie(&data, 0, true, None),
+            Some(b"local-cookie".to_vec())
+        );
+        // Loopback TCP (SSH-forwarded localhost:10, entry
+        // unix:10) is local too, v4-mapped included; the
+        // cookie cannot leak off-box from a loopback peer.
+        for loopback in [
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            std::net::IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 1)),
+        ] {
+            assert_eq!(
+                super::x11::select_xauthority_cookie(&data, 0, false, Some(loopback)),
+                Some(b"local-cookie".to_vec()),
+                "{loopback}"
+            );
+        }
+        // An empty scoped cookie is skipped, not presented
+        // as auth that must fail ahead of a valid entry.
+        let mut empty_first = entry(256, b"somehost", b"0", b"");
+        empty_first.extend(entry(256, b"somehost", b"0", b"local-cookie"));
+        assert_eq!(
+            super::x11::select_xauthority_cookie(&empty_first, 0, true, None),
             Some(b"local-cookie".to_vec())
         );
         // FamilyWild matches any transport, exact number only.
         let wild = entry(65535, b"", b"0", b"wild-cookie");
         assert_eq!(
-            super::x11::select_xauthority_cookie(&wild, 0, false, &[remote]),
+            super::x11::select_xauthority_cookie(&wild, 0, false, Some(remote)),
             Some(b"wild-cookie".to_vec())
         );
     }
