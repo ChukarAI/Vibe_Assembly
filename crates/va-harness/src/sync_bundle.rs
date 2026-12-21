@@ -999,20 +999,67 @@ pub fn validate_manifest_path(path: &str) -> Result<(), SyncError> {
         if component.is_empty() || *component == "." || *component == ".." {
             return Err(reject("empty, `.`, and `..` components are not allowed"));
         }
-    }
-    match components[0] {
-        ".ai" | "target" | "node_modules" => {
+        // ADR-237: match the name the filesystem will resolve,
+        // not the literal spelling. Windows strips a trailing
+        // dot/space per component (`.netrc.` and `key.pem `
+        // write the secret names the denylist just cleared),
+        // treats `:` as an alternate-data-stream separator,
+        // reserves device stems (`CON`, `aux.txt`, `com1.log`)
+        // at any depth, and forbids `<>"|?*` plus controls;
+        // each shape either aimed a contents write at a
+        // protected name or failed mid-import, after chats and
+        // runs were already written. Refused on every platform
+        // so a bundle means the same thing everywhere (the
+        // ADR-182 case-collision rule). A component past 255
+        // bytes is unwritable on ext4/NTFS/APFS alike.
+        if component.len() > 255 {
             return Err(reject(
-                "the top-level `.ai/`, `target/`, and `node_modules/` \
-                 directories are never synced as workspace files",
+                "a path component is over the 255-byte filesystem limit",
             ));
         }
-        _ => {}
+        if component.ends_with(['.', ' ']) {
+            return Err(reject(
+                "components ending in a dot or space alias another name on Windows",
+            ));
+        }
+        if component
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        {
+            return Err(reject(
+                "components may not carry `:` (alternate data streams), \
+                 `< \" | ? *`, or control characters",
+            ));
+        }
+        let stem = component.split('.').next().unwrap_or("");
+        if ["con", "prn", "aux", "nul"]
+            .iter()
+            .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+            || (stem.len() == 4
+                && (stem[..3].eq_ignore_ascii_case("com") || stem[..3].eq_ignore_ascii_case("lpt"))
+                && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+        {
+            return Err(reject(
+                "reserved Windows device names (`CON`, `AUX`, `COM1`, ...) \
+                 are never synced as workspace files",
+            ));
+        }
     }
-    if components
+    // Case-insensitive filesystems (Windows, macOS default)
+    // resolve `.AI/` into the workspace state directory the
+    // literal-spelling check was meant to exclude.
+    if [".ai", "target", "node_modules"]
         .iter()
-        .any(|component| *component == "target" || *component == "node_modules")
+        .any(|excluded| components[0].eq_ignore_ascii_case(excluded))
     {
+        return Err(reject(
+            "the top-level `.ai/`, `target/`, and `node_modules/` \
+             directories are never synced as workspace files",
+        ));
+    }
+    if components.iter().any(|component| {
+        component.eq_ignore_ascii_case("target") || component.eq_ignore_ascii_case("node_modules")
+    }) {
         return Err(reject(
             "`target/` and `node_modules/` are build output and never synced",
         ));
@@ -1371,7 +1418,8 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
     // inspect report's sum.
     {
         let mut folded: BTreeMap<String, &str> = BTreeMap::new();
-        let mut exact: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut folded_paths: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let mut manifest_total: u64 = 0;
         for file in &manifest {
             manifest_total = manifest_total
@@ -1384,12 +1432,16 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
                     file.path
                 )));
             }
-            exact.insert(&file.path);
+            folded_paths.insert(file.path.to_lowercase());
         }
         for file in &manifest {
             let mut ancestor = file.path.as_str();
             while let Some((parent, _)) = ancestor.rsplit_once('/') {
-                if exact.contains(parent) {
+                // Case-folded, like the duplicate check above:
+                // `Src` beside `src/main.rs` is the same
+                // file-and-directory collision on a
+                // case-insensitive filesystem (ADR-237).
+                if folded_paths.contains(&parent.to_lowercase()) {
                     return Err(invalid(format!(
                         "manifest path `{}` sits under manifest file `{parent}`; \
                          a path cannot be both a file and a directory",
@@ -2314,6 +2366,61 @@ mod tests {
         );
         let error = parse_bundle(&bundle).unwrap_err();
         assert!(error.message.contains("manifest cap"), "error: {error}");
+    }
+
+    #[test]
+    fn manifest_paths_refuse_filesystem_alias_shapes() {
+        // ADR-237: exclusions were matched on the literal
+        // spelling, but Windows/macOS resolve aliases: case
+        // variants of the excluded dirs, trailing dot/space
+        // components (`.netrc.`, `key.pem `), `:` alternate
+        // data streams, reserved device names, and characters
+        // Windows forbids all either aimed a contents write at
+        // a protected name or failed mid-import, after chats
+        // and runs were already written.
+        for path in [
+            ".AI/chats/chat-x.jsonl",
+            "TARGET/debug/app",
+            "src/Node_Modules/pkg/index.js",
+            ".netrc.",
+            "key.pem ",
+            "src/main.rs:hidden",
+            "CON",
+            "src/aux.txt",
+            "src/com1.log",
+            "src/bad<name>.txt",
+            "src/trailing./file.txt",
+            "src/trailing /file.txt",
+        ] {
+            assert!(
+                validate_manifest_path(path).is_err(),
+                "path {path:?} must reject"
+            );
+        }
+        // Ordinary names that merely resemble the aliases stay.
+        for path in [
+            "src/console.rs",
+            "docs/auxiliary.md",
+            "src/com10.log",
+            ".ai-notes/x.md",
+        ] {
+            assert!(
+                validate_manifest_path(path).is_ok(),
+                "path {path:?} must pass"
+            );
+        }
+        // Jointly: a case-folded ancestor is still a file that
+        // would have to be a directory on a case-insensitive
+        // filesystem.
+        let bundle = crafted_bundle(
+            vec![manifest_entry("Src", 1), manifest_entry("src/main.rs", 1)],
+            false,
+        );
+        let error = parse_bundle(&bundle).unwrap_err();
+        assert!(
+            error.message.contains("both a file and a directory"),
+            "error: {error}"
+        );
     }
 
     #[test]
