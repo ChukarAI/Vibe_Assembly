@@ -897,6 +897,9 @@ fn probe_gate_tool(
             path.display()
         )
     })?;
+    // ADR-234: a terminating signal to doctor kills the
+    // probe tree instead of orphaning it.
+    let _tree_guard = va_core::guard_child_tree(&child);
     let stdout_rx = child.stdout.take().map(spawn_capped_reader);
     let stderr_rx = child.stderr.take().map(spawn_capped_reader);
     let started = Instant::now();

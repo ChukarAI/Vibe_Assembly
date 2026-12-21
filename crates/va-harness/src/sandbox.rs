@@ -321,6 +321,10 @@ impl SandboxExecutor {
             cwd: work_dir.clone(),
             source,
         })?;
+        // ADR-234: Ctrl+C / SIGTERM to Assembly kills the
+        // gate tree instead of orphaning it in its own
+        // process group past the operator's stop.
+        let _tree_guard = va_core::guard_child_tree(&child);
 
         // Drain both pipes concurrently while the child runs. Reading only
         // after exit deadlocks any command that outwrites the OS pipe buffer

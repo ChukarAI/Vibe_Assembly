@@ -575,10 +575,173 @@ pub fn own_process_group(command: &mut Command) {
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+        // ADR-234: the group that lets a deadline kill the
+        // tree also shields it from the terminal: Ctrl+C
+        // signals the foreground group only, and a SIGTERM
+        // to this process (an MCP client stopping its
+        // server) reached nobody else, so the bounded tree
+        // outlived the process that was supposed to bound
+        // it. Install the forwarding handler before the
+        // child exists; `guard_child_tree` registers the
+        // group once spawned.
+        install_tree_signal_handlers();
     }
     #[cfg(not(unix))]
     {
         let _ = command;
+    }
+}
+
+/// Process groups of bounded children currently being
+/// waited on (ADR-234), as pgids; 0 is an empty slot. The
+/// signal handler reads this, so it is plain atomics only:
+/// no allocation, no locking, nothing that is not
+/// async-signal-safe to touch from a handler.
+#[cfg(unix)]
+static GUARDED_TREE_GROUPS: [std::sync::atomic::AtomicI32; 128] =
+    [const { std::sync::atomic::AtomicI32::new(0) }; 128];
+
+/// ADR-234: this process is being terminated by a signal
+/// whose default action is death (SIGHUP, SIGINT, SIGQUIT,
+/// SIGTERM). Kill every guarded child tree first: those
+/// children sit in their own process groups (ADR-233), so
+/// the signal that reached this process never reached
+/// them, and without this they outlive their bound holding
+/// pipes, locks, and the workspace. Then restore the
+/// default disposition and re-raise, so this process dies
+/// by the same signal it would have died by anyway: exit
+/// status, core dump, and shell reporting are unchanged.
+/// Only async-signal-safe calls (`kill`, `signal`,
+/// `raise`, `_exit`) and atomic loads happen here.
+#[cfg(unix)]
+extern "C" fn kill_guarded_trees(sig: i32) {
+    unsafe {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+            fn signal(sig: i32, handler: usize) -> usize;
+            fn raise(sig: i32) -> i32;
+            fn sigemptyset(set: *mut u64) -> i32;
+            fn sigaddset(set: *mut u64, sig: i32) -> i32;
+            fn sigprocmask(how: i32, set: *const u64, oldset: *mut u64) -> i32;
+            fn _exit(code: i32) -> !;
+        }
+        const SIGKILL: i32 = 9;
+        const SIG_DFL: usize = 0;
+        for slot in &GUARDED_TREE_GROUPS {
+            let pgid = slot.load(Ordering::SeqCst);
+            // pgid 1 is init's group and 0 is never a group
+            // leader this process spawned; neither is ours
+            // to kill.
+            if pgid > 1 {
+                kill(-pgid, SIGKILL);
+            }
+        }
+        signal(sig, SIG_DFL);
+        // The signal is masked while its handler runs, so a
+        // bare re-raise stays pending until handler return
+        // and the `_exit` below would win, turning death by
+        // signal into a plain exit 128+sig (measured).
+        // Unblock it first; the buffer is oversized for
+        // every Unix `sigset_t` (128 bytes on Linux, 4 on
+        // macOS) and only the libc calls touch it.
+        let mut set = [0u64; 16];
+        sigemptyset(set.as_mut_ptr());
+        sigaddset(set.as_mut_ptr(), sig);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const SIG_UNBLOCK: i32 = 1;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const SIG_UNBLOCK: i32 = 2;
+        sigprocmask(SIG_UNBLOCK, set.as_ptr(), std::ptr::null_mut());
+        raise(sig);
+        _exit(128 + sig);
+    }
+}
+
+/// Install [`kill_guarded_trees`] for the terminating
+/// signals, once (ADR-234). A signal whose disposition is
+/// not the default (ignored (a backgrounded or `nohup`
+/// invocation) or owned by a handler the embedding
+/// process installed) is left exactly as found: this
+/// helper forwards a death the process was already going
+/// to die, it does not invent one or steal another
+/// handler's semantics.
+#[cfg(unix)]
+fn install_tree_signal_handlers() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| unsafe {
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        const SIG_DFL: usize = 0;
+        // SIGHUP, SIGINT, SIGQUIT, SIGTERM, the same
+        // numbers on Linux and macOS.
+        for sig in [1, 2, 3, 15] {
+            let previous = signal(sig, kill_guarded_trees as *const () as usize);
+            if previous != SIG_DFL {
+                signal(sig, previous);
+            }
+        }
+    });
+}
+
+/// Register a spawned bounded child's process group so a
+/// terminating signal to this process kills the tree
+/// before dying (ADR-234). Hold the guard for as long as
+/// the child is waited on (collection grace included: a
+/// grandchild holding a pipe is part of the tree); dropping
+/// it unregisters. The child must have been spawned after
+/// [`own_process_group`]. Off Unix this is a no-op guard,
+/// matching `kill_child_tree`'s reach there.
+pub struct ChildTreeGuard {
+    #[cfg(unix)]
+    slot: Option<usize>,
+    #[cfg(unix)]
+    pgid: i32,
+}
+
+pub fn guard_child_tree(child: &std::process::Child) -> ChildTreeGuard {
+    #[cfg(unix)]
+    {
+        install_tree_signal_handlers();
+        let pgid = i32::try_from(child.id()).unwrap_or(0);
+        let mut claimed = None;
+        if pgid > 1 {
+            for (index, slot) in GUARDED_TREE_GROUPS.iter().enumerate() {
+                if slot
+                    .compare_exchange(0, pgid, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    claimed = Some(index);
+                    break;
+                }
+            }
+        }
+        ChildTreeGuard {
+            slot: claimed,
+            pgid,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+        ChildTreeGuard {}
+    }
+}
+
+impl Drop for ChildTreeGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(index) = self.slot {
+            // Clear only our own registration; the slot is
+            // ours until cleared, so this cannot erase a
+            // later child's group.
+            let _ = GUARDED_TREE_GROUPS[index].compare_exchange(
+                self.pgid,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
     }
 }
 
@@ -1176,6 +1339,9 @@ pub fn run_bounded(
         .stderr(std::process::Stdio::piped());
     own_process_group(command);
     let mut child = command.spawn()?;
+    // ADR-234: a terminating signal to this process kills
+    // the tree instead of orphaning it past its bound.
+    let _tree_guard = guard_child_tree(&child);
     let out_drain = child.stdout.take().map(|pipe| spawn_drain(pipe, cap));
     let err_drain = child.stderr.take().map(|pipe| spawn_drain(pipe, cap));
     let deadline = std::time::Instant::now() + timeout;
@@ -1261,6 +1427,85 @@ mod tests {
         assert!(output.status.success(), "{text}");
         assert!(text.contains("detached-done success=true"), "{text}");
         assert!(!text.contains("protocol-marker"), "{text}");
+    }
+
+    /// ADR-234: a terminating signal to the process waiting
+    /// on a bounded child kills the child's whole tree
+    /// before the process dies by that signal. The bounded
+    /// child sits in its own process group (ADR-233), so
+    /// before this the signal never reached it: measured on
+    /// the MCP diagnose surface, SIGTERM to the server left
+    /// the diagnose command's backgrounded grandchild alive
+    /// to write its marker seconds later, under a 300 s
+    /// bound nobody was left to enforce. The parent half
+    /// re-executes this test binary; the child half waits
+    /// inside `run_bounded` on a shell that backgrounds a
+    /// marker writer and sleeps, and the parent SIGTERMs
+    /// the child half once the shell is provably running.
+    #[cfg(unix)]
+    #[test]
+    fn terminating_signal_kills_guarded_child_tree() {
+        if let Some(dir) = std::env::var_os("VA_TREE_GUARD_PROBE") {
+            let dir = PathBuf::from(dir);
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(format!(
+                "touch {}; (sleep 1; touch {}) & sleep 30",
+                dir.join("ready").display(),
+                dir.join("orphan-ran").display()
+            ));
+            let _ = run_bounded(&mut command, std::time::Duration::from_secs(30), 1024);
+            return;
+        }
+        use std::os::unix::process::ExitStatusExt as _;
+        let dir = std::env::temp_dir().join(format!("va-adr234-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process::tests::terminating_signal_kills_guarded_child_tree",
+                "--nocapture",
+            ])
+            .env("VA_TREE_GUARD_PROBE", &dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Wait until the bounded shell is running, so the
+        // signal lands while the tree is guarded, not
+        // during process startup.
+        let ready = dir.join("ready");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "probe shell never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let killed = Command::new(trusted_program("kill"))
+            .args(["-TERM", &child.id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(killed.success(), "SIGTERM delivery failed");
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(15),
+            "probe must still die by SIGTERM, not exit cleanly: {status}"
+        );
+        // Long enough for a surviving grandchild to write
+        // its marker (1 s after its spawn).
+        std::thread::sleep(std::time::Duration::from_millis(1_600));
+        assert!(
+            !dir.join("orphan-ran").exists(),
+            "grandchild of a SIGTERMed waiter survived as an orphan"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

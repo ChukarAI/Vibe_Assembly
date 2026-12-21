@@ -1222,6 +1222,9 @@ fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
             }
         }
     };
+    // ADR-234: a terminating signal to the eval kills the
+    // check tree instead of orphaning it.
+    let _tree_guard = va_core::guard_child_tree(&child);
     // Drain both pipes on threads so a chatty check cannot
     // deadlock against a full pipe while we poll for exit;
     // keep only the capped prefix and count the rest.
