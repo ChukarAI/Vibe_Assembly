@@ -961,7 +961,31 @@ pub(crate) fn validate_request_head(
 /// One header line, validated (ADR-204): token name, value with
 /// no CR/LF or other controls. The value is never echoed.
 pub(crate) fn validate_header(name: &str, value: &str) -> Result<(), String> {
-    let name_ok = !name.is_empty()
+    let name_ok = header_name_ok(name);
+    if !name_ok {
+        // The name itself is the hostile component; never echo it.
+        return Err("refusing HTTP request with a malformed header name".to_string());
+    }
+    if value.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "refusing HTTP request with a malformed {name} header"
+        ));
+    }
+    Ok(())
+}
+
+/// How a raw-TCP response body is framed (ADR-240), decided
+/// once from validated headers so the synchronous, streaming,
+/// and local-node paths cannot frame the same bytes three ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponseFraming {
+    Chunked,
+    Length(usize),
+    Close,
+}
+
+fn header_name_ok(name: &str) -> bool {
+    !name.is_empty()
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(
@@ -981,17 +1005,156 @@ pub(crate) fn validate_header(name: &str, value: &str) -> Result<(), String> {
                         | b'|'
                         | b'~'
                 )
-        });
-    if !name_ok {
-        // The name itself is the hostile component; never echo it.
-        return Err("refusing HTTP request with a malformed header name".to_string());
+        })
+}
+
+/// Strict inbound response-head parsing (ADR-240). The three
+/// raw-TCP readers each hand-rolled this with `lines()` and a
+/// last-wins map: a duplicate `Content-Length`, a
+/// `Transfer-Encoding` beside a length, a bare-LF or obs-fold
+/// line smuggling a framing header past a stricter proxy, a
+/// space before the colon, a colon-less line, and a
+/// `Transfer-Encoding: xchunked` substring all framed a body
+/// some other parser would frame differently, and an interim
+/// `103` head posed as the final response. One parser now:
+/// CRLF lines only, an `HTTP/1.0|1.1` status line with a
+/// three-digit code, token header names with no space before
+/// the colon, no folded or colon-less lines, no controls, and
+/// a duplicate of any header this client interprets
+/// (length/encoding/type) refuses instead of last-wins.
+/// Uninterpreted duplicates keep last-wins: `Set-Cookie` and
+/// kin are legitimately repeated and decide nothing here.
+pub(crate) fn parse_response_head(head: &[u8]) -> Result<(u16, BTreeMap<String, String>), String> {
+    let malformed = |why: &str| format!("malformed HTTP response: {why}");
+    for (index, byte) in head.iter().enumerate() {
+        let bare_lf = *byte == b'\n' && (index == 0 || head[index - 1] != b'\r');
+        let bare_cr = *byte == b'\r' && head.get(index + 1) != Some(&b'\n');
+        if bare_lf || bare_cr {
+            return Err(malformed("bare CR/LF in response head"));
+        }
+        if (*byte < 0x20 && !matches!(byte, b'\r' | b'\n' | b'\t')) || *byte == 0x7f {
+            return Err(malformed("control character in response head"));
+        }
     }
-    if value.chars().any(|c| c.is_control()) {
-        return Err(format!(
-            "refusing HTTP request with a malformed {name} header"
-        ));
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut parts = status_line.splitn(3, ' ');
+    let version = parts.next().unwrap_or("");
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(malformed("no HTTP/1.x status line"));
     }
-    Ok(())
+    let code = parts.next().unwrap_or("");
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(malformed("no three-digit status code"));
+    }
+    let status: u16 = code
+        .parse()
+        .map_err(|_| malformed("no three-digit status code"))?;
+    if !(100..=599).contains(&status) {
+        return Err(malformed("status code out of range"));
+    }
+    if let Some(reason) = parts.next() {
+        if reason.starts_with(' ') {
+            return Err(malformed("malformed status line"));
+        }
+    }
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            return Err(malformed("empty line inside response head"));
+        }
+        if line.starts_with([' ', '\t']) {
+            return Err(malformed("folded header line"));
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| malformed("header line without colon"))?;
+        if !header_name_ok(name) {
+            return Err(malformed("malformed header name"));
+        }
+        let name = name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "content-length" | "transfer-encoding" | "content-type" | "content-encoding"
+        ) && headers.contains_key(&name)
+        {
+            return Err(malformed("duplicate framing/content header"));
+        }
+        headers.insert(name, value.trim_matches([' ', '\t']).to_string());
+    }
+    Ok((status, headers))
+}
+
+/// Framing decision from validated headers (ADR-240): exactly
+/// `chunked` transfer coding (never a substring, never a
+/// coding stack this client cannot decode), no length beside
+/// it, digits-only length, and no content-encoding this
+/// client would hand to the JSON parser still encoded.
+pub(crate) fn response_framing(
+    headers: &BTreeMap<String, String>,
+) -> Result<ResponseFraming, String> {
+    let malformed = |why: &str| format!("malformed HTTP response: {why}");
+    if let Some(encoding) = headers.get("content-encoding") {
+        if !encoding.eq_ignore_ascii_case("identity") {
+            return Err(malformed("undecoded content-encoding"));
+        }
+    }
+    if let Some(transfer) = headers.get("transfer-encoding") {
+        if headers.contains_key("content-length") {
+            return Err(malformed(
+                "transfer-encoding and content-length both present",
+            ));
+        }
+        if transfer.eq_ignore_ascii_case("chunked") {
+            return Ok(ResponseFraming::Chunked);
+        }
+        return Err(malformed("undecoded transfer-encoding"));
+    }
+    if let Some(declared) = headers.get("content-length") {
+        if declared.is_empty() || !declared.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(malformed("bad content-length"));
+        }
+        let declared: usize = declared
+            .parse()
+            .map_err(|_| malformed("bad content-length"))?;
+        return Ok(ResponseFraming::Length(declared));
+    }
+    Ok(ResponseFraming::Close)
+}
+
+/// Split the final response head off `buf` (ADR-240), skipping
+/// interim 1xx heads (100/103 and kin; 101 is an upgrade this
+/// client never requested and refuses). `Ok(None)` means no
+/// complete final head yet: whole-buffer callers refuse, the
+/// streaming reader reads more under its total deadline. The
+/// returned offset is where the body starts.
+pub(crate) type ResponseHead = (u16, BTreeMap<String, String>, usize);
+
+pub(crate) fn split_response_head(buf: &[u8]) -> Result<Option<ResponseHead>, String> {
+    let mut offset = 0usize;
+    for _ in 0..8 {
+        let Some(at) = buf[offset..].windows(4).position(|w| w == b"\r\n\r\n") else {
+            if buf.len() - offset > 64 * 1024 {
+                return Err("malformed HTTP response: head over 64 KiB".to_string());
+            }
+            return Ok(None);
+        };
+        if at > 64 * 1024 {
+            return Err("malformed HTTP response: head over 64 KiB".to_string());
+        }
+        let (status, headers) = parse_response_head(&buf[offset..offset + at])?;
+        let body_start = offset + at + 4;
+        if status == 101 {
+            return Err("malformed HTTP response: unexpected 101 upgrade".to_string());
+        }
+        if (100..200).contains(&status) {
+            offset = body_start;
+            continue;
+        }
+        return Ok(Some((status, headers, body_start)));
+    }
+    Err("malformed HTTP response: too many interim heads".to_string())
 }
 
 /// [`http_request`] plus the two extensions direct provider endpoints
@@ -1117,58 +1280,29 @@ fn http_request_ex(
     // count bytes, and lossy UTF-8 conversion first would move
     // every offset after a multibyte or invalid sequence (the
     // old string-slicing chunk decoder could panic on a chunk
-    // boundary inside a character).
-    let head_end = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response".to_string())?;
-    if head_end > 64 * 1024 {
-        return Err("malformed HTTP response: head over 64 KiB".to_string());
-    }
-    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-    let raw_body = &buf[head_end + 4..];
-    let status_line = head.lines().next().unwrap_or("");
-    let mut status_parts = status_line.split_whitespace();
-    let version = status_parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/") {
-        return Err("malformed HTTP response: no HTTP status line".to_string());
-    }
-    let status = status_parts
-        .next()
-        .and_then(|c| c.parse::<u16>().ok())
-        .filter(|c| (100..=599).contains(c))
-        .ok_or_else(|| "no status code".to_string())?;
-
-    let mut headers = BTreeMap::new();
-    for line in head.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+    // boundary inside a character). Head syntax, interim 1xx
+    // heads, and framing are the shared strict parser's
+    // (ADR-240); a buffer with no complete final head is
+    // malformed, never a partial result.
+    let (status, headers, body_start) =
+        split_response_head(&buf)?.ok_or_else(|| "malformed HTTP response".to_string())?;
+    let raw_body = &buf[body_start..];
+    let decoded_bytes = match response_framing(&headers)? {
+        ResponseFraming::Chunked => decode_chunked(raw_body)?,
+        ResponseFraming::Length(declared) => {
+            // A declared length is a framing promise: a short
+            // body is a truncated response even when the
+            // prefix happens to parse as JSON, and bytes past
+            // it are not this response's body.
+            if raw_body.len() < declared {
+                return Err(format!(
+                    "malformed HTTP response: body truncated ({} of {declared} bytes)",
+                    raw_body.len()
+                ));
+            }
+            raw_body[..declared].to_vec()
         }
-    }
-
-    let body_is_chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let decoded_bytes = if body_is_chunked {
-        decode_chunked(raw_body)?
-    } else if let Some(declared) = headers.get("content-length") {
-        // A declared length is a framing promise: a short body
-        // is a truncated response even when the prefix happens
-        // to parse as JSON, and bytes past it are not this
-        // response's body.
-        let declared: usize = declared
-            .trim()
-            .parse()
-            .map_err(|_| "malformed HTTP response: bad content-length".to_string())?;
-        if raw_body.len() < declared {
-            return Err(format!(
-                "malformed HTTP response: body truncated ({} of {declared} bytes)",
-                raw_body.len()
-            ));
-        }
-        raw_body[..declared].to_vec()
-    } else {
-        raw_body.to_vec()
+        ResponseFraming::Close => raw_body.to_vec(),
     };
     let decoded = String::from_utf8_lossy(&decoded_bytes).into_owned();
 
@@ -2000,28 +2134,17 @@ pub fn chat_completion_streaming(
         .map_err(|e| format!("write: {e}"))?;
 
     // Read the response head first; body bytes that arrive in
-    // the same read are kept, not dropped.
+    // the same read are kept, not dropped. Head syntax,
+    // interim 1xx heads, and framing are the shared strict
+    // parser's (ADR-240): this reader used to accept any
+    // status-shaped first line and last-wins headers, and it
+    // ignored a declared length entirely, so a truncated
+    // synchronous-fallback body that happened to parse, or an
+    // SSE body cut short of its promise, posed as complete.
     let mut pending: Vec<u8> = Vec::new();
     let (status, resp_headers, body_rest) = loop {
-        if let Some(at) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&pending[..at]).to_string();
-            let rest = pending[at + 4..].to_vec();
-            let status = head
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|c| c.parse::<u16>().ok())
-                .ok_or_else(|| "no status code".to_string())?;
-            let mut map = BTreeMap::new();
-            for line in head.lines().skip(1) {
-                if let Some((k, v)) = line.split_once(':') {
-                    map.insert(k.trim().to_lowercase(), v.trim().to_string());
-                }
-            }
-            break (status, map, rest);
-        }
-        if pending.len() > 64 * 1024 {
-            return Err("malformed HTTP response: head over 64 KiB".to_string());
+        if let Some((status, headers, body_start)) = split_response_head(&pending)? {
+            break (status, headers, pending[body_start..].to_vec());
         }
         stream
             .set_read_timeout(Some(remaining(deadline)?))
@@ -2035,9 +2158,12 @@ pub fn chat_completion_streaming(
         pending.extend_from_slice(&buf[..read]);
     };
 
-    let chunked = resp_headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let framing = response_framing(&resp_headers)?;
+    let chunked = framing == ResponseFraming::Chunked;
+    let declared_len = match framing {
+        ResponseFraming::Length(declared) => Some(declared),
+        _ => None,
+    };
     let mut chunk_decoder = ChunkedDecoder::new();
     let mut decode_body = |bytes: &[u8]| -> Result<Vec<u8>, String> {
         if chunked {
@@ -2083,7 +2209,11 @@ pub fn chat_completion_streaming(
     if !response_is_sse(&resp_headers) {
         // The provider answered synchronously. Read the whole
         // body and parse it as such — stated, never drip-fed.
-        let mut whole = decode_body(&body_rest)?;
+        // Raw body bytes received against a declared length;
+        // bytes past the promise are not this response's body.
+        let mut received_len = body_rest.len();
+        let take = declared_len.map_or(body_rest.len(), |d| d.min(body_rest.len()));
+        let mut whole = decode_body(&body_rest[..take])?;
         let mut buf = [0u8; 8192];
         loop {
             stream
@@ -2094,10 +2224,22 @@ pub fn chat_completion_streaming(
             if read == 0 {
                 break;
             }
-            whole.extend_from_slice(&decode_body(&buf[..read])?);
+            let take = declared_len.map_or(read, |d| d.saturating_sub(received_len).min(read));
+            received_len = received_len.saturating_add(read);
+            whole.extend_from_slice(&decode_body(&buf[..take])?);
             if whole.len() > MAX_HTTP_RESPONSE_BYTES {
                 return Err("chat completion body over 16 MiB".to_string());
             }
+        }
+        if let Some(declared) = declared_len {
+            if received_len < declared {
+                return Err(format!(
+                    "malformed HTTP response: body truncated ({received_len} of {declared} bytes)"
+                ));
+            }
+        }
+        if chunked && !chunk_decoder.finished {
+            return Err("malformed HTTP response: chunked body missing terminal chunk".to_string());
         }
         let content_type = resp_headers
             .get("content-type")
@@ -2138,7 +2280,9 @@ pub fn chat_completion_streaming(
         }
         Ok(())
     };
-    let first = decode_body(&body_rest)?;
+    let mut received_len = body_rest.len();
+    let take = declared_len.map_or(body_rest.len(), |d| d.min(body_rest.len()));
+    let first = decode_body(&body_rest[..take])?;
     handle_events(
         decoder.feed(&first),
         &mut content,
@@ -2155,7 +2299,9 @@ pub fn chat_completion_streaming(
         if read == 0 {
             break;
         }
-        let decoded = decode_body(&buf[..read])?;
+        let take = declared_len.map_or(read, |d| d.saturating_sub(received_len).min(read));
+        received_len = received_len.saturating_add(read);
+        let decoded = decode_body(&buf[..take])?;
         handle_events(
             decoder.feed(&decoded),
             &mut content,
@@ -2167,6 +2313,21 @@ pub fn chat_completion_streaming(
         }
     }
     if !saw_done {
+        // EOF without [DONE]: the framing promise still
+        // decides completeness (ADR-240). A body cut short of
+        // its declared length, or a chunked body with no
+        // terminal chunk, is truncated even when the deltas
+        // received so far read as a finished answer.
+        if let Some(declared) = declared_len {
+            if received_len < declared {
+                return Err(format!(
+                    "malformed HTTP response: body truncated ({received_len} of {declared} bytes)"
+                ));
+            }
+        }
+        if chunked && !chunk_decoder.finished {
+            return Err("malformed HTTP response: chunked body missing terminal chunk".to_string());
+        }
         handle_events(decoder.finish(), &mut content, &mut chunks, &mut saw_done)?;
     }
     if content.is_empty() {
@@ -4115,6 +4276,157 @@ mod tests {
             Duration::from_millis(2000)
         )
         .is_err());
+    }
+
+    #[test]
+    fn ambiguous_response_heads_fail_closed_and_interim_is_skipped() {
+        use std::io::{Read, Write};
+        let serve = |response: &'static [u8]| -> u16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response);
+            });
+            port
+        };
+        let auth = RouterAuth::default();
+        let ctx = RequestContext::default();
+        let get = |response: &'static [u8]| {
+            http_get(
+                "127.0.0.1",
+                serve(response),
+                "/v1/assignment",
+                &auth,
+                &ctx,
+                Duration::from_millis(2000),
+            )
+        };
+        // Every shape below framed a body the old last-wins,
+        // substring, and `lines()` head parsing accepted: a
+        // second parser (proxy, provider) can frame the same
+        // bytes differently, so none may reach the JSON layer.
+        for (shape, response) in [
+            (
+                "duplicate content-length",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\nContent-Length: 2\r\n\r\n{}"[..],
+            ),
+            (
+                "transfer-encoding plus content-length",
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 999\r\n\r\n2\r\n{}\r\n0\r\n\r\n"[..],
+            ),
+            (
+                "bare-LF injected header",
+                &b"HTTP/1.1 200 OK\r\nX-Test: a\nContent-Length: 2\r\n\r\n{}extra"[..],
+            ),
+            (
+                "space before colon",
+                &b"HTTP/1.1 200 OK\r\nContent-Length : 2\r\n\r\n{}extra"[..],
+            ),
+            (
+                "obs-fold continuation",
+                &b"HTTP/1.1 200 OK\r\nX-Test: a\r\n Content-Length: 2\r\n\r\n{}extra"[..],
+            ),
+            (
+                "header line without colon",
+                &b"HTTP/1.1 200 OK\r\nGarbageLine\r\nContent-Length: 2\r\n\r\n{}"[..],
+            ),
+            (
+                "transfer-encoding substring",
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"[..],
+            ),
+            (
+                "undecoded transfer coding",
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"[..],
+            ),
+            (
+                "undecoded content-encoding",
+                &b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}"[..],
+            ),
+            (
+                "signed content-length",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\n{}"[..],
+            ),
+            (
+                "duplicate content-type",
+                &b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"[..],
+            ),
+            (
+                "non-numeric http version",
+                &b"HTTP/xyz 200 OK\r\nContent-Length: 2\r\n\r\n{}"[..],
+            ),
+        ] {
+            let err = get(response).unwrap_err();
+            assert!(
+                err.contains("malformed HTTP response"),
+                "{shape}: {err}"
+            );
+        }
+        // An interim 1xx head is not the response: the final
+        // head after it decides status, headers, and body.
+        let (status, _headers, body) = get(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "{}");
+        // A lone interim head with no final response refuses
+        // instead of posing as a 103 result.
+        assert!(get(b"HTTP/1.1 100 Continue\r\n\r\n").is_err());
+
+        // The streaming reader frames by the same promise: a
+        // synchronous-fallback body short of its declared
+        // length, an SSE body short of its length, and a
+        // chunked SSE body with no terminal chunk all refuse
+        // instead of posing as complete answers.
+        let messages = [ChatMessage::user("hi")];
+        let stream = |response: &'static [u8]| {
+            chat_completion_streaming(
+                "127.0.0.1",
+                serve(response),
+                "/v1/chat/completions",
+                &auth,
+                &ctx,
+                "m",
+                &messages,
+                None,
+                None,
+                5_000,
+                &mut |_| {},
+            )
+        };
+        let err = stream(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"whole\"}}]}",
+        )
+        .unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+        let err = stream(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 999\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+        let err = stream(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n2f\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n\r\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("terminal chunk"), "{err}");
+        // Interim head plus a length-framed SSE survivor.
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: [DONE]\n\n";
+        let response: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse}",
+                sse.len()
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let streamed = stream(response).unwrap();
+        assert!(streamed.streamed);
+        assert_eq!(streamed.completion.content, "a");
     }
 
     #[test]

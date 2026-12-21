@@ -915,53 +915,27 @@ fn http_get_local(
         }
         buf.extend_from_slice(&chunk[..read]);
     }
-    let head_end = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
+    // ADR-240: head syntax, interim 1xx heads, and framing
+    // are the Router client's shared strict parser; this
+    // reader's last-wins `lines()` copy accepted duplicate
+    // and smuggled framing headers the other paths refused.
+    let (status, headers, body_start) = crate::router_client::split_response_head(&buf)?
         .ok_or_else(|| "malformed HTTP response".to_string())?;
-    if head_end > 64 * 1024 {
-        return Err("malformed HTTP response: head over 64 KiB".to_string());
-    }
-    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-    let raw_body = &buf[head_end + 4..];
-    let mut status_parts = head.lines().next().unwrap_or("").split_whitespace();
-    if !status_parts.next().unwrap_or("").starts_with("HTTP/") {
-        return Err("malformed HTTP response: no HTTP status line".to_string());
-    }
-    let status = status_parts
-        .next()
-        .and_then(|c| c.parse::<u16>().ok())
-        .filter(|c| (100..=599).contains(c))
-        .ok_or_else(|| "no status code".to_string())?;
-    let mut headers = BTreeMap::new();
-    for line in head.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+    let raw_body = &buf[body_start..];
+    let body_bytes = match crate::router_client::response_framing(&headers)? {
+        crate::router_client::ResponseFraming::Chunked => {
+            crate::router_client::decode_chunked(raw_body)?
         }
-    }
-    // ADR-185: same framing strictness as the Router client — a
-    // chunked catalogue used to reach the JSON parser with chunk
-    // framing still attached (probe read a live node as offline),
-    // and a content-length truncation parsed as a short catalogue.
-    let chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let body_bytes = if chunked {
-        crate::router_client::decode_chunked(raw_body)?
-    } else if let Some(declared) = headers.get("content-length") {
-        let declared: usize = declared
-            .trim()
-            .parse()
-            .map_err(|_| "malformed HTTP response: bad content-length".to_string())?;
-        if raw_body.len() < declared {
-            return Err(format!(
-                "malformed HTTP response: body truncated ({} of {declared} bytes)",
-                raw_body.len()
-            ));
+        crate::router_client::ResponseFraming::Length(declared) => {
+            if raw_body.len() < declared {
+                return Err(format!(
+                    "malformed HTTP response: body truncated ({} of {declared} bytes)",
+                    raw_body.len()
+                ));
+            }
+            raw_body[..declared].to_vec()
         }
-        raw_body[..declared].to_vec()
-    } else {
-        raw_body.to_vec()
+        crate::router_client::ResponseFraming::Close => raw_body.to_vec(),
     };
     let body = String::from_utf8_lossy(&body_bytes).into_owned();
     Ok((status, headers, body))

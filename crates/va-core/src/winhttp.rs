@@ -373,10 +373,18 @@ mod imp {
                 "query headers",
             )?;
             let text = String::from_utf16_lossy(&units);
-            let mut headers = BTreeMap::new();
-            for line in text.trim_end_matches('\0').lines().skip(1) {
-                if let Some((name, value)) = line.split_once(':') {
-                    headers.insert(name.trim().to_lowercase(), value.trim().to_string());
+            // ADR-240: the raw block goes through the shared
+            // strict head parser, so duplicate framing/content
+            // headers refuse here exactly as on the raw-TCP
+            // paths instead of last-wins. WinHTTP has already
+            // de-chunked the body, so framing itself is not
+            // re-decided; an undecoded content-encoding still
+            // refuses, since the body bytes are not decoded.
+            let block = text.trim_end_matches('\0').trim_end_matches("\r\n");
+            let (_status, headers) = crate::router_client::parse_response_head(block.as_bytes())?;
+            if let Some(encoding) = headers.get("content-encoding") {
+                if !encoding.eq_ignore_ascii_case("identity") {
+                    return Err("malformed HTTP response: undecoded content-encoding".to_string());
                 }
             }
             Ok(headers)
