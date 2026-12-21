@@ -363,11 +363,39 @@ pub fn is_safe_project_name(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-pub fn apply_project_template(
+/// A planned template copy (ADR-218): every source and
+/// destination shape is proven before any byte lands, so a
+/// refusal is whole. `init_workspace` runs the same plan
+/// before seeding `.ai/`, so a hostile template cannot leave
+/// a half-initialised workspace behind either.
+struct TemplatePlan {
+    app_files: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    seed_files: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    target_ai: std::path::PathBuf,
+}
+
+/// Refuse a path that exists as a symlink or a non-directory
+/// where a real directory is required (ADR-218): the
+/// destination roots (`app/`, `.ai/`) and the template source
+/// roots were the unchecked components, so a seeded
+/// `app -> /outside` copied template files out of the
+/// workspace and a symlinked template `app/` pulled outside
+/// content in. Absent is fine; the copy creates it.
+fn refuse_symlink_or_non_dir(path: &Path, what: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(format!(
+            "{what} {} is a symlink or not a directory; refusing the whole template, nothing was written. next_action: replace it with a real directory or retry without --template.",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn plan_project_template(
     template_name: &str,
     templates_dir: &Path,
     project_dir: &Path,
-) -> Result<(), String> {
+) -> Result<TemplatePlan, String> {
     // ADR-187: the name is one directory name, never a path —
     // enforced here too, not only in init_workspace, so a direct
     // caller cannot point the copy outside the templates dir.
@@ -377,9 +405,10 @@ pub fn apply_project_template(
         ));
     }
     let src = templates_dir.join(template_name);
+    refuse_symlink_or_non_dir(&src, "Template directory")?;
     if !src.is_dir() {
         return Err(format!(
-            "Template '{}' not found at {}. next_action: retry without --template, or point --templates-dir at the directory holding it.",
+            "Template '{}' not found at {}. next_action: retry without --template, or point --templates-dir at the directory holding it; nothing was written.",
             template_name,
             src.display()
         ));
@@ -387,20 +416,28 @@ pub fn apply_project_template(
 
     // Preflight the whole app tree before copying any of it:
     // symlinks (a template link must not pull outside content
-    // in), depth, and destination files that already exist
-    // (an in-place init must never clobber the user's app/).
+    // in), depth, entry count, and destination shapes (an
+    // in-place init must never clobber the user's app/, and a
+    // seeded app/ symlink must not redirect the copy out).
     let app_src = src.join("app");
     let app_dst = project_dir.join("app");
-    let mut plan: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    refuse_symlink_or_non_dir(&app_src, "Template app directory")?;
+    let mut app_files: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     if app_src.is_dir() {
-        collect_template_copy(&app_src, &app_dst, 0, &mut plan)?;
+        refuse_symlink_or_non_dir(&app_dst, "Destination app directory")?;
+        let mut examined = 0usize;
+        collect_template_copy(&app_src, &app_dst, 0, &mut examined, &mut app_files)?;
     }
     // Same preflight for the .ai seeds: regular files only, no
-    // symlinks, errors stated instead of silently skipped.
+    // symlinks, destination root and each seed destination
+    // proven before the app copy lands (the old copy-time
+    // symlink check refused only after app files were in).
     let seed_ai = src.join(".ai");
     let target_ai = project_dir.join(".ai");
-    let mut seed_plan: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    refuse_symlink_or_non_dir(&seed_ai, "Template .ai directory")?;
+    let mut seed_files: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     if seed_ai.is_dir() {
+        refuse_symlink_or_non_dir(&target_ai, "Destination .ai directory")?;
         let entries = fs::read_dir(&seed_ai)
             .map_err(|e| format!("Failed to read dir {}: {}", seed_ai.display(), e))?;
         for entry in entries {
@@ -412,49 +449,61 @@ pub fn apply_project_template(
                     entry.path().display()
                 ));
             }
-            seed_plan.push((entry.path(), target_ai.join(entry.file_name())));
+            let dst = target_ai.join(entry.file_name());
+            if let Ok(meta) = fs::symlink_metadata(&dst) {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "Template seed destination {} is a symlink or not a regular file; refusing the whole template, nothing was written.",
+                        dst.display()
+                    ));
+                }
+            }
+            seed_files.push((entry.path(), dst));
         }
     }
+    Ok(TemplatePlan {
+        app_files,
+        seed_files,
+        target_ai,
+    })
+}
 
-    for (from, to) in &plan {
+pub fn apply_project_template(
+    template_name: &str,
+    templates_dir: &Path,
+    project_dir: &Path,
+) -> Result<(), String> {
+    let plan = plan_project_template(template_name, templates_dir, project_dir)?;
+    for (from, to) in &plan.app_files {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create dir {}: {}", parent.display(), e))?;
         }
         fs::copy(from, to).map_err(|e| format!("Failed to copy file {}: {}", from.display(), e))?;
     }
-    if !seed_plan.is_empty() {
-        fs::create_dir_all(&target_ai)
-            .map_err(|e| format!("Failed to create dir {}: {}", target_ai.display(), e))?;
-        for (from, to) in &seed_plan {
-            // A seed target swapped for a symlink must not be
-            // followed out of the workspace.
-            if fs::symlink_metadata(to)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                return Err(format!(
-                    "Refusing to overwrite {}: it is a symlink.",
-                    to.display()
-                ));
-            }
+    if !plan.seed_files.is_empty() {
+        fs::create_dir_all(&plan.target_ai)
+            .map_err(|e| format!("Failed to create dir {}: {}", plan.target_ai.display(), e))?;
+        for (from, to) in &plan.seed_files {
             fs::copy(from, to)
                 .map_err(|e| format!("Failed to copy file {}: {}", from.display(), e))?;
         }
     }
-
     Ok(())
 }
 
-/// Template app-tree depth cap: a template nested deeper than
-/// this is hostile or broken, and unbounded recursion on it
-/// would overflow the stack instead of refusing.
+/// Template app-tree caps: a template nested deeper than the
+/// depth cap, or carrying more entries than the entry cap, is
+/// hostile or broken, and unbounded recursion/allocation on
+/// it would overflow the stack or memory instead of refusing.
 const MAX_TEMPLATE_DEPTH: usize = 32;
+const MAX_TEMPLATE_ENTRIES: usize = 100_000;
 
 fn collect_template_copy(
     src: &Path,
     dst: &Path,
     depth: usize,
+    examined: &mut usize,
     plan: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
 ) -> Result<(), String> {
     if depth > MAX_TEMPLATE_DEPTH {
@@ -466,6 +515,13 @@ fn collect_template_copy(
     let entries =
         fs::read_dir(src).map_err(|e| format!("Failed to read dir {}: {}", src.display(), e))?;
     for entry in entries {
+        *examined += 1;
+        if *examined > MAX_TEMPLATE_ENTRIES {
+            return Err(format!(
+                "Template tree under {} carries over {MAX_TEMPLATE_ENTRIES} entries; refusing the whole template, nothing was written.",
+                src.display()
+            ));
+        }
         let entry = entry.map_err(|e| e.to_string())?;
         let ft = entry.file_type().map_err(|e| e.to_string())?;
         let src_path = entry.path();
@@ -486,7 +542,7 @@ fn collect_template_copy(
                     dst_path.display()
                 ));
             }
-            collect_template_copy(&src_path, &dst_path, depth + 1, plan)?;
+            collect_template_copy(&src_path, &dst_path, depth + 1, examined, plan)?;
         } else if ft.is_file() {
             if fs::symlink_metadata(&dst_path).is_ok() {
                 return Err(format!(
@@ -574,20 +630,14 @@ pub fn init_workspace(
         ));
     }
 
-    // ADR-179: validate the template before writing anything.
-    // A bogus `--template` on a new project used to create the
-    // directory and seed `.ai/`, then fail — leaving a partial
-    // workspace whose retry refused as "already exists". A
-    // template name is a single directory name, never a path.
+    // ADR-179/217: validate the whole template plan before
+    // writing anything. A bogus `--template` on a new project
+    // used to create the directory and seed `.ai/`, then fail
+    // — leaving a partial workspace whose retry refused as
+    // "already exists"; a hostile destination shape (seeded
+    // `app/`/`.ai/` symlink) must refuse just as early.
     if let (Some(t_name), Some(t_dir)) = (template, templates_dir) {
-        let src = t_dir.join(t_name);
-        if !is_safe_project_name(t_name) || !src.is_dir() {
-            return Err(format!(
-                "Template '{}' not found at {}. next_action: retry without --template, or point --templates-dir at the directory holding it; nothing was written.",
-                t_name,
-                src.display()
-            ));
-        }
+        plan_project_template(t_name, t_dir, project_dir)?;
     }
 
     if in_place {
@@ -601,21 +651,14 @@ pub fn init_workspace(
                 project_dir.display()
             ));
         }
-        if project_dir.join(".ai").exists() {
+        // ADR-218: any existing .ai shape refuses, dangling
+        // symlink included — `exists()` read it as absent and
+        // seeding followed it outside the workspace.
+        if project_dir.join(".ai").symlink_metadata().is_ok() {
             return Err(format!(
                 "'{}' already has a .ai/ directory; refusing to overwrite it. next_action: run `doctor` here if it is already a workspace, or move the existing .ai/ aside and retry `init .`.",
                 project_dir.display()
             ));
-        }
-        if let (Some(t_name), Some(t_dir)) = (template, templates_dir) {
-            let src = t_dir.join(t_name);
-            if !src.is_dir() {
-                return Err(format!(
-                    "Template '{}' not found at {}. next_action: retry `init .` without --template, or point --templates-dir at the directory holding it; nothing was written.",
-                    t_name,
-                    src.display()
-                ));
-            }
         }
     } else if project_dir.exists() || project_dir.symlink_metadata().is_ok() {
         // Wave-92 bug hunt: a regular file (or dangling symlink)
@@ -909,6 +952,90 @@ mod tests {
                 "half-reset landed before the refusal"
             );
         }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// ADR-218: template destination/source roots and the
+    /// in-place `.ai` shape were the unchecked components:
+    /// a seeded `app/` or `.ai/` symlink copied template
+    /// files outside the workspace, a symlinked template
+    /// source pulled outside content in, a seed destination
+    /// symlink refused only after app files landed, and a
+    /// dangling `.ai` symlink seeded through. Every refusal
+    /// is whole.
+    #[cfg(unix)]
+    #[test]
+    fn template_destination_symlink_escapes_refuse_whole() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("va-bootstrap-test-dst-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let templates = temp_dir.join("templates");
+        let tpl = templates.join("tpl");
+        fs::create_dir_all(tpl.join("app")).unwrap();
+        fs::create_dir_all(tpl.join(".ai")).unwrap();
+        fs::write(tpl.join("app").join("main.txt"), "from template\n").unwrap();
+        fs::write(tpl.join(".ai").join("seed.md"), "seed\n").unwrap();
+        let outside = temp_dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("victim.md"), "victim\n").unwrap();
+
+        // Destination app/ symlink: copy must not land outside.
+        let project = temp_dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("app")).unwrap();
+        let err = apply_project_template("tpl", &templates, &project).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!outside.join("main.txt").exists(), "copy escaped via app/");
+
+        // Destination .ai/ symlink: seeds must not land
+        // outside, and the app copy must not land either.
+        let project2 = temp_dir.join("project2");
+        fs::create_dir_all(&project2).unwrap();
+        std::os::unix::fs::symlink(&outside, project2.join(".ai")).unwrap();
+        let err = apply_project_template("tpl", &templates, &project2).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!outside.join("seed.md").exists(), "seed escaped via .ai/");
+        assert!(
+            !project2.join("app").exists(),
+            "partial copy landed before the refusal"
+        );
+
+        // Seed destination symlink: refused in the plan,
+        // victim untouched, app copy not landed.
+        let project3 = temp_dir.join("project3");
+        fs::create_dir_all(project3.join(".ai")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("victim.md"),
+            project3.join(".ai").join("seed.md"),
+        )
+        .unwrap();
+        let err = apply_project_template("tpl", &templates, &project3).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(
+            fs::read_to_string(outside.join("victim.md")).unwrap(),
+            "victim\n"
+        );
+        assert!(!project3.join("app").exists(), "partial copy landed");
+
+        // Symlinked template app/ source pulls nothing in.
+        let templates2 = temp_dir.join("templates2");
+        fs::create_dir_all(templates2.join("tpl")).unwrap();
+        std::os::unix::fs::symlink(&outside, templates2.join("tpl").join("app")).unwrap();
+        let project4 = temp_dir.join("project4");
+        fs::create_dir_all(&project4).unwrap();
+        let err = apply_project_template("tpl", &templates2, &project4).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!project4.join("app").exists());
+
+        // Dangling .ai symlink: init . refuses, creates nothing.
+        let project5 = temp_dir.join("project5");
+        fs::create_dir_all(&project5).unwrap();
+        let ghost = temp_dir.join("ghost-ai");
+        std::os::unix::fs::symlink(&ghost, project5.join(".ai")).unwrap();
+        let err = init_workspace(&project5, ".", None, None).unwrap_err();
+        assert!(err.contains("already has a .ai/"), "{err}");
+        assert!(!ghost.exists(), "init seeded through a dangling .ai link");
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -1700,7 +1700,9 @@ impl LiveRouterPlanner {
     }
 
     fn cancel_requested(&self) -> bool {
-        self.cancel_file.as_ref().is_some_and(|p| p.exists())
+        self.cancel_file
+            .as_ref()
+            .is_some_and(|p| crate::agent_runs::cancel_marker_present(p))
     }
 
     /// Count one format failure in the current step (ADR-083) and

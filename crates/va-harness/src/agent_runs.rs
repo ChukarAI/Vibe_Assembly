@@ -436,6 +436,16 @@ pub fn cancel_path(root: &Path, run_id: &str) -> PathBuf {
     runs_dir(root).join(format!("{run_id}.cancel"))
 }
 
+/// Whether a cancel marker counts (ADR-218): only a regular
+/// non-symlink file. A seeded marker symlink to an existing
+/// outside file must not cancel a resumed run on sight, and
+/// a directory/FIFO in the marker's place is not a request.
+pub(crate) fn cancel_marker_present(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 /// Where a run's first-touch before-images live (ADR-062), in a
 /// subdirectory so `list_run_ids` never mistakes a snapshot file
 /// for a run record.
@@ -1587,6 +1597,20 @@ pub fn request_cancel(root: &Path, run_id: &str) -> Result<CancelOutcome, AgentE
         }
         return Ok(CancelOutcome::FinalizedCancelled);
     }
+    // ADR-218: the marker write must never follow a seeded
+    // symlink out of the workspace. Registry dirs refuse
+    // symlinks (ADR-211), an existing regular marker is
+    // already a request, a symlink/non-regular marker
+    // refuses with nothing written, and the create itself
+    // is create-new so a dangling symlink (or a race) can
+    // never be truncated/created through.
+    refuse_symlinked_registry_dirs(root, None).map_err(|e| {
+        AgentError::new(
+            "cancel_marker_refused",
+            format!("cannot write cancel marker: {e}"),
+            "replace the symlinked .ai/agent_runs directory with a real directory inside the workspace, then retry cancel; nothing was written",
+        )
+    })?;
     let dir = runs_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| {
         AgentError::new(
@@ -1595,13 +1619,61 @@ pub fn request_cancel(root: &Path, run_id: &str) -> Result<CancelOutcome, AgentE
             "check the workspace .ai directory is writable",
         )
     })?;
-    std::fs::write(cancel_path(root, run_id), b"cancel").map_err(|e| {
+    let marker = cancel_path(root, run_id);
+    let refused = |marker: &Path| {
         AgentError::new(
-            "run_record_unreadable",
-            format!("cannot write cancel marker: {e}"),
-            "check the workspace .ai directory is writable",
+            "cancel_marker_refused",
+            format!(
+                "cancel marker {} is a symlink or not a regular file; refusing to write through it",
+                marker.display()
+            ),
+            "remove the symlink/non-regular cancel marker and retry cancel; nothing was written",
         )
-    })?;
+    };
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            return Ok(CancelOutcome::Requested);
+        }
+        Ok(_) => return Err(refused(&marker)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(AgentError::new(
+                "run_record_unreadable",
+                format!("cannot stat cancel marker {}: {e}", marker.display()),
+                "check the workspace .ai directory is writable",
+            ));
+        }
+    }
+    use std::io::Write as _;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(mut file) => {
+            file.write_all(b"cancel").map_err(|e| {
+                AgentError::new(
+                    "run_record_unreadable",
+                    format!("cannot write cancel marker: {e}"),
+                    "check the workspace .ai directory is writable",
+                )
+            })?;
+        }
+        // Lost a race: a regular marker now counts as the
+        // request; anything else is the seeded shape above.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !cancel_marker_present(&marker) {
+                return Err(refused(&marker));
+            }
+        }
+        Err(e) => {
+            return Err(AgentError::new(
+                "run_record_unreadable",
+                format!("cannot write cancel marker: {e}"),
+                "check the workspace .ai directory is writable",
+            ));
+        }
+    }
     Ok(CancelOutcome::Requested)
 }
 
@@ -3495,6 +3567,51 @@ mod tests {
         // Terminal: refused.
         let err = request_cancel(&root, "run-stale").unwrap_err();
         assert_eq!(err.code, "run_not_running");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_marker_symlink_refuses_and_never_counts() {
+        // ADR-218: a seeded marker symlink truncated the
+        // outside file it named on `agent cancel`, a dangling
+        // one created it, and the poll counted a symlink to
+        // an existing file as a cancel request.
+        let root = temp_root("cancel-symlink");
+        let live = RunRecord::new("run-live", "do a thing", "code");
+        save_record(&root, &live).unwrap();
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, "victim\n").unwrap();
+        let marker = cancel_path(&root, "run-live");
+        std::os::unix::fs::symlink(&victim, &marker).unwrap();
+        assert!(
+            !cancel_marker_present(&marker),
+            "symlink marker must not count as a request"
+        );
+        let err = request_cancel(&root, "run-live").unwrap_err();
+        assert_eq!(err.code, "cancel_marker_refused");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+
+        // Dangling symlink: refused, target never created.
+        std::fs::remove_file(&marker).unwrap();
+        let ghost = root.join("ghost.txt");
+        std::os::unix::fs::symlink(&ghost, &marker).unwrap();
+        let err = request_cancel(&root, "run-live").unwrap_err();
+        assert_eq!(err.code, "cancel_marker_refused");
+        assert!(!ghost.exists(), "dangling marker target was created");
+
+        // A real marker still requests, and counts.
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(
+            request_cancel(&root, "run-live").unwrap(),
+            CancelOutcome::Requested
+        );
+        assert!(cancel_marker_present(&marker));
+        // Asking again is the same request, not an error.
+        assert_eq!(
+            request_cancel(&root, "run-live").unwrap(),
+            CancelOutcome::Requested
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

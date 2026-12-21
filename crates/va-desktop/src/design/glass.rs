@@ -3880,23 +3880,42 @@ fn chats_in_context(chats: &[ChatThread], workspace: Option<&str>) -> Vec<ChatTh
 /// and build output would drown the file list in noise.
 const INDEX_SKIP_DIRS: [&str; 3] = [".git", "target", "node_modules"];
 
-/// The index scan cap: enough to describe a real project, small enough
-/// that activation stays instant.
+/// The index scan caps: enough to describe a real project, small
+/// enough that activation stays instant. The entry cap (ADR-218)
+/// bounds total entries examined, folders included: capping only
+/// files let a directory bomb of empty dirs grow the scan stack
+/// without bound.
 const INDEX_FILE_CAP: usize = 2000;
+const INDEX_ENTRY_CAP: usize = 20_000;
 
 /// Bounded, std-only scan of a workspace's source folders collecting the
 /// file paths the file/search surfaces consume. Unreadable directories
 /// are skipped, never fatal; symlinks are not followed, so a link cycle
-/// cannot loop the scan.
+/// cannot loop the scan. Past either cap the sorted partial index
+/// returns.
 fn scan_workspace_files(folders: &[PathBuf]) -> Vec<PathBuf> {
+    scan_workspace_files_capped(folders, INDEX_FILE_CAP, INDEX_ENTRY_CAP)
+}
+
+fn scan_workspace_files_capped(
+    folders: &[PathBuf],
+    file_cap: usize,
+    entry_cap: usize,
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    let mut examined = 0usize;
     let mut stack: Vec<PathBuf> = folders.to_vec();
     while let Some(dir) = stack.pop() {
+        examined += 1;
+        if examined > entry_cap {
+            break;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            if files.len() >= INDEX_FILE_CAP {
+            examined += 1;
+            if examined > entry_cap || files.len() >= file_cap {
                 files.sort();
                 return files;
             }
@@ -15798,6 +15817,38 @@ mod tests {
         assert_eq!(names, vec!["README.md", "src/lib.rs", "src/main.rs"]);
         // A missing folder scans as empty, never an error.
         assert!(scan_workspace_files(&[root.join("gone")]).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_index_scan_caps_entries_and_never_follows_cycle() {
+        // ADR-218: capping only files let an empty-dir bomb
+        // grow the scan without bound; the entry cap stops
+        // it, and a symlink cycle is never followed.
+        let root = std::env::temp_dir().join(format!("va-workspace-bomb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), b"x").unwrap();
+        for i in 0..200 {
+            std::fs::create_dir_all(root.join(format!("empty{i}"))).unwrap();
+            std::fs::write(root.join(format!("file{i}.txt")), b"x").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+        let capped = scan_workspace_files_capped(std::slice::from_ref(&root), 2000, 25);
+        assert!(
+            capped.len() <= 25,
+            "entry cap must bound the scan, got {} files",
+            capped.len()
+        );
+        let files = scan_workspace_files(std::slice::from_ref(&root));
+        assert!(
+            files
+                .iter()
+                .all(|path| !path.components().any(|part| part.as_os_str() == "loop")),
+            "symlink cycle entered the index: {files:?}"
+        );
+        assert!(files.iter().any(|path| path.ends_with("src/main.rs")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

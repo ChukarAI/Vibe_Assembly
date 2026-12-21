@@ -1794,7 +1794,9 @@ impl Engine {
 
     /// Whether the run's cancel marker exists.
     fn cancel_requested(&self) -> bool {
-        self.cancel_file.as_ref().is_some_and(|p| p.exists())
+        self.cancel_file
+            .as_ref()
+            .is_some_and(|p| crate::agent_runs::cancel_marker_present(p))
     }
 
     /// Enforce the acting role's tool scope for one tool use. Unrestricted

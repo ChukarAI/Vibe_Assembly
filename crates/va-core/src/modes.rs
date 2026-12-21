@@ -247,6 +247,12 @@ pub enum LanguageLens {
     Go,
 }
 
+/// Total directory entries the language census examines at
+/// most (ADR-218): enough to describe a real project, small
+/// enough that a directory bomb cannot stall startup. The
+/// file-count cap inside the census is separate.
+const CENSUS_ENTRY_CAP: usize = 10_000;
+
 impl LanguageLens {
     pub const ALL: [LanguageLens; 6] = [
         LanguageLens::Auto,
@@ -301,62 +307,32 @@ impl LanguageLens {
 
     /// Infer the dominant language from manifest files, then file extensions.
     pub fn detect(root: &Path) -> LanguageLens {
-        if root.join("Cargo.toml").exists() {
+        // ADR-218: a manifest counts only as a regular file
+        // (a FIFO/device/dangling shape named Cargo.toml is
+        // not a Rust workspace); a symlink to a regular file
+        // still counts, matching the source boundary.
+        let manifest = |name: &str| {
+            std::fs::metadata(root.join(name))
+                .map(|meta| meta.is_file())
+                .unwrap_or(false)
+        };
+        if manifest("Cargo.toml") {
             return LanguageLens::Rust;
         }
-        if root.join("go.mod").exists() {
+        if manifest("go.mod") {
             return LanguageLens::Go;
         }
-        if root.join("pyproject.toml").exists()
-            || root.join("requirements.txt").exists()
-            || root.join("setup.py").exists()
-        {
+        if manifest("pyproject.toml") || manifest("requirements.txt") || manifest("setup.py") {
             return LanguageLens::Python;
         }
-        if root.join("package.json").exists() || root.join("tsconfig.json").exists() {
+        if manifest("package.json") || manifest("tsconfig.json") {
             return LanguageLens::TypeScript;
         }
-        if root.join("CMakeLists.txt").exists()
-            || root.join("Makefile").exists()
-            || root.join("meson.build").exists()
-        {
+        if manifest("CMakeLists.txt") || manifest("Makefile") || manifest("meson.build") {
             return LanguageLens::C;
         }
 
-        // Extension census, bounded so a huge tree cannot stall startup.
-        let mut counts = [0usize; 5];
-        let mut seen = 0usize;
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                if seen > 2_000 {
-                    break;
-                }
-                let path = entry.path();
-                if path.is_dir() {
-                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if !matches!(
-                        name,
-                        ".git" | "target" | "node_modules" | ".venv" | "venv" | "dist" | "build"
-                    ) {
-                        stack.push(path);
-                    }
-                    continue;
-                }
-                seen += 1;
-                match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                    "rs" => counts[0] += 1,
-                    "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" => counts[1] += 1,
-                    "py" => counts[2] += 1,
-                    "ts" | "tsx" | "js" | "jsx" => counts[3] += 1,
-                    "go" => counts[4] += 1,
-                    _ => {}
-                }
-            }
-        }
+        let (counts, _examined) = Self::extension_census(root, CENSUS_ENTRY_CAP);
         let best = counts
             .iter()
             .enumerate()
@@ -370,6 +346,63 @@ impl LanguageLens {
             4 => LanguageLens::Go,
             _ => LanguageLens::Rust,
         }
+    }
+
+    /// Extension census (ADR-218), bounded in files counted
+    /// AND total entries examined: the old walk followed
+    /// symlinked directories (`path.is_dir()`) with only a
+    /// file cap, so a symlink cycle or a tree of empty
+    /// directories never terminated, and symlinked files
+    /// inflated the count. Symlink entries are skipped
+    /// entirely; past either cap the census returns the
+    /// partial count it has. Returns the counts and how
+    /// many entries were examined, so the cap is testable.
+    fn extension_census(root: &Path, entry_cap: usize) -> ([usize; 5], usize) {
+        let mut counts = [0usize; 5];
+        let mut seen_files = 0usize;
+        let mut examined = 0usize;
+        let mut stack = vec![root.to_path_buf()];
+        'walk: while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                examined += 1;
+                if examined > entry_cap || seen_files > 2_000 {
+                    break 'walk;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if kind.is_dir() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !matches!(
+                        name,
+                        ".git" | "target" | "node_modules" | ".venv" | "venv" | "dist" | "build"
+                    ) {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                if !kind.is_file() {
+                    continue;
+                }
+                seen_files += 1;
+                match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                    "rs" => counts[0] += 1,
+                    "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" => counts[1] += 1,
+                    "py" => counts[2] += 1,
+                    "ts" | "tsx" | "js" | "jsx" => counts[3] += 1,
+                    "go" => counts[4] += 1,
+                    _ => {}
+                }
+            }
+        }
+        (counts, examined)
     }
 
     /// Language-appropriate verification command.
@@ -879,6 +912,41 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn language_census_terminates_on_symlink_cycle_and_caps_entries() {
+        // ADR-218: the census followed symlinked dirs with
+        // only a file cap, so a cycle (or empty-dir bomb)
+        // never terminated and a symlinked tree voted.
+        let dir = std::env::temp_dir().join(format!("va_lens_cycle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let outside = std::env::temp_dir().join(format!("va_lens_outside_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        for i in 0..5 {
+            std::fs::write(outside.join(format!("mod{i}.py")), "x = 1\n").unwrap();
+        }
+        // Cycle back to the root, plus a symlinked Python tree.
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("pytree")).unwrap();
+        std::os::unix::fs::symlink(outside.join("mod0.py"), dir.join("alias.py")).unwrap();
+        assert_eq!(
+            LanguageLens::Auto.resolve(&dir),
+            LanguageLens::Rust,
+            "symlinked Python tree must not vote, and the cycle must terminate"
+        );
+        // Entry cap: a bomb of empty dirs stops at the cap.
+        for i in 0..200 {
+            std::fs::create_dir_all(dir.join(format!("empty{i}"))).unwrap();
+        }
+        let (_counts, examined) = LanguageLens::extension_census(&dir, 50);
+        assert!(examined <= 51, "examined {examined} past the entry cap");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
