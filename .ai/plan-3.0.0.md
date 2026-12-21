@@ -387,6 +387,13 @@ sync stays labelled beta and the bundle moves as a file.
   byNara free limits (30 RPM / 3M tok/day unless promo raises
   them; observe, do not hammer), log which combination exposed
   which failure. No public exposure, no raw keys in repo/logs.
+- **Wave 112, DONE (ADR-197):** tournament candidate/patch key
+  closure + computer-use actions/target item schema, last of
+  the argument-schema family: ten closed action variants in
+  the slim catalog, exact-path -32602 refusals, guard pins to
+  producer constants. Slim tools/list 15,509 B, budget 16,000
+  (raised, measured). Release notes and this plan current to
+  ADR-197.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

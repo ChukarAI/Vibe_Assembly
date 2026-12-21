@@ -577,6 +577,12 @@ and the MCP-first agent binary.
   and `--version`-smoked on native ARM runners in CI and in the
   release pipeline (nine assets + SHA256SUMS). The desktop GUI stays
   Windows x64 for now; its ARM64 build follows the GUI's own timing.
+- **Argument schema closure complete (ADR-197):** tournament
+  candidate/patch objects close their key sets and the
+  computer-use dry-run states its full item schema (ten action
+  variants, target fields) in the slim MCP catalog; a typo'd
+  key refuses with its exact path instead of being silently
+  dropped. No catalog object argument is free-form anymore.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

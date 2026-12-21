@@ -490,29 +490,32 @@ fn tool_catalog() -> Value {
                 "properties": {
                     "candidates": {
                         "type": "array",
-                        "description": "Competing candidate patches to judge (required)",
+                        "maxItems": 16,
+                        "description": "Competing candidate patches to judge (required, at most 16; an empty array refuses, and an unknown candidate or patch key refuses with its exact path instead of being silently dropped)",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": { "type": "string", "description": "Candidate id (required, non-empty, unique)" },
+                                "id": { "type": "string", "description": "Candidate id (required, non-empty, at most 128 bytes, no control characters; a duplicate id disqualifies the later candidate)" },
                                 "description": { "type": "string", "description": "What this candidate does (required)" },
                                 "patches": {
                                     "type": "array",
-                                    "description": "Hash-anchored patches this candidate applies (required)",
+                                    "description": "Hash-anchored patches this candidate applies (required; an empty set or more than 32 patches disqualifies this candidate, it does not refuse the whole tournament)",
                                     "items": {
                                         "type": "object",
                                         "properties": {
-                                            "file": { "type": "string", "description": "Target file path (required)" },
+                                            "file": { "type": "string", "description": "Workspace-relative target file path (required)" },
                                             "target_hash": { "type": "string", "description": "Block hash from list_blocks (required)" },
-                                            "replacement": { "type": "string", "description": "Replacement source text (required)" }
+                                            "replacement": { "type": "string", "description": "Replacement source text (required, at most 1048576 bytes or the candidate is disqualified)" }
                                         },
-                                        "required": ["file", "target_hash", "replacement"]
+                                        "required": ["file", "target_hash", "replacement"],
+                                        "additionalProperties": false
                                     }
                                 },
                                 "cost_micros": { "type": "integer", "minimum": 0, "default": 0, "description": "Candidate cost in micro-dollars (minimum 0, default 0)" },
                                 "latency_ms": { "type": "integer", "minimum": 0, "default": 0, "description": "Candidate latency in milliseconds (minimum 0, default 0)" }
                             },
-                            "required": ["id", "description", "patches"]
+                            "required": ["id", "description", "patches"],
+                            "additionalProperties": false
                         }
                     },
                     "verification_command": {
@@ -562,11 +565,126 @@ fn tool_catalog() -> Value {
                 "properties": {
                     "actions": {
                         "type": "array",
-                        "description": "Ordered action batch, e.g. [{\"type\":\"screenshot\"},{\"type\":\"click\",\"button\":\"left\",\"x\":10,\"y\":20}]"
+                        "minItems": 1,
+                        "maxItems": 50,
+                        "description": "Ordered action batch (required, 1 to 50 actions; an empty or over-long batch is a denied verdict, not an error). Each item is one action object whose type fixes its exact key set: an unknown type, a missing field, or a field the type does not carry refuses with its exact path. Coordinates are screenshot pixels validated against the 1920x1080 dry-run screen; an out-of-bounds point is a denied verdict",
+                        "items": {
+                            "oneOf": [
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": { "const": "screenshot", "description": "Capture a screenshot for verification (read-only)" }
+                                    },
+                                    "required": ["type"],
+                                    "additionalProperties": false
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": { "const": "move", "description": "Move the pointer, no state change (read-only)" },
+                                        "x": { "type": "number", "description": "Target x in screenshot pixels (required)" },
+                                        "y": { "type": "number", "description": "Target y in screenshot pixels (required)" }
+                                    },
+                                    "required": ["type", "x", "y"],
+                                    "additionalProperties": false
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": { "const": "click", "description": "Click a mouse button at a point (mutating)" },
+                                        "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Which button (required): left, right, or middle" },
+                                        "x": { "type": "number", "description": "Target x in screenshot pixels (required)" },
+                                        "y": { "type": "number", "description": "Target y in screenshot pixels (required)" }
+                                    },
+                                    "required": ["type", "button", "x", "y"],
+                                    "additionalProperties": false
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": { "const": "double_click", "description": "Double-click a mouse button at a point (mutating)" },
+                                        "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Which button (required): left, right, or middle" },
+                                        "x": { "type": "number", "description": "Target x in screenshot pixels (required)" },
+                                        "y": { "type": "number", "description": "Target y in screenshot pixels (required)" }
+                                    },
+                                    "required": ["type", "button", "x", "y"],
+                                    "additionalProperties": false
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": { "const": "drag", "description": "Drag from one point to another (mutating)" },
+                                        "from_x": { "type": "number", "description": "Start x in screenshot pixels (required)" },
+                                        "from_y": { "type": "number", "description": "Start y in screenshot pixels (required)" },
+                                        "to_x": { "type": "number", "description": "End x in screenshot pixels (required)" },
+                                        "to_y": { "type": "number", "description": "End y in screenshot pixels (required)" }
+                                    },
+                                    "required": ["type", "from_x", "from_y", "to_x", "to_y"],
+                                    "additionalProperties": false
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": { "const": "scroll", "description": "Scroll at a point by the given deltas (mutating)" },
+                                        "x": { "type": "number", "description": "Anchor x in screenshot pixels (required)" },
+                                        "y": { "type": "number", "description": "Anchor y in screenshot pixels (required)" },
+                                        "dx": { "type": "number", "description": "Horizontal scroll delta (required, may be negative, magnitude at most 100000 or the batch is denied)" },
+                                        "dy": { "type": "number", "description": "Vertical scroll delta (required, may be negative, magnitude at most 100000 or the batch is denied)" }
+                                    },
+                                    "required": ["type", "x", "y", "dx", "dy"],
+                                    "additionalProperties": false
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": { "const": "keypress", "description": "Press a combination of keys (mutating)" },
+                                        "keys": { "type": "array", "items": { "type": "string", "maxLength": 32 }, "minItems": 1, "maxItems": 16, "description": "Key names in order, e.g. [\"ctrl\", \"s\"] (required, 1 to 16 non-empty names of at most 32 chars, no control characters)" }
+                                    },
+                                    "required": ["type", "keys"],
+                                    "additionalProperties": false
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": { "const": "type", "description": "Type literal text (mutating)" },
+                                        "text": { "type": "string", "minLength": 1, "maxLength": 100000, "description": "Text to type (required, non-empty, at most 100000 chars)" }
+                                    },
+                                    "required": ["type", "text"],
+                                    "additionalProperties": false
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": { "const": "wait", "description": "Wait, virtual in dry-run (read-only)" },
+                                        "ms": { "type": "integer", "minimum": 0, "description": "Milliseconds to wait (required, minimum 0; a wait past the 60000 ms batch duration budget stops the batch unexecuted)" }
+                                    },
+                                    "required": ["type", "ms"],
+                                    "additionalProperties": false
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": { "const": "takeover", "description": "Hand control to the human (mutating session state, never auto-run)" },
+                                        "reason": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Why control is being handed over (required, non-empty, at most 512 chars)" }
+                                    },
+                                    "required": ["type", "reason"],
+                                    "additionalProperties": false
+                                }
+                            ]
+                        }
                     },
                     "target": {
                         "type": "object",
-                        "description": "Optional TargetContext {app_name, window_title, domain, field_hint, is_password_or_payment}"
+                        "description": "Optional target context; omitted means an unknown app with no title, which the default policy denies. When given, app_name, window_title, and is_password_or_payment are required and an unknown key refuses with its exact path (a typo'd is_password_or_payment must never read as false); domain and field_hint are optional and may be null",
+                        "properties": {
+                            "app_name": { "type": "string", "description": "Application name, matched case-insensitively against the allowlist (required when target is given)" },
+                            "window_title": { "type": "string", "description": "Active window title (required when target is given; sensitive markers in it force takeover)" },
+                            "domain": { "type": "string", "description": "Domain of the target when it is a web surface (optional, may be null; a named domain outside the domain allowlist is denied)" },
+                            "field_hint": { "type": "string", "description": "Hint about the focused field, e.g. an accessibility label (optional, may be null; sensitive markers in it force takeover)" },
+                            "is_password_or_payment": { "type": "boolean", "description": "True when the focused field is a password or payment field (required when target is given; true always requires human takeover)" }
+                        },
+                        "required": ["app_name", "window_title", "is_password_or_payment"],
+                        "additionalProperties": false
                     },
                     "approved": {
                         "type": "boolean",
@@ -694,7 +812,8 @@ fn tool_catalog() -> Value {
 }
 
 /// Fail-closed argument validation against the catalog schema
-/// (ADR-179, nested since ADR-192, map keys since ADR-193): an
+/// (ADR-179, nested since ADR-192, map keys since ADR-193,
+/// discriminated items since ADR-197): an
 /// unknown key, a wrong-typed value, an out-of-enum string, or a
 /// number outside its stated minimum/maximum refuses with
 /// `-32602` instead of being silently ignored while the tool runs
@@ -781,9 +900,69 @@ fn validate_arg_value(
             )));
         }
     }
+    if let Some(want) = spec.get("const") {
+        if want != value {
+            return Err(refuse(format!(
+                "argument `{path}` for {name} must be {want}"
+            )));
+        }
+    }
+    // ADR-197: a discriminated item schema (the computer-use
+    // action batch) states one variant per `type` value. Exactly
+    // one variant must match; when none does, the refusal is the
+    // matching-`type` variant's own error, so the caller reads the
+    // exact missing/unknown field (`actions[0].button`) instead of
+    // a generic oneOf mismatch they then have to guess inside. An
+    // unknown `type` names every known value.
+    if let Some(variants) = spec["oneOf"].as_array() {
+        let mut matched = 0usize;
+        let mut typed_error: Option<Value> = None;
+        let mut known: Vec<String> = Vec::new();
+        for variant in variants {
+            if let Some(kind) = variant["properties"]["type"]["const"].as_str() {
+                known.push(kind.to_string());
+            }
+            match validate_arg_value(name, path, variant, value, depth) {
+                Ok(()) => matched += 1,
+                Err(error) => {
+                    let variant_kind = variant["properties"]["type"]["const"].as_str();
+                    let given_kind = value.get("type").and_then(|v| v.as_str());
+                    if variant_kind.is_some() && variant_kind == given_kind {
+                        typed_error = Some(error);
+                    }
+                }
+            }
+        }
+        if matched != 1 {
+            if let Some(error) = typed_error {
+                return Err(error);
+            }
+            return Err(refuse(format!(
+                "argument `{path}.type` for {name} must be one of: {}",
+                known.join(", ")
+            )));
+        }
+        return Ok(());
+    }
     // Depth 0 is the arguments object, 1 a top-level
     // argument (handler-owned ranges), 2+ a nested field.
     if depth > 1 {
+        if let Some(text) = value.as_str() {
+            let chars = text.chars().count() as u64;
+            let lo = spec["minLength"].as_u64();
+            let hi = spec["maxLength"].as_u64();
+            if lo.is_some_and(|lo| chars < lo) || hi.is_some_and(|hi| chars > hi) {
+                let range = match (lo, hi) {
+                    (Some(lo), Some(hi)) => format!("{lo}..={hi} chars"),
+                    (Some(lo), None) => format!("at least {lo} chars"),
+                    (None, Some(hi)) => format!("at most {hi} chars"),
+                    (None, None) => unreachable!("a bound fired, so a bound exists"),
+                };
+                return Err(refuse(format!(
+                    "argument `{path}` for {name} must be {range} (got {chars})"
+                )));
+            }
+        }
         if let Some(n) = value.as_u64() {
             let lo = spec["minimum"].as_u64();
             let hi = spec["maximum"].as_u64();
@@ -809,11 +988,23 @@ fn validate_arg_value(
                 )));
             }
         }
+        if let Some(min) = spec["minItems"].as_u64().filter(|_| depth > 1) {
+            if (items.len() as u64) < min {
+                return Err(refuse(format!(
+                    "argument `{path}` for {name} carries {} items (minimum {min})",
+                    items.len()
+                )));
+            }
+        }
         let item_spec = &spec["items"];
         if item_spec.is_object() {
             // The plain array-of-strings refusal keeps its exact
             // wording; richer item schemas recurse per element.
-            if item_spec["properties"].is_object() || item_spec["minimum"].is_u64() {
+            if item_spec["properties"].is_object()
+                || item_spec["minimum"].is_u64()
+                || item_spec["oneOf"].is_array()
+                || item_spec["maxLength"].is_u64()
+            {
                 for (idx, item) in items.iter().enumerate() {
                     validate_arg_value(
                         name,
@@ -907,8 +1098,12 @@ fn validate_arg_value(
                 }));
             }
             // No properties and no additionalProperties rule: a
-            // free-form object argument (the computer-use
-            // `target`), whose handler owns its validation.
+            // free-form map value (`role_models.<role>` is a
+            // plain string schema), whose handler owns any
+            // semantics the schema cannot state. Since ADR-197
+            // no catalog object argument is free-form: the last
+            // two (tournament candidates, computer-use
+            // actions/target) close their key sets above.
         }
     }
     Ok(())
@@ -1004,22 +1199,40 @@ fn tool_summary(name: &str) -> &'static str {
 /// machine-readable `minimum`/`maximum`/`default` argument
 /// semantics (ADR-191) — the shape a caller needs to form a call
 /// without guessing a range — while prose semantics load on
-/// demand through `vibe_assembly_tool_detail`.
+/// demand through `vibe_assembly_tool_detail`. Below the root
+/// `inputSchema` (which keeps its `type: object`, as MCP
+/// requires), a redundant `type: object` beside `properties` and
+/// `type: array` beside `items` are elided (ADR-197): the shape
+/// keys already state the type, and the bytes fund the exact
+/// computer-use action variants every session now carries. The
+/// enforced schema is the full catalog, never this projection.
 fn strip_schema_descriptions(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            map.remove("description");
-            for child in map.values_mut() {
-                strip_schema_descriptions(child);
+    fn strip(value: &mut Value, root: bool) {
+        match value {
+            Value::Object(map) => {
+                map.remove("description");
+                if !root {
+                    let redundant = (map.get("type").and_then(|v| v.as_str()) == Some("object")
+                        && map.contains_key("properties"))
+                        || (map.get("type").and_then(|v| v.as_str()) == Some("array")
+                            && map.contains_key("items"));
+                    if redundant {
+                        map.remove("type");
+                    }
+                }
+                for child in map.values_mut() {
+                    strip(child, false);
+                }
             }
-        }
-        Value::Array(items) => {
-            for child in items {
-                strip_schema_descriptions(child);
+            Value::Array(items) => {
+                for child in items {
+                    strip(child, false);
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
+    strip(value, true);
 }
 
 /// The slim `tools/list` projection (ADR-166): name, one-line
@@ -3738,10 +3951,17 @@ mod tests {
         .to_string();
         let resp_str = handle_mcp_request(&req, &bare).expect("tools/list response");
         // The full catalog taxed ~29 KB per session; the slim
-        // projection must stay under half of that.
+        // projection must stay well under that. Budget raised
+        // 14,000 -> 16,000 in ADR-197, measured: closing the
+        // last free-form family (tournament candidate/patch keys,
+        // the ten computer-use action variants, target) costs
+        // ~1.8 KB of exact shape in every session, partly funded
+        // by eliding redundant object/array types in the slim
+        // projection; the alternative, a slim schema that
+        // diverges from the enforced one, is a guess factory.
         assert!(
-            resp_str.len() < 14_000,
-            "slim tools/list is {} bytes, budget 14000",
+            resp_str.len() < 16_000,
+            "slim tools/list is {} bytes, budget 16000",
             resp_str.len()
         );
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
@@ -3896,8 +4116,9 @@ mod tests {
             resp["result"]["isError"], false,
             "the verdict is the answer"
         );
-        // ADR-185: unknown action fields refuse as invalid params
-        // and an over-budget wait executed nothing.
+        // ADR-185/196: unknown action fields refuse as invalid
+        // params naming the exact path, and an over-budget wait
+        // executed nothing.
         let resp = call_tool(
             &root,
             "vibe_assembly_computer_use_dry_run",
@@ -3910,7 +4131,7 @@ mod tests {
         assert!(
             resp["error"]["message"]
                 .as_str()
-                .is_some_and(|m| m.contains("unknown field")),
+                .is_some_and(|m| m.contains("actions[0].x")),
             "resp: {resp}"
         );
         let resp = call_tool(
@@ -5682,6 +5903,44 @@ mod tests {
             json!(["boss", "code", "debug", "judge", "agent", "chat"])
         );
         assert_eq!(pprops["files_touched"]["items"]["type"], "string");
+        // ADR-197: tournament candidate/patch key closure and
+        // the computer-use action/target item schemas ride the
+        // slim catalog too, the last free-form family.
+        let tournament = tools
+            .iter()
+            .find(|t| t["name"] == "vibe_assembly_tournament_step")
+            .unwrap();
+        let candidates = &tournament["inputSchema"]["properties"]["candidates"];
+        assert_eq!(candidates["maxItems"], 16);
+        assert_eq!(candidates["items"]["additionalProperties"], false);
+        assert_eq!(
+            candidates["items"]["properties"]["patches"]["items"]["additionalProperties"],
+            false
+        );
+        let cu = tools
+            .iter()
+            .find(|t| t["name"] == "vibe_assembly_computer_use_dry_run")
+            .unwrap();
+        let cprops = &cu["inputSchema"]["properties"];
+        assert_eq!(cprops["actions"]["minItems"], 1);
+        assert_eq!(cprops["actions"]["maxItems"], 50);
+        let variants = cprops["actions"]["items"]["oneOf"].as_array().unwrap();
+        assert_eq!(variants.len(), 10, "one variant per action type");
+        let click = variants
+            .iter()
+            .find(|v| v["properties"]["type"]["const"] == "click")
+            .unwrap();
+        assert_eq!(
+            click["required"],
+            json!(["type", "button", "x", "y"]),
+            "{click}"
+        );
+        assert_eq!(click["additionalProperties"], false);
+        assert_eq!(
+            cprops["target"]["required"],
+            json!(["app_name", "window_title", "is_password_or_payment"])
+        );
+        assert_eq!(cprops["target"]["additionalProperties"], false);
         let _ = std::fs::remove_dir_all(&bare);
     }
 
@@ -5875,6 +6134,168 @@ mod tests {
                    "role_effort": {"boss": "deep"}}),
         );
         assert_eq!(preview["result"]["isError"], false, "{preview}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ADR-197: the last free-form object arguments close their
+    /// key sets in the schema — tournament candidate/patch
+    /// objects and the computer-use action/target shapes — and a
+    /// mistake refuses with its exact path before any handler
+    /// runs. A typo'd `cost_micro` used to read as cost 0 while
+    /// the tournament judged a different candidate than stated.
+    #[test]
+    fn mcp_tournament_and_computer_use_arguments_fail_closed() {
+        let root = mcp_temp_root("tournament-cu-args");
+        let candidate = |extra: Value| {
+            let mut base = json!({
+                "id": "a", "description": "d",
+                "patches": [{"file": "src/lib.rs", "target_hash": "abc", "replacement": "x"}]
+            });
+            if let (Some(obj), Some(patch)) = (base.as_object_mut(), extra.as_object()) {
+                for (k, v) in patch {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            json!({"candidates": [base]})
+        };
+        let target = json!({
+            "app_name": "TestApp", "window_title": "Doc",
+            "is_password_or_payment": false
+        });
+        let cases: Vec<(&str, Value, &str)> = vec![
+            (
+                "vibe_assembly_tournament_step",
+                candidate(json!({"cost_micro": 5})),
+                "candidates[0].cost_micro",
+            ),
+            (
+                "vibe_assembly_tournament_step",
+                json!({"candidates": [{"id": "a", "description": "d", "patches": [
+                    {"file": "src/lib.rs", "target_hash": "abc", "replacement": "x", "bogus": 1}
+                ]}]}),
+                "candidates[0].patches[0].bogus",
+            ),
+            (
+                "vibe_assembly_tournament_step",
+                json!({"candidates": [{"id": "a", "description": "d", "patches": [
+                    {"target_hash": "abc", "replacement": "x"}
+                ]}]}),
+                "candidates[0].patches[0].file",
+            ),
+            (
+                "vibe_assembly_tournament_step",
+                json!({"candidates": [{"description": "d", "patches": []}]}),
+                "candidates[0].id",
+            ),
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [{"type": "teleport", "x": 1, "y": 2}]}),
+                "actions[0].type",
+            ),
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [{"type": "click", "x": 1, "y": 2}]}),
+                "actions[0].button",
+            ),
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [{"type": "click", "button": "pinky", "x": 1, "y": 2}]}),
+                "actions[0].button",
+            ),
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [{"type": "drag", "from_x": 0, "from_y": 0, "to_x": 1}]}),
+                "actions[0].to_y",
+            ),
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [{"type": "wait", "ms": -5}]}),
+                "actions[0].ms",
+            ),
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [{"type": "keypress", "keys": []}]}),
+                "actions[0].keys",
+            ),
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [{"type": "type", "text": ""}]}),
+                "actions[0].text",
+            ),
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [{"type": "screenshot"}],
+                       "target": {"app_name": "TestApp", "window_title": "Doc",
+                                  "is_password_or_paymnt": true}}),
+                "target.is_password_or_paymnt",
+            ),
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [{"type": "screenshot"}],
+                       "target": {"app_name": "TestApp", "window_title": "Doc",
+                                  "is_password_or_payment": "true"}}),
+                "target.is_password_or_payment",
+            ),
+        ];
+        for (tool, args, path) in cases {
+            let resp = call_tool(&root, tool, args);
+            assert_eq!(resp["error"]["code"], -32602, "{path}: {resp}");
+            let message = resp["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(path),
+                "refusal must name {path}: {message}"
+            );
+        }
+        // The unknown-type refusal names every known action type,
+        // so the retry is a copy, not a guess.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_computer_use_dry_run",
+            json!({"actions": [{"type": "teleport"}]}),
+        );
+        let message = resp["error"]["message"].as_str().unwrap_or("");
+        for kind in [
+            "screenshot",
+            "move",
+            "click",
+            "double_click",
+            "drag",
+            "scroll",
+            "keypress",
+            "type",
+            "wait",
+            "takeover",
+        ] {
+            assert!(message.contains(kind), "must name {kind}: {message}");
+        }
+        // Valid shapes still land: every action variant in one
+        // approved, allowlisted batch simulates, and a target
+        // without the optional domain/field_hint is accepted.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_computer_use_dry_run",
+            json!({
+                "actions": [
+                    {"type": "screenshot"},
+                    {"type": "move", "x": 1, "y": 2},
+                    {"type": "click", "button": "left", "x": 10, "y": 10},
+                    {"type": "double_click", "button": "right", "x": 10, "y": 10},
+                    {"type": "drag", "from_x": 0, "from_y": 0, "to_x": 5, "to_y": 5},
+                    {"type": "scroll", "x": 10, "y": 10, "dx": 0, "dy": -3},
+                    {"type": "keypress", "keys": ["ctrl", "s"]},
+                    {"type": "type", "text": "hello"},
+                    {"type": "wait", "ms": 5}
+                ],
+                "target": target,
+                "approved": true,
+                "allowed_apps": ["TestApp"]
+            }),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["verdict"], "allowed", "{body}");
+        assert_eq!(body["executed"], 9, "{body}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -801,9 +801,14 @@ fn catalog_schema_and_prose_state_the_same_ranges_and_defaults() {
         }
         if spec.ty == "boolean" {
             let is_confirm = spec.tool == "vibe_assembly_sync_import" && spec.key == "confirm";
+            // ADR-197: a given computer-use target must state
+            // is_password_or_payment explicitly; a schema default
+            // false would claim the omitted flag reads as safe.
+            let is_target_flag = spec.tool == "vibe_assembly_computer_use_dry_run"
+                && spec.key == "is_password_or_payment";
             assert!(
-                is_confirm || spec.default.as_deref() == Some("false"),
-                "{id} is a boolean with no schema default false (confirm is the one required-true exception)"
+                is_confirm || is_target_flag || spec.default.as_deref() == Some("false"),
+                "{id} is a boolean with no schema default false (confirm and the required target flag are the exceptions)"
             );
         }
         match (spec.minimum, spec.maximum) {
@@ -1205,13 +1210,14 @@ fn catalog_ranges_and_defaults_match_their_producers() {
         "gate_exclude_packages maxItems must equal the producer cap"
     );
     // Unknown nested keys refuse: role entry, its tools object,
-    // limits, and a plan step each close their key set in the
-    // schema (the top level is closed programmatically for
-    // every tool).
+    // limits, a plan step, a tournament candidate and its patch
+    // (ADR-197), the computer-use target, and each of the ten
+    // action variants each close their key set in the schema
+    // (the top level is closed programmatically for every tool).
     assert_eq!(
         mcp.matches("\"additionalProperties\": false").count(),
-        4,
-        "nested roles/tools/limits/steps schemas must each state additionalProperties false"
+        17,
+        "nested roles/tools/limits/steps/candidate/patch/target/action schemas must each state additionalProperties false"
     );
     assert!(
         mcp.contains("\"required\": [\"model\"]"),
@@ -1278,6 +1284,74 @@ fn catalog_ranges_and_defaults_match_their_producers() {
     assert!(
         mcp.contains("\"required\": [\"role\", \"task\"]"),
         "a plan step must require role and task in the schema"
+    );
+
+    // Tournament + computer-use closure (ADR-197), the last
+    // free-form family: candidate cap from its producer
+    // constant, action batch cap from the default policy's
+    // max_steps, key/text/reason caps from their producer
+    // constants, and the ten action `type` consts exactly the
+    // set parse_actions_value accepts.
+    assert_eq!(
+        arg(&specs, "vibe_assembly_tournament_step", "candidates").max_items,
+        Some(const_value(
+            "crates/va-harness/src/tournament.rs",
+            "MAX_TOURNAMENT_CANDIDATES"
+        )),
+        "candidates maxItems must equal MAX_TOURNAMENT_CANDIDATES"
+    );
+    let cu = read("crates/va-harness/src/computer_use.rs");
+    assert!(
+        cu.contains("max_steps: 50,"),
+        "default policy max_steps producer must exist in computer_use.rs"
+    );
+    assert_eq!(
+        arg(&specs, "vibe_assembly_computer_use_dry_run", "actions").max_items,
+        Some(50),
+        "actions maxItems must equal the default policy max_steps"
+    );
+    assert_eq!(
+        arg(&specs, "vibe_assembly_computer_use_dry_run", "keys").max_items,
+        Some(const_value(
+            "crates/va-harness/src/computer_use.rs",
+            "MAX_KEYPRESS_KEYS"
+        )),
+        "keys maxItems must equal MAX_KEYPRESS_KEYS"
+    );
+    for (key, name) in [
+        ("text", "MAX_TYPE_CHARS"),
+        ("reason", "MAX_TAKEOVER_REASON_CHARS"),
+    ] {
+        let cap = const_value("crates/va-harness/src/computer_use.rs", name);
+        assert!(
+            mcp.contains(&format!("\"maxLength\": {cap}")),
+            "{key} maxLength must equal {name} ({cap})"
+        );
+    }
+    for kind in [
+        "screenshot",
+        "move",
+        "click",
+        "double_click",
+        "drag",
+        "scroll",
+        "keypress",
+        "type",
+        "wait",
+        "takeover",
+    ] {
+        assert!(
+            cu.contains(&format!("\"{kind}\"")),
+            "parse_actions_value producer must accept action type {kind}"
+        );
+        assert!(
+            mcp.contains(&format!("\"const\": \"{kind}\"")),
+            "actions schema must state the {kind} variant"
+        );
+    }
+    assert!(
+        mcp.contains("\"required\": [\"app_name\", \"window_title\", \"is_password_or_payment\"]"),
+        "a given target must require app_name, window_title, is_password_or_payment"
     );
 }
 
