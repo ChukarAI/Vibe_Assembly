@@ -46,6 +46,11 @@ use va_harness::agent_runs::{
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
 
+// ADR-227: fail-closed prints for both binaries (the
+// human CLI delegates its agent group here); see
+// va_core::process::print_stdout / print_stderr.
+use va_core::{va_eprintln as eprintln, va_print as print, va_println as println};
+
 use crate::doctor::{
     apply_local_offer_action, run_doctor_checks, run_doctor_probe, LocalOfferAction,
     PROBE_DEFAULT_TIMEOUT_MS,
@@ -467,9 +472,8 @@ pub fn stream_sink(stream: bool) -> Option<EventSink> {
         return None;
     }
     Some(Box::new(|event, _session| {
+        // ADR-227: the print itself flushes, fail-closed.
         println!("{}", event.to_json_line());
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
     }))
 }
 

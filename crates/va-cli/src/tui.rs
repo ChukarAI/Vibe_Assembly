@@ -5,7 +5,6 @@
 //! * 6-role model assignments and router connectivity state (Vibe-Link, 9router/Universal Gateway, or Offline).
 //! * Live Session DAG trajectory, verification status, judge verdicts, and micro-dollar spend.
 
-use std::io::Write;
 use std::path::Path;
 
 use va_core::knowledge::{auto_combo, context_window_tokens};
@@ -16,6 +15,9 @@ use va_core::state::Workspace;
 use va_harness::session::{ContextWindowConfig, Session};
 
 use crate::render::{role_icon, sanitize_terminal_text, Palette};
+
+// ADR-227: fail-closed prints, as in the binary root.
+use va_core::{va_print as print, va_println as println};
 
 pub fn run_tui(
     root: &Path,
@@ -33,7 +35,7 @@ pub fn run_tui(
         println!();
         println!(" [1] Mode  [2] Language  [3] Model  [4] Refresh  [5] Quit");
         print!(" select> ");
-        let _ = std::io::stdout().flush();
+        va_core::process::flush_stdout();
         // ADR-224: bounded prompt line; EOF or an over-cap
         // line leaves the dashboard instead of accumulating
         // an endless line in memory.
@@ -49,7 +51,7 @@ pub fn run_tui(
                     println!("   [{}] {} ({})", i + 1, m.label(), m.accent_hex());
                 }
                 print!("   mode> ");
-                let _ = std::io::stdout().flush();
+                va_core::process::flush_stdout();
                 let stdin = std::io::stdin();
                 let mut locked = stdin.lock();
                 let choice = crate::read_bounded_line(&mut locked, crate::MAX_PROMPT_LINE_BYTES)
@@ -67,7 +69,7 @@ pub fn run_tui(
                     println!("   [{}] {}", i + 1, l.label());
                 }
                 print!("   language> ");
-                let _ = std::io::stdout().flush();
+                va_core::process::flush_stdout();
                 let stdin = std::io::stdin();
                 let mut locked = stdin.lock();
                 let choice = crate::read_bounded_line(&mut locked, crate::MAX_PROMPT_LINE_BYTES)
@@ -82,7 +84,7 @@ pub fn run_tui(
             }
             "3" => {
                 print!("   model (blank = auto-combo)> ");
-                let _ = std::io::stdout().flush();
+                va_core::process::flush_stdout();
                 let stdin = std::io::stdin();
                 let mut locked = stdin.lock();
                 let choice = crate::read_bounded_line(&mut locked, crate::MAX_PROMPT_LINE_BYTES)

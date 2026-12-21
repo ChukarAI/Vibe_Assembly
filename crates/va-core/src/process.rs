@@ -8,8 +8,11 @@
 //! every platform; on non-Windows platforms this is a no-op.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Main-thread stack for the CLI binaries.
 ///
@@ -76,6 +79,239 @@ pub fn read_retry_interrupted(
             other => return other,
         }
     }
+}
+
+/// Whether any stderr diagnostic failed to write (ADR-227).
+/// Stderr is diagnostics, not the product: a failed diagnostic
+/// never stops the command mid-flight (the work may still be
+/// exactly what the operator asked for), but it must never
+/// read as success either, so the binaries fold this into
+/// their exit code through
+/// [`exit_code_after_stderr_failure`].
+static STDERR_WRITE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Exit code for a stdout consumer that closed the pipe:
+/// 128 + SIGPIPE, the status a shell reports for the
+/// conventional Unix death by that signal.
+pub const BROKEN_PIPE_EXIT_CODE: u8 = 141;
+
+/// Serialises whole print units across threads, the job
+/// std's stdout lock did before ADR-227 bypassed it (see
+/// [`write_stdout_bytes`]).
+static STDOUT_PRINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static STDERR_PRINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn print_lock(lock: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    // A thread that panicked mid-print must not turn every
+    // later print into a second panic.
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// One formatted unit as bytes, newline included, so the
+/// write below is a single `write_all` (which retries
+/// `Interrupted` internally, ADR-226's write side) and a
+/// failure surfaces at this print, not at a later drain.
+fn format_unit(args: fmt::Arguments<'_>, newline: bool) -> String {
+    let mut text = args.to_string();
+    if newline {
+        text.push('\n');
+    }
+    text
+}
+
+/// Write to stdout itself, not through `io::stdout()`:
+/// std's handle swallows EBADF by design, so a read-only
+/// stdout descriptor measured exit 0 with every byte lost,
+/// and no `io::stdout()` write can ever report it. On Unix
+/// the descriptor is written directly (borrowed, never
+/// closed here); a descriptor closed before startup is
+/// still std-sanitised to `/dev/null` and indistinguishable
+/// from an operator's `>/dev/null`, which stays success.
+/// Non-Unix keeps the std handle, where ENOSPC and broken
+/// pipe still surface and only the invalid-handle case
+/// keeps std's swallow.
+fn write_stdout_bytes(bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd as _;
+        // SAFETY: descriptor 1 is borrowed for this write
+        // only; ManuallyDrop keeps the File wrapper from
+        // closing a descriptor this code does not own.
+        let mut stdout = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(1) });
+        stdout.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(bytes)?;
+        stdout.flush()
+    }
+}
+
+/// The stderr twin of [`write_stdout_bytes`], descriptor 2.
+fn write_stderr_bytes(bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd as _;
+        // SAFETY: as write_stdout_bytes, for descriptor 2.
+        let mut stderr = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+        stderr.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut stderr = std::io::stderr().lock();
+        stderr.write_all(bytes)?;
+        stderr.flush()
+    }
+}
+
+/// Terminate for a broken stdout pipe the Unix way: die by
+/// SIGPIPE itself, so pipelines and supervisors see the
+/// conventional signal death, not a panic (101) and not a
+/// success. The default disposition is restored only now,
+/// at the point of termination: restoring it at startup
+/// would also kill the process when a Router socket write
+/// meets a closed peer, which must stay an ordinary
+/// fail-closed error. Non-Unix has no SIGPIPE to raise, so
+/// it exits with the same 141 a shell would report.
+fn die_broken_pipe() -> ! {
+    #[cfg(unix)]
+    {
+        // SAFETY: `signal`/`raise` are the libc calls every
+        // Unix target links; SIGPIPE is 13 and SIG_DFL is 0
+        // on Linux, macOS, and the BSDs. The process is
+        // terminating either way, so no other thread can
+        // observe the restored disposition in normal work.
+        unsafe {
+            extern "C" {
+                fn signal(signum: i32, handler: usize) -> usize;
+                fn raise(signum: i32) -> i32;
+            }
+            signal(13, 0);
+            raise(13);
+        }
+    }
+    std::process::exit(i32::from(BROKEN_PIPE_EXIT_CODE))
+}
+
+/// A stdout write failed (ADR-227): the product of a CLI
+/// command is its output, so continuing unseen work (a run
+/// mutating a workspace, a TUI looping) is the fail-open
+/// path. A closed pipe is the consumer's deliberate choice
+/// and dies by SIGPIPE with no diagnostic; every other
+/// failure (ENOSPC on a full disk, EBADF on a read-only
+/// descriptor, …) names itself on stderr, best-effort, and
+/// exits 1. Never a panic, never a success. Immediate exit
+/// skips destructors exactly as the old panic skipped the
+/// rest of the command; the lock guards this can strand are
+/// stale-by-dead-pid recoverable by design (ADR-192).
+fn stdout_write_failure(error: &std::io::Error) -> ! {
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        die_broken_pipe();
+    }
+    let _ = write_stderr_bytes(format!("error: failed to write to stdout: {error}\n").as_bytes());
+    std::process::exit(1)
+}
+
+/// Print to stdout, fail-closed (ADR-227). This is the one
+/// stdout path for both CLI binaries, reached through the
+/// `va_println!`/`va_print!` macros they import as
+/// `println!`/`print!`: std's macros panic on ENOSPC/EPIPE
+/// (measured exit 101 for `profile`, `roles`, and
+/// `models --json` to `/dev/full` and to a closed pipe) and
+/// silently swallow EBADF (measured exit 0 with the output
+/// lost on a read-only stdout descriptor).
+pub fn print_stdout(args: fmt::Arguments<'_>, newline: bool) {
+    let text = format_unit(args, newline);
+    let result = {
+        let _guard = print_lock(&STDOUT_PRINT_LOCK);
+        write_stdout_bytes(text.as_bytes())
+    };
+    if let Err(error) = result {
+        stdout_write_failure(&error);
+    }
+}
+
+/// Flush stdout, fail-closed: the prompt/stream flushes
+/// that used to ignore their result (`let _ = …flush()`)
+/// now end the process exactly as a failed print does.
+pub fn flush_stdout() {
+    // Prints here are unbuffered descriptor writes, so
+    // there is nothing of ours to drain; this still drains
+    // any std-buffered write (the MCP writer's) and fails
+    // closed if even that cannot land.
+    if let Err(error) = std::io::stdout().lock().flush() {
+        stdout_write_failure(&error);
+    }
+}
+
+/// Print to stderr, fail-closed (ADR-227): std's `eprintln!`
+/// panics when stderr is `/dev/full` (measured exit 101 on
+/// a plain workspace refusal) and swallows EBADF. Here a
+/// failed diagnostic is recorded and the command runs on;
+/// [`exit_code_after_stderr_failure`] turns an otherwise
+/// successful exit into 1 and leaves a real failure code
+/// (1, 2, 3, …) exactly as the command chose it.
+pub fn print_stderr(args: fmt::Arguments<'_>, newline: bool) {
+    let text = format_unit(args, newline);
+    let result = {
+        let _guard = print_lock(&STDERR_PRINT_LOCK);
+        write_stderr_bytes(text.as_bytes())
+    };
+    if result.is_err() {
+        STDERR_WRITE_FAILED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Fold a recorded stderr failure into a binary's exit
+/// code: success becomes 1, failure codes pass through.
+pub fn exit_code_after_stderr_failure(code: ExitCode) -> ExitCode {
+    adjust_for_stderr_failure(code, STDERR_WRITE_FAILED.load(Ordering::SeqCst))
+}
+
+fn adjust_for_stderr_failure(code: ExitCode, stderr_failed: bool) -> ExitCode {
+    if stderr_failed && code == ExitCode::SUCCESS {
+        ExitCode::from(1)
+    } else {
+        code
+    }
+}
+
+/// `println!` for the CLI binaries, fail-closed (ADR-227).
+/// Imported as `println` in the four files that print, so
+/// every existing call site keeps its shape and gains the
+/// exact exit behaviour of [`print_stdout`].
+#[macro_export]
+macro_rules! va_println {
+    () => {
+        $crate::process::print_stdout(format_args!(""), true)
+    };
+    ($($t:tt)*) => {
+        $crate::process::print_stdout(format_args!($($t)*), true)
+    };
+}
+
+/// `print!` for the CLI binaries, fail-closed (ADR-227);
+/// see [`va_println!`]. Flushed like every print here, so a
+/// prompt is visible, or its failure fatal, before stdin
+/// is read.
+#[macro_export]
+macro_rules! va_print {
+    ($($t:tt)*) => {
+        $crate::process::print_stdout(format_args!($($t)*), false)
+    };
+}
+
+/// `eprintln!` for the CLI binaries, fail-closed (ADR-227);
+/// see [`print_stderr`].
+#[macro_export]
+macro_rules! va_eprintln {
+    () => {
+        $crate::process::print_stderr(format_args!(""), true)
+    };
+    ($($t:tt)*) => {
+        $crate::process::print_stderr(format_args!($($t)*), true)
+    };
 }
 
 /// Prepare `command` for a non-interactive spawn whose output is captured
@@ -1069,6 +1305,41 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn print_units_carry_exactly_one_newline_when_asked() {
+        // ADR-227: the fail-closed print path formats one
+        // unit and writes it whole; a println unit ends in
+        // exactly one newline, a prompt unit in none, and
+        // captured format arguments survive the macro shape.
+        assert_eq!(format_unit(format_args!(""), true), "\n");
+        assert_eq!(format_unit(format_args!("x={}", 7), true), "x=7\n");
+        let name = "va";
+        assert_eq!(format_unit(format_args!("{name}> "), false), "va> ");
+    }
+
+    #[test]
+    fn stderr_failure_turns_success_into_failure_only() {
+        // ADR-227: a lost diagnostic must not read as
+        // success, and must not mask the failure code the
+        // command itself chose.
+        assert_eq!(
+            adjust_for_stderr_failure(ExitCode::SUCCESS, true),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            adjust_for_stderr_failure(ExitCode::SUCCESS, false),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            adjust_for_stderr_failure(ExitCode::from(2), true),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            adjust_for_stderr_failure(ExitCode::from(3), true),
+            ExitCode::from(3)
         );
     }
 

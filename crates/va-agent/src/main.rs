@@ -18,6 +18,9 @@ use va_agent::commands::{
 use va_agent::mcp::run_mcp_server;
 use va_core::state::Workspace;
 
+// ADR-227: fail-closed diagnostics, as in va-cli.
+use va_core::va_eprintln as eprintln;
+
 #[derive(Parser)]
 #[command(
     name = "vibe-assembly-agent",
@@ -74,11 +77,51 @@ fn main() -> ExitCode {
     // stack at parse time in debug builds, one more wave of agent commands
     // away from the 1 MiB main-thread stack Windows gives a process.
     // Everything below runs on a worker thread with an explicit 8 MiB stack.
-    va_core::process::run_with_large_stack(real_main)
+    va_core::process::exit_code_after_stderr_failure(va_core::process::run_with_large_stack(
+        real_main,
+    ))
+}
+
+/// Parse argv, fail-closed on the output side too (ADR-227):
+/// clap's own `Cli::parse()` prints help/version/errors
+/// through a writer that ignores failure, so `--help` to a
+/// full disk or a closed pipe exited 0 with nothing
+/// delivered (measured). Here help/version go through the
+/// fail-closed stdout path (exit 0 only once delivered,
+/// SIGPIPE on a closed pipe, 1 on ENOSPC/EBADF) and usage
+/// errors keep clap's exit 2 with the diagnostic recorded
+/// if stderr itself cannot take it. Colour is clap's own:
+/// ANSI only when the target stream is a terminal, exactly
+/// as `Cli::parse()` rendered it.
+fn parse_cli() -> Cli {
+    use clap::Parser as _;
+    match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let to_stderr = error.use_stderr();
+            let rendered = error.render();
+            let is_terminal = if to_stderr {
+                std::io::IsTerminal::is_terminal(&std::io::stderr())
+            } else {
+                std::io::IsTerminal::is_terminal(&std::io::stdout())
+            };
+            let text = if is_terminal {
+                rendered.ansi().to_string()
+            } else {
+                rendered.to_string()
+            };
+            if to_stderr {
+                va_core::process::print_stderr(format_args!("{text}"), false);
+                std::process::exit(2);
+            }
+            va_core::process::print_stdout(format_args!("{text}"), false);
+            std::process::exit(0);
+        }
+    }
 }
 
 fn real_main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = parse_cli();
     let start = cli
         .root
         .clone()

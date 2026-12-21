@@ -45,6 +45,13 @@ use va_harness::sync_bundle::{
 
 use render::{queue_lines, role_icon, Palette};
 
+// ADR-227: every print in this binary is fail-closed. The
+// std macros panic on a full disk or closed pipe and
+// swallow a read-only descriptor; these keep the call
+// sites identical and give the exact exit behaviour of
+// va_core::process::print_stdout / print_stderr.
+use va_core::{va_eprintln as eprintln, va_print as print, va_println as println};
+
 /// Chat questions are operator text, not a file transfer: one
 /// line past this is a piped blob, refused whole (ADR-224).
 pub(crate) const MAX_CHAT_LINE_BYTES: usize = 256 * 1024;
@@ -640,7 +647,9 @@ fn main() -> ExitCode {
     // the 1 MiB main-thread stack Windows gives a process — running the
     // whole program on the real main thread overflowed it. Everything
     // below runs on a worker thread with an explicit 8 MiB stack.
-    va_core::process::run_with_large_stack(real_main)
+    va_core::process::exit_code_after_stderr_failure(va_core::process::run_with_large_stack(
+        real_main,
+    ))
 }
 
 /// Validate a `--profile` value (ADR-179): an unknown profile used
@@ -686,8 +695,46 @@ fn command_wants_json(cli: &Cli) -> bool {
     }
 }
 
+/// Parse argv, fail-closed on the output side too (ADR-227):
+/// clap's own `Cli::parse()` prints help/version/errors
+/// through a writer that ignores failure, so `--help` to a
+/// full disk or a closed pipe exited 0 with nothing
+/// delivered (measured). Here help/version go through the
+/// fail-closed stdout path (exit 0 only once delivered,
+/// SIGPIPE on a closed pipe, 1 on ENOSPC/EBADF) and usage
+/// errors keep clap's exit 2 with the diagnostic recorded
+/// if stderr itself cannot take it. Colour is clap's own:
+/// ANSI only when the target stream is a terminal, exactly
+/// as `Cli::parse()` rendered it.
+fn parse_cli() -> Cli {
+    use clap::Parser as _;
+    match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let to_stderr = error.use_stderr();
+            let rendered = error.render();
+            let is_terminal = if to_stderr {
+                std::io::IsTerminal::is_terminal(&std::io::stderr())
+            } else {
+                std::io::IsTerminal::is_terminal(&std::io::stdout())
+            };
+            let text = if is_terminal {
+                rendered.ansi().to_string()
+            } else {
+                rendered.to_string()
+            };
+            if to_stderr {
+                va_core::process::print_stderr(format_args!("{text}"), false);
+                std::process::exit(2);
+            }
+            va_core::process::print_stdout(format_args!("{text}"), false);
+            std::process::exit(0);
+        }
+    }
+}
+
 fn real_main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = parse_cli();
 
     let start = cli
         .root
@@ -2974,8 +3021,6 @@ fn run_chat(
     judge_model: Option<String>,
     continue_id: Option<String>,
 ) -> ExitCode {
-    use std::io::Write as _;
-
     let p = Palette::detect();
     let accent = accent_ansi(ExecutionMode::Chat);
     let mut planner = build_planner(
@@ -3056,7 +3101,7 @@ fn run_chat(
     let mut stdin = stdin.lock();
     loop {
         print!("{}you>{} ", accent, p.reset);
-        let _ = std::io::stdout().flush();
+        va_core::process::flush_stdout();
         let line = match read_bounded_line(&mut stdin, MAX_CHAT_LINE_BYTES) {
             Ok(Some(line)) => line,
             Ok(None) => break,
@@ -3130,7 +3175,7 @@ fn run_chat(
                         header_printed = true;
                     }
                     print!("{suffix}");
-                    let _ = std::io::stdout().flush();
+                    va_core::process::flush_stdout();
                     printed_visible = visible;
                 }
             }

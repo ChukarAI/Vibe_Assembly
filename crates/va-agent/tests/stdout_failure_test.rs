@@ -1,0 +1,133 @@
+//! ADR-227: the agent binary shares the human CLI's
+//! fail-closed stdout/stderr behaviour (its command surface
+//! is the same `commands` module): ENOSPC/EBADF exit 1
+//! naming the failure, a closed pipe dies by SIGPIPE, and
+//! clap help/version never exit 0 undelivered. Unix-only,
+//! for the measured failure shapes.
+#![cfg(unix)]
+
+use std::fs::File;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("va-agent-stdout-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn command(cwd: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vibe-assembly-agent"));
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn dev_full() -> Stdio {
+    Stdio::from(File::options().write(true).open("/dev/full").unwrap())
+}
+
+fn read_only(cwd: &Path) -> Stdio {
+    let path = cwd.join("read-only.txt");
+    std::fs::write(&path, "x").unwrap();
+    Stdio::from(File::open(path).unwrap())
+}
+
+fn closed_pipe() -> Stdio {
+    let (peer, ours) = UnixStream::pair().unwrap();
+    drop(peer);
+    Stdio::from(OwnedFd::from(ours))
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+#[test]
+fn stdout_write_failure_exits_1_or_sigpipe_never_101_or_0() {
+    let cwd = temp_dir("agent-stdout");
+
+    // ENOSPC on a plain report and on a JSON error report.
+    for args in [&["roles"][..], &["models", "--json"][..]] {
+        let output = command(&cwd, args)
+            .stdout(dev_full())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr_of(&output)
+        );
+        assert!(
+            stderr_of(&output).contains("failed to write to stdout"),
+            "{args:?}: {}",
+            stderr_of(&output)
+        );
+        assert!(!stderr_of(&output).contains("panicked"));
+    }
+
+    // EBADF: std's println! swallowed this into exit 0.
+    let output = command(&cwd, &["roles"])
+        .stdout(read_only(&cwd))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(
+        stderr_of(&output).contains("Bad file descriptor"),
+        "{}",
+        stderr_of(&output)
+    );
+
+    // Closed pipe: conventional death by SIGPIPE, silent.
+    let output = command(&cwd, &["roles"])
+        .stdout(closed_pipe())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(13));
+    assert_eq!(stderr_of(&output), "");
+
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn clap_and_stderr_failures_keep_exact_codes() {
+    let cwd = temp_dir("agent-clap");
+
+    // --help to a full disk used to exit 0 undelivered.
+    let output = command(&cwd, &["--help"])
+        .stdout(dev_full())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("failed to write to stdout"));
+
+    // --version to a closed pipe dies by SIGPIPE.
+    let output = command(&cwd, &["--version"])
+        .stdout(closed_pipe())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(13));
+
+    // A usage error keeps clap's exit 2 even when stderr
+    // cannot take the diagnostic; never the old panic 101.
+    let output = command(&cwd, &["--no-such-flag"])
+        .stdout(Stdio::piped())
+        .stderr(dev_full())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+
+    let _ = std::fs::remove_dir_all(&cwd);
+}
