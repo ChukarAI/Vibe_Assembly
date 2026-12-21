@@ -279,6 +279,9 @@ fn parse_desktop_args(
 }
 
 fn main() {
+    // ADR-229: panic messages take the same terminal-safe
+    // path as the CLI binaries' prints.
+    va_core::process::install_terminal_safe_panic_hook();
     let args = parse_desktop_args(std::env::args_os().skip(1)).unwrap_or_else(|error| {
         eprintln!("vibe-assembly-desktop: {error}\nTry '--help' for usage.");
         std::process::exit(2);

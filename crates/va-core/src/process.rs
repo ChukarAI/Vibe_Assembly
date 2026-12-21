@@ -41,6 +41,7 @@ pub const MAIN_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// all, this panics rather than silently running on the small main stack
 /// and risking the overflow it exists to prevent.
 pub fn run_with_large_stack(f: impl FnOnce() -> ExitCode + Send + 'static) -> ExitCode {
+    install_terminal_safe_panic_hook();
     match std::thread::Builder::new()
         .stack_size(MAIN_STACK_SIZE)
         .spawn(f)
@@ -117,6 +118,214 @@ fn format_unit(args: fmt::Arguments<'_>, newline: bool) -> String {
         text.push('\n');
     }
     text
+}
+
+/// Whether a descriptor is a terminal, probed once: a
+/// process's stdout/stderr target does not change under it,
+/// and streamed chat deltas print many small units.
+fn stdout_is_terminal() -> bool {
+    use std::io::IsTerminal as _;
+    static IS_TERMINAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_TERMINAL.get_or_init(|| std::io::stdout().is_terminal())
+}
+
+fn stderr_is_terminal() -> bool {
+    use std::io::IsTerminal as _;
+    static IS_TERMINAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_TERMINAL.get_or_init(|| std::io::stderr().is_terminal())
+}
+
+/// Strip terminal-control forgeries from one print unit
+/// (ADR-229). Human output interpolates stranger text
+/// everywhere — workspace file names in the repomap, model
+/// replies in chat, Router errors, seeded `.ai` state, argv
+/// echoed by clap — and only the queue/TUI renderers
+/// sanitised their fields, so a file named
+/// `evil<ESC>]52;c;…<BEL>.rs` wrote the operator's clipboard
+/// when the repomap printed it, and the same name in an
+/// error line did it through stderr. The shared print layer
+/// is the one place every human unit passes, so it is the
+/// boundary: on a terminal, escape sequences are removed
+/// except plain SGR colour (`ESC[…m`, digits/`;`/`:` only —
+/// the palette's and clap's whole vocabulary), string
+/// sequences (OSC/DCS/APC/PM/SOS, clipboard and hyperlink
+/// carriers) are removed whole, and C0 controls other than
+/// newline/tab, DEL, C1 controls (including the single-char
+/// CSI/OSC introducers), and bidi/line-separator forgeries
+/// become a space. An escape split across streamed print
+/// units fails closed: the incomplete tail is dropped and
+/// the next unit's continuation is inert text. Callers
+/// apply this only when the descriptor is a terminal, so
+/// piped output — JSON, diffs, file dumps — stays
+/// byte-exact.
+pub fn sanitize_terminal_output(text: &str) -> std::borrow::Cow<'_, str> {
+    fn forged(c: char) -> bool {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    }
+    if !text.chars().any(|c| c == '\u{1b}' || forged(c)) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(if forged(c) { ' ' } else { c });
+            continue;
+        }
+        // One escape sequence, consumed whole or not at all.
+        match chars.next() {
+            None => out.push(' '),
+            Some('[') => {
+                // CSI: parameter bytes, intermediate bytes,
+                // one final byte. Only plain SGR survives.
+                let mut params = String::new();
+                let mut plain = true;
+                let mut final_byte = None;
+                for next in chars.by_ref() {
+                    match next {
+                        '\u{30}'..='\u{3f}' => {
+                            if !matches!(next, '0'..='9' | ';' | ':') {
+                                plain = false;
+                            }
+                            params.push(next);
+                        }
+                        '\u{20}'..='\u{2f}' => plain = false,
+                        '\u{40}'..='\u{7e}' => {
+                            final_byte = Some(next);
+                            break;
+                        }
+                        _ => {
+                            // Malformed (a control or text byte
+                            // inside the sequence): drop what
+                            // was consumed, keep the byte itself
+                            // under the ordinary rules.
+                            plain = false;
+                            final_byte = Some(next);
+                            break;
+                        }
+                    }
+                    if params.len() > 64 {
+                        plain = false;
+                    }
+                }
+                match final_byte {
+                    Some('m') if plain && params.len() <= 64 => {
+                        out.push_str("\u{1b}[");
+                        out.push_str(&params);
+                        out.push('m');
+                    }
+                    Some(next) if forged(next) || next == '\u{1b}' => out.push(' '),
+                    Some(next) if !('\u{40}'..='\u{7e}').contains(&next) => {
+                        out.push(' ');
+                        out.push(next);
+                    }
+                    _ => out.push(' '),
+                }
+            }
+            Some(kind @ (']' | 'P' | 'X' | '^' | '_')) => {
+                // String sequence: runs to BEL (OSC only, the
+                // clipboard/hyperlink terminator) or ST
+                // (ESC \), or the end of the unit. The whole
+                // payload is dropped, never printed.
+                let mut previous_escape = false;
+                for next in chars.by_ref() {
+                    if kind == ']' && next == '\u{7}' {
+                        break;
+                    }
+                    if previous_escape && next == '\\' {
+                        break;
+                    }
+                    previous_escape = next == '\u{1b}';
+                }
+                out.push(' ');
+            }
+            Some(first) => {
+                // Fe/Fs/nF escape: intermediate bytes then a
+                // final byte. `first` may itself be the final
+                // byte (ESC c, ESC 7, ESC =); intermediates
+                // (ESC ( B, ESC # 8) run to their final.
+                if ('\u{20}'..='\u{2f}').contains(&first) {
+                    for next in chars.by_ref() {
+                        if !('\u{20}'..='\u{2f}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                out.push(' ');
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// One print unit made terminal-safe when its descriptor is
+/// a terminal, byte-exact otherwise (ADR-229).
+fn terminal_safe_unit(text: String, is_terminal: bool) -> String {
+    if is_terminal {
+        sanitize_terminal_output(&text).into_owned()
+    } else {
+        text
+    }
+}
+
+/// Install the terminal-safe panic hook (ADR-229), once.
+/// The default hook prints the panic payload and location
+/// raw: a panic naming a hostile workspace path would carry
+/// the same escape forgeries the print layer now strips,
+/// through the one output path that bypasses it. The
+/// replacement keeps the default shape (thread, location,
+/// payload, backtrace note — and a real backtrace when
+/// `RUST_BACKTRACE` asks for one) with the whole unit
+/// sanitised on a terminal and byte-exact off one. A panic
+/// is still a bug and still exits 101; this only refuses to
+/// let its message drive the terminal.
+pub fn install_terminal_safe_panic_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("<unnamed>");
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let payload: &str = if let Some(text) = info.payload().downcast_ref::<&str>() {
+                text
+            } else if let Some(text) = info.payload().downcast_ref::<String>() {
+                text
+            } else {
+                "Box<dyn Any>"
+            };
+            let mut text = format!("thread '{name}' panicked at {location}:\n{payload}\n");
+            let backtrace_asked = ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE"]
+                .iter()
+                .any(|var| {
+                    std::env::var_os(var).is_some_and(|value| value != "0" && !value.is_empty())
+                });
+            if backtrace_asked {
+                text.push_str(&format!(
+                    "stack backtrace:\n{}\n",
+                    std::backtrace::Backtrace::force_capture()
+                ));
+            } else {
+                text.push_str(
+                    "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+                );
+            }
+            let text = terminal_safe_unit(text, stderr_is_terminal());
+            let _ = write_stderr_bytes(text.as_bytes());
+        }));
+    });
 }
 
 /// Write to stdout itself, not through `io::stdout()`:
@@ -240,7 +449,7 @@ fn stdout_write_failure(error: &std::io::Error) -> ! {
 /// silently swallow EBADF (measured exit 0 with the output
 /// lost on a read-only stdout descriptor).
 pub fn print_stdout(args: fmt::Arguments<'_>, newline: bool) {
-    let text = format_unit(args, newline);
+    let text = terminal_safe_unit(format_unit(args, newline), stdout_is_terminal());
     let result = {
         let _guard = print_lock(&STDOUT_PRINT_LOCK);
         write_stdout_bytes(text.as_bytes())
@@ -271,7 +480,7 @@ pub fn flush_stdout() {
 /// successful exit into 1 and leaves a real failure code
 /// (1, 2, 3, …) exactly as the command chose it.
 pub fn print_stderr(args: fmt::Arguments<'_>, newline: bool) {
-    let text = format_unit(args, newline);
+    let text = terminal_safe_unit(format_unit(args, newline), stderr_is_terminal());
     let result = {
         let _guard = print_lock(&STDERR_PRINT_LOCK);
         write_stderr_bytes(text.as_bytes())
@@ -1336,6 +1545,56 @@ mod tests {
         assert_eq!(format_unit(format_args!("x={}", 7), true), "x=7\n");
         let name = "va";
         assert_eq!(format_unit(format_args!("{name}> "), false), "va> ");
+    }
+
+    #[test]
+    fn terminal_output_strips_forgeries_and_keeps_colour_and_text() {
+        // ADR-229: OSC clipboard/hyperlink payloads, CSI
+        // screen control, single-char C1 introducers, C0
+        // overwrites, and bidi forgeries never reach a
+        // terminal; plain SGR colour (palette and clap),
+        // newlines, tabs, and ordinary Unicode (Persian
+        // ZWNJ included) survive untouched.
+        let evil = "evil\u{1b}]52;c;aGVsbG8=\u{7}.rs \
+                    \u{1b}[2J\u{1b}[Hwipe \
+                    \u{1b}]8;;https://example.invalid\u{1b}\\link\u{1b}]8;;\u{1b}\\ \
+                    \u{9b}31mred\u{9d}52;c;eA==\u{7} \
+                    fake\rreal\u{8}\u{7f}\u{202e}gpj.exe\u{2066}x";
+        let clean = sanitize_terminal_output(evil);
+        assert!(
+            !clean
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "{clean:?}"
+        );
+        assert!(!clean.contains("aGVsbG8"), "{clean:?}");
+        assert!(!clean.contains("example.invalid"), "{clean:?}");
+        assert!(clean.contains("evil .rs"), "{clean:?}");
+        assert!(clean.contains("link"), "{clean:?}");
+        // SGR colour is the one escape that survives.
+        assert_eq!(
+            sanitize_terminal_output("\u{1b}[38;2;1;2;3mok\u{1b}[0m"),
+            "\u{1b}[38;2;1;2;3mok\u{1b}[0m"
+        );
+        // Private-parameter and non-SGR CSI do not.
+        assert_eq!(sanitize_terminal_output("\u{1b}[?25lhide"), " hide");
+        assert_eq!(sanitize_terminal_output("\u{1b}[1;2Hpos"), " pos");
+        // An escape split at a streamed unit boundary fails
+        // closed: the tail drops, the next unit is inert.
+        assert_eq!(sanitize_terminal_output("tail\u{1b}]52;c;eA"), "tail ");
+        assert_eq!(sanitize_terminal_output("==\u{7}done"), "== done");
+        // Ordinary text is borrowed, byte-exact.
+        let plain = "café — نیکان\u{200c}ها\tok\n";
+        assert!(matches!(
+            sanitize_terminal_output(plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(sanitize_terminal_output(plain), plain);
+        // Off-terminal units are never rewritten.
+        assert_eq!(
+            terminal_safe_unit(evil.to_string(), false),
+            evil.to_string()
+        );
     }
 
     #[test]
