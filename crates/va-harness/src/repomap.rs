@@ -562,7 +562,7 @@ impl RepoMap {
             headers.insert(
                 path.clone(),
                 format!(
-                    "{} [file: {}, {} blocks]:\n",
+                    "{} file={} blocks={}:\n",
                     crate::display_rel_path(path),
                     entry.file_short_hash,
                     entry.blocks.len()
@@ -574,7 +574,7 @@ impl RepoMap {
                     items.push(Item {
                         file: path.clone(),
                         line: format!(
-                            "  block {:04X} (lines {:>3}..{:<3}): {}\n",
+                            "  block {:04X} {}..{}: {}\n",
                             (b.hash >> 48) as u16,
                             b.start_line,
                             b.end_line,
@@ -593,7 +593,7 @@ impl RepoMap {
                     items.push(Item {
                         file: path.clone(),
                         line: format!(
-                            "  {} {} [block: {}, lines: {}..{}]\n",
+                            "  {} {} {} {}..{}\n",
                             sym.kind.as_str(),
                             sym.name,
                             sym.block_short_hash,
@@ -5062,13 +5062,13 @@ mod edge_tests {
         map.add_file(Path::new("src/target.rs"), "pub fn target_fn() {}\n");
         map.add_file(
             Path::new("src/caller.rs"),
-            "pub fn caller_fn() { target_fn(); }\n",
+            "pub fn caller_fn() {\n    target_fn();\n}\n",
         );
         map.add_file(Path::new("src/zzz_hub.rs"), "pub fn hub_function() {}\n");
         for i in 0..6 {
             map.add_file(
                 Path::new(&format!("src/hub_caller{i}.rs")),
-                &format!("pub fn hub_caller{i}() {{ hub_function(); }}\n"),
+                &format!("pub fn hub_caller{i}() {{\n    hub_function();\n}}\n"),
             );
         }
         for i in 0..20 {

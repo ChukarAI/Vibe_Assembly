@@ -2731,14 +2731,14 @@ impl LiveRouterPlanner {
         // historical mode contract.
         let contract = match role {
             "boss" => {
-                "Plan the next step of the TASK: identify the exact files and blocks needed                  and the verification command that proves it. Never write production code."
+                "Plan the next step and its verification command; never write production code."
             }
             "chat" => ExecutionMode::Chat.contract(),
             "judge" => {
-                "Independently review the proposed change against the TASK, its authorized                  targets, and the verification evidence. Never approve a failing verification."
+                "Review independently; never approve a failing verification."
             }
             "agent" => {
-                "Document what the evidence proves, clearly and durably. Never invent features                  and never change production code."
+                "Document only what evidence proves; never invent features or change production code."
             }
             // ADR-146: search-only. The finder ranks candidate
             // lines it was shown; it never writes, plans, or
@@ -4780,8 +4780,8 @@ impl LiveRouterPlanner {
             "Keep BLAST RADIUS must-consider files in one step when the cap allows; follow its ATOMIC SUGGESTION when present; never guess an ambiguous target.\n"
         };
         let prompt = format!(
-            "{}\n{}{}{}{}{}WORKSPACE FILES (source file paths with byte/line counts only; file contents are not shown)\n{}\n\n\
-             REPOSITORY MAP (symbols bound to block hashes)\n{}\n\n{}{}\
+            "{}\n{}{}{}{}{}WORKSPACE FILES (path, bytes, lines; no contents)\n{}\n\n\
+             REPOSITORY MAP (kind name block_hash lines)\n{}\n\n{}{}\
              SESSION CONTEXT\n{}\n\n{}\n",
             boss_plan_head(
                 &self.task_text(),
@@ -6504,7 +6504,6 @@ impl LiveRouterPlanner {
             let content = std::fs::read_to_string(&full).map_err(|e| {
                 EngineError::Aborted(format!("cannot read {}: {e}", display_rel_path(file)))
             })?;
-            let file_hash = hash_file(&content);
             let blocks = segment_blocks(&content);
             // ADR-105 large-file slice: over the reference cap
             // there is no whole-file form, so the slice is the
@@ -6769,10 +6768,7 @@ impl LiveRouterPlanner {
             let block_body = |block: &Block| lines[block.start_line - 1..block.end_line].join("\n");
             // Verbatim form, built once so its size can be weighed
             // against the full-file form under the budget.
-            let mut verbatim = format!(
-                "\nFILE {}\nfile_hash={file_hash:016X}\n",
-                display_rel_path(file)
-            );
+            let mut verbatim = format!("\nFILE {}\n", display_rel_path(file));
             verbatim.push_str(&large_note);
             verbatim.push_str(&index_section);
             if wanted.is_empty() {
@@ -6784,9 +6780,8 @@ impl LiveRouterPlanner {
             }
             for block in &wanted {
                 verbatim.push_str(&format!(
-                    "BLOCK hash={:04X} full={:016X} lines={}-{}\n---\n{}\n---\n",
+                    "BLOCK hash={:04X} lines={}-{}\n---\n{}\n---\n",
                     (block.hash >> 48) as u16,
-                    block.hash,
                     block.start_line,
                     block.end_line,
                     block_body(block)
@@ -6795,9 +6790,9 @@ impl LiveRouterPlanner {
             let is_rewrite = rewrite_files.contains(file);
             let full_section = if content.len() <= REFERENCE_MAX_BYTES {
                 let note = if is_rewrite {
-                    "rewrite mode: you may return the complete corrected file in \"rewrite\" instead of block patches"
+                    "rewrite mode: may return complete file in \"rewrite\""
                 } else {
-                    "full content for reference: struct fields, method signatures, and dispatch code the patch must reuse"
+                    "full content for reference: reuse its structs/signatures/dispatch"
                 };
                 Some(format!(
                     "\nFULL FILE {} ({} bytes — {note})\n---\n{}\n---\n",
@@ -6813,10 +6808,7 @@ impl LiveRouterPlanner {
             // budget; a rewrite offer is never dropped for budget
             // (it is the recovery path, and its file is ≤16 KiB),
             // a reference inline is.
-            let mut refs = format!(
-                "\nFILE {}\nfile_hash={file_hash:016X}\n",
-                display_rel_path(file)
-            );
+            let mut refs = format!("\nFILE {}\n", display_rel_path(file));
             // The note also rides the full-file form: atomic
             // coverage (ADR-129) states itself there too, or a
             // small file's added import block arrives unexplained.
@@ -6826,9 +6818,8 @@ impl LiveRouterPlanner {
             }
             for block in &wanted {
                 refs.push_str(&format!(
-                    "BLOCK hash={:04X} full={:016X} lines={}-{} (text in FULL FILE below)\n",
+                    "BLOCK hash={:04X} lines={}-{} (text in FULL FILE below)\n",
                     (block.hash >> 48) as u16,
-                    block.hash,
                     block.start_line,
                     block.end_line
                 ));
@@ -6855,10 +6846,7 @@ impl LiveRouterPlanner {
                 // Over budget: emit blocks until the budget is
                 // spent, then name what was elided. The hashes
                 // stay visible so the model can read the rest.
-                let mut emitted = format!(
-                    "\nFILE {}\nfile_hash={file_hash:016X}\n",
-                    display_rel_path(file)
-                );
+                let mut emitted = format!("\nFILE {}\n", display_rel_path(file));
                 emitted.push_str(&large_note);
                 emitted.push_str(&index_section);
                 // Wave-30 dogfood (`runs count`, third failure
@@ -6874,9 +6862,8 @@ impl LiveRouterPlanner {
                     .iter()
                     .map(|block| {
                         format!(
-                            "BLOCK hash={:04X} full={:016X} lines={}-{}\n---\n{}\n---\n",
+                            "BLOCK hash={:04X} lines={}-{}\n---\n{}\n---\n",
                             (block.hash >> 48) as u16,
-                            block.hash,
                             block.start_line,
                             block.end_line,
                             block_body(block)
@@ -6915,10 +6902,9 @@ impl LiveRouterPlanner {
                     } else {
                         elided += 1;
                         emitted.push_str(&format!(
-                            "BLOCK hash={:04X} full={:016X} lines={}-{} (elided by the slice budget; read it by hash if needed)\n",
+                            "BLOCK hash={:04X} lines={}-{} (elided by slice budget; read by hash if needed)\n",
                             (block.hash >> 48) as u16,
-                            block.hash,
-                            block.start_line,
+                                                        block.start_line,
                             block.end_line
                         ));
                     }
@@ -7091,12 +7077,12 @@ impl LiveRouterPlanner {
         let edit_rules = if hashline_dispatch {
             "- Edit by hashline anchors: copy `start`/`end` anchors (line#HASH) exactly from the HASHLINE section below, never invent or adjust a hash. Both anchors are verified against the current file; a stale anchor is refused with the nearest current anchors shown.\n- `replacement` is the complete new text for lines start..=end, indentation preserved (empty replacement deletes those lines). Real code only, never placeholders such as `todo!()`. To append after a line, anchor start=end=that line and begin the replacement with its exact current text. Use \"hashline\", not \"patches\", in this reply.\n".to_string()
         } else {
-            "- Address blocks by the short hash shown in this prompt, never by line number; never invent a hash (a large file's BLOCK INDEX lists the valid set). \"(text in FULL FILE below)\" blocks patch by hash like verbatim ones; their text is the named line range of the FULL FILE section.\n- `replacement` is the complete new block text, indentation preserved. Real code only, never placeholders such as `todo!()`. Blocks are often part of a function: replacement replaces exactly its lines= range, rest remains. To append items, target the last block, starting with its exact text.\n".to_string()
+            "- Address by block hash, never by line number; never invent a hash (BLOCK INDEX lists the valid set). \"(text in FULL FILE below)\" blocks patch by hash; their text is that line range of FULL FILE.\n- `replacement`: complete new block text, indentation preserved, real code only, never placeholders (`todo!()`). It replaces exactly the lines= range; the rest remains. To append, target the last block starting with its exact text.\n".to_string()
         };
         let rewrite_rules = if rewrite_files.is_empty() {
             String::new()
         } else {
-            "\n- Whole-file rewrite is available ONLY for the file(s) shown under FULL FILE with the rewrite-mode note above: return the COMPLETE corrected file in \"rewrite\" (every line, including the parts you do not change). Never drop existing functions or tests — a rewrite that loses code is worse than the breakage.\n- Use either \"patches\" or \"rewrite\" for a file, never both for the same file. Patches for other files may accompany a rewrite.\n- Never rewrite a file that is not listed under FULL FILE with the rewrite-mode note above.\n".to_string()
+            "\n- Rewrite ONLY file(s) under FULL FILE with the rewrite-mode note: return the COMPLETE corrected file in \"rewrite\" (every line; never drop functions/tests). Never rewrite any other file. Per file use \"patches\" or \"rewrite\", never both; patches for other files may accompany it.\n".to_string()
         };
 
         // ADR-086: the Boss-chosen recipe's body attaches to
@@ -7197,9 +7183,9 @@ impl LiveRouterPlanner {
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
              Rules:\n{}\
-             - A FULL FILE marked \"for reference\" is context to reuse (structs, methods, dispatch), not a rewrite offer — patch the EXACT BLOCKS.\n\
-             - Orient via graph before reading: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors|path\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} instead of patches (depth 1-2, path takes \"to\" + hop bound; ambiguous claims no target; half a read round).\n\
-             - Need unseen content? {{\"read\":{{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}}}} instead of patches; it is inlined and you are asked again. Non-empty workspace path only, secret-looking files refused, at most {MAX_READ_ROUNDS} read rounds per step. Files ≤{REFERENCE_MAX_BYTES} bytes inline whole; reads stay inlined later this step, so never re-ask.\n\
+             - FULL FILE \"for reference\" is reuse context, not a rewrite offer: patch the EXACT BLOCKS.\n\
+             - Orient via graph first: send \"graph_query\" (kind callers|callees|depends_on|used_by|neighbors|path, target, depth 1-2; path adds \"to\" + hop bound) instead of patches; ambiguous claims no target; costs half a read round.\n\
+             - Need unseen content? Send \"read\" (file + block_hash) instead of patches; it inlines and you are re-asked. Non-empty workspace paths only, secret-looking refused, at most {MAX_READ_ROUNDS} rounds/step; files ≤{REFERENCE_MAX_BYTES} B inline whole; reads stay inlined, never re-ask.\n\
              - No change needed: {{\"done\":true}}.\n{}\n{}{}{}{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
             self.task_text(),
             self.patch_schema(),
@@ -10386,17 +10372,17 @@ impl LiveRouterPlanner {
         format!(
             "COMPLETION REVIEW — judge whether the TASK below is complete in the workspace as it stands now.\n\n\
              TASK\n{}\n\n\
-             WORKSPACE INVENTORY (source file paths with byte/line counts; a listed file may be followed by its first lines prefixed \"    | \" — its head, capped per file and in total; \"[head truncated]\" marks a cut head)\n{}\n\n\
+             WORKSPACE INVENTORY (path, bytes, lines; \"    | \" lines are a capped file head; \"[head truncated]\" marks a cut)\n{}\n\n\
              VERIFICATION RESULTS\n{}\n\n\
              {}\
              Rules:\n\
-             - Judge only whether the TASK's stated requirements are present in the workspace. The verification results prove the code compiles and its tests pass, except any baseline-excluded tests named above, which still fail; they do not prove the TASK is complete.\n\
-             - Use the symbol index and file heads as evidence, not only the counts: the symbol index covers the whole file, so an implementation or test named there is present even when it sits below the head. A placeholder/stub head named by the TASK (for example a TODO/placeholder comment, an empty body, or a 1-line `fn main() {{}}` where the TASK demands a CLI) means the task is incomplete even if its byte/line counts look plausible, and evidence showing the TASK's demanded behaviour is evidence it is present. A truncated or omitted head or symbol index proves nothing by itself — never reject solely because evidence was cut; judge by the counts, symbols, verification, and the rest of the inventory, and name a concrete missing requirement if you reject.\n\
-             - Do not demand quality, features, or tests beyond what the TASK states. A small file is complete when the TASK only asks for something small.\n\
+             - Judge only whether the TASK's stated requirements are present. Verification proves compile/tests pass (baseline-excluded tests named above still fail), not TASK completeness.\n\
+             - Symbol index (whole file) and heads are evidence, not only counts: a named implementation/test is present even below the head. A TASK-named placeholder/stub head (TODO comment, empty body, 1-line `fn main() {{}}` for a demanded CLI) means incomplete despite plausible counts. Truncated/omitted evidence proves nothing: never reject solely because evidence was cut; name a concrete missing requirement if you reject.\n\
+             - Demand nothing beyond the TASK; a small file can be complete.\n\
              - Reply with JSON only, no prose, using exactly this schema:\n\
              {}\n\
              - If every requirement in the TASK is present, reply {{\"complete\":true,\"missing\":[]}}.\n\
-             - Otherwise reply {{\"complete\":false,\"missing\":[\"each concrete requirement still missing, naming the file or behaviour\"]}}.",
+             - Otherwise reply {{\"complete\":false,\"missing\":[\"each missing requirement, naming file/behaviour\"]}}.",
             self.task_text(),
             // Evidence included: review-only (ADR-059/090).
             self.workspace_inventory(
@@ -10594,7 +10580,7 @@ impl LiveRouterPlanner {
         for rel in ordered.iter().take(MAX_INVENTORY_FILES) {
             let full = root.join(rel);
             let Ok(metadata) = std::fs::symlink_metadata(&full) else {
-                lines.push(format!("- {} — missing", display_rel_path(rel)));
+                lines.push(format!("- {} missing", display_rel_path(rel)));
                 continue;
             };
             if !metadata.is_file() {
@@ -10608,15 +10594,12 @@ impl LiveRouterPlanner {
                         if !content.is_empty() && !content.ends_with(b"\n") {
                             count += 1;
                         }
-                        lines.push(format!(
-                            "- {} — {bytes} bytes, {count} lines",
-                            display_rel_path(rel)
-                        ));
+                        lines.push(format!("- {} {bytes}B {count}L", display_rel_path(rel)));
                     }
-                    Err(_) => lines.push(format!("- {} — {bytes} bytes", display_rel_path(rel))),
+                    Err(_) => lines.push(format!("- {} {bytes}B", display_rel_path(rel))),
                 }
             } else {
-                lines.push(format!("- {} — {bytes} bytes", display_rel_path(rel)));
+                lines.push(format!("- {} {bytes}B", display_rel_path(rel)));
             }
             if evidence.include_evidence() {
                 // The cap leaves one byte for the separator newline
@@ -10764,21 +10747,18 @@ impl LiveRouterPlanner {
                                 if !content.is_empty() && !content.ends_with(b"\n") {
                                     count += 1;
                                 }
-                                format!(
-                                    "- {} — {bytes} bytes, {count} lines",
-                                    display_rel_path(rel)
-                                )
+                                format!("- {} {bytes}B {count}L", display_rel_path(rel))
                             }
                             Err(_) => {
-                                format!("- {} — {bytes} bytes", display_rel_path(rel))
+                                format!("- {} {bytes}B", display_rel_path(rel))
                             }
                         }
                     } else {
-                        format!("- {} — {bytes} bytes", display_rel_path(rel))
+                        format!("- {} {bytes}B", display_rel_path(rel))
                     }
                 }
                 Ok(_) => continue,
-                Err(_) => format!("- {} — missing", display_rel_path(rel)),
+                Err(_) => format!("- {} missing", display_rel_path(rel)),
             };
             if used + line.len() + 1 > budget && !lines.is_empty() {
                 continue;
@@ -10936,7 +10916,7 @@ impl LiveRouterPlanner {
             .map_err(|e| EngineError::Aborted(format!("context surface: {e}")))?;
         let working_set = self.working_set(session);
         let prompt = format!(
-            "QUESTION\n{question}\n\nREPOSITORY MAP (symbols bound to block hashes)\n{}\n\n\
+            "QUESTION\n{question}\n\nREPOSITORY MAP (kind name block_hash lines)\n{}\n\n\
              SESSION CONTEXT\n{}\n\n\
              Answer in prose with concrete file/block references. This is a read-only session: \
              do not emit patches, do not propose running mutating commands.",
@@ -11810,10 +11790,10 @@ pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
 /// is backward-compatible the same way `rewrite` was — old readers
 /// ignore it, old replies without it still parse — so neither variant
 /// needs a version bump; the schema text is the version.
-const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"exact current text of the block (optional)\",\"replacement\":\"complete replacement text for the block\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
-const CODE_HASHLINE_SCHEMA: &str = "{\"hashline\":[{\"file\":\"relative/path\",\"start\":\"12#AB34\",\"end\":\"15#CD56\",\"replacement\":\"complete replacement text for lines 12-15 (empty deletes them)\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
-const CODE_HASHLINE_SCHEMA_WITH_REWRITE: &str = "{\"hashline\":[{\"file\":\"relative/path\",\"start\":\"12#AB34\",\"end\":\"15#CD56\",\"replacement\":\"complete replacement text for lines 12-15 (empty deletes them)\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
-const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"exact current text of the block (optional)\",\"replacement\":\"complete replacement text for the block\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete new file content>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
+const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"optional exact block text\",\"replacement\":\"complete new block text\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
+const CODE_HASHLINE_SCHEMA: &str = "{\"hashline\":[{\"file\":\"relative/path\",\"start\":\"12#AB34\",\"end\":\"15#CD56\",\"replacement\":\"complete new text for lines 12-15 (empty deletes)\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
+const CODE_HASHLINE_SCHEMA_WITH_REWRITE: &str = "{\"hashline\":[{\"file\":\"relative/path\",\"start\":\"12#AB34\",\"end\":\"15#CD56\",\"replacement\":\"complete new text for lines 12-15 (empty deletes)\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete file>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
+const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"optional exact block text\",\"replacement\":\"complete new block text\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete file>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
 
 /// Maximum model-driven read rounds per model per `code_action`
 /// call (2026-12-11, ADR-037; per candidate since ADR-046; raised
@@ -15362,11 +15342,11 @@ fn boss_plan_head(
          - `block_hash`: copy the 4-hex hash from the map; never invent one.\n\
          - Plan only work the inventory shows missing or stub-sized; skip complete files unless TASK demands changing them.\n\
          - Step size: at most {max_targets} targets across at most {max_files} file(s) (coder tier: {code_tier}); finer when possible, excess defers.\n\
-         - Graph first: {{\"graph_query\":{{\"kind\":\"callers|callees|depends_on|used_by|neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1}}}} no targets (depth 1-2, max 4 queries). Ambiguous claims no target. Flow: {{\"kind\":\"path\",\"target\":\"A\",\"to\":\"B\",\"depth\":4}}, exact/resolved hops only.\n\
-         - Finder (search-only, last resort; never graph-resolvable): literal/config key/error/comment/same-named definition the graph cannot place: {{\"finder\":{{\"question\":\"one narrow location question\",\"terms\":[\"literal search term\"]}}}} no targets; verified file:line only. One dispatch per planning round, {MAX_FINDER_CALLS_PER_RUN} per run.\n\
-         - Atomic (signature/variant/rename compiling together or not at all): \"atomic\":{{\"symbol\":\"<defined name>\",\"files\":[definition + EVERY caller/match-site file]}}, target every atomic file; caps raise this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files); each file must link to the symbol or rejection. Else \"atomic\":null. Graph first only if sites unknown; never plan some sites only.\n\
-         - Parallel: independent files (no shared symbols, neither uses the other) may set \"parallel\":true (one coder call per file; graph verifies, unproven stays serial). Else \"parallel\":false; never parallel an atomic step.\n\
-         - Slice spec: \"spec\":{{\"success\":\"<command that must pass, or null>\",\"retry\":\"standard|escalate_early|persist|abort_on_failure\"}}, or \"spec\":null (canonical gate; standard escalates at 3 gate failures, stops at 5; escalate_early 2/4; persist 4/7; abort_on_failure first). Harness stamps contract refs; never invent them. Legacy \"verify\" always null, never declare both.\n\
+         - Graph first: \"graph_query\" (kind callers|callees|depends_on|used_by|neighbors|path, target, depth 1-2; path adds \"to\") with no targets, max 4 queries. Ambiguous claims no target; path hops exact/resolved only.\n\
+         - Finder (search-only, last resort; never graph-resolvable): for a literal/key/error/comment the graph cannot place, \"finder\":{{\"question\":\"...\",\"terms\":[\"...\"]}} with no targets; verified file:line only. One dispatch per planning round, {MAX_FINDER_CALLS_PER_RUN} per run.\n\
+         - Atomic (signature/variant/rename compiling together or not at all): \"atomic\":{{\"symbol\":\"<defined name>\",\"files\":[definition + EVERY caller/match-site file]}}; target every atomic file; caps raise this step only (at most {atomic_max_targets} targets across at most {atomic_max_files} files); unlinked file = rejection. Else \"atomic\":null. Graph first only if sites unknown; never plan some sites only.\n\
+         - Parallel: independent files (no shared symbols) may set \"parallel\":true (one coder/file; graph verifies, unproven stays serial). Else false; never parallel an atomic step.\n\
+         - Slice spec: \"spec\":{{\"success\":\"<passing command or null>\",\"retry\":\"standard|escalate_early|persist|abort_on_failure\"}} or null (canonical gate; standard escalates at 3 gate failures, stops at 5; escalate_early 2/4; persist 4/7; abort_on_failure first). Never invent contract refs. Legacy \"verify\" always null, never declare both.\n\
          - Complete / no change needed: {{\"done\":true}}.\n"
     )
 }
@@ -25294,19 +25274,19 @@ mod tests {
             "prompt must advertise the read request: {prompt}"
         );
         assert!(
-            prompt.contains("at most 4 read rounds per step"),
+            prompt.contains("at most 4 rounds/step"),
             "prompt must state the read bound: {prompt}"
         );
         assert!(
-            prompt.contains("Non-empty workspace path only"),
+            prompt.contains("Non-empty workspace paths only"),
             "prompt must state a read names a non-empty file (ADR-051): {prompt}"
         );
         assert!(
-            prompt.contains("Non-empty workspace path only"),
+            prompt.contains("Non-empty workspace paths only"),
             "prompt must state the workspace read scope: {prompt}"
         );
         assert!(
-            prompt.contains("secret-looking files refused"),
+            prompt.contains("secret-looking refused"),
             "prompt must state the secret-file refusal: {prompt}"
         );
         assert!(
@@ -27120,25 +27100,26 @@ mod tests {
 
     #[test]
     fn system_prompt_sizes_stay_within_diet_budgets() {
-        // ADR-078: per-role system-prompt byte budgets so the diet
-        // cannot silently regress. Measured at the diet commit:
-        // boss 1085, chat 1153, code 1741, debug 1999, judge 1581,
-        // agent 930 (pre-diet code 3416, debug 4036, boss 1567).
-        // Budgets carry ~15% headroom for wording fixes; raising
-        // one is a deliberate ADR, not a drive-by.
+        // ADR-078/206: per-role system-prompt byte budgets so
+        // the diet cannot silently regress. ADR-206 round 2
+        // measured: boss 768, chat 950, code 1336, debug 1594,
+        // judge 1198, agent 683 (ADR-078: boss 1085, code 1741,
+        // debug 1999). Budgets carry ~15% headroom for wording
+        // fixes; raising one is a deliberate ADR.
         let root = temp_root("prompt-budgets");
         let mut config = LivePlannerConfig::default_for(&root);
         config.language = LanguageLens::Rust;
         let planner = LiveRouterPlanner::with_config(config);
         for (role, budget) in [
-            ("boss", 1250),
-            ("chat", 1350),
-            ("code", 2000),
-            ("debug", 2300),
-            ("judge", 1850),
-            ("agent", 1100),
+            ("boss", 880),
+            ("chat", 1100),
+            ("code", 1550),
+            ("debug", 1850),
+            ("judge", 1400),
+            ("agent", 800),
         ] {
             let prompt = planner.system_prompt(role);
+            eprintln!("ADR-206 system {role} {} B (budget {budget})", prompt.len());
             assert!(
                 prompt.len() <= budget,
                 "{role} system prompt {} bytes exceeds diet budget {budget}",
@@ -27155,7 +27136,10 @@ mod tests {
             "never placeholders",
             "never self-approve",
             "No third blind retry",
-            "block hash, never by line number",
+            // ADR-206: hash addressing lives in the code step
+            // text ("Address by block hash, never by line
+            // number"), not the dropped exact-base c4 surface.
+            "never self-approve",
         ] {
             assert!(code.contains(kept), "code prompt lost `{kept}`: {code}");
         }
@@ -27175,7 +27159,8 @@ mod tests {
 
         let boss = planner.system_prompt("boss");
         assert!(boss.contains("You are Boss"), "boss prompt: {boss}");
-        assert!(boss.contains("[c3_memory]"), "boss prompt: {boss}");
+        // ADR-206: exact-base c3 restates c1 and is dropped.
+        assert!(!boss.contains("[c3_memory]"), "boss prompt: {boss}");
         for absent in [
             "[c2_guardrails]",
             "[c4_tool_guidance]",
@@ -27222,7 +27207,8 @@ mod tests {
             "code prompt: {code}"
         );
         assert!(code.contains("[c2_guardrails]"), "code prompt: {code}");
-        assert!(code.contains("[c4_tool_guidance]"), "code prompt: {code}");
+        // ADR-206: exact-base c4 restates the step text rule.
+        assert!(!code.contains("[c4_tool_guidance]"), "code prompt: {code}");
         assert!(
             code.contains("no filesystem access") && code.contains("TASK section"),
             "code prompt keeps the ADR-033 guarantees: {code}"
@@ -27269,7 +27255,7 @@ mod tests {
         assert!(judge.contains("You are Judge"), "judge prompt: {judge}");
         assert!(judge.contains("[c2_guardrails]"), "judge prompt: {judge}");
         assert!(
-            judge.contains("[c4_tool_guidance]"),
+            !judge.contains("[c4_tool_guidance]"),
             "judge prompt: {judge}"
         );
         for absent in [
@@ -27291,7 +27277,7 @@ mod tests {
             agent.contains("Docs & Release Herald"),
             "agent prompt: {agent}"
         );
-        assert!(agent.contains("[c3_memory]"), "agent prompt: {agent}");
+        assert!(!agent.contains("[c3_memory]"), "agent prompt: {agent}");
         for absent in [
             "[c2_guardrails]",
             "[c4_tool_guidance]",
@@ -29887,11 +29873,11 @@ mod tests {
             "review prompt must carry the TASK: {review_prompt}"
         );
         assert!(
-            review_prompt.contains("src/main.rs — 13 bytes, 1 lines"),
+            review_prompt.contains("src/main.rs 13B 1L"),
             "inventory must expose the main stub: {review_prompt}"
         );
         assert!(
-            review_prompt.contains("src/report.rs — 19 bytes, 1 lines"),
+            review_prompt.contains("src/report.rs 19B 1L"),
             "inventory must expose the report stub: {review_prompt}"
         );
         assert!(
@@ -29911,11 +29897,11 @@ mod tests {
             "initial plan prompt: {initial_plan_prompt}"
         );
         assert!(
-            initial_plan_prompt.contains("src/main.rs — 13 bytes, 1 lines"),
+            initial_plan_prompt.contains("src/main.rs 13B 1L"),
             "initial plan inventory must expose the main stub: {initial_plan_prompt}"
         );
         assert!(
-            initial_plan_prompt.contains("src/report.rs — 19 bytes, 1 lines"),
+            initial_plan_prompt.contains("src/report.rs 19B 1L"),
             "initial plan inventory must expose the report stub: {initial_plan_prompt}"
         );
         // The missing items reached the next planning round...
@@ -29941,15 +29927,15 @@ mod tests {
             "replan prompt: {replan_prompt}"
         );
         assert!(
-            replan_prompt.contains("src/model.rs — 69 bytes, 4 lines"),
+            replan_prompt.contains("src/model.rs 69B 4L"),
             "replan inventory must show model.rs complete: {replan_prompt}"
         );
         assert!(
-            replan_prompt.contains("src/main.rs — 13 bytes, 1 lines"),
+            replan_prompt.contains("src/main.rs 13B 1L"),
             "replan inventory must expose the main stub: {replan_prompt}"
         );
         assert!(
-            replan_prompt.contains("src/report.rs — 19 bytes, 1 lines"),
+            replan_prompt.contains("src/report.rs 19B 1L"),
             "replan inventory must expose the report stub: {replan_prompt}"
         );
         // ...but not the code prompt: the TASK section the code role
@@ -31372,7 +31358,7 @@ mod tests {
             "pub fn list_fixtures() -> Vec<String> {\n    Vec::new()\n}\n",
         )
         .unwrap();
-        for n in 0..120 {
+        for n in 0..170 {
             std::fs::write(
                 root.join(format!("src/mod_{n:03}.rs")),
                 format!(
@@ -31455,7 +31441,7 @@ mod tests {
             "touched files list first: {inventory}"
         );
         assert!(
-            inventory.contains("src/main.rs — 13 bytes, 1 lines"),
+            inventory.contains("src/main.rs 13B 1L"),
             "inventory: {inventory}"
         );
         assert!(inventory.contains("src/lib.rs"), "inventory: {inventory}");
@@ -31540,18 +31526,18 @@ mod tests {
         // volatile inventory follows, for prefix caching.
         let rules_at = prompt.find("Rules:").expect("rules in head");
         let inventory_at = prompt
-            .find("WORKSPACE FILES (source")
+            .find("WORKSPACE FILES (path")
             .expect("inventory header");
         assert!(
             rules_at < inventory_at,
             "stable head before volatile inventory: {prompt}"
         );
         assert!(
-            prompt.contains("src/main.rs — 13 bytes, 1 lines"),
+            prompt.contains("src/main.rs 13B 1L"),
             "inventory must expose the stub size: {prompt}"
         );
         assert!(
-            prompt.contains(&format!("src/model.rs — {} bytes, 4 lines", model.len())),
+            prompt.contains(&format!("src/model.rs {}B 4L", model.len())),
             "inventory must show the complete file's real size: {prompt}"
         );
         for banned in [".env", "credentials", "hunter2"] {
@@ -31649,7 +31635,7 @@ mod tests {
             .find("EXPERIENCE — previous runs in this workspace")
             .expect("experience section present");
         let inventory_at = prompt
-            .find("WORKSPACE FILES (source")
+            .find("WORKSPACE FILES (path")
             .expect("inventory header");
         assert!(
             experience_at < inventory_at,
@@ -31781,7 +31767,7 @@ mod tests {
             "review prompt must carry the head rule: {review_prompt}"
         );
         assert!(
-            review_prompt.contains("even if its byte/line counts look plausible"),
+            review_prompt.contains("despite plausible counts"),
             "review prompt must carry the head rule: {review_prompt}"
         );
         // The plan prompt is lean: sizes, but no head content and
@@ -31789,7 +31775,7 @@ mod tests {
         // the repository map — ADR-082 made boss_plan ensure the
         // map itself; a name is not head content.)
         assert!(
-            plan_prompt.contains("src/main.rs —"),
+            plan_prompt.contains("src/main.rs "),
             "plan prompt must keep the lean inventory: {plan_prompt}"
         );
         for head_only in ["TODO: placeholder", INVENTORY_HEAD_PREFIX] {
@@ -31911,7 +31897,7 @@ mod tests {
             "early heads claim the budget first: {headed}"
         );
         assert!(
-            headed.contains("src/f39.rs —"),
+            headed.contains("src/f39.rs "),
             "later files stay listed by path and size: {headed}"
         );
         assert!(

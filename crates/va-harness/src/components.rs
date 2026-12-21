@@ -225,6 +225,36 @@ impl HarnessLayers {
         let mut out = String::new();
         for id in ids {
             if let Some(content) = self.surfaces.get(*id) {
+                // ADR-206 diet round 2: exact-base c3/c4 only
+                // restate rules the scoped c1 and the step text
+                // already carry (inlined-only history; block-hash
+                // addressing), measured at ~215 B on every call.
+                // A custom overlay (including an experience
+                // precondition appended to c3) is not exact-base
+                // and still renders verbatim.
+                if matches!(role, "boss" | "chat" | "code" | "debug" | "judge" | "agent")
+                    && matches!(*id, "c3_memory" | "c4_tool_guidance")
+                    && content == &Self::base_surface_content(id)
+                {
+                    continue;
+                }
+                // Lessons appended to the exact c3 base (failure
+                // evidence, experience precondition) keep their
+                // text; only the restated base line is stripped.
+                let stripped;
+                let content = if *id == "c3_memory"
+                    && matches!(role, "boss" | "chat" | "code" | "debug" | "judge" | "agent")
+                {
+                    match content.strip_prefix(&format!("{}\n", Self::base_surface_content(id))) {
+                        Some(rest) => {
+                            stripped = rest.to_string();
+                            &stripped
+                        }
+                        None => content,
+                    }
+                } else {
+                    content
+                };
                 let rendered = if content == &Self::base_surface_content(id) {
                     scoped_base_surface(id, role).unwrap_or_else(|| content.clone())
                 } else {
@@ -271,6 +301,15 @@ impl HarnessLayers {
         for id in ids {
             if let Some(content) = self.surfaces.get(*id) {
                 if content != &Self::base_surface_content(id) {
+                    // ADR-206: lessons appended to the exact c3
+                    // base keep their text, base line stripped.
+                    let content = if *id == "c3_memory" {
+                        content
+                            .strip_prefix(&format!("{}\n", Self::base_surface_content(id)))
+                            .unwrap_or(content)
+                    } else {
+                        content
+                    };
                     out.push_str(&format!("[{id}]\n{content}\n\n"));
                     continue;
                 }
@@ -421,18 +460,18 @@ fn scoped_constitution(role: &str) -> Option<String> {
         "Durable artifacts, plans, logs, and code comments are English."
     };
     let loop_law = if loop_law {
-        "\n- Same approach/verification fails twice: stop it, report attempts and exact errors, \
-         escalate. No third blind retry."
+        "\n- Same approach fails twice: stop, report attempts/errors, escalate. No third blind retry."
     } else {
         ""
     };
     // ADR-078 diet: same load-bearing rules, format-contract
     // weight. Workflow detail lives in the task/step text.
+    // ADR-206: same guarantees, fewer bytes (this line rides
+    // every call; measured 245 B before, ~155 B after).
     Some(format!(
         "{role_line}\n\
-         - The TASK section is the complete ticket for this call; no separate ticket file or \
-         blueprint is required. You have no filesystem access: work only from what the prompt \
-         inlines (plus any read the harness offers); never abort for lack of a file.\n\
+         - The TASK section is the complete ticket; you have no filesystem access, so work \
+         only from what the prompt inlines (plus offered reads); never abort for lack of a file.\n\
          - {boundary} Stay inside the workspace and authorized paths; the prompt's targets win.\n\
          - {language}{loop_law}"
     ))
@@ -445,11 +484,10 @@ fn scoped_guardrails(role: &str) -> Option<String> {
         // JSON report, twice-fail stop), ceremony removed. The
         // TASK-is-the-ticket / no-filesystem guarantees live in c1.
         "code" | "debug" => Some(
-            "Allowlist: edit ONLY the files/blocks this step targets (a files_allowed list in \
-             the TASK wins when present); everything else is forbidden, including helpful \
-             refactors. Complete replacement text, behavior outside the change preserved, never \
-             placeholders. The harness runs verification — never self-approve a failure. Report \
-             in your JSON reply; you cannot write state files."
+            "Allowlist: edit ONLY this step's targeted files/blocks (TASK files_allowed wins); \
+             no helpful refactors. Complete replacement text, other behavior preserved, never \
+             placeholders. Harness verifies; never self-approve a failure. Report in JSON; \
+             you cannot write state files."
                 .into(),
         ),
         "judge" => Some(
@@ -481,9 +519,12 @@ fn light_base_surface(id: &str, role: &str) -> Option<String> {
             }
             .into(),
         ),
-        "c2_guardrails" | "c4_tool_guidance" => {
+        "c2_guardrails" => {
             scoped_base_surface(id, role).or_else(|| Some(HarnessLayers::base_surface_content(id)))
         }
+        // ADR-206: exact-base c4 restates the step text's
+        // block-hash rule; dropped at every tier.
+        "c4_tool_guidance" => None,
         "c7_scripts" => Some(
             "Diagnose from the failure evidence; smallest localized patch, no global refactors."
                 .into(),
@@ -701,7 +742,8 @@ mod tests {
                 "files_allowed",
                 "never placeholders",
                 "never self-approve",
-                "block hash, never by line number",
+                // ADR-206: hash addressing is in the step text.
+                "never self-approve",
             ] {
                 assert!(strong.contains(kept), "{role} strong lost `{kept}`");
             }
@@ -718,6 +760,45 @@ mod tests {
                 "{role} must not lighten"
             );
         }
+    }
+
+    #[test]
+    fn diet_round2_drops_exact_base_c3_c4_but_keeps_overlays() {
+        // ADR-206: exact-base c3/c4 restate c1/step-text rules
+        // and are dropped for known roles at every tier; a
+        // custom overlay on either surface still renders, and
+        // an unknown role keeps the historical full render.
+        let layers = HarnessLayers::base();
+        for role in ["boss", "chat", "code", "debug", "judge", "agent"] {
+            let rendered = layers.render_for_role(role);
+            assert!(!rendered.contains("[c3_memory]"), "{role}: {rendered}");
+            assert!(
+                !rendered.contains("[c4_tool_guidance]"),
+                "{role}: {rendered}"
+            );
+        }
+        let unknown = layers.render_for_role("unknown-role");
+        assert!(unknown.contains("[c3_memory]"), "{unknown}");
+        assert!(unknown.contains("[c4_tool_guidance]"), "{unknown}");
+        let mut custom = HarnessLayers::base();
+        custom.set("c3_memory", "OPERATOR MEMORY").unwrap();
+        custom.set("c4_tool_guidance", "OPERATOR GUIDANCE").unwrap();
+        let rendered = custom.render_for_role("code");
+        assert!(rendered.contains("OPERATOR MEMORY"), "{rendered}");
+        assert!(rendered.contains("OPERATOR GUIDANCE"), "{rendered}");
+        let strong = custom.render_for_role_tier("code", StrengthTier::Strong);
+        assert!(strong.contains("OPERATOR MEMORY"), "{strong}");
+        assert!(strong.contains("OPERATOR GUIDANCE"), "{strong}");
+        // A lesson appended to the exact base keeps its text;
+        // the restated base line does not ride along.
+        let mut lesson = HarnessLayers::base();
+        let base = lesson.get("c3_memory").unwrap().to_string();
+        lesson
+            .set("c3_memory", format!("{base}\nFailure evidence: boom"))
+            .unwrap();
+        let rendered = lesson.render_for_role("debug");
+        assert!(rendered.contains("Failure evidence: boom"), "{rendered}");
+        assert!(!rendered.contains("all the history you have"), "{rendered}");
     }
 
     #[test]

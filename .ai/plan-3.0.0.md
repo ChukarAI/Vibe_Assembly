@@ -445,6 +445,13 @@ sync stays labelled beta and the bundle moves as a file.
   variable on doctor/up/offer surfaces instead of probing or
   spawning against the default; malformed VIBE_ASSEMBLY_DEPTH
   refuses instead of reading as not nested.
+- **Wave 121, DONE (ADR-206):** prompt byte diet round 2 from
+  captured-prompt decomposition on the five most expensive
+  fixtures: exact-base c3/c4 dropped, contract/c1 duplication,
+  schema/rule re-shows, full/file hashes, map/inventory labels
+  cut; system prompts boss 768/code 1,336 B, expensive-fixture
+  eval repeat 3 at 14/15 and 7,325 B/call (-11.8% per call vs
+  the before sample).
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

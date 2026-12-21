@@ -292,12 +292,12 @@ pub fn discover_recipes(repo_root: &Path) -> Result<Vec<Recipe>, String> {
 /// the body. Byte-bounded by [`RECIPE_CATALOG_MAX_BYTES`] at
 /// discovery.
 pub fn render_catalog(recipes: &[Recipe]) -> String {
-    let mut out = String::from("RECIPE CATALOG (name: description; bodies are not shown here)\n");
+    let mut out = String::from("RECIPE CATALOG (name: description; bodies hidden)\n");
     for recipe in recipes {
         out.push_str(&format!("- {}: {}\n", recipe.name, recipe.description));
     }
     out.push_str(
-        "Name at most one recipe for this step in the plan's \"recipe\" field when one clearly fits the step's work; otherwise reply \"recipe\":null. The chosen recipe's guidance is attached to the coder's slice only.\n",
+        "Name at most one clearly-fitting recipe in \"recipe\", else null; its guidance attaches to the coder slice only.\n",
     );
     out
 }

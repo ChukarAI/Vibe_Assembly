@@ -638,6 +638,14 @@ and the MCP-first agent binary.
   values refuse naming the variable instead of silently probing
   the default local endpoint, and a malformed
   `VIBE_ASSEMBLY_DEPTH` refuses instead of reading as not nested.
+- **Prompt byte diet round 2 (ADR-206):** repetition cut from
+  measured prompt decomposition, semantics kept: restated
+  harness surfaces, contract/role-line duplication, schema
+  shapes re-shown in rules, never-returned full/file hashes,
+  and per-line map/inventory labels are gone. System prompts
+  measured boss 768, code 1,336, debug 1,594 B; the five most
+  expensive eval fixtures repeat 3 at 14/15, 42,381 B/pass,
+  7,325 B/call.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass
