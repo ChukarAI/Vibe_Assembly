@@ -1893,8 +1893,15 @@ pub struct StreamedCompletion {
 /// callback invocations. An SSE error/malformed frame, a
 /// non-2xx status, or a transport fault is `Err` — including
 /// after partial deltas, which the caller must not silently
-/// retry (the user already saw them). The socket read timeout
-/// bounds each read, so a stalled stream fails closed.
+/// retry (the user already saw them). `timeout_ms` is one
+/// total exchange budget (ADR-231), the same semantics the
+/// synchronous path got in ADR-184: connect, write, head,
+/// error drain, synchronous-fallback body, and the SSE body
+/// all draw from it, so a stalled stream and a slow-drip
+/// stream (keepalives inside every per-read window) both
+/// fail closed as a timeout instead of holding the call —
+/// and the run deadline the planner clamped the attempt to
+/// (ADR-065) — open indefinitely.
 #[allow(clippy::too_many_arguments)]
 pub fn chat_completion_streaming(
     host: &str,
@@ -1930,19 +1937,33 @@ pub fn chat_completion_streaming(
         validate_header(name, value)?;
     }
 
+    // ADR-231: one total deadline for the whole exchange,
+    // as in http_request_ex (ADR-184). The old per-read idle
+    // timeout let a slow drip reset the clock forever.
+    if timeout.is_zero() {
+        return Err("read: timed out (zero timeout budget)".to_string());
+    }
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(timeout)
+        .unwrap_or_else(|| started + Duration::from_secs(3600));
+    let remaining = |deadline: Instant| -> Result<Duration, String> {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "read: timed out (total exchange budget exhausted)".to_string())
+    };
+
     let authority = request_authority(host, port);
     let addr = authority
         .to_socket_addrs()
         .map_err(|e| format!("resolve {authority}: {e}"))?
         .next()
         .ok_or_else(|| format!("no address for {authority}"))?;
-    let mut stream =
-        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, remaining(deadline)?)
+        .map_err(|e| format!("connect: {e}"))?;
     stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(timeout))
+        .set_write_timeout(Some(remaining(deadline)?))
         .map_err(|e| e.to_string())?;
 
     let mut headers: Vec<(String, String)> = auth.headers();
@@ -1984,6 +2005,9 @@ pub fn chat_completion_streaming(
         if pending.len() > 64 * 1024 {
             return Err("malformed HTTP response: head over 64 KiB".to_string());
         }
+        stream
+            .set_read_timeout(Some(remaining(deadline)?))
+            .map_err(|e| e.to_string())?;
         let mut buf = [0u8; 8192];
         let read = crate::process::read_retry_interrupted(&mut stream, &mut buf)
             .map_err(|e| normalize_read_error(&e))?;
@@ -2010,6 +2034,15 @@ pub fn chat_completion_streaming(
         let mut error_body = decode_body(&body_rest)?;
         let mut buf = [0u8; 8192];
         while error_body.len() < 64 * 1024 {
+            // The drain draws from the same total budget
+            // (ADR-231); exhausting it keeps the HTTP error
+            // already in hand instead of dripping forever.
+            let Ok(budget) = remaining(deadline) else {
+                break;
+            };
+            if stream.set_read_timeout(Some(budget)).is_err() {
+                break;
+            }
             match crate::process::read_retry_interrupted(&mut stream, &mut buf) {
                 Ok(0) => break,
                 Ok(read) => error_body.extend_from_slice(&decode_body(&buf[..read])?),
@@ -2035,6 +2068,9 @@ pub fn chat_completion_streaming(
         let mut whole = decode_body(&body_rest)?;
         let mut buf = [0u8; 8192];
         loop {
+            stream
+                .set_read_timeout(Some(remaining(deadline)?))
+                .map_err(|e| e.to_string())?;
             let read = crate::process::read_retry_interrupted(&mut stream, &mut buf)
                 .map_err(|e| normalize_read_error(&e))?;
             if read == 0 {
@@ -2093,6 +2129,9 @@ pub fn chat_completion_streaming(
     )?;
     let mut buf = [0u8; 8192];
     while !saw_done {
+        stream
+            .set_read_timeout(Some(remaining(deadline)?))
+            .map_err(|e| e.to_string())?;
         let read = crate::process::read_retry_interrupted(&mut stream, &mut buf)
             .map_err(|e| normalize_read_error(&e))?;
         if read == 0 {
@@ -3404,6 +3443,108 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("application/json"));
+    }
+
+    #[test]
+    fn chat_completion_streaming_slow_drip_cannot_outlive_total_budget() {
+        use std::io::{Read, Write};
+        // ADR-231: the attempt timeout the planner clamps to
+        // the run deadline (ADR-065) is a total exchange
+        // budget on the synchronous path (ADR-184), but the
+        // streaming path set it as a per-read idle timeout:
+        // an endpoint dripping an SSE keepalive comment well
+        // inside every read window held the call (and the
+        // run past its deadline) for as long as it cared to
+        // drip. The server below answers one delta, then
+        // keepalives every 100 ms for ~3 s before [DONE];
+        // a 600 ms budget must end the call as a timeout
+        // near 600 ms, not succeed near 3 s.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).unwrap_or(0) == 1 {
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let length: usize = head
+                .lines()
+                .find_map(|l| {
+                    l.to_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            let mut body = vec![0u8; length];
+            let _ = stream.read_exact(&mut body);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+            );
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(100));
+                if stream.write_all(b": keepalive\n\n").is_err() {
+                    return;
+                }
+            }
+            let _ = stream.write_all(b"data: [DONE]\n\n");
+        });
+        let auth = RouterAuth::default();
+        let ctx = RequestContext::default();
+        let messages = [ChatMessage::user("hi")];
+        let mut deltas: Vec<String> = Vec::new();
+        let started = Instant::now();
+        let result = chat_completion_streaming(
+            "127.0.0.1",
+            port,
+            "/v1/chat/completions",
+            &auth,
+            &ctx,
+            "m",
+            &messages,
+            None,
+            None,
+            600,
+            &mut |text| deltas.push(text.to_string()),
+        );
+        let elapsed = started.elapsed();
+        let error = result.expect_err("a slow drip past the budget must fail closed");
+        assert!(
+            error.starts_with("read: timed out ("),
+            "timeout-class error, got: {error}"
+        );
+        assert_eq!(
+            deltas,
+            vec!["a".to_string()],
+            "the first delta still streamed"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_800),
+            "call outlived its 600 ms total budget: {elapsed:?}"
+        );
+        // A zero budget is stated, never an OS invalid-input
+        // error from a zero socket timeout.
+        let zero = chat_completion_streaming(
+            "127.0.0.1",
+            port,
+            "/v1/chat/completions",
+            &auth,
+            &ctx,
+            "m",
+            &messages,
+            None,
+            None,
+            0,
+            &mut |_| {},
+        )
+        .expect_err("zero budget must fail closed");
+        assert_eq!(zero, "read: timed out (zero timeout budget)");
     }
 
     #[test]
