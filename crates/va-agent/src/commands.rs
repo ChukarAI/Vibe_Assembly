@@ -392,18 +392,10 @@ fn read_plan_input(
     steps: Option<&str>,
     json: bool,
 ) -> Result<Vec<va_harness::agent_plan::PlanStepRecord>, ExitCode> {
-    let value: serde_json::Value = match (file, steps) {
+    let (text, source) = match (file, steps) {
         (Some(f), None) => {
             match va_core::router::read_operator_text(f, va_core::router::SOURCE_MAX_BYTES) {
-                Ok(text) => match serde_json::from_str(&text) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return Err(agent_error(
-                            &format!("plan file {} is not valid JSON: {e}", f.display()),
-                            json,
-                        ))
-                    }
-                },
+                Ok(text) => (text, format!("plan file {}", f.display())),
                 Err(e) => {
                     return Err(agent_error(
                         &format!("cannot read {}: {e}", f.display()),
@@ -412,15 +404,7 @@ fn read_plan_input(
                 }
             }
         }
-        (None, Some(s)) => match serde_json::from_str(s) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(agent_error(
-                    &format!("--steps is not valid JSON: {e}"),
-                    json,
-                ))
-            }
-        },
+        (None, Some(s)) => (s.to_string(), "--steps".to_string()),
         (Some(_), Some(_)) => {
             return Err(agent_error("pass exactly one of --file or --steps", json));
         }
@@ -428,6 +412,23 @@ fn read_plan_input(
             return Err(agent_error("pass --file <path> or --steps '<json>'", json));
         }
     };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(agent_error(
+                &format!("{source} is not valid JSON: {e}"),
+                json,
+            ))
+        }
+    };
+    // ADR-253: a repeated steps list or step field last-wins
+    // parsed, discarding the first plan written.
+    if va_core::router_client::has_duplicate_keys(&text) {
+        return Err(agent_error(
+            &format!("{source} repeats a field (duplicate JSON key); send each field once"),
+            json,
+        ));
+    }
     // A bare array is accepted as shorthand for {"steps": [...]}.
     let value = match &value {
         serde_json::Value::Array(_) => serde_json::json!({ "steps": value }),
@@ -4886,5 +4887,30 @@ mod tests {
         assert!(detail.contains("doctor --probe"), "{detail}");
         let (action, _) = doctor_next_action(std::slice::from_ref(&warn), Some(false));
         assert_eq!(action, "run_task");
+    }
+
+    #[test]
+    fn duplicate_keys_in_plan_input_fail_closed() {
+        // ADR-253: plan file / --steps parsed into a free-form
+        // value, so a repeated steps list or step task
+        // last-wins and the first plan written was discarded.
+        for dup in [
+            r#"{"steps":[{"role":"code","task":"safe"}],"steps":[{"role":"code","task":"swapped"}]}"#,
+            r#"{"steps":[{"role":"code","task":"safe","task":"swapped"}]}"#,
+            r#"[{"role":"code","task":"safe","t\u0061sk":"swapped"}]"#,
+        ] {
+            assert!(
+                read_plan_input(None, Some(dup), true).is_err(),
+                "duplicate plan parsed: {dup}"
+            );
+        }
+        let ok = read_plan_input(
+            None,
+            Some(r#"{"steps":[{"role":"code","task":"safe"}]}"#),
+            true,
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].task, "safe");
     }
 }

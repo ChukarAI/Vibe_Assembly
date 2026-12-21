@@ -3797,6 +3797,12 @@ struct CuPlan {
 fn parse_cu_plan(text: &str) -> Result<CuPlan, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("invalid plan JSON: {e}"))?;
+    // ADR-253: a repeated approved/actions/policy field
+    // last-wins parsed, so approval and the allowlist could
+    // be swapped by a second copy of the field.
+    if va_core::router_client::has_duplicate_keys(text) {
+        return Err("invalid plan JSON: duplicate JSON key; send each field once".to_string());
+    }
     let mut plan = CuPlan {
         target: TargetContext::default(),
         actions: Vec::new(),
@@ -4273,6 +4279,34 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cu_plan_tests {
+    use super::parse_cu_plan;
+
+    #[test]
+    fn duplicate_keys_in_cu_plan_fail_closed() {
+        // ADR-253: the plan object parsed into a free-form
+        // value, so a repeated field last-wins: approval,
+        // the action batch, and the policy allowlist could
+        // each be swapped by a second copy.
+        for dup in [
+            r#"{"actions":[],"approved":false,"approved":true}"#,
+            r#"{"actions":[],"actions":[],"approved":true}"#,
+            r#"{"actions":[],"policy":{"allowed_apps":["safe"],"allowed_apps":["evil"]}}"#,
+            r#"{"actions":[],"policy":{"app_modes":{"safe":"auto"},"app_modes":{"safe":"auto"}}}"#,
+            r#"[{"type":"wait","ms":1,"ms":2}]"#,
+        ] {
+            let err = match parse_cu_plan(dup) {
+                Ok(_) => panic!("duplicate plan parsed: {dup}"),
+                Err(e) => e,
+            };
+            assert!(err.contains("duplicate"), "{err}");
+        }
+        let ok = parse_cu_plan(r#"{"actions":[],"approved":false}"#).unwrap();
+        assert!(!ok.approved);
     }
 }
 
