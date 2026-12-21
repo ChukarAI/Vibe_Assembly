@@ -434,6 +434,12 @@ sync stays labelled beta and the bundle moves as a file.
   Targeted rerun 4/6, both failures transport, zero
   criterion_unmet. Release notes and this plan current to
   ADR-203.
+- **Wave 119, DONE (ADR-204):** hostile hunt on outbound HTTP
+  framing (request-head injection via credential/host/path,
+  bare IPv6 authority), provider base-URL parsers (desktop
+  duplicate delegated to va-core; userinfo/query/CRLF refuse),
+  and Router credential producers (whitespace tokens refused
+  whole, empty primary no longer masks an alias).
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

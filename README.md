@@ -1047,7 +1047,8 @@ with did-you-mean suggestions for close model/role/run names.
   only — `--router-token` / `--router-api-key` on the CLI,
   `router_token` / `router_api_key` over MCP — used for the run's model
   calls, never written to disk, logs, or the registry, never echoed back,
-  dropped at run end. Prefer env vars on shared machines: a CLI flag is
+  dropped at run end. A credential carrying whitespace or control
+  characters is refused whole, never sent mangled (ADR-204). Prefer env vars on shared machines: a CLI flag is
   visible in the process list. A keyless local Router needs no token.
 - A run streams events live (`--stream-jsonl` on the CLI,
   `stream_events: true` over MCP) and can be cancelled by id at the next

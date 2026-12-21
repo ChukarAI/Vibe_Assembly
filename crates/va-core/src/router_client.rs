@@ -468,6 +468,14 @@ impl RequestContext {
     }
 }
 
+/// Whether a credential may travel in a header value: non-empty
+/// with no whitespace or control characters (ADR-204). Anything
+/// else would inject header lines into the raw request head, so
+/// producers refuse it whole instead of sending a mangled form.
+fn usable_credential(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Optional authorization for the gateway.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouterAuth {
@@ -488,11 +496,17 @@ impl RouterAuth {
     }
 
     fn from_env_values(get: impl Fn(&str) -> Option<String>) -> Self {
+        // ADR-204: a credential carrying whitespace or controls
+        // would inject header lines into the raw HTTP request
+        // (the local-token rule, ADR-185, applied to the Router
+        // pair). It is refused whole, and an empty or unusable
+        // primary no longer masks a usable alias behind it.
         let pick = |keys: &[&str]| -> Option<String> {
-            keys.iter()
-                .find_map(|key| get(key))
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
+            keys.iter().find_map(|key| {
+                get(key)
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| usable_credential(value))
+            })
         };
         Self {
             bearer: pick(&[
@@ -521,7 +535,7 @@ impl RouterAuth {
         let from_legacy = legacy_token_path(workspace_root)
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map(|token| token.trim().to_string())
-            .filter(|token| !token.is_empty())
+            .filter(|token| usable_credential(token))
             .map(|token| Self {
                 bearer: Some(token),
                 api_key: None,
@@ -574,8 +588,11 @@ fn legacy_token_path(workspace_root: Option<&Path>) -> Option<PathBuf> {
         .into_iter()
         .filter(|path| path.is_file())
         .find(|path| {
+            // ADR-204: an unusable (whitespace/control-bearing)
+            // token file does not mask a later usable candidate,
+            // the same rule the empty-file case already had.
             std::fs::read_to_string(path)
-                .map(|token| !token.trim().is_empty())
+                .map(|token| usable_credential(token.trim()))
                 .unwrap_or(false)
         })
 }
@@ -806,6 +823,93 @@ pub(crate) fn http_request(
     )
 }
 
+/// `host:port` authority for dialing and the `Host:` header: a
+/// bare IPv6 literal is bracketed (ADR-204; `[::1]` already
+/// bracketed by the endpoint parsers stays as is).
+fn request_authority(host: &str, port: u16) -> String {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+/// Fail-closed request-head validation (ADR-204). The method is
+/// an uppercase token, the host a bare hostname/IP (bracketed or
+/// bare IPv6 must parse), the port non-zero, and the path
+/// absolute with no whitespace or controls. Error text never
+/// echoes the offending component: a header value or host may
+/// carry a credential, and errors reach doctor/logs.
+pub(crate) fn validate_request_head(
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<(), String> {
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') {
+        return Err("refusing HTTP request with a malformed method".to_string());
+    }
+    if port == 0 {
+        return Err("refusing HTTP request to port 0".to_string());
+    }
+    let bracketed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    let bare = bracketed.unwrap_or(host);
+    let host_ok = bracketed.is_none_or(|inside| inside.parse::<std::net::Ipv6Addr>().is_ok())
+        && !bare.is_empty()
+        && bare.len() <= 253
+        && !bare
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | '?' | '#'))
+        && (!bare.contains(':') || bare.parse::<std::net::Ipv6Addr>().is_ok());
+    if !host_ok {
+        return Err("refusing HTTP request with a malformed host".to_string());
+    }
+    if !path.starts_with('/') || path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("refusing HTTP request with a malformed path".to_string());
+    }
+    Ok(())
+}
+
+/// One header line, validated (ADR-204): token name, value with
+/// no CR/LF or other controls. The value is never echoed.
+pub(crate) fn validate_header(name: &str, value: &str) -> Result<(), String> {
+    let name_ok = !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        });
+    if !name_ok {
+        // The name itself is the hostile component; never echo it.
+        return Err("refusing HTTP request with a malformed header name".to_string());
+    }
+    if value.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "refusing HTTP request with a malformed {name} header"
+        ));
+    }
+    Ok(())
+}
+
 /// [`http_request`] plus the two extensions direct provider endpoints
 /// need: `extra_headers` appended after the auth and context headers (the
 /// Anthropic auth pair rides here), and `tls`, which routes the exchange
@@ -825,9 +929,20 @@ fn http_request_ex(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<(u16, BTreeMap<String, String>, String), String> {
+    // ADR-204: the request head is framed by interpolation, so
+    // every component is validated before any socket or WinHTTP
+    // handle exists. A hostile or typo'd host, path, method, or
+    // header (a provider key with a newline, a role/profile
+    // carrying CRLF) refuses here instead of injecting request
+    // or header lines; producers validate too, this is the
+    // boundary that cannot be bypassed.
+    validate_request_head(method, host, port, path)?;
     let mut headers: Vec<(String, String)> = auth.headers();
     headers.extend(ctx.headers());
     headers.extend(extra_headers.iter().cloned());
+    for (name, value) in &headers {
+        validate_header(name, value)?;
+    }
     if tls {
         // The TCP path adds Content-Type while framing the request head;
         // the WinHTTP header block needs it spelled out.
@@ -865,11 +980,12 @@ fn http_request_ex(
             .filter(|d| !d.is_zero())
             .ok_or_else(|| "read: timed out (total exchange budget exhausted)".to_string())
     };
-    let addr = format!("{host}:{port}")
+    let authority = request_authority(host, port);
+    let addr = authority
         .to_socket_addrs()
-        .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+        .map_err(|e| format!("resolve {authority}: {e}"))?
         .next()
-        .ok_or_else(|| format!("no address for {host}:{port}"))?;
+        .ok_or_else(|| format!("no address for {authority}"))?;
 
     let mut stream = TcpStream::connect_timeout(&addr, remaining(deadline)?)
         .map_err(|e| format!("connect: {e}"))?;
@@ -877,7 +993,7 @@ fn http_request_ex(
         .set_write_timeout(Some(remaining(deadline)?))
         .map_err(|e| e.to_string())?;
 
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n");
     for (k, v) in &headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -1742,12 +1858,19 @@ pub fn chat_completion_streaming(
     }
     let body = serde_json::to_string(&payload).map_err(|e| format!("encode request: {e}"))?;
     let timeout = Duration::from_millis(timeout_ms);
+    // ADR-204: the streaming path frames its own request head;
+    // it gets the same boundary validation as http_request_ex.
+    validate_request_head("POST", host, port, path)?;
+    for (name, value) in auth.headers().iter().chain(ctx.headers().iter()) {
+        validate_header(name, value)?;
+    }
 
-    let addr = format!("{host}:{port}")
+    let authority = request_authority(host, port);
+    let addr = authority
         .to_socket_addrs()
-        .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+        .map_err(|e| format!("resolve {authority}: {e}"))?
         .next()
-        .ok_or_else(|| format!("no address for {host}:{port}"))?;
+        .ok_or_else(|| format!("no address for {authority}"))?;
     let mut stream =
         TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect: {e}"))?;
     stream
@@ -1760,7 +1883,7 @@ pub fn chat_completion_streaming(
     let mut headers: Vec<(String, String)> = auth.headers();
     headers.extend(ctx.headers());
     headers.push(("Accept".to_string(), "text/event-stream".to_string()));
-    let mut req = format!("POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    let mut req = format!("POST {path} HTTP/1.1\r\nHost: {authority}\r\n");
     for (k, v) in &headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -2925,6 +3048,17 @@ pub fn fetch_v1_models_detailed_with_auth(
 /// route to, and anything malformed fails closed to `None`.
 pub fn parse_provider_base_url(base_url: &str) -> Option<(String, u16, String, bool)> {
     let trimmed = base_url.trim();
+    // ADR-204: the same hostile shapes the Router URL parser
+    // refuses (ADR-057) refuse here too. Userinfo would smuggle
+    // credentials into the host slot, a query/fragment would
+    // swallow the route appended after the prefix, and
+    // whitespace/controls would inject into the request head.
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#' | '\\'))
+    {
+        return None;
+    }
     let (rest, tls) = if let Some(rest) = trimmed.strip_prefix("https://") {
         (rest, true)
     } else {
@@ -2935,14 +3069,39 @@ pub fn parse_provider_base_url(base_url: &str) -> Option<(String, u16, String, b
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, String::new()),
     };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse::<u16>().ok()?),
-        None => (authority, if tls { 443 } else { 80 }),
-    };
-    if host.is_empty() || port == 0 {
+    if prefix.contains("//") {
         return None;
     }
-    Some((host.to_string(), port, prefix, tls))
+    // Bracketed IPv6 with or without a port; a bare IPv6 literal
+    // is ambiguous with the port separator and refuses, exactly
+    // as in the Router authority parser.
+    let (host, port) = if let Some(inside) = authority.strip_prefix('[') {
+        let (inside, after) = inside.split_once(']')?;
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let port = match after.strip_prefix(':') {
+            Some(p) => parse_router_port("provider base URL", p).ok()?,
+            None if after.is_empty() => {
+                if tls {
+                    443
+                } else {
+                    80
+                }
+            }
+            None => return None,
+        };
+        (format!("[{inside}]"), port)
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, p)) => (host, parse_router_port("provider base URL", p).ok()?),
+            None => (authority, if tls { 443 } else { 80 }),
+        };
+        // Reuse the Router host rule: no scheme/path/userinfo
+        // shapes, no unbracketed port in the host slot.
+        (validate_router_host("provider base URL", host).ok()?, port)
+    };
+    Some((host, port, prefix, tls))
 }
 
 /// Fetch the model catalogue of an arbitrary OpenAI-compatible provider
@@ -3835,6 +3994,110 @@ mod tests {
         assert_eq!(parse_provider_base_url("ftp://example.com/v1"), None);
         assert_eq!(parse_provider_base_url("garbage"), None);
         assert_eq!(parse_provider_base_url(""), None);
+        // ADR-204 hostile shapes: userinfo, query/fragment,
+        // whitespace/CRLF, backslash, empty prefix segments,
+        // signed/oversized ports, and bare IPv6 all refuse.
+        for bad in [
+            "http://user:pass@example.com/v1",
+            "http://user@example.com:1234/v1",
+            "http://example.com/v1?key=1",
+            "http://example.com/v1#frag",
+            "http://exam ple.com/v1",
+            "http://example.com/v1\r\nX-Injected: 1",
+            "http://example.com\\v1",
+            "http://example.com//v1",
+            "http://example.com:+1234/v1",
+            "http://example.com:99999/v1",
+            "http://::1/v1",
+            "http://[not-ipv6]:1234/v1",
+            "http://[::1]junk/v1",
+        ] {
+            assert_eq!(parse_provider_base_url(bad), None, "{bad:?}");
+        }
+        // Bracketed IPv6 parses with and without a port.
+        assert_eq!(
+            parse_provider_base_url("http://[::1]:1234/v1"),
+            Some(("[::1]".to_string(), 1234, "/v1".to_string(), false))
+        );
+        assert_eq!(
+            parse_provider_base_url("https://[::1]/v1"),
+            Some(("[::1]".to_string(), 443, "/v1".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn request_head_framing_refuses_injection_before_any_socket() {
+        // ADR-204: every interpolated component is validated.
+        assert_eq!(request_authority("::1", 20129), "[::1]:20129");
+        assert_eq!(request_authority("[::1]", 20129), "[::1]:20129");
+        assert_eq!(request_authority("127.0.0.1", 20128), "127.0.0.1:20128");
+        assert!(validate_request_head("GET", "127.0.0.1", 20128, "/v1/models").is_ok());
+        assert!(validate_request_head("POST", "::1", 20129, "/v1/chat/completions").is_ok());
+        for (method, host, port, path) in [
+            ("GET\r\nX: 1", "127.0.0.1", 20128, "/v1/models"),
+            ("get", "127.0.0.1", 20128, "/v1/models"),
+            ("GET", "evil.com\r\nX: 1", 20128, "/v1/models"),
+            ("GET", "user@evil.com", 20128, "/v1/models"),
+            ("GET", "evil.com/path", 20128, "/v1/models"),
+            ("GET", "[not-ipv6]", 20128, "/v1/models"),
+            ("GET", "127.0.0.1", 0, "/v1/models"),
+            ("GET", "127.0.0.1", 20128, "v1/models"),
+            ("GET", "127.0.0.1", 20128, "/v1/models HTTP/1.1\r\nX: 1"),
+        ] {
+            assert!(
+                validate_request_head(method, host, port, path).is_err(),
+                "{method:?} {host:?} {port} {path:?}"
+            );
+        }
+        assert!(validate_header("Authorization", "Bearer abc").is_ok());
+        for (name, value) in [
+            ("Authorization", "Bearer abc\r\nX-Injected: 1"),
+            ("X-API-Key", "abc\n"),
+            ("Bad Name", "abc"),
+            ("", "abc"),
+        ] {
+            let err = validate_header(name, value).unwrap_err();
+            assert!(!err.contains("abc"), "value never echoed: {err}");
+        }
+        // End to end at the boundary: a CRLF credential refuses
+        // as malformed, never as a connect attempt.
+        let auth = RouterAuth {
+            bearer: Some("abc\r\nX-Injected: 1".to_string()),
+            api_key: None,
+        };
+        let err = http_request(
+            "GET",
+            "127.0.0.1",
+            1,
+            "/v1/models",
+            &auth,
+            &RequestContext::default(),
+            None,
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(err.contains("malformed Authorization"), "{err}");
+    }
+
+    #[test]
+    fn router_credentials_refuse_whitespace_and_empty_never_masks_alias() {
+        // ADR-204: an empty or whitespace/control-bearing
+        // primary falls through to a usable alias; a credential
+        // with internal whitespace is refused whole.
+        let auth = RouterAuth::from_env_values(|key| match key {
+            "VIBE_ROUTER_TOKEN" => Some("  ".to_string()),
+            "VIBE_ROUTER_BEARER" => Some("alias-token".to_string()),
+            "VIBE_ROUTER_API_KEY" => Some("two words".to_string()),
+            "VIBE_ROUTER_KEY" => Some("fallback-key".to_string()),
+            _ => None,
+        });
+        assert_eq!(auth.bearer.as_deref(), Some("alias-token"));
+        assert_eq!(auth.api_key.as_deref(), Some("fallback-key"));
+        let auth = RouterAuth::from_env_values(|key| match key {
+            "VIBE_ROUTER_TOKEN" => Some("abc\r\nX-Injected: 1".to_string()),
+            _ => None,
+        });
+        assert_eq!(auth.bearer, None);
     }
 
     #[test]

@@ -22,6 +22,24 @@ pub struct HttpsResponse {
     pub body: String,
 }
 
+/// ADR-204: the WinHTTP header block is framed by
+/// interpolation too, and this transport is reachable without
+/// `http_request_ex` (provider model fetch), so the same
+/// request-head validation runs here before any handle exists.
+fn validate(
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(String, String)],
+) -> Result<(), String> {
+    crate::router_client::validate_request_head(method, host, port, path)?;
+    for (name, value) in headers {
+        crate::router_client::validate_header(name, value)?;
+    }
+    Ok(())
+}
+
 /// Perform one HTTPS request. `headers` are sent verbatim, in order.
 #[cfg(windows)]
 pub fn request(
@@ -33,20 +51,22 @@ pub fn request(
     body: &str,
     timeout_ms: u64,
 ) -> Result<HttpsResponse, String> {
+    validate(method, host, port, path, headers)?;
     imp::request(method, host, port, path, headers, body, timeout_ms)
 }
 
 /// Non-Windows builds have no in-tree TLS stack: fail closed.
 #[cfg(not(windows))]
 pub fn request(
-    _method: &str,
-    _host: &str,
-    _port: u16,
-    _path: &str,
-    _headers: &[(String, String)],
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(String, String)],
     _body: &str,
     _timeout_ms: u64,
 ) -> Result<HttpsResponse, String> {
+    validate(method, host, port, path, headers)?;
     Err("HTTPS direct endpoints are only supported on Windows builds".to_string())
 }
 

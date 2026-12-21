@@ -626,6 +626,13 @@ and the MCP-first agent binary.
   the task states its tests must pass they deterministically
   block completion. Exact-output lines demanding `label: `
   prefixes require the separator built in non-test code.
+- **Hostile-hunt hardening (ADR-204):** outbound HTTP request
+  heads validate every interpolated component before any socket
+  opens, so a credential, host, or path carrying CRLF refuses
+  instead of injecting header lines; custom-provider base URLs
+  refuse userinfo/query/fragment shapes on every surface (one
+  parser), and whitespace-bearing Router tokens are refused
+  whole instead of being sent mangled.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

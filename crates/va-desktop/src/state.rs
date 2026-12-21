@@ -2866,47 +2866,54 @@ fn probe_router_alive(endpoint: &str) -> bool {
 /// stays on the configured router instead of guessing a target.
 fn parse_local_target(endpoint: &str) -> Option<(String, u16)> {
     let trimmed = endpoint.trim();
+    // ADR-204: userinfo/query/fragment/whitespace shapes refuse
+    // instead of landing in the host slot, the port is decimal
+    // digits only, and a colon-bearing host must be bracketed
+    // IPv6 (a bare `::1:20129` is ambiguous with the port).
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#' | '\\'))
+    {
+        return None;
+    }
     let rest = trimmed
         .strip_prefix("http://")
         .unwrap_or(trimmed)
         .trim_end_matches('/');
-    let (host, port) = rest.rsplit_once(':')?;
-    if host.is_empty() || host.contains('/') {
+    if rest.contains('/') {
+        return None;
+    }
+    let (host, port) = if let Some(inside) = rest.strip_prefix('[') {
+        let (inside, after) = inside.split_once(']')?;
+        let port = after.strip_prefix(':')?;
+        (format!("[{inside}]"), port)
+    } else {
+        let (host, port) = rest.rsplit_once(':')?;
+        if host.contains(':') {
+            return None;
+        }
+        (host.to_string(), port)
+    };
+    if !va_core::local_node::usable_host(&host) {
+        return None;
+    }
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let port: u16 = port.parse().ok()?;
     if port == 0 {
         return None;
     }
-    Some((host.to_string(), port))
+    Some((host, port))
 }
 
 /// Parse a custom provider base URL into (host, port, path prefix, tls).
-/// Both schemes parse: http defaults to port 80 over the raw transport,
-/// https to 443 over WinHTTP (the caller fails closed on builds without
-/// it). Anything malformed fails closed to `None`. The path prefix (e.g.
-/// `/v1`) is preserved for the caller to append the wire format's route
-/// (`/chat/completions` or `/messages`) to.
+/// Delegates to the one va-core parser (ADR-204): the desktop
+/// copy had drifted from the model-fetch parser, and both
+/// accepted userinfo/query/CRLF shapes the Router URL parser
+/// refuses. One parser, one contract, on every surface.
 fn parse_direct_target(endpoint: &str) -> Option<(String, u16, String, bool)> {
-    let trimmed = endpoint.trim();
-    let (rest, tls) = if let Some(rest) = trimmed.strip_prefix("https://") {
-        (rest, true)
-    } else {
-        (trimmed.strip_prefix("http://")?, false)
-    };
-    let rest = rest.trim_end_matches('/');
-    let (authority, prefix) = match rest.split_once('/') {
-        Some((authority, path)) => (authority, format!("/{path}")),
-        None => (rest, String::new()),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse::<u16>().ok()?),
-        None => (authority, if tls { 443 } else { 80 }),
-    };
-    if host.is_empty() || port == 0 {
-        return None;
-    }
-    Some((host.to_string(), port, prefix, tls))
+    va_core::router_client::parse_provider_base_url(endpoint)
 }
 
 fn model_choices(root: &Path, current: &str) -> Vec<String> {
@@ -3054,6 +3061,16 @@ mod tests {
         assert_eq!(parse_local_target("http://host:99999"), None);
         assert_eq!(parse_local_target("http://:20129"), None);
         assert_eq!(parse_local_target("http://host/path:20129"), None);
+        // ADR-204: userinfo/query/CRLF and bare IPv6 refuse;
+        // bracketed IPv6 parses.
+        assert_eq!(parse_local_target("http://user@host:20129"), None);
+        assert_eq!(parse_local_target("http://host:20129?x=1"), None);
+        assert_eq!(parse_local_target("::1:20129"), None);
+        assert_eq!(parse_local_target("http://host:+20129"), None);
+        assert_eq!(
+            parse_local_target("http://[::1]:20129"),
+            Some(("[::1]".to_string(), 20129))
+        );
     }
 
     #[test]
