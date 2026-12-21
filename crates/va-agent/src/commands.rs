@@ -881,7 +881,11 @@ fn spawn_plain_resume_child() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let args = strip_auto_resume_flag(std::env::args().skip(1));
+    // ADR-225: replay the raw argv. `env::args()` panics on a
+    // non-UTF-8 argument, and a non-UTF-8 `--root` path is a
+    // legitimate invocation clap already accepted (PathBuf), so
+    // the retry spawn must not be the place it crashes.
+    let args = strip_auto_resume_flag(std::env::args_os().skip(1));
     std::process::Command::new(exe)
         .args(&args)
         .stdin(std::process::Stdio::null())
@@ -894,21 +898,35 @@ fn spawn_plain_resume_child() -> bool {
 /// Drop the `--auto-resume` flag (both `--auto-resume N` and
 /// `--auto-resume=N` spellings) from an argument list, so a spawned
 /// child replays the same invocation as a plain resume (ADR-038).
-/// Every other argument is passed through untouched, in order.
-fn strip_auto_resume_flag(args: impl IntoIterator<Item = String>) -> Vec<String> {
+/// Every other argument is passed through untouched, in order,
+/// byte for byte (ADR-225): arguments are `OsString`, never
+/// decoded, so a non-UTF-8 path survives the replay. Everything
+/// after a bare `--` is positional by clap's contract, so a run
+/// id literally spelled `--auto-resume` there is data, not the
+/// flag, and is kept (with the `--` itself).
+fn strip_auto_resume_flag(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
     let mut out = Vec::new();
     let mut skip_next = false;
+    let mut positional_only = false;
     for arg in args {
         if skip_next {
             skip_next = false;
             continue;
         }
-        if arg == "--auto-resume" {
-            skip_next = true;
-            continue;
-        }
-        if arg.starts_with("--auto-resume=") {
-            continue;
+        if !positional_only {
+            if arg == "--" {
+                positional_only = true;
+            } else if arg == "--auto-resume" {
+                skip_next = true;
+                continue;
+            } else if arg
+                .to_str()
+                .is_some_and(|text| text.starts_with("--auto-resume="))
+            {
+                continue;
+            }
         }
         out.push(arg);
     }
@@ -4072,22 +4090,70 @@ mod tests {
 
     #[test]
     fn strip_auto_resume_flag_drops_both_spellings() {
-        let args = ["agent", "resume", "run-1", "--auto-resume", "2", "--json"]
-            .iter()
-            .map(|s| s.to_string());
+        let os = |items: &[&str]| {
+            items
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            strip_auto_resume_flag(os(&[
+                "agent",
+                "resume",
+                "run-1",
+                "--auto-resume",
+                "2",
+                "--json"
+            ])),
+            os(&["agent", "resume", "run-1", "--json"])
+        );
+        assert_eq!(
+            strip_auto_resume_flag(os(&[
+                "resume",
+                "run-1",
+                "--auto-resume=3",
+                "--max-steps",
+                "5"
+            ])),
+            os(&["resume", "run-1", "--max-steps", "5"])
+        );
+        assert_eq!(
+            strip_auto_resume_flag(os(&["resume", "run-1"])),
+            os(&["resume", "run-1"])
+        );
+        // ADR-225: after a bare `--` the spelling is a positional
+        // run id, not the flag; it and the separator survive.
+        assert_eq!(
+            strip_auto_resume_flag(os(&["resume", "--auto-resume", "2", "--", "--auto-resume"])),
+            os(&["resume", "--", "--auto-resume"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_auto_resume_flag_keeps_non_utf8_arguments_byte_exact() {
+        // ADR-225: a non-UTF-8 `--root` path is accepted by clap
+        // (PathBuf); the auto-resume replay used `env::args()`,
+        // which panics on it. The strip must carry the bytes
+        // through untouched and still drop the flag.
+        use std::os::unix::ffi::OsStringExt;
+        let root = std::ffi::OsString::from_vec(b"/tmp/ws-\xff".to_vec());
+        let args = vec![
+            std::ffi::OsString::from("--root"),
+            root.clone(),
+            std::ffi::OsString::from("resume"),
+            std::ffi::OsString::from("run-1"),
+            std::ffi::OsString::from("--auto-resume=2"),
+        ];
         assert_eq!(
             strip_auto_resume_flag(args),
-            vec!["agent", "resume", "run-1", "--json"]
+            vec![
+                std::ffi::OsString::from("--root"),
+                root,
+                std::ffi::OsString::from("resume"),
+                std::ffi::OsString::from("run-1"),
+            ]
         );
-        let args = ["resume", "run-1", "--auto-resume=3", "--max-steps", "5"]
-            .iter()
-            .map(|s| s.to_string());
-        assert_eq!(
-            strip_auto_resume_flag(args),
-            vec!["resume", "run-1", "--max-steps", "5"]
-        );
-        let args = ["resume", "run-1"].iter().map(|s| s.to_string());
-        assert_eq!(strip_auto_resume_flag(args), vec!["resume", "run-1"]);
     }
 
     /// A minimal Parser around the real subcommand enum, so the
