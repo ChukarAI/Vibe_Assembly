@@ -541,6 +541,26 @@ macro_rules! va_eprintln {
     };
 }
 
+/// Detach `command` from this process's stdio (ADR-230):
+/// stdin, stdout, and stderr all null. For spawns whose
+/// output nobody reads — companion daemons started by
+/// `up`, the desktop's external-link opener, deadline
+/// `kill` helpers. Inheriting was never neutral: a daemon
+/// holding the MCP server's stdout pipe open kept the
+/// client waiting for an EOF that never came and wrote its
+/// logs into the protocol stream, one holding stdin read
+/// the operator's keystrokes or protocol frames, and one
+/// holding the terminal wrote over the CLI's own output
+/// long after `up` returned. Captured spawns state their
+/// pipes explicitly instead (the gate, `run_bounded`,
+/// doctor, eval checks); this is the shape for the rest.
+pub fn null_stdio(command: &mut Command) {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+}
+
 /// Prepare `command` for a non-interactive spawn whose output is captured
 /// through pipes: on Windows, suppress the console window a GUI parent
 /// would otherwise allocate for it. Never use this for a spawn whose
@@ -1161,6 +1181,48 @@ mod tests {
         let mut command = Command::new("git");
         quiet_command(&mut command);
         assert_eq!(command.get_program(), "git");
+    }
+
+    /// ADR-230: a detached spawn reads EOF, not this
+    /// process's stdin, and its output goes nowhere this
+    /// process's stdout can see. The parent half re-executes
+    /// this test binary with a piped stdin carrying a
+    /// marker; the child half runs `cat` detached and only
+    /// its own completion line may come back.
+    #[cfg(unix)]
+    #[test]
+    fn null_stdio_detaches_child_from_parent_streams() {
+        if std::env::var_os("VA_NULL_STDIO_PROBE").is_some() {
+            let mut command = Command::new("cat");
+            null_stdio(&mut command);
+            let status = command.status().unwrap();
+            println!("detached-done success={}", status.success());
+            return;
+        }
+        use std::io::Write as _;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process::tests::null_stdio_detaches_child_from_parent_streams",
+                "--nocapture",
+            ])
+            .env("VA_NULL_STDIO_PROBE", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"protocol-marker\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("detached-done success=true"), "{text}");
+        assert!(!text.contains("protocol-marker"), "{text}");
     }
 
     #[test]

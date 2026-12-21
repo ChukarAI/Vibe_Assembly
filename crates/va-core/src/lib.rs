@@ -48,9 +48,10 @@ pub use parser::{
     ActiveTask, QueueRow, Step, Ticket,
 };
 pub use process::{
-    child_env_value_allowed, child_path, env_allowlisted, git_command, quiet_command, run_bounded,
-    scrub_env, tool_not_found_remediation, tool_on_child_path, tool_shadow_on_child_path,
-    toolchain_bin_dirs, trusted_program, trusted_tool_on_child_path, BoundedOutput,
+    child_env_value_allowed, child_path, env_allowlisted, git_command, null_stdio, quiet_command,
+    run_bounded, scrub_env, tool_not_found_remediation, tool_on_child_path,
+    tool_shadow_on_child_path, toolchain_bin_dirs, trusted_program, trusted_tool_on_child_path,
+    BoundedOutput,
 };
 pub use prompts::Role;
 pub use router::{fetch_live_assignment, resolve_assignment, RoleAllocation, RouterAssignment};

@@ -1348,6 +1348,7 @@ fn kill_check_tree(child: &mut std::process::Child) {
         // back to killing the shell itself below.
         let killed = std::process::Command::new(va_core::trusted_program("kill"))
             .args(["-KILL", "--", &group])
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()

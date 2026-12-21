@@ -3563,11 +3563,15 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         let router_bin = installed_companion(root, "vibe-router");
         if let Some(bin) = router_bin {
             let prof = profile.unwrap_or("auto");
-            let _ = std::process::Command::new(bin)
-                .arg("serve")
-                .arg("--profile")
-                .arg(prof)
-                .spawn();
+            // ADR-230: a spawned daemon inherits nothing:
+            // holding this process's stdout/stderr/stdin it
+            // would write over the terminal after `up`
+            // returns, hold an MCP pipe open past EOF, and
+            // read keystrokes meant for the operator.
+            let mut companion = std::process::Command::new(bin);
+            companion.arg("serve").arg("--profile").arg(prof);
+            va_core::null_stdio(&mut companion);
+            let _ = companion.spawn();
 
             for _ in 0..25 {
                 std::thread::sleep(Duration::from_millis(100));
@@ -3808,6 +3812,7 @@ fn ensure_vibe_local(root: &Path) -> (Option<LocalNodeStatus>, bool) {
     if port != va_core::local_node::DEFAULT_LOCAL_PORT {
         command.arg("--port").arg(port.to_string());
     }
+    va_core::null_stdio(&mut command);
     if command.spawn().is_err() {
         return (None, false);
     }

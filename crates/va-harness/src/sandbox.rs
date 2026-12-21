@@ -298,6 +298,15 @@ impl SandboxExecutor {
             // the scrub above, or env_clear would wipe it.
             cmd.env("TMPDIR", "/tmp");
         }
+        // ADR-230: stdin is null, never inherited. This
+        // process's stdin is the MCP protocol pipe under the
+        // server, the operator's next chat line in the REPL,
+        // and the terminal in the CLI: a verification command
+        // reading stdin stole protocol frames or keystrokes,
+        // or hung on a prompt until the gate timeout. A gate
+        // command that needs input gets EOF, stated by its
+        // own failure, instead of somebody else's stream.
+        cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         // ADR-129: own process group on Unix, so a timeout can
@@ -659,6 +668,7 @@ fn kill_child_tree(child: &mut std::process::Child) {
         // back to killing the child itself below.
         let killed = std::process::Command::new(va_core::trusted_program("kill"))
             .args(["-KILL", "--", &group])
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -797,6 +807,53 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// ADR-230: a verification child must not inherit this
+    /// process's stdin. Under the MCP server that descriptor
+    /// is the protocol pipe, so a gate command reading stdin
+    /// (`cat`, an interactive test) stole JSON-RPC frames;
+    /// in chat it stole the operator's next line; on a
+    /// terminal it hung until the gate timeout. The parent
+    /// half re-executes this test binary with a piped stdin
+    /// carrying a marker: the child half runs `cat` through
+    /// the executor and the marker must never come back.
+    #[cfg(unix)]
+    #[test]
+    fn gate_child_cannot_read_parent_stdin() {
+        if std::env::var_os("VA_GATE_STDIN_PROBE").is_some() {
+            let temp = std::env::temp_dir();
+            let sandbox = SandboxExecutor::new(
+                SandboxConfig::default_for(&temp).with_timeout(Duration::from_secs(10)),
+            );
+            let res = sandbox.execute("cat", None).unwrap();
+            println!("gate-stdout=[{}] success={}", res.stdout, res.success);
+            return;
+        }
+        use std::io::Write as _;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandbox::tests::gate_child_cannot_read_parent_stdin",
+                "--nocapture",
+            ])
+            .env("VA_GATE_STDIN_PROBE", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"protocol-marker\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("gate-stdout=[] success=true"), "{text}");
+        assert!(!text.contains("protocol-marker"), "{text}");
     }
 
     #[test]

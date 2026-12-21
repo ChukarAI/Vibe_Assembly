@@ -1259,6 +1259,7 @@ fn open_external(url: &str) {
         if let Some(rundll32) = va_core::trusted_tool_on_child_path("rundll32") {
             let mut command = Command::new(rundll32);
             va_core::quiet_command(&mut command);
+            va_core::null_stdio(&mut command);
             let _ = command.args(["url.dll,FileProtocolHandler", url]).spawn();
         }
     }
@@ -1270,7 +1271,10 @@ fn open_external(url: &str) {
             "xdg-open"
         };
         if let Some(opener) = va_core::trusted_tool_on_child_path(opener) {
-            let _ = Command::new(opener).arg(url).spawn();
+            let mut command = Command::new(opener);
+            command.arg(url);
+            va_core::null_stdio(&mut command);
+            let _ = command.spawn();
         }
     }
 }
