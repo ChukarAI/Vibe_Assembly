@@ -4494,9 +4494,12 @@ mod edge_tests {
             path
         };
         let good = write_tool("good", "#!/bin/sh\necho 'rust-analyzer 0.0.0'\n");
+        // Generous deadline: the bound under test is the hang
+        // case below; a 5 s good-probe deadline flaked on the
+        // loaded linux-arm64 CI runner.
         assert!(probe_rust_analyzer_at(
             &good,
-            std::time::Duration::from_secs(5)
+            std::time::Duration::from_secs(30)
         ));
         let hang = write_tool("hang", "#!/bin/sh\nsleep 30\n");
         let started = std::time::Instant::now();
@@ -4514,7 +4517,7 @@ mod edge_tests {
         );
         assert!(!probe_rust_analyzer_at(
             &spew,
-            std::time::Duration::from_secs(5)
+            std::time::Duration::from_secs(30)
         ));
         let _ = std::fs::remove_dir_all(&base);
     }
