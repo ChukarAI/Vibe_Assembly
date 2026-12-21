@@ -1235,13 +1235,68 @@ pub mod x11 {
         (4 - (len % 4)) % 4
     }
 
-    impl Conn {
-        fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ComputerUseError> {
-            self.stream
-                .read_exact(buf)
-                .map_err(|e| fail(format!("X11 read failed: {e}")))
+    /// Read packets until the reply for `sequence`; X errors
+    /// fail closed, events and stale replies are discarded but
+    /// bounded (ADR-223): the per-read timeout alone let a
+    /// hostile or broken display trickle event packets forever
+    /// and hang the session, each read resetting the clock.
+    pub(crate) fn read_reply(
+        stream: &mut dyn Read,
+        sequence: u16,
+    ) -> Result<Vec<u8>, ComputerUseError> {
+        let mut discarded = 0usize;
+        loop {
+            if discarded > 1024 {
+                return Err(fail(
+                    "X11 display sent over 1024 packets without the awaited reply; failing closed",
+                ));
+            }
+            let mut head = [0u8; 32];
+            stream
+                .read_exact(&mut head)
+                .map_err(|e| fail(format!("X11 read failed: {e}")))?;
+            match head[0] {
+                0 => {
+                    return Err(fail(format!(
+                        "X11 error code {} (major opcode {}, minor {})",
+                        head[1],
+                        head[10],
+                        u16::from_le_bytes([head[8], head[9]])
+                    )));
+                }
+                1 => {
+                    let reply_sequence = u16::from_le_bytes([head[2], head[3]]);
+                    let extra =
+                        u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize * 4;
+                    // Bounded allocation (ADR-209): the length
+                    // is server-supplied; a hostile or broken
+                    // display must not make the client allocate
+                    // gigabytes before a byte arrives. The cap
+                    // matches bmp_encode's frame bound.
+                    if extra > 256 * 1024 * 1024 {
+                        return Err(fail(format!(
+                            "X11 reply claims {extra} extra bytes, over the 256 MiB bound; failing closed"
+                        )));
+                    }
+                    let mut body = vec![0u8; extra];
+                    if extra > 0 {
+                        stream
+                            .read_exact(&mut body)
+                            .map_err(|e| fail(format!("X11 read failed: {e}")))?;
+                    }
+                    if reply_sequence == sequence {
+                        let mut full = head.to_vec();
+                        full.extend_from_slice(&body);
+                        return Ok(full);
+                    }
+                    discarded += 1;
+                }
+                _ => discarded += 1,
+            }
         }
+    }
 
+    impl Conn {
         fn send(&mut self, request: &[u8]) -> Result<u16, ComputerUseError> {
             self.stream
                 .write_all(request)
@@ -1251,56 +1306,14 @@ pub mod x11 {
             Ok(self.sequence)
         }
 
-        /// Read packets until the reply for `sequence`; X errors
-        /// fail closed, events (our own injected input echoing to
-        /// other clients is not selected here) are discarded.
         fn reply(&mut self, sequence: u16) -> Result<Vec<u8>, ComputerUseError> {
-            loop {
-                let mut head = [0u8; 32];
-                self.read_exact(&mut head)?;
-                match head[0] {
-                    0 => {
-                        return Err(fail(format!(
-                            "X11 error code {} (major opcode {}, minor {})",
-                            head[1],
-                            head[10],
-                            u16::from_le_bytes([head[8], head[9]])
-                        )));
-                    }
-                    1 => {
-                        let reply_sequence = u16::from_le_bytes([head[2], head[3]]);
-                        let extra =
-                            u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize * 4;
-                        // Bounded allocation (ADR-209): the length
-                        // is server-supplied; a hostile or broken
-                        // display must not make the client allocate
-                        // gigabytes before a byte arrives. The cap
-                        // matches bmp_encode's frame bound.
-                        if extra > 256 * 1024 * 1024 {
-                            return Err(fail(format!(
-                                "X11 reply claims {extra} extra bytes, over the 256 MiB bound; failing closed"
-                            )));
-                        }
-                        let mut body = vec![0u8; extra];
-                        if extra > 0 {
-                            self.read_exact(&mut body)?;
-                        }
-                        if reply_sequence == sequence {
-                            let mut full = head.to_vec();
-                            full.extend_from_slice(&body);
-                            return Ok(full);
-                        }
-                    }
-                    _ => continue,
-                }
-            }
+            read_reply(&mut self.stream, sequence)
         }
 
         fn request_reply(&mut self, request: &[u8]) -> Result<Vec<u8>, ComputerUseError> {
             let sequence = self.send(request)?;
             self.reply(sequence)
         }
-
         fn intern_atom(&mut self, name: &str) -> Result<u32, ComputerUseError> {
             let mut request = vec![OP_INTERN_ATOM, 1];
             let length = (2 + (name.len() + pad4(name.len())) / 4) as u16;
@@ -1325,7 +1338,9 @@ pub mod x11 {
             request.extend_from_slice(&256u32.to_le_bytes()); // length (4-byte units)
             let reply = self.request_reply(&request).ok()?;
             let format = reply[1];
-            if format == 0 {
+            // ADR-223: only the wire formats exist; anything
+            // else mis-sizes the value slice below.
+            if !matches!(format, 8 | 16 | 32) {
                 return None;
             }
             let value_len =
@@ -1504,7 +1519,7 @@ pub mod x11 {
         home.is_absolute().then(|| home.join(".Xauthority"))
     }
 
-    fn xauthority_cookie(display: u32) -> Option<Vec<u8>> {
+    fn xauthority_cookie(display: u32, local: bool, addrs: &[std::net::IpAddr]) -> Option<Vec<u8>> {
         let path = xauthority_path_from(
             std::env::var_os("XAUTHORITY").as_deref(),
             std::env::var_os("HOME").as_deref(),
@@ -1516,6 +1531,28 @@ pub mod x11 {
         // reports length 0 to the old metadata check).
         let canonical = path.canonicalize().ok()?;
         let data = va_core::router::read_bounded_bytes(&canonical, 1024 * 1024).ok()?;
+        select_xauthority_cookie(&data, display, local, addrs)
+    }
+
+    /// Pick the cookie for exactly this display and transport
+    /// (ADR-223). The old match ignored family and address and
+    /// treated an empty display number as a wildcard, so the
+    /// first MIT-MAGIC-COOKIE-1 in the file, minted for a
+    /// different host or display, was presented to whatever
+    /// DISPLAY named, including a remote TCP server. Now the
+    /// number must match exactly and the entry must be
+    /// FamilyWild (65535), FamilyLocal (256) for the unix
+    /// socket, or FamilyInternet/Internet6 (0/6) whose address
+    /// is one of the resolved DISPLAY addresses. The local
+    /// hostname inside a FamilyLocal address is not checked
+    /// (no dependency-free hostname source); the socket itself
+    /// is local, so that entry class cannot leak off-box.
+    pub(crate) fn select_xauthority_cookie(
+        data: &[u8],
+        display: u32,
+        local: bool,
+        addrs: &[std::net::IpAddr],
+    ) -> Option<Vec<u8>> {
         let mut at = 0usize;
         let read_u16 = |data: &[u8], at: &mut usize| -> Option<usize> {
             let value = u16::from_be_bytes([*data.get(*at)?, *data.get(*at + 1)?]) as usize;
@@ -1529,14 +1566,21 @@ pub mod x11 {
             Some(bytes)
         };
         while at < data.len() {
-            let _family = read_u16(&data, &mut at)?;
-            let _address = read_bytes(&data, &mut at)?;
-            let number = read_bytes(&data, &mut at)?;
-            let name = read_bytes(&data, &mut at)?;
-            let cookie = read_bytes(&data, &mut at)?;
-            if name == b"MIT-MAGIC-COOKIE-1"
-                && (number == display.to_string().as_bytes() || number.is_empty())
-            {
+            let family = read_u16(data, &mut at)?;
+            let address = read_bytes(data, &mut at)?;
+            let number = read_bytes(data, &mut at)?;
+            let name = read_bytes(data, &mut at)?;
+            let cookie = read_bytes(data, &mut at)?;
+            if name != b"MIT-MAGIC-COOKIE-1" || number != display.to_string().as_bytes() {
+                continue;
+            }
+            let scoped = family == 65535
+                || (local && family == 256)
+                || addrs.iter().any(|addr| match addr {
+                    std::net::IpAddr::V4(ip) => family == 0 && address == ip.octets(),
+                    std::net::IpAddr::V6(ip) => family == 6 && address == ip.octets(),
+                });
+            if scoped {
                 return Some(cookie);
             }
         }
@@ -1558,28 +1602,78 @@ pub mod x11 {
         pub fn connect(display: &str) -> Result<Self, ComputerUseError> {
             let (host, number) = parse_display(display)
                 .ok_or_else(|| fail(format!("unparseable DISPLAY `{display}`; failing closed")))?;
-            let mut stream = if host.is_empty() || host == "unix" {
+            // ADR-223: bounded connect. TcpStream::connect
+            // waited out the OS SYN budget (minutes) on a
+            // black-holed DISPLAY host, and no write timeout
+            // existed at all, so a display that accepted and
+            // then stopped reading hung the session on the
+            // setup write. Resolve, try at most 8 addresses
+            // inside one 15 s deadline, and fail closed when
+            // either timeout cannot be armed. Name resolution
+            // itself is the std resolver and stays unbounded;
+            // everything after it is not.
+            let local = host.is_empty() || host == "unix";
+            let mut addrs: Vec<std::net::IpAddr> = Vec::new();
+            let mut stream = if local {
                 Stream::Unix(
                     UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).map_err(|e| {
                         fail(format!("cannot connect to X11 display {display}: {e}"))
                     })?,
                 )
             } else {
-                Stream::Tcp(
-                    std::net::TcpStream::connect((host.as_str(), 6000 + number as u16)).map_err(
-                        |e| fail(format!("cannot connect to X11 display {display}: {e}")),
-                    )?,
-                )
+                use std::net::ToSocketAddrs;
+                let port = 6000 + number as u16;
+                let resolved: Vec<std::net::SocketAddr> = (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map_err(|e| fail(format!("cannot resolve X11 display {display}: {e}")))?
+                    .take(8)
+                    .collect();
+                if resolved.is_empty() {
+                    return Err(fail(format!(
+                        "X11 display {display} resolved to no addresses; failing closed"
+                    )));
+                }
+                addrs = resolved.iter().map(|addr| addr.ip()).collect();
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                let mut last_error = None;
+                let mut connected = None;
+                for addr in &resolved {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match std::net::TcpStream::connect_timeout(addr, remaining) {
+                        Ok(tcp) => {
+                            connected = Some(tcp);
+                            break;
+                        }
+                        Err(e) => last_error = Some(e),
+                    }
+                }
+                Stream::Tcp(connected.ok_or_else(|| {
+                    fail(format!(
+                        "cannot connect to X11 display {display}: {}",
+                        last_error
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "connect deadline exceeded".to_string())
+                    ))
+                })?)
             };
-            match &stream {
-                Stream::Unix(s) => {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
-                }
-                Stream::Tcp(s) => {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
-                }
-            }
-            let cookie = xauthority_cookie(number);
+            let timeout = Some(Duration::from_secs(15));
+            let armed = match &stream {
+                Stream::Unix(s) => s
+                    .set_read_timeout(timeout)
+                    .and_then(|()| s.set_write_timeout(timeout)),
+                Stream::Tcp(s) => s
+                    .set_read_timeout(timeout)
+                    .and_then(|()| s.set_write_timeout(timeout)),
+            };
+            armed.map_err(|e| {
+                fail(format!(
+                    "cannot arm X11 socket timeouts for {display}: {e}; failing closed"
+                ))
+            })?;
+            let cookie = xauthority_cookie(number, local, &addrs);
             let (auth_name, auth_data): (&[u8], &[u8]) = match &cookie {
                 Some(cookie) => (b"MIT-MAGIC-COOKIE-1", cookie.as_slice()),
                 None => (b"", b""),
@@ -1986,6 +2080,76 @@ mod tests {
             super::x11::xauthority_path_from(None, Some(abs.as_os_str())),
             Some(abs.join(".Xauthority"))
         );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn xauthority_cookie_is_scoped_to_display_and_host() {
+        // ADR-223: family/address were ignored and an empty
+        // number was a wildcard, so another host's cookie was
+        // presented to a remote DISPLAY.
+        fn entry(family: u16, addr: &[u8], number: &[u8], cookie: &[u8]) -> Vec<u8> {
+            let mut out = family.to_be_bytes().to_vec();
+            for field in [addr, number, b"MIT-MAGIC-COOKIE-1".as_slice(), cookie] {
+                out.extend_from_slice(&(field.len() as u16).to_be_bytes());
+                out.extend_from_slice(field);
+            }
+            out
+        }
+        let remote = std::net::IpAddr::from([203, 0, 113, 7]);
+        let mut data = entry(0, &[192, 0, 2, 1], b"0", b"other-host");
+        data.extend(entry(0, &[203, 0, 113, 7], b"", b"empty-number"));
+        data.extend(entry(256, b"somehost", b"0", b"local-cookie"));
+        // Remote: only an exact internet entry for the
+        // resolved address counts; local/empty/other-host do not.
+        assert_eq!(
+            super::x11::select_xauthority_cookie(&data, 0, false, &[remote]),
+            None
+        );
+        let mut data2 = data.clone();
+        data2.extend(entry(0, &[203, 0, 113, 7], b"0", b"right-cookie"));
+        assert_eq!(
+            super::x11::select_xauthority_cookie(&data2, 0, false, &[remote]),
+            Some(b"right-cookie".to_vec())
+        );
+        // Wrong display number never matches.
+        assert_eq!(
+            super::x11::select_xauthority_cookie(&data2, 1, false, &[remote]),
+            None
+        );
+        // Unix socket: the FamilyLocal entry is the scoped one.
+        assert_eq!(
+            super::x11::select_xauthority_cookie(&data, 0, true, &[]),
+            Some(b"local-cookie".to_vec())
+        );
+        // FamilyWild matches any transport, exact number only.
+        let wild = entry(65535, b"", b"0", b"wild-cookie");
+        assert_eq!(
+            super::x11::select_xauthority_cookie(&wild, 0, false, &[remote]),
+            Some(b"wild-cookie".to_vec())
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn x11_reply_discards_are_bounded() {
+        // ADR-223: a display trickling event packets forever
+        // hung the session; each read reset the timeout.
+        let mut flood = Vec::new();
+        for _ in 0..1100 {
+            flood.extend_from_slice(&[2u8; 32]); // event packet
+        }
+        let mut cursor = std::io::Cursor::new(flood);
+        let err = super::x11::read_reply(&mut cursor, 1).unwrap_err();
+        assert!(format!("{err:?}").contains("1024"), "{err:?}");
+        // A reply after a few events still arrives.
+        let mut ok = vec![2u8; 64];
+        let mut reply = [0u8; 32];
+        reply[0] = 1;
+        reply[2..4].copy_from_slice(&7u16.to_le_bytes());
+        ok.extend_from_slice(&reply);
+        let mut cursor = std::io::Cursor::new(ok);
+        assert_eq!(super::x11::read_reply(&mut cursor, 7).unwrap().len(), 32);
     }
 
     #[test]
