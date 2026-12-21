@@ -630,6 +630,19 @@ impl Session {
             let value: serde_json::Value = serde_json::from_str(line).map_err(|e| {
                 SessionError::JsonlParseError(format!("session line is not JSON: {e}"))
             })?;
+            // ADR-251: this line parses through a free-form
+            // value first, so every repeated key last-wins
+            // before the typed node and its integrity hashes
+            // are checked: a first `id`/`kind`/content copy
+            // was invisible to the loader while a reader of
+            // the raw checkpoint saw it. A repeated key
+            // refuses the line, modern and legacy alike.
+            if crate::envelope::has_duplicate_keys(line) {
+                return Err(SessionError::JsonlParseError(
+                    "session line repeats a JSON object key (duplicate keys); refusing to load it"
+                        .to_string(),
+                ));
+            }
             let Some(object) = value.as_object() else {
                 return Err(SessionError::JsonlParseError(
                     "session line is not a JSON object; refusing to load it".to_string(),

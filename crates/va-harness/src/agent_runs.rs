@@ -32,6 +32,7 @@ use va_core::agent_roles::AgentLimits;
 use crate::agent_events::{AgentEvent, AgentEventKind};
 use crate::baseline::GateBaseline;
 use crate::engine::{BudgetKind, NextAction, StopReason};
+use crate::envelope::has_duplicate_keys;
 use crate::failure::FailureCategory;
 use crate::live_planner::RolePromptUsage;
 use crate::receipt::{
@@ -688,6 +689,14 @@ fn load_snapshot_store(root: &Path, path: &Path) -> (RunSnapshots, bool) {
     let Ok(data) = serde_json::from_str::<RunSnapshots>(&text) else {
         return (RunSnapshots::default(), true);
     };
+    // ADR-251: the file map last-wins a repeated path, so a
+    // second before-image silently replaced the first the
+    // diff (and any reader of the raw store) was shown.
+    // A repeated key is unreadable, exactly like an
+    // unparseable store: never diffed from, never overwritten.
+    if has_duplicate_keys(&text) {
+        return (RunSnapshots::default(), true);
+    }
     let total: usize = data
         .files
         .values()
@@ -1208,6 +1217,25 @@ pub fn load_record(root: &Path, run_id: &str) -> Result<RunRecord, AgentError> {
             "the record is corrupt; the run cannot be resumed from it",
         )
     })?;
+    // ADR-251: serde's derive rejects a repeated known
+    // scalar field, but the record's maps last-wins: a
+    // repeated `cost_by_role` role reset recorded spend
+    // (resume per-role caps read it) and a repeated
+    // `fallback_models` role swapped the sticky fallback a
+    // resume restores, with the first copy invisible to
+    // every reader of the raw record. A repeated key is
+    // corrupt, exactly as at the envelope/MCP/finder
+    // boundaries (ADR-242/245/248).
+    if has_duplicate_keys(&text) {
+        return Err(AgentError::new(
+            "run_record_corrupt",
+            format!(
+                "run record {run_id} repeats a JSON object key (duplicate keys); \
+                 the record is corrupt or was edited by hand"
+            ),
+            "the record is corrupt; the run cannot be resumed from it",
+        ));
+    }
     // The file name is the id every caller addressed
     // (ADR-182): a record naming another run used to load
     // as that run, so resume combined one run's checkpoint
@@ -1338,8 +1366,12 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             ));
         }
         match serde_json::from_str::<AgentEvent>(line) {
-            Ok(event) => events.push(event),
-            Err(_) => skipped += 1,
+            // ADR-251: a duplicate-key line last-wins its
+            // maps (a repeated model role swapped the
+            // recorded model); it is malformed, skipped and
+            // counted like any other corrupt line.
+            Ok(event) if !has_duplicate_keys(line) => events.push(event),
+            _ => skipped += 1,
         }
     }
     Ok((events, skipped))
@@ -4989,6 +5021,123 @@ mod tests {
 
         let meter7 = savings_meter(&root, Some(7), now);
         assert_eq!(meter7.entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_keys_in_recorded_run_files_fail_closed() {
+        // ADR-251: the recorded-run census ADR-242/245/248
+        // left open. Serde's derive rejects a repeated known
+        // scalar field, but the record's maps last-wins: a
+        // repeated role in `cost_by_role` reset recorded
+        // spend to the second copy (resume per-role caps read
+        // it), a repeated `fallback_models` role swapped the
+        // sticky fallback a resume restores, the snapshot
+        // store's file map swapped a before-image, an event
+        // line's model map swapped the recorded model, and
+        // the session checkpoint parses through a free-form
+        // value first, so even `id` last-wins before the
+        // integrity hashes are checked. Every recorded file
+        // a run owns now refuses a repeated key wholesale,
+        // exactly as the envelope/MCP/finder boundaries do.
+        let root = temp_root("duplicate-recorded-keys");
+        let mut record = RunRecord::new("run-dup", "task {\"coder\":1,\"coder\":2}", "code");
+        record.cost_by_role.insert("coder".to_string(), 900);
+        record
+            .fallback_models
+            .insert("code".to_string(), "fallback-model".to_string());
+        save_record(&root, &record).unwrap();
+        // Key-shaped text inside the task string is content.
+        assert_eq!(
+            load_record(&root, "run-dup").unwrap().cost_by_role["coder"],
+            900
+        );
+        let path = record_path(&root, "run-dup");
+        let clean = std::fs::read_to_string(&path).unwrap();
+        for (shape, edited) in [
+            (
+                "repeated cost role resets spend",
+                clean.replace("\"coder\": 900", "\"coder\": 900, \"coder\": 0"),
+            ),
+            (
+                "escaped spelling duplicates the cost role",
+                clean.replace("\"coder\": 900", "\"coder\": 900, \"cod\\u0065r\": 0"),
+            ),
+            (
+                "repeated fallback role swaps the model",
+                clean.replace(
+                    "\"code\": \"fallback-model\"",
+                    "\"code\": \"fallback-model\", \"code\": \"primary-model\"",
+                ),
+            ),
+        ] {
+            assert_ne!(edited, clean, "{shape}: fixture must edit the record");
+            std::fs::write(&path, &edited).unwrap();
+            let error = load_record(&root, "run-dup").unwrap_err();
+            assert_eq!(error.code, "run_record_corrupt", "{shape}");
+            assert!(
+                error.message.contains("duplicate"),
+                "{shape}: {}",
+                error.message
+            );
+        }
+        std::fs::write(&path, &clean).unwrap();
+        assert!(load_record(&root, "run-dup").is_ok());
+
+        // Snapshot store: a repeated file path is unreadable,
+        // never diffed from and never overwritten.
+        let snap_path = snapshots_path(&root, "run-dup");
+        std::fs::create_dir_all(snap_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &snap_path,
+            "{\"files\":{\"src/a.rs\":{\"before\":\"real\"},\"src/a.rs\":{\"before\":\"forged\"}}}",
+        )
+        .unwrap();
+        let (store, unreadable) = load_snapshot_store(&root, &snap_path);
+        assert!(unreadable && store.files.is_empty());
+        std::fs::write(
+            &snap_path,
+            "{\"files\":{\"src/a.rs\":{\"before\":\"real\"}}}",
+        )
+        .unwrap();
+        let (store, unreadable) = load_snapshot_store(&root, &snap_path);
+        assert!(!unreadable && store.files["src/a.rs"].before.as_deref() == Some("real"));
+
+        // Event log: a duplicate-key line is skipped and
+        // counted like any malformed line; the clean line
+        // beside it still replays.
+        let clean_event = AgentEvent::new(
+            "run-dup",
+            0,
+            1,
+            AgentEventKind::RunResumed {
+                from_step: 0,
+                reason: "again".to_string(),
+            },
+        )
+        .to_json_line();
+        let dup_event = "{\"run_id\":\"run-dup\",\"step\":0,\"at_ms\":1,\"type\":\"run_started\",\"task\":\"t\",\"mode\":\"code\",\"models\":{\"code\":\"m1\",\"code\":\"m2\"},\"max_steps\":1,\"max_cost_micros\":1,\"run_timeout_ms\":1}";
+        std::fs::write(
+            events_path(&root, "run-dup"),
+            format!("{clean_event}\n{dup_event}\n"),
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-dup").unwrap();
+        assert_eq!((events.len(), skipped), (1, 1));
+
+        // Session checkpoint: a repeated `id` refuses even
+        // when the surviving copy's hashes verify.
+        save_checkpoint_session(&root, "run-dup", &checkpoint_session()).unwrap();
+        assert!(load_checkpoint_session(&root, "run-dup").is_ok());
+        let raw = std::fs::read_to_string(session_path(&root, "run-dup")).unwrap();
+        let edited = raw.replacen("{\"id\":1,", "{\"id\":999,\"id\":1,", 1);
+        assert_ne!(edited, raw, "fixture must edit the checkpoint line");
+        std::fs::write(session_path(&root, "run-dup"), &edited).unwrap();
+        assert_eq!(
+            load_checkpoint_session(&root, "run-dup").unwrap_err().code,
+            "run_checkpoint_corrupt"
+        );
+        assert!(!has_usable_checkpoint(&root, "run-dup"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

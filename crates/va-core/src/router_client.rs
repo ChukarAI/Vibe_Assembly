@@ -1556,9 +1556,10 @@ fn provider_error_excerpt(value: &serde_json::Value) -> Option<String> {
 /// and key-shaped text inside a string value is content, never a
 /// key. Depth is capped where serde's own recursion limit sits.
 /// Shared with the envelope decoder (ADR-242), the MCP request
-/// boundary (ADR-245), and every provider payload this client
-/// parses (ADR-250): a repeated field must never last-wins
-/// away the first value sent.
+/// boundary (ADR-245), every provider payload this client
+/// parses (ADR-250), and the recorded run files (ADR-251):
+/// a repeated field must never last-wins away the first
+/// value sent.
 pub fn has_duplicate_keys(text: &str) -> bool {
     struct Scanner<'a> {
         bytes: &'a [u8],
@@ -1586,17 +1587,21 @@ pub fn has_duplicate_keys(text: &str) -> bool {
             match self.peek()? {
                 b'{' => {
                     self.pos += 1;
-                    let mut keys: Vec<String> = Vec::new();
+                    // Hashed, not a list scan (ADR-251):
+                    // recorded run files are MiB-scale, so a
+                    // wide object must not make the duplicate
+                    // check quadratic in its key count.
+                    let mut keys: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     if self.peek() == Some(b'}') {
                         self.pos += 1;
                         return Some(());
                     }
                     loop {
                         let key = self.string()?;
-                        if keys.contains(&key) {
+                        if !keys.insert(key) {
                             return None;
                         }
-                        keys.push(key);
                         if self.peek() != Some(b':') {
                             return None;
                         }
