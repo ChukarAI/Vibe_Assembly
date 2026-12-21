@@ -138,6 +138,128 @@ pub struct JsonRpcResponse {
     pub error: Option<Value>,
 }
 
+/// Largest accepted MCP request frame (ADR-219). Inline
+/// arguments are bounded far below this by their own caps
+/// (source files at 16 MiB, bundles passed by path), so a
+/// frame past it is a hostile or broken client, never a
+/// legitimate call.
+pub const MAX_MCP_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// One newline-delimited stdio frame, read with bounded
+/// memory (ADR-219).
+enum McpFrame {
+    /// A complete frame within the cap (newline stripped).
+    Line(Vec<u8>),
+    /// A frame past the cap: its bytes were drained and
+    /// discarded, never accumulated.
+    Oversize,
+}
+
+/// Read one frame from `reader`, accumulating at most `cap`
+/// bytes. Past the cap the rest of the frame is drained in
+/// fixed chunks so the next frame starts clean. `None` is a
+/// clean EOF with no partial frame; a partial final frame
+/// (no trailing newline) is returned as-is, matching the
+/// old `read_line` behaviour.
+fn read_mcp_frame<R: BufRead>(reader: &mut R, cap: usize) -> std::io::Result<Option<McpFrame>> {
+    let mut line: Vec<u8> = Vec::new();
+    let mut oversize = false;
+    let mut saw_any = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            // EOF.
+            if !saw_any {
+                return Ok(None);
+            }
+            return Ok(Some(if oversize {
+                McpFrame::Oversize
+            } else {
+                McpFrame::Line(line)
+            }));
+        }
+        saw_any = true;
+        let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+            Some(index) => (index, true),
+            None => (chunk.len(), false),
+        };
+        if !oversize {
+            if line.len() + take > cap {
+                oversize = true;
+                line = Vec::new();
+            } else {
+                line.extend_from_slice(&chunk[..take]);
+            }
+        }
+        reader.consume(take + usize::from(done));
+        if done {
+            return Ok(Some(if oversize {
+                McpFrame::Oversize
+            } else {
+                McpFrame::Line(line)
+            }));
+        }
+    }
+}
+
+/// The JSON-RPC error frame for a request that could not be
+/// read as one bounded UTF-8 line (ADR-219): `id` is null
+/// because the request's own id is exactly what could not be
+/// trusted or read.
+fn mcp_frame_error(code: i64, message: String) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "error": { "code": code, "message": message }
+    })
+    .to_string()
+}
+
+/// Serve MCP frames from `reader` to `writer` until EOF.
+/// A malformed frame (oversize, or not UTF-8) earns one
+/// error response and the server keeps serving: the old
+/// `read_line` loop accumulated an endless line without
+/// bound and exited the whole server on the first invalid
+/// UTF-8 byte (ADR-219).
+fn serve_mcp_frames<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    start: &Path,
+    cap: usize,
+) -> std::io::Result<()> {
+    while let Some(frame) = read_mcp_frame(reader, cap)? {
+        let response = match frame {
+            McpFrame::Oversize => Some(mcp_frame_error(
+                -32600,
+                format!(
+                    "Invalid request: frame exceeds the {cap}-byte MCP request cap; \
+                     send smaller arguments or pass large content by file path"
+                ),
+            )),
+            McpFrame::Line(bytes) => match std::str::from_utf8(&bytes) {
+                Ok(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        handle_mcp_request(trimmed, start)
+                    }
+                }
+                Err(_) => Some(mcp_frame_error(
+                    -32700,
+                    "Parse error: request frame is not valid UTF-8".to_string(),
+                )),
+            },
+        };
+        if let Some(resp) = response {
+            writer.write_all(resp.as_bytes())?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
 /// Run the stdio MCP server loop. `start` is the launch directory;
 /// the workspace is discovered from it on every call (ADR-165), so
 /// initialising the directory while the server runs needs no
@@ -146,20 +268,7 @@ pub fn run_mcp_server(start: &Path) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut handle = stdin.lock();
-    let mut line = String::new();
-
-    while handle.read_line(&mut line)? > 0 {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            if let Some(resp) = handle_mcp_request(trimmed, start) {
-                stdout.write_all(resp.as_bytes())?;
-                stdout.write_all(b"\n")?;
-                stdout.flush()?;
-            }
-        }
-        line.clear();
-    }
-    Ok(())
+    serve_mcp_frames(&mut handle, &mut stdout, start, MAX_MCP_REQUEST_BYTES)
 }
 
 /// The full tool catalog: every tool's complete description and
@@ -4194,6 +4303,59 @@ mod tests {
     // refused spuriously as "nested". (Same guard as va-harness; shared
     // via the crate root so the commands tests use the same lock.)
     use crate::TEST_RUN_GUARD as RUN_GUARD;
+
+    /// ADR-219: an oversize frame and a non-UTF-8 frame each
+    /// earn one error response with a null id, neither kills
+    /// the server nor swallows the next frame, and a frame
+    /// exactly at the cap is still served.
+    #[test]
+    fn mcp_stdio_framing_is_bounded_and_survives_bad_frames() {
+        let bare = mcp_bare_root("framing");
+        let ping = |id: u64| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"nope\"}}");
+        // Cap fits a ping frame plus its CRLF carriage return
+        // exactly, so the CRLF frame below sits on the cap.
+        let cap = ping(1).len() + 1;
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(ping(1).as_bytes());
+        input.push(b'\n');
+        // Oversize: drained, not accumulated, next frame clean.
+        input.extend_from_slice(&vec![b'x'; cap * 4]);
+        input.push(b'\n');
+        // Invalid UTF-8: one parse error, server lives.
+        input.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        // Blank lines stay silent; CRLF still parses.
+        input.extend_from_slice(b"\r\n");
+        input.extend_from_slice(ping(2).as_bytes());
+        input.extend_from_slice(b"\r\n");
+        // Partial final frame at EOF is still served.
+        input.extend_from_slice(ping(3).as_bytes());
+
+        let mut reader = std::io::Cursor::new(input);
+        let mut out: Vec<u8> = Vec::new();
+        serve_mcp_frames(&mut reader, &mut out, &bare, cap).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let responses: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 5, "responses: {text}");
+        assert_eq!(responses[0]["id"], 1);
+        assert_eq!(responses[0]["error"]["code"], -32601);
+        assert_eq!(responses[1]["id"], Value::Null);
+        assert_eq!(responses[1]["error"]["code"], -32600);
+        assert!(
+            responses[1]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cap"),
+            "oversize error names the cap: {text}"
+        );
+        assert_eq!(responses[2]["id"], Value::Null);
+        assert_eq!(responses[2]["error"]["code"], -32700);
+        assert_eq!(responses[3]["id"], 2);
+        assert_eq!(responses[4]["id"], 3);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
 
     #[test]
     fn test_mcp_initialize() {
