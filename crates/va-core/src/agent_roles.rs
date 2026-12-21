@@ -467,6 +467,13 @@ impl AgentRoles {
 pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("invalid {AGENT_ROLES_FILE}: {e}"))?;
+    // ADR-252: a repeated role/model/limit last-wins parsed,
+    // silently discarding the first assignment written.
+    if crate::router_client::has_duplicate_keys(text) {
+        return Err(format!(
+            "invalid {AGENT_ROLES_FILE}: duplicate JSON key; send each field once"
+        ));
+    }
     let obj = value
         .as_object()
         .ok_or_else(|| format!("invalid {AGENT_ROLES_FILE}: top level must be an object"))?;

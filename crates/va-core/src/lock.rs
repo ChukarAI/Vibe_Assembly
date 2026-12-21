@@ -338,8 +338,12 @@ pub fn publish_lock_file(path: &Path, payload: &serde_json::Value) -> std::io::R
 /// dropping a guard must never unlock somebody else's run.
 pub fn release_lock_file(path: &Path, token: &str) {
     if let Ok(Some(contents)) = read_lock_contents(path) {
+        // ADR-252: a repeated owner_token last-wins parsed,
+        // so a victim token followed by the caller's deleted
+        // the victim's lock; an ambiguous payload is not ours.
         let owned = serde_json::from_str::<serde_json::Value>(&contents)
             .ok()
+            .filter(|_| !crate::router_client::has_duplicate_keys(&contents))
             .and_then(|v| {
                 v.get("owner_token")
                     .and_then(|t| t.as_str())
@@ -383,6 +387,14 @@ pub fn claim_lock_file_if_unchanged(path: &Path, expected_contents: &str) -> boo
 fn parse_lock_info(contents: &str) -> Result<LockInfo, String> {
     let val: serde_json::Value = serde_json::from_str(contents)
         .map_err(|e| format!("lock payload is not valid JSON: {e}"))?;
+    // ADR-252: a repeated pid/holder/token last-wins parsed,
+    // so a live holder followed by a dead pid read as stale
+    // and stealable; the payload is malformed, never a holder.
+    if crate::router_client::has_duplicate_keys(contents) {
+        return Err(
+            "lock payload repeats a field (duplicate JSON key); send each field once".to_string(),
+        );
+    }
     let obj = val
         .as_object()
         .ok_or_else(|| "lock payload is not a JSON object".to_string())?;
@@ -837,5 +849,87 @@ mod tests {
         assert_eq!(iso8601_utc(0, 0), "1970-01-01T00:00:00.000Z");
         assert_eq!(iso8601_utc(951_782_400, 5), "2000-02-29T00:00:00.005Z");
         assert_eq!(iso8601_utc(1_798_761_600, 123), "2027-01-01T00:00:00.123Z");
+    }
+
+    #[test]
+    fn duplicate_keys_in_local_state_fail_closed() {
+        // ADR-252: local state files parsed into a free-form
+        // value (or a map) last-wins repeated keys, so the
+        // first value written was silently discarded.
+        let me = std::process::id();
+        // A live holder's pid followed by a dead one read as
+        // stale and stealable; an escaped spelling hid it.
+        for dup in [
+            format!(
+                r#"{{"pid":{me},"pid":999999,"holder":"live","acquired_at":"2026-01-01T00:00:00.000Z"}}"#
+            ),
+            format!(
+                r#"{{"pid":{me},"p\u0069d":999999,"holder":"live","acquired_at":"2026-01-01T00:00:00.000Z"}}"#
+            ),
+        ] {
+            let err = parse_lock_info(&dup).unwrap_err();
+            assert!(err.contains("duplicate"), "{err}");
+        }
+        // Release: a victim token followed by the caller's
+        // token deleted the victim's lock.
+        let dir = temp_root("dup-release");
+        let path = dir.join("held.lock");
+        fs::write(
+            &path,
+            r#"{"owner_token":"victim-token","owner_token":"caller-token"}"#,
+        )
+        .unwrap();
+        release_lock_file(&path, "caller-token");
+        assert!(path.exists(), "duplicate-token lock was released");
+        // Role map: a repeated model (and a repeated role)
+        // silently swapped the assignment.
+        for dup in [
+            r#"{"version":3,"roles":{"boss":{"model":"safe","model":"swapped"}}}"#,
+            r#"{"version":3,"roles":{"boss":{"model":"safe"},"boss":{"model":"swapped"}}}"#,
+        ] {
+            let err = crate::agent_roles::parse_agent_roles(dup).unwrap_err();
+            assert!(err.contains("duplicate"), "{err}");
+        }
+        // Local offer: declined followed by accepted (and a
+        // repeated endpoint) flipped the recorded answer.
+        for dup in [
+            r#"{"version":1,"state":"declined","state":"accepted","host":"127.0.0.1","port":11434}"#,
+            r#"{"version":1,"state":"accepted","host":"127.0.0.1","host":"evil.example","port":11434}"#,
+        ] {
+            let err = crate::local_node::parse_local_offer(dup).unwrap_err();
+            assert!(err.contains("duplicate"), "{err}");
+        }
+        // Model knowledge: repeated map keys (class, mode)
+        // last-wins inside the derive's BTreeMaps.
+        let knowledge = dir.join("model_knowledge.json");
+        for dup in [
+            r#"{"classes":{"fast":"f","fast":"g"},"mode_requirements":{"chat":{"primary_class":"fast","fallback_classes":[]}},"models":[]}"#,
+            r#"{"classes":{"fast":"f"},"mode_requirements":{"chat":{"primary_class":"fast","fallback_classes":[]},"chat":{"primary_class":"fast","fallback_classes":[]}},"models":[]}"#,
+        ] {
+            fs::write(&knowledge, dup).unwrap();
+            let err = crate::allocator::load_knowledge(&knowledge).unwrap_err();
+            assert!(err.contains("duplicate"), "{err}");
+        }
+        // Survivors: each field once, key-shaped text inside a
+        // string value stays content.
+        let ok = format!(
+            r#"{{"pid":{me},"holder":"\"pid\":999999","acquired_at":"2026-01-01T00:00:00.000Z"}}"#
+        );
+        assert_eq!(parse_lock_info(&ok).unwrap().pid, me);
+        assert!(crate::agent_roles::parse_agent_roles(
+            r#"{"version":3,"roles":{"boss":{"model":"safe"}}}"#
+        )
+        .is_ok());
+        assert!(crate::local_node::parse_local_offer(
+            r#"{"version":1,"state":"declined","host":"127.0.0.1","port":11434}"#
+        )
+        .is_ok());
+        fs::write(
+            &knowledge,
+            r#"{"classes":{"fast":"f"},"mode_requirements":{"chat":{"primary_class":"fast","fallback_classes":[]}},"models":[]}"#,
+        )
+        .unwrap();
+        assert!(crate::allocator::load_knowledge(&knowledge).is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

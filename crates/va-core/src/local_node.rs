@@ -613,6 +613,13 @@ pub fn load_local_offer(root: &Path) -> Result<Option<LocalOfferRecord>, String>
 pub fn parse_local_offer(text: &str) -> Result<LocalOfferRecord, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("invalid {LOCAL_OFFER_FILE}: {e}"))?;
+    // ADR-252: a repeated state/host/port last-wins parsed,
+    // so declined followed by accepted flipped the answer.
+    if crate::router_client::has_duplicate_keys(text) {
+        return Err(format!(
+            "invalid {LOCAL_OFFER_FILE}: duplicate JSON key; send each field once"
+        ));
+    }
     let obj = value
         .as_object()
         .ok_or_else(|| format!("invalid {LOCAL_OFFER_FILE}: top level must be an object"))?;

@@ -113,6 +113,15 @@ pub fn load_knowledge(root: &Path) -> Result<ModelKnowledge, String> {
         .map_err(|e| format!("Could not read {}: {}", p.display(), e))?;
     let mut knowledge: ModelKnowledge = serde_json::from_str(&content)
         .map_err(|e| format!("Could not parse {}: {}", p.display(), e))?;
+    // ADR-252: the derive rejects a repeated struct field,
+    // but repeated class/mode map keys last-wins inside the
+    // BTreeMaps, discarding the first entry written.
+    if crate::router_client::has_duplicate_keys(&content) {
+        return Err(format!(
+            "Invalid {}: duplicate JSON key; send each field once",
+            p.display()
+        ));
+    }
     validate_knowledge(&mut knowledge).map_err(|e| format!("Invalid {}: {}", p.display(), e))?;
     Ok(knowledge)
 }
