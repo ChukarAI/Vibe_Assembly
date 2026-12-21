@@ -49,6 +49,15 @@
 //!   (re-emit with only known fields); the planner spends one
 //!   denial re-prompt on it, then stops as `envelope_rejected`.
 //!
+//! Duplicate object keys anywhere in a live envelope refuse
+//! (ADR-242): `serde_json` keeps the last copy, so a repeated
+//! `patches`/`done`/patch-item field silently discarded the
+//! first value the model sent. An envelope-shaped duplicate
+//! poisons the whole reply (it is never discarded as prose so a
+//! trailing bare marker can win); a duplicate-key non-envelope
+//! example in prose is discarded exactly as before, and
+//! stringified-JSON repair never coerces a duplicate-key string.
+//!
 //! Recorded/legacy run JSON never passes through here: strictness
 //! and repair apply to live model envelopes only, so `runs show`
 //! / `runs diff` on old run files stay lenient.
@@ -402,6 +411,13 @@ const MAX_CANDIDATE_OBJECTS: usize = 32;
 pub fn parse_envelope_reply(kind: EnvelopeKind, text: &str) -> ReplyParse {
     let trimmed = text.trim();
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        // ADR-242: a duplicate key already lost its first value
+        // to last-wins parsing; which copy the model meant is
+        // unknowable, so the reply is unparseable and the
+        // JSON-repair re-prompt decides, never a guess.
+        if has_duplicate_keys(trimmed) {
+            return ReplyParse::Unparseable;
+        }
         return ReplyParse::Strict(value);
     }
     let spans = balanced_object_spans(trimmed);
@@ -423,6 +439,20 @@ pub fn parse_envelope_reply(kind: EnvelopeKind, text: &str) -> ReplyParse {
             discarded_objects += 1;
             continue;
         };
+        if has_duplicate_keys(&trimmed[start..end]) {
+            // ADR-242: an envelope-shaped duplicate poisons the
+            // reply. Discarding it as prose would let a trailing
+            // bare `done` marker win over the action envelope
+            // the model actually sent; a non-envelope example
+            // (unknown fields) is discarded exactly as before.
+            let mut judged = value.clone();
+            repair_envelope(kind, &mut judged);
+            if check_envelope(kind, &judged).is_ok() {
+                return ReplyParse::Unparseable;
+            }
+            discarded_objects += 1;
+            continue;
+        }
         // Candidacy is judged on a repaired clone so the
         // retained value reaches repair (and its event log)
         // exactly as sent.
@@ -472,7 +502,9 @@ pub fn parse_envelope_reply(kind: EnvelopeKind, text: &str) -> ReplyParse {
         if candidate_count > 0 {
             return ReplyParse::Unparseable;
         }
-        let Some(repaired) = closing_repair_candidate(kind, trimmed, last_span_end) else {
+        let ClosingRepairOutcome::Repaired(repaired) =
+            closing_repair_candidate(kind, trimmed, last_span_end)
+        else {
             return ReplyParse::Unparseable;
         };
         let mut detail = format!(
@@ -502,12 +534,21 @@ pub fn parse_envelope_reply(kind: EnvelopeKind, text: &str) -> ReplyParse {
     // only defect is the missing closer(s): ambiguous, never a
     // silent keep-the-first guess (ADR-217). Bare markers and
     // unjudgeable tails keep ADR-092 behaviour.
-    if let Some(competitor) = closing_repair_candidate(kind, trimmed, retained.end) {
-        let mut judged = competitor.value.clone();
-        repair_envelope(kind, &mut judged);
-        if is_action_bearing(&judged) {
+    match closing_repair_candidate(kind, trimmed, retained.end) {
+        ClosingRepairOutcome::Repaired(competitor) => {
+            let mut judged = competitor.value.clone();
+            repair_envelope(kind, &mut judged);
+            if is_action_bearing(&judged) {
+                return ReplyParse::Unparseable;
+            }
+        }
+        // ADR-242: a duplicate-key envelope trailing the
+        // retained candidate is a competing envelope whose
+        // fields already lost a copy; never keep the first.
+        ClosingRepairOutcome::AmbiguousDuplicate => {
             return ReplyParse::Unparseable;
         }
+        ClosingRepairOutcome::None => {}
     }
     let discarded_bytes = trimmed.len() - (retained.end - retained.start);
     let mut detail = match (retained.start > 0, retained.end < trimmed.len()) {
@@ -546,6 +587,15 @@ struct ClosingRepair {
     discarded_bytes: usize,
 }
 
+enum ClosingRepairOutcome {
+    Repaired(ClosingRepair),
+    /// The repair-parseable envelope carries duplicate keys
+    /// (ADR-242) and passes strict candidacy: ambiguous, never
+    /// a silent keep-the-first or discard-as-prose guess.
+    AmbiguousDuplicate,
+    None,
+}
+
 /// One bounded missing-closer repair (ADR-217): find the first
 /// `{` at or after `from`, scan its container stack (string-
 /// and escape-aware), and append the missing closers in stack
@@ -562,14 +612,17 @@ fn closing_repair_candidate(
     kind: EnvelopeKind,
     trimmed: &str,
     from: usize,
-) -> Option<ClosingRepair> {
+) -> ClosingRepairOutcome {
     // Discard one trailing fence line (``` on its own line).
     let body = match trimmed.strip_suffix("```") {
         Some(head) if head.ends_with('\n') => head.trim_end(),
         _ => trimmed,
     };
     let from = from.min(body.len());
-    let start = body[from..].find('{')? + from;
+    let Some(found) = body[from..].find('{') else {
+        return ClosingRepairOutcome::None;
+    };
+    let start = found + from;
     let text = &body[start..];
     let bytes = text.as_bytes();
     let mut stack: Vec<u8> = Vec::new();
@@ -590,43 +643,251 @@ fn closing_repair_candidate(
                 b'{' => {
                     stack.push(b'}');
                     if stack.len() > MAX_REPAIR_DEPTH {
-                        return None;
+                        return ClosingRepairOutcome::None;
                     }
                 }
                 b'[' => {
                     stack.push(b']');
                     if stack.len() > MAX_REPAIR_DEPTH {
-                        return None;
+                        return ClosingRepairOutcome::None;
                     }
                 }
-                b'}' | b']' if stack.pop() != Some(byte) => return None,
+                b'}' | b']' if stack.pop() != Some(byte) => return ClosingRepairOutcome::None,
                 _ => {}
             }
         }
     }
     if in_string || stack.is_empty() || stack.len() > MAX_MISSING_CLOSERS {
-        return None;
+        return ClosingRepairOutcome::None;
     }
     // Complete value boundary only: after `,` or `:` a member
     // is unfinished, after `{` or `[` appending closers would
     // invent an empty container the model never sent.
-    let last = bytes.iter().rev().find(|b| !b.is_ascii_whitespace())?;
+    let Some(last) = bytes.iter().rev().find(|b| !b.is_ascii_whitespace()) else {
+        return ClosingRepairOutcome::None;
+    };
     if matches!(last, b',' | b':' | b'{' | b'[') {
-        return None;
+        return ClosingRepairOutcome::None;
     }
     let closers: String = stack.iter().rev().map(|b| *b as char).collect();
-    let value: Value = serde_json::from_str(&format!("{text}{closers}")).ok()?;
+    let repaired_text = format!("{text}{closers}");
+    let Ok(value) = serde_json::from_str::<Value>(&repaired_text) else {
+        return ClosingRepairOutcome::None;
+    };
     let mut judged = value.clone();
     repair_envelope(kind, &mut judged);
     if check_envelope(kind, &judged).is_err() {
-        return None;
+        return ClosingRepairOutcome::None;
     }
-    Some(ClosingRepair {
+    if has_duplicate_keys(&repaired_text) {
+        return ClosingRepairOutcome::AmbiguousDuplicate;
+    }
+    ClosingRepairOutcome::Repaired(ClosingRepair {
         value,
         start,
         closers,
         discarded_bytes: trimmed.len() - text.len(),
     })
+}
+
+/// Parse a stringified-JSON field (ADR-084) only when it carries
+/// no duplicate object keys (ADR-242): last-wins parsing would
+/// silently drop the first copy of a repeated field, so a
+/// duplicate-key string stays uncoerced for rejection downstream
+/// instead of being repaired into a guessed value.
+fn parse_stringified_json(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    let value: Value = serde_json::from_str(trimmed).ok()?;
+    if has_duplicate_keys(trimmed) {
+        return None;
+    }
+    Some(value)
+}
+
+/// Whether any object in this JSON text repeats a key (ADR-242).
+/// Only called on text `serde_json` already parsed, so syntax is
+/// valid; anything unexpected still answers `true` (fail-closed).
+/// Keys compare decoded, so `"\u0064one"` duplicates `"done"`,
+/// and key-shaped text inside a string value is content, never a
+/// key. Depth is capped where serde's own recursion limit sits.
+fn has_duplicate_keys(text: &str) -> bool {
+    struct Scanner<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl Scanner<'_> {
+        fn skip_ws(&mut self) {
+            while self
+                .bytes
+                .get(self.pos)
+                .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                self.pos += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.bytes.get(self.pos).copied()
+        }
+        /// `None` is malformed-or-duplicate: both fail closed.
+        fn value(&mut self, depth: usize) -> Option<()> {
+            if depth > 128 {
+                return None;
+            }
+            match self.peek()? {
+                b'{' => {
+                    self.pos += 1;
+                    let mut keys: Vec<String> = Vec::new();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    loop {
+                        let key = self.string()?;
+                        if keys.contains(&key) {
+                            return None;
+                        }
+                        keys.push(key);
+                        if self.peek() != Some(b':') {
+                            return None;
+                        }
+                        self.pos += 1;
+                        self.value(depth + 1)?;
+                        match self.peek()? {
+                            b',' => self.pos += 1,
+                            b'}' => {
+                                self.pos += 1;
+                                return Some(());
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    loop {
+                        self.value(depth + 1)?;
+                        match self.peek()? {
+                            b',' => self.pos += 1,
+                            b']' => {
+                                self.pos += 1;
+                                return Some(());
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                b'"' => self.skip_string(),
+                _ => {
+                    // Number / true / false / null: consume to a
+                    // structural delimiter; serde already judged
+                    // the literal itself.
+                    let start = self.pos;
+                    while self.bytes.get(self.pos).is_some_and(|b| {
+                        !matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+                    }) {
+                        self.pos += 1;
+                    }
+                    (self.pos > start).then_some(())
+                }
+            }
+        }
+        /// A value string is content: scan past it without
+        /// decoding or allocating (a replacement body can be
+        /// large); only keys are decoded for comparison.
+        fn skip_string(&mut self) -> Option<()> {
+            if self.peek() != Some(b'"') {
+                return None;
+            }
+            self.pos += 1;
+            loop {
+                match *self.bytes.get(self.pos)? {
+                    b'"' => {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    b'\\' => self.pos += 2,
+                    _ => self.pos += 1,
+                }
+            }
+        }
+        fn string(&mut self) -> Option<String> {
+            if self.peek() != Some(b'"') {
+                return None;
+            }
+            self.pos += 1;
+            let mut out = String::new();
+            loop {
+                let byte = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match byte {
+                    b'"' => return Some(out),
+                    b'\\' => {
+                        let esc = *self.bytes.get(self.pos)?;
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{8}'),
+                            b'f' => out.push('\u{c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => out.push(self.unicode_escape()?),
+                            _ => return None,
+                        }
+                    }
+                    _ => {
+                        // Copy one whole UTF-8 scalar; the input
+                        // is a `&str` serde already accepted.
+                        let rest = std::str::from_utf8(&self.bytes[self.pos - 1..]).ok()?;
+                        let ch = rest.chars().next()?;
+                        out.push(ch);
+                        self.pos += ch.len_utf8() - 1;
+                    }
+                }
+            }
+        }
+        fn hex4(&mut self) -> Option<u32> {
+            let digits = self.bytes.get(self.pos..self.pos + 4)?;
+            let mut value = 0u32;
+            for digit in digits {
+                value = value * 16 + (*digit as char).to_digit(16)?;
+            }
+            self.pos += 4;
+            Some(value)
+        }
+        fn unicode_escape(&mut self) -> Option<char> {
+            let first = self.hex4()?;
+            if (0xd800..0xdc00).contains(&first) {
+                // High surrogate: only a following \uDC00..\uDFFF
+                // completes it; serde rejects lone surrogates, so
+                // anything else here is fail-closed `None`.
+                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u".as_slice()) {
+                    return None;
+                }
+                self.pos += 2;
+                let second = self.hex4()?;
+                if !(0xdc00..0xe000).contains(&second) {
+                    return None;
+                }
+                let scalar = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+                char::from_u32(scalar)
+            } else {
+                char::from_u32(first)
+            }
+        }
+    }
+    let mut scanner = Scanner {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    scanner.value(0).is_none() || scanner.peek().is_some()
 }
 
 /// Balanced top-level `{…}` spans, in order. String- and
@@ -729,7 +990,7 @@ pub fn repair_envelope(kind: EnvelopeKind, value: &mut Value) -> Vec<InputRepair
     // string containing the object. Only an object/array result
     // is a repair; a string containing a scalar stays a string.
     if let Value::String(text) = value {
-        if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+        if let Some(parsed) = parse_stringified_json(text) {
             if parsed.is_object() || parsed.is_array() {
                 *value = parsed;
                 repairs.push(InputRepair {
@@ -812,7 +1073,7 @@ fn repair_value(slot: &mut Value, spec: &FieldSpec, path: &str, repairs: &mut Ve
         }
         FieldKind::Object => {
             if let Value::String(text) = slot {
-                if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+                if let Some(parsed) = parse_stringified_json(text) {
                     if parsed.is_object() {
                         *slot = parsed;
                         repairs.push(InputRepair {
@@ -846,7 +1107,7 @@ fn repair_value(slot: &mut Value, spec: &FieldSpec, path: &str, repairs: &mut Ve
                 });
             }
             if let Value::String(text) = slot {
-                if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+                if let Some(parsed) = parse_stringified_json(text) {
                     if parsed.is_array() {
                         *slot = parsed;
                         repairs.push(InputRepair {
@@ -899,7 +1160,7 @@ fn repair_value(slot: &mut Value, spec: &FieldSpec, path: &str, repairs: &mut Ve
                     // `targets` entries sent as strings).
                     if !spec.children.is_empty() {
                         if let Value::String(text) = item {
-                            if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+                            if let Some(parsed) = parse_stringified_json(text) {
                                 if parsed.is_object() {
                                     *item = parsed;
                                     repairs.push(InputRepair {
@@ -1405,6 +1666,76 @@ mod tests {
             panic!("bare trailing marker must not compete");
         };
         assert_eq!(extraction.value["done"], json!(false));
+    }
+
+    #[test]
+    fn duplicate_envelope_keys_fail_closed_never_last_wins() {
+        // ADR-242: serde_json keeps the last duplicate key, so a
+        // weak model repeating a field silently discarded the
+        // first value: patches replaced by a later empty list,
+        // `done` flipped, a patch item's replacement swapped.
+        // Every envelope path refuses instead of guessing which
+        // copy the model meant; the JSON-repair re-prompt decides.
+        for reply in [
+            // Strict whole reply, top-level and nested, escaped
+            // spelling of the same key, identical values included.
+            r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}],"patches":[],"done":false}"#,
+            r#"{"done":true,"done":true}"#,
+            r#"{"patches":[{"file":"a.rs","file":"b.rs","target_hash":"1A2B","replacement":"x"}],"done":false}"#,
+            "{\"done\":false,\"\\u0064one\":true}",
+            // Extraction: a duplicate-key action envelope must not
+            // be discarded as prose so a trailing bare marker wins.
+            concat!(
+                r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}],"patches":[],"done":false}"#,
+                "\n{\"done\":true}"
+            ),
+            // Closing repair must not launder duplicates either,
+            // alone or trailing a retained valid envelope.
+            r#"{"done":false,"done":true"#,
+            concat!(
+                r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}],"done":false}"#,
+                "\n",
+                r#"{"patches":[{"file":"b.rs","target_hash":"3C4D","replacement":"y"}],"patches":[],"done":false"#
+            ),
+        ] {
+            assert_eq!(
+                parse_envelope_reply(EnvelopeKind::CodePatch, reply),
+                ReplyParse::Unparseable,
+                "must reject: {reply}"
+            );
+        }
+        // A duplicate-key non-envelope example in prose is still
+        // discarded as before; only envelope-shaped ambiguity
+        // poisons the reply.
+        let reply = concat!(
+            r#"example {"thought":"a","thought":"b"} "#,
+            r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"x"}],"done":false}"#
+        );
+        let ReplyParse::Extracted(extraction) =
+            parse_envelope_reply(EnvelopeKind::CodePatch, reply)
+        else {
+            panic!("non-envelope duplicate example must not poison");
+        };
+        assert_eq!(extraction.value["patches"][0]["file"], json!("a.rs"));
+        // Braces and repeated key shapes inside a replacement
+        // string are content, never keys.
+        assert!(matches!(
+            parse_envelope_reply(
+                EnvelopeKind::CodePatch,
+                r#"{"patches":[{"file":"a.rs","target_hash":"1A2B","replacement":"{\"done\":true,\"done\":false}"}],"done":false}"#
+            ),
+            ReplyParse::Strict(_)
+        ));
+        // Stringified JSON repair refuses duplicates the same
+        // way: the string stays uncoerced for rejection instead
+        // of last-wins parsing.
+        let mut value = json!({
+            "patches": "[{\"file\":\"a.rs\",\"file\":\"b.rs\",\"target_hash\":\"1A2B\",\"replacement\":\"x\"}]",
+            "done": false
+        });
+        let repairs = repair_envelope(EnvelopeKind::CodePatch, &mut value);
+        assert!(value["patches"].is_string(), "value: {value}");
+        assert!(repairs.is_empty(), "repairs: {repairs:?}");
     }
 
     #[test]
