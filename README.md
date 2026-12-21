@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1318 tests in the workspace (1316 passing locally; the 2
+**Current status:** 1320 tests in the workspace (1318 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -605,7 +605,8 @@ Common environment variables:
 | `VIBE_ROUTER_MODELS_TIMEOUT_MS` | Timeout for the `GET /v1/models` catalogue fetch, whole milliseconds `100..=30000` (default `900`); raise it for a slow or non-local Router. `--models-timeout-ms` on `agent doctor` / `agent models` (and MCP `models_timeout_ms`) wins over it |
 | `VIBE_ROUTER_TOKEN` / `VIBE_ROUTER_BEARER` / `NINEROUTER_API_KEY` | Router bearer credentials (environment-first) |
 | `VIBE_ROUTER_API_KEY` / `VIBE_ROUTER_KEY` | Router API-key credentials (environment-first) |
-| `VIBE_MODE` / `VIBE_LANG` / `VIBE_MODEL` | Initial desktop selectors (CLI and TUI use flags) |
+| `VIBE_MODE` / `VIBE_LANG` / `VIBE_MODEL` | Initial desktop selectors (CLI and TUI use flags); malformed or non-UTF8 values refuse at launch naming the variable |
+| `VIBE_WORKSPACE` | Desktop checkout root; when set it is the only checkout considered, never a silent fallthrough to the launch directory |
 | `VIBE_ASSEMBLY_PROFILE` | Force `auto`, `vps`, `portable`, or `workstation`; a malformed value is named in `profile` output (`profile_env_error`, exit 2), never silently auto |
 | `VIBE_ASSEMBLY_EDIT_FORMAT` | Edit-format opt-in `block`, `whole_file`, or `hashline`; a malformed value refuses the run/eval before any spend |
 | `VIBE_RUST_ANALYZER_TIMEOUT_MS` | rust-analyzer graph timeout `0..=600000` ms (`0` disables); a malformed value disables the attempt with the reason stated |
@@ -1105,7 +1106,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1318 tests (1316 passing locally; 2 pre-existing sandbox
+Current workspace: **1320 tests (1318 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

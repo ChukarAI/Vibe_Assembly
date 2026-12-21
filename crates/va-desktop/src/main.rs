@@ -114,6 +114,43 @@ fn set_once<T>(slot: &mut Option<T>, value: T, option: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// A model id from flag or environment (ADR-208): trimmed,
+/// non-empty, no whitespace/control, bounded. A spaced or
+/// control-bearing value used to ride into VIBE_MODEL and
+/// the catalogue as a model that cannot exist.
+fn validate_model_id(value: &str, source: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "{source}: model id must be one token of at most 512 chars"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Environment selector (ADR-208): absent/blank is unset; a
+/// non-UTF8 value is an error naming the variable, never a
+/// silent default (the ADR-185 rule for invalid values,
+/// extended to undecodable ones).
+fn env_selector_value(
+    name: &str,
+    value: Option<&std::ffi::OsStr>,
+) -> Result<Option<String>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(text) = value.to_str() else {
+        return Err(format!("{name} is set to a non-UTF8 value"));
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(text.to_string()))
+}
+
 /// Parse desktop arguments fail-closed (ADR-185). The old parser
 /// silently defaulted an invalid `--mode`/`--lang` to Code/Auto,
 /// let a second root or repeated option overwrite the first, let
@@ -200,6 +237,7 @@ fn parse_desktop_args(
             }
             "--model" => {
                 let value = text_value(take_value(&mut args)?, "--model")?;
+                let value = validate_model_id(&value, "--model")?;
                 set_once(&mut parsed.model, value, "--model")?;
             }
             other if other.starts_with('-') && other != "-" => {
@@ -264,7 +302,13 @@ fn main() {
     // VIBE_MODE/VIBE_LANG is an error naming the variable, never a
     // silent default to Code/Auto. Empty counts as unset.
     let env_selector = |name: &str| -> Option<String> {
-        std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+        match env_selector_value(name, std::env::var_os(name).as_deref()) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("vibe-assembly-desktop: {error}\nTry '--help' for usage.");
+                std::process::exit(2);
+            }
+        }
     };
     let mode = match args.mode {
         Some(mode) => mode,
@@ -304,11 +348,16 @@ fn main() {
         return;
     }
 
-    let model = args
-        .model
-        .clone()
-        .or_else(|| env_selector("VIBE_MODEL"))
-        .unwrap_or_else(|| "auto-combo".to_string());
+    let model = match args.model.clone() {
+        Some(model) => model,
+        None => match env_selector("VIBE_MODEL") {
+            Some(value) => validate_model_id(&value, "VIBE_MODEL").unwrap_or_else(|error| {
+                eprintln!("vibe-assembly-desktop: {error}\nTry '--help' for usage.");
+                std::process::exit(2);
+            }),
+            None => "auto-combo".to_string(),
+        },
+    };
 
     let start = args
         .start
@@ -453,6 +502,35 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<std::ffi::OsString> {
         values.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    #[test]
+    fn desktop_env_selector_and_model_id_fail_closed() {
+        use std::ffi::OsStr;
+        assert_eq!(env_selector_value("VIBE_MODE", None).unwrap(), None);
+        assert_eq!(
+            env_selector_value("VIBE_MODE", Some(OsStr::new(" "))).unwrap(),
+            None
+        );
+        assert_eq!(
+            env_selector_value("VIBE_MODE", Some(OsStr::new("chat"))).unwrap(),
+            Some("chat".to_string())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let err =
+                env_selector_value("VIBE_MODE", Some(OsStr::from_bytes(&[0xff]))).unwrap_err();
+            assert!(err.contains("VIBE_MODE"), "{err}");
+        }
+        assert_eq!(
+            validate_model_id(" qwen/qwen4-35b-a3b ", "VIBE_MODEL").unwrap(),
+            "qwen/qwen4-35b-a3b"
+        );
+        for bad in ["", "a b", "a\nb", "a\u{1b}b"] {
+            assert!(validate_model_id(bad, "--model").is_err(), "{bad:?}");
+        }
+        assert!(parse_desktop_args(args(&["--model", "a b"])).is_err());
     }
 
     #[test]

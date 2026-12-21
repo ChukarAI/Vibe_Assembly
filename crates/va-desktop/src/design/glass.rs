@@ -25,7 +25,8 @@ use gpui::{
 };
 use va_core::local_node::{
     load_local_offer, local_health_label, local_offer_decision, local_tier_statement,
-    save_local_offer, LocalNodeStatus, LocalOfferDecision, LocalOfferRecord, LocalOfferState,
+    save_local_offer, usable_host, LocalNodeStatus, LocalOfferDecision, LocalOfferRecord,
+    LocalOfferState,
 };
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort, SurfaceMode};
 use va_core::router_client::{GatewayModel, WireFormat};
@@ -743,30 +744,80 @@ fn hint(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> Any
 
 // A bare launch opens Liquid Glass, so the day/night choice outlives the
 // window. One small key=value file keeps it honest without new dependencies.
+/// Preferences path from APPDATA (ADR-208): only an
+/// absolute, non-blank base counts. An empty or relative
+/// APPDATA used to put preferences.conf under the launch
+/// directory, so a stranger checkout could seed theme,
+/// providers (with API keys), workspaces, and a local-offer
+/// record the app then trusted.
+fn preferences_path_from(appdata: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let base = PathBuf::from(appdata?);
+    if !base.is_absolute() {
+        return None;
+    }
+    Some(base.join("Vibe Assembly").join("preferences.conf"))
+}
+
 fn preferences_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .map(|base| base.join("Vibe Assembly").join("preferences.conf"))
+    preferences_path_from(std::env::var_os("APPDATA").as_deref())
+}
+
+/// Largest preferences file read or rewritten. Providers
+/// and workspaces JSON ride in it, so the cap is generous;
+/// past it the file is not ours to trust or to destroy.
+const PREFERENCES_MAX_BYTES: u64 = 256 * 1024;
+
+/// Read the preferences file fail-closed (ADR-208):
+/// absent reads as empty; a symlink, a non-regular file,
+/// an oversize file, or invalid UTF-8 reads as `None`
+/// (no preference trusted, and writes refuse rather than
+/// truncating what they could not read).
+fn read_preferences() -> Option<String> {
+    let path = preferences_path()?;
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(String::new()),
+        Err(_) => return None,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > PREFERENCES_MAX_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    if raw.len() as u64 > PREFERENCES_MAX_BYTES {
+        return None;
+    }
+    Some(raw)
+}
+
+/// The one value for `key` (ADR-208): a duplicated key is
+/// ambiguous hand-editing or injection, so it reads as no
+/// preference instead of first-wins.
+fn preference_value<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let mut found: Option<&str> = None;
+    for line in raw.lines() {
+        let Some((k, value)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() == key {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value);
+        }
+    }
+    found
 }
 
 fn parse_theme(raw: &str) -> Option<bool> {
-    raw.lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        if key.trim() != "theme" {
-            return None;
-        }
-        match value.trim() {
-            "day" => Some(true),
-            "night" => Some(false),
-            _ => None,
-        }
-    })
+    match preference_value(raw, "theme")?.trim() {
+        "day" => Some(true),
+        "night" => Some(false),
+        _ => None,
+    }
 }
 
 fn stored_theme() -> Option<bool> {
-    std::fs::read_to_string(preferences_path()?)
-        .ok()
-        .and_then(|raw| parse_theme(&raw))
+    read_preferences().and_then(|raw| parse_theme(&raw))
 }
 
 /// Replace (or append) one key while preserving every other line, so the
@@ -796,14 +847,33 @@ fn upsert_preference(raw: &str, key: &str, value: &str) -> String {
 }
 
 fn write_preference(key: &str, value: &str) {
+    // ADR-208: a key or value carrying a newline, `=` in
+    // the key, or controls would inject extra preference
+    // lines (a router-supplied model id reaches the
+    // thinking key). Refuse the write whole.
+    if key.is_empty()
+        || key
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '=')
+        || value.chars().any(|c| c.is_control())
+    {
+        return;
+    }
     let Some(path) = preferences_path() else {
         return;
     };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let raw = std::fs::read_to_string(&path).unwrap_or_default();
-    let _ = std::fs::write(path, upsert_preference(&raw, key, value));
+    // Unreadable/oversize/symlinked existing file: refuse
+    // rather than truncating what could not be read.
+    let Some(raw) = read_preferences() else {
+        return;
+    };
+    let _ = va_core::runtime::AtomicStateSync::write_atomic(
+        &path,
+        upsert_preference(&raw, key, value).as_bytes(),
+    );
 }
 
 /// The local-node offer answer (ADR-113) when no workspace root is
@@ -824,10 +894,12 @@ fn encode_local_offer_preference(record: &LocalOfferRecord) -> String {
 }
 
 fn parse_local_offer_preference(raw: &str) -> Option<LocalOfferRecord> {
-    let value = raw.lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        (key.trim() == "local.offer").then(|| value.trim().to_string())
-    })?;
+    // ADR-208: same validation as the workspace record
+    // (parse_local_offer). This copy used to accept any
+    // non-empty host, port 0, and any model string, so the
+    // weaker preferences encoding decided where the local
+    // token could be sent.
+    let value = preference_value(raw, "local.offer")?.trim();
     let mut parts = value.splitn(4, '|');
     let state = match parts.next()? {
         "accepted" => LocalOfferState::Accepted,
@@ -835,15 +907,24 @@ fn parse_local_offer_preference(raw: &str) -> Option<LocalOfferRecord> {
         _ => return None,
     };
     let host = parts.next()?.trim();
-    if host.is_empty() {
+    if !usable_host(host) {
         return None;
     }
-    let port: u16 = parts.next()?.trim().parse().ok()?;
-    let model = parts
-        .next()
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .map(str::to_string);
+    let port_text = parts.next()?.trim();
+    if port_text.is_empty() || !port_text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_text.parse().ok().filter(|p| *p != 0)?;
+    let model = match parts.next().map(str::trim) {
+        None | Some("") => None,
+        Some(model)
+            if model.len() <= 512
+                && !model.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            Some(model.to_string())
+        }
+        Some(_) => return None,
+    };
     Some(LocalOfferRecord {
         state,
         host: host.to_string(),
@@ -853,9 +934,7 @@ fn parse_local_offer_preference(raw: &str) -> Option<LocalOfferRecord> {
 }
 
 fn stored_local_offer_preference() -> Option<LocalOfferRecord> {
-    std::fs::read_to_string(preferences_path()?)
-        .ok()
-        .and_then(|raw| parse_local_offer_preference(&raw))
+    read_preferences().and_then(|raw| parse_local_offer_preference(&raw))
 }
 
 /// The status-bar health badge for the local node (ADR-113):
@@ -916,23 +995,15 @@ fn thinking_key(model_id: &str) -> String {
 }
 
 fn parse_thinking(raw: &str, model_id: &str) -> Option<ThinkingLevel> {
-    let key = thinking_key(model_id);
-    raw.lines().find_map(|line| {
-        let (k, v) = line.split_once('=')?;
-        if k.trim() != key {
-            return None;
-        }
-        v.trim()
-            .parse::<ReasoningEffort>()
-            .ok()
-            .map(ThinkingLevel::from_effort)
-    })
+    preference_value(raw, &thinking_key(model_id))?
+        .trim()
+        .parse::<ReasoningEffort>()
+        .ok()
+        .map(ThinkingLevel::from_effort)
 }
 
 fn stored_thinking(model_id: &str) -> Option<ThinkingLevel> {
-    std::fs::read_to_string(preferences_path()?)
-        .ok()
-        .and_then(|raw| parse_thinking(&raw, model_id))
+    read_preferences().and_then(|raw| parse_thinking(&raw, model_id))
 }
 
 fn store_thinking(model_id: &str, level: ThinkingLevel) {
@@ -944,19 +1015,14 @@ fn store_thinking(model_id: &str, level: ThinkingLevel) {
 /// An unknown stored value reads as no preference (the
 /// launch mode decides), never as a guessed surface.
 fn parse_surface(raw: &str) -> Option<SurfaceMode> {
-    raw.lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        if key.trim() != "surface" {
-            return None;
-        }
-        value.trim().parse::<SurfaceMode>().ok()
-    })
+    preference_value(raw, "surface")?
+        .trim()
+        .parse::<SurfaceMode>()
+        .ok()
 }
 
 fn stored_surface() -> Option<SurfaceMode> {
-    std::fs::read_to_string(preferences_path()?)
-        .ok()
-        .and_then(|raw| parse_surface(&raw))
+    read_preferences().and_then(|raw| parse_surface(&raw))
 }
 
 fn store_surface(surface: SurfaceMode) {
@@ -1023,20 +1089,8 @@ fn git_output(root: &Path, args: &[&str]) -> Option<String> {
 
 /// Walks up from the workspace, the launch directory, and the executable so
 /// both `cargo run` and the installed build find the checkout they live in.
-fn repo_root() -> Option<PathBuf> {
-    let mut starts: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = std::env::var_os("VIBE_WORKSPACE") {
-        starts.push(PathBuf::from(dir));
-    }
-    if let Ok(dir) = std::env::current_dir() {
-        starts.push(dir);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            starts.push(parent.to_path_buf());
-        }
-    }
-    starts.into_iter().find_map(|start| {
+fn checkout_root_from(starts: &[PathBuf]) -> Option<PathBuf> {
+    starts.iter().find_map(|start| {
         let mut dir = start.as_path();
         loop {
             if dir.join(".git").exists() {
@@ -1045,6 +1099,29 @@ fn repo_root() -> Option<PathBuf> {
             dir = dir.parent()?;
         }
     })
+}
+
+fn repo_root() -> Option<PathBuf> {
+    // ADR-208: a set VIBE_WORKSPACE is the operator's
+    // explicit checkout. If it names no checkout, show
+    // none instead of silently falling through to the
+    // launch/executable checkout the operator did not ask
+    // for. Blank counts as unset.
+    if let Some(dir) = std::env::var_os("VIBE_WORKSPACE") {
+        if !dir.is_empty() && dir.to_str().is_none_or(|t| !t.trim().is_empty()) {
+            return checkout_root_from(&[PathBuf::from(dir)]);
+        }
+    }
+    let mut starts: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::current_dir() {
+        starts.push(dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            starts.push(parent.to_path_buf());
+        }
+    }
+    checkout_root_from(&starts)
 }
 
 fn snapshot_repo() -> RepoSnapshot {
@@ -3269,17 +3346,11 @@ fn masked_field(value: &str, selection: &InputSelection) -> (String, InputSelect
 const CUSTOM_PROVIDERS_KEY: &str = "providers.custom";
 
 fn stored_custom_providers() -> Vec<CustomProvider> {
-    let Some(path) = preferences_path() else {
+    let Some(raw) = read_preferences() else {
         return Vec::new();
     };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    raw.lines()
-        .find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key.trim() == CUSTOM_PROVIDERS_KEY).then(|| parse_custom_providers(value))
-        })
+    preference_value(&raw, CUSTOM_PROVIDERS_KEY)
+        .map(parse_custom_providers)
         .unwrap_or_default()
 }
 
@@ -3649,17 +3720,11 @@ fn build_workspace(
 }
 
 fn stored_workspaces() -> (Vec<Workspace>, Option<String>) {
-    let Some(path) = preferences_path() else {
+    let Some(raw) = read_preferences() else {
         return (Vec::new(), None);
     };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return (Vec::new(), None);
-    };
-    raw.lines()
-        .find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key.trim() == WORKSPACES_KEY).then(|| parse_workspaces(value))
-        })
+    preference_value(&raw, WORKSPACES_KEY)
+        .map(parse_workspaces)
         .unwrap_or_default()
 }
 
@@ -14978,6 +15043,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preferences_and_workspace_env_fail_closed() {
+        use std::ffi::OsStr;
+        // APPDATA: only absolute bases count.
+        assert_eq!(preferences_path_from(None), None);
+        assert_eq!(preferences_path_from(Some(OsStr::new(""))), None);
+        assert_eq!(preferences_path_from(Some(OsStr::new("relative"))), None);
+        #[cfg(unix)]
+        assert!(preferences_path_from(Some(OsStr::new("/home/u/AppData"))).is_some());
+        // Duplicate keys read as no preference.
+        assert_eq!(preference_value("theme=day\ntheme=night\n", "theme"), None);
+        assert_eq!(parse_theme("theme=day\ntheme=day\n"), None);
+        // Local-offer preference parity with the workspace record.
+        assert!(
+            parse_local_offer_preference("local.offer=accepted|127.0.0.1|20129|qwen3-1.7b\n")
+                .is_some()
+        );
+        for bad in [
+            "local.offer=accepted|evil host|20129|\n",
+            "local.offer=accepted|127.0.0.1|0|\n",
+            "local.offer=accepted|127.0.0.1|+20129|\n",
+            "local.offer=accepted|127.0.0.1|20129|bad model\n",
+            "local.offer=accepted|127.0.0.1|20129|\nlocal.offer=declined|127.0.0.1|20129|\n",
+        ] {
+            assert_eq!(parse_local_offer_preference(bad), None, "{bad}");
+        }
+        // Checkout probe: explicit start only, no fallthrough
+        // is decided by repo_root; the probe itself walks up.
+        let base = std::env::temp_dir().join(format!("va-glass-checkout-{}", std::process::id()));
+        let nested = base.join("a").join("b");
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(checkout_root_from(&[nested]), Some(base.clone()));
+        assert_eq!(
+            checkout_root_from(&[PathBuf::from("/definitely/not/a/checkout-xyz")]),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn catalog_prioritizes_combos_and_strips_prefix() {
         let catalog = catalog_from_ids(vec![
             "claude-sonnet-4.6".to_string(),
@@ -15212,7 +15317,7 @@ mod tests {
         assert_eq!(parse_theme(""), None);
         assert_eq!(parse_theme("theme"), None);
         // A malformed theme line must not mask an unambiguous one below it.
-        assert_eq!(parse_theme("theme=nope\ntheme=night\n"), Some(false));
+        assert_eq!(parse_theme("theme=nope\ntheme=night\n"), None); // ADR-208 duplicate key
     }
 
     #[test]
