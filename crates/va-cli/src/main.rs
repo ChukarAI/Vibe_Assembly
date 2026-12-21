@@ -81,6 +81,19 @@ enum GraphAction {
         #[arg(long, default_value_t = 6)]
         max_hops: usize,
     },
+    /// Export the architecture diagram spec (candidate.json shape)
+    /// generated from the workspace Cargo.toml manifests (ADR-201);
+    /// prints to stdout, or --out writes the file, or --check
+    /// fails when the file has drifted from the manifests
+    ExportDiagram {
+        /// Write the generated spec to this path
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Compare the generated spec against this file; exit 1
+        /// with the regenerate command on drift
+        #[arg(long)]
+        check: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3090,6 +3103,9 @@ fn run_repomap(root: &Path, max_tokens: usize, priority: &[PathBuf], json: bool)
 }
 
 fn run_graph(root: &Path, json: bool, resolved: bool, action: Option<&GraphAction>) -> ExitCode {
+    if let Some(GraphAction::ExportDiagram { out, check }) = action {
+        return run_export_diagram(root, out.as_deref(), check.as_deref());
+    }
     use va_harness::repomap::{
         load_graph_cache, render_graph_text, rust_analyzer_edges, store_graph_cache, RepoMap,
     };
@@ -3143,6 +3159,52 @@ fn run_graph(root: &Path, json: bool, resolved: bool, action: Option<&GraphActio
     } else {
         print!("{}", render_graph_text(&graph));
         ExitCode::SUCCESS
+    }
+}
+
+fn run_export_diagram(root: &Path, out: Option<&Path>, check: Option<&Path>) -> ExitCode {
+    let generated = match va_harness::diagram_export::export_diagram_json(root) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("❌ diagram export failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(check_path) = check {
+        return match std::fs::read_to_string(check_path) {
+            Ok(existing) if existing == generated => {
+                println!("diagram spec up to date: {}", check_path.display());
+                ExitCode::SUCCESS
+            }
+            Ok(_) => {
+                eprintln!(
+                    "❌ diagram spec drift: {} no longer matches the workspace manifests; regenerate with: vibe-assembly graph export-diagram --out {}",
+                    check_path.display(),
+                    check_path.display()
+                );
+                ExitCode::from(1)
+            }
+            Err(e) => {
+                eprintln!("❌ read {}: {e}", check_path.display());
+                ExitCode::from(1)
+            }
+        };
+    }
+    match out {
+        Some(out_path) => match std::fs::write(out_path, &generated) {
+            Ok(()) => {
+                println!("diagram spec written: {}", out_path.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("❌ write {}: {e}", out_path.display());
+                ExitCode::from(1)
+            }
+        },
+        None => {
+            print!("{generated}");
+            ExitCode::SUCCESS
+        }
     }
 }
 

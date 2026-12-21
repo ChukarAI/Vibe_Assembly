@@ -1,0 +1,153 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Vibe Assembly workspace crates",
+    "note": "Generated from the workspace Cargo.toml manifests by `vibe-assembly graph export-diagram`; do not edit by hand. A drift-guard test regenerates this file and fails on any difference."
+  },
+  "components": [
+    {
+      "id": "va-core",
+      "type": "backend",
+      "label": "va-core",
+      "sublabel": "Core state engine, parser, router client, and allocator for Vibe Assembly",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        230,
+        72
+      ]
+    },
+    {
+      "id": "va-harness",
+      "type": "backend",
+      "label": "va-harness",
+      "sublabel": "Execution harness — session trajectory DAG, hash-anchored patcher, diff review, and quality judge",
+      "pos": [
+        340,
+        40
+      ],
+      "size": [
+        230,
+        72
+      ]
+    },
+    {
+      "id": "va-agent",
+      "type": "backend",
+      "label": "va-agent",
+      "sublabel": "Vibe Assembly agent version — MCP server and agent commands for external agents",
+      "pos": [
+        640,
+        40
+      ],
+      "size": [
+        230,
+        72
+      ]
+    },
+    {
+      "id": "va-desktop",
+      "type": "backend",
+      "label": "va-desktop",
+      "sublabel": "Mission Control — native GPUI desktop dashboard for Vibe Assembly",
+      "pos": [
+        640,
+        150
+      ],
+      "size": [
+        230,
+        72
+      ]
+    },
+    {
+      "id": "va-cli",
+      "type": "backend",
+      "label": "va-cli",
+      "sublabel": "Vibe Assembly command-line interface — status, models, doctor, init",
+      "pos": [
+        940,
+        40
+      ],
+      "size": [
+        230,
+        72
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Vibe Assembly workspace",
+      "wraps": [
+        "va-core",
+        "va-harness",
+        "va-agent",
+        "va-desktop",
+        "va-cli"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "va-harness-va-core",
+      "from": "va-harness",
+      "to": "va-core",
+      "label": "depends on"
+    },
+    {
+      "id": "va-agent-va-core",
+      "from": "va-agent",
+      "to": "va-core",
+      "label": "depends on"
+    },
+    {
+      "id": "va-agent-va-harness",
+      "from": "va-agent",
+      "to": "va-harness",
+      "label": "depends on"
+    },
+    {
+      "id": "va-desktop-va-core",
+      "from": "va-desktop",
+      "to": "va-core",
+      "label": "depends on"
+    },
+    {
+      "id": "va-desktop-va-harness",
+      "from": "va-desktop",
+      "to": "va-harness",
+      "label": "depends on"
+    },
+    {
+      "id": "va-cli-va-agent",
+      "from": "va-cli",
+      "to": "va-agent",
+      "label": "depends on"
+    },
+    {
+      "id": "va-cli-va-core",
+      "from": "va-cli",
+      "to": "va-core",
+      "label": "depends on"
+    },
+    {
+      "id": "va-cli-va-harness",
+      "from": "va-cli",
+      "to": "va-harness",
+      "label": "depends on"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Source-backed",
+      "items": [
+        "One component per workspace crate; sublabel is the manifest description",
+        "One connection per intra-workspace path dependency; external crates are not drawn"
+      ]
+    }
+  ]
+}

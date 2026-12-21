@@ -448,7 +448,7 @@ Chat / Architect remains a hard read-only boundary.
 | `reset` | Reset volatile `.ai/` state to pristine template defaults |
 | `up` | Ensure Vibe Router + Vibe Local readiness, report authentication status, and discover LAN workers |
 | `repomap` | Print the token-budgeted, hash-anchored repository symbol map |
-| `graph` | Dependency graph: import/call edges, cycles, dead-code candidates, symbol path |
+| `graph` | Dependency graph: import/call edges, cycles, dead-code candidates, symbol path, `export-diagram` architecture spec from the workspace manifests (ADR-201, drift-guarded) |
 | `sync export\|import\|inspect` | Local-first sync bundle (beta): conversations, run metadata, workspace manifest in one checksummed file |
 | `diagnose` | Run compiler checks and pinpoint errors to block hashes |
 | `run` | Run the harness execution loop |

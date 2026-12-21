@@ -1,0 +1,418 @@
+//! Diagram spec export from the workspace crate graph (ADR-201).
+//!
+//! Emits an architecture diagram spec (`candidate.json` shape:
+//! components with positions, connections, boundaries, cards)
+//! generated deterministically from the workspace `Cargo.toml`
+//! manifests: one component per workspace crate (label = crate
+//! name, sublabel = its manifest description), one connection per
+//! intra-workspace path dependency, layered by dependency depth.
+//! Zero new dependencies; the manifest reader is a strict
+//! line parser that fails closed on shapes it does not understand
+//! instead of guessing.
+//!
+//! Honesty boundary: only what the manifests prove is drawn. The
+//! conceptual ecosystem diagram (Boss / Router / Radar / coders)
+//! is NOT generated here, because those actors are not in this
+//! repository's graph; claiming it source-backed would be false.
+//! The committed spec (`docs/architecture.candidate.json`) is
+//! guarded against drift by a test that regenerates it and
+//! compares byte-for-byte, so the published diagram can never
+//! silently disagree with the code.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Serialize;
+
+/// One workspace crate as proven by its manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrateNode {
+    pub name: String,
+    pub description: String,
+    /// Intra-workspace dependencies (crate names), sorted.
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Candidate {
+    schema_version: u32,
+    diagram_type: &'static str,
+    meta: Meta,
+    components: Vec<Component>,
+    boundaries: Vec<Boundary>,
+    connections: Vec<Connection>,
+    cards: Vec<Card>,
+}
+
+#[derive(Debug, Serialize)]
+struct Meta {
+    title: &'static str,
+    note: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct Component {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    label: String,
+    sublabel: String,
+    pos: [u32; 2],
+    size: [u32; 2],
+}
+
+#[derive(Debug, Serialize)]
+struct Boundary {
+    kind: &'static str,
+    label: &'static str,
+    wraps: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Connection {
+    id: String,
+    from: String,
+    to: String,
+    label: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct Card {
+    dot: &'static str,
+    title: &'static str,
+    items: Vec<&'static str>,
+}
+
+/// Read the workspace crate graph from `root/Cargo.toml` and each
+/// member manifest. Fails closed with the exact file/line problem.
+pub fn read_workspace_crates(root: &Path) -> Result<Vec<CrateNode>, String> {
+    let workspace_manifest = root.join("Cargo.toml");
+    let text = std::fs::read_to_string(&workspace_manifest)
+        .map_err(|e| format!("read {}: {e}", workspace_manifest.display()))?;
+    let members = parse_members(&text).ok_or_else(|| {
+        format!(
+            "{}: no [workspace] members list found",
+            workspace_manifest.display()
+        )
+    })?;
+    if members.is_empty() {
+        return Err(format!(
+            "{}: workspace members list is empty",
+            workspace_manifest.display()
+        ));
+    }
+    let mut crates = Vec::new();
+    for member in &members {
+        let manifest = root.join(member).join("Cargo.toml");
+        let text = std::fs::read_to_string(&manifest)
+            .map_err(|e| format!("read {}: {e}", manifest.display()))?;
+        crates
+            .push(parse_crate_manifest(&text).map_err(|e| format!("{}: {e}", manifest.display()))?);
+    }
+    // Keep only intra-workspace edges; external dependencies are
+    // not drawn (they are not this workspace's architecture).
+    let names: Vec<String> = crates.iter().map(|c| c.name.clone()).collect();
+    for krate in &mut crates {
+        krate.depends_on.retain(|d| names.contains(d));
+        krate.depends_on.sort();
+        krate.depends_on.dedup();
+    }
+    crates.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(crates)
+}
+
+/// `[workspace] members = [ "crates/a", ... ]` (may span lines).
+fn parse_members(text: &str) -> Option<Vec<String>> {
+    let mut in_workspace = false;
+    let mut collecting: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(buf) = &mut collecting {
+            buf.push_str(trimmed);
+            if trimmed.contains(']') {
+                return Some(quoted_strings(buf));
+            }
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_workspace = trimmed == "[workspace]";
+            continue;
+        }
+        if in_workspace && trimmed.starts_with("members") {
+            let after_eq = trimmed.split_once('=')?.1.trim();
+            if after_eq.contains(']') {
+                return Some(quoted_strings(after_eq));
+            }
+            collecting = Some(after_eq.to_string());
+        }
+    }
+    None
+}
+
+fn quoted_strings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        match after.find('"') {
+            Some(end) => {
+                out.push(after[..end].to_string());
+                rest = &after[end + 1..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// Parse `name`/`description` from `[package]` and dependency
+/// names from `[dependencies]` (path or version form; the name is
+/// what matters, workspace filtering happens in the caller).
+fn parse_crate_manifest(text: &str) -> Result<CrateNode, String> {
+    let mut section = "";
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut depends_on: Vec<String> = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            section = trimmed;
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            return Err(format!("line {}: expected key = value", idx + 1));
+        };
+        let key = key.trim().trim_matches('"');
+        let value = value.trim();
+        match section {
+            "[package]" => match key {
+                "name" => name = Some(unquote(value, idx)?),
+                "description" => description = Some(unquote(value, idx)?),
+                _ => {}
+            },
+            "[dependencies]" => depends_on.push(key.to_string()),
+            _ => {}
+        }
+    }
+    Ok(CrateNode {
+        name: name.ok_or("missing [package] name")?,
+        description: description.ok_or("missing [package] description")?,
+        depends_on,
+    })
+}
+
+fn unquote(value: &str, line_idx: usize) -> Result<String, String> {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!(
+                "line {}: expected a quoted string, got {value:?}",
+                line_idx + 1
+            )
+        })
+}
+
+/// Dependency depth per crate (0 = depends on no workspace
+/// crate). A cycle fails closed naming the crates involved.
+fn layers(crates: &[CrateNode]) -> Result<BTreeMap<String, u32>, String> {
+    let by_name: BTreeMap<&str, &CrateNode> = crates.iter().map(|c| (c.name.as_str(), c)).collect();
+    fn depth(
+        name: &str,
+        by_name: &BTreeMap<&str, &CrateNode>,
+        memo: &mut BTreeMap<String, u32>,
+        stack: &mut Vec<String>,
+    ) -> Result<u32, String> {
+        if let Some(d) = memo.get(name) {
+            return Ok(*d);
+        }
+        if stack.iter().any(|s| s == name) {
+            return Err(format!(
+                "workspace dependency cycle through {}",
+                stack.join(" -> ")
+            ));
+        }
+        let node = by_name
+            .get(name)
+            .ok_or_else(|| format!("unknown workspace crate {name}"))?;
+        stack.push(name.to_string());
+        let mut d = 0;
+        for dep in &node.depends_on {
+            d = d.max(depth(dep, by_name, memo, stack)? + 1);
+        }
+        stack.pop();
+        memo.insert(name.to_string(), d);
+        Ok(d)
+    }
+    let mut memo = BTreeMap::new();
+    for krate in crates {
+        depth(&krate.name, &by_name, &mut memo, &mut Vec::new())?;
+    }
+    Ok(memo)
+}
+
+/// Render the deterministic diagram spec JSON (pretty, trailing
+/// newline) for the given crate graph.
+pub fn render_candidate_json(crates: &[CrateNode]) -> Result<String, String> {
+    if crates.is_empty() {
+        return Err("no workspace crates to draw".to_string());
+    }
+    let depth = layers(crates)?;
+    // Components ordered by layer then name; position is a pure
+    // function of that order, so regeneration is byte-stable.
+    let mut ordered: Vec<&CrateNode> = crates.iter().collect();
+    ordered.sort_by(|a, b| {
+        depth[a.name.as_str()]
+            .cmp(&depth[b.name.as_str()])
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let mut per_layer: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut components = Vec::new();
+    for krate in &ordered {
+        let layer = depth[krate.name.as_str()];
+        let row = per_layer.entry(layer).or_insert(0);
+        components.push(Component {
+            id: krate.name.clone(),
+            kind: "backend",
+            label: krate.name.clone(),
+            sublabel: krate.description.clone(),
+            pos: [40 + layer * 300, 40 + *row * 110],
+            size: [230, 72],
+        });
+        *row += 1;
+    }
+    let mut connections = Vec::new();
+    for krate in &ordered {
+        for dep in &krate.depends_on {
+            connections.push(Connection {
+                id: format!("{}-{}", krate.name, dep),
+                from: krate.name.clone(),
+                to: dep.clone(),
+                label: "depends on",
+            });
+        }
+    }
+    let candidate = Candidate {
+        schema_version: 1,
+        diagram_type: "architecture",
+        meta: Meta {
+            title: "Vibe Assembly workspace crates",
+            note: "Generated from the workspace Cargo.toml manifests by `vibe-assembly graph export-diagram`; do not edit by hand. A drift-guard test regenerates this file and fails on any difference.",
+        },
+        components,
+        boundaries: vec![Boundary {
+            kind: "region",
+            label: "Vibe Assembly workspace",
+            wraps: ordered.iter().map(|c| c.name.clone()).collect(),
+        }],
+        connections,
+        cards: vec![Card {
+            dot: "cyan",
+            title: "Source-backed",
+            items: vec![
+                "One component per workspace crate; sublabel is the manifest description",
+                "One connection per intra-workspace path dependency; external crates are not drawn",
+            ],
+        }],
+    };
+    let mut json = serde_json::to_string_pretty(&candidate)
+        .map_err(|e| format!("serialize diagram spec: {e}"))?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// Generate the spec for the workspace at `root`.
+pub fn export_diagram_json(root: &Path) -> Result<String, String> {
+    render_candidate_json(&read_workspace_crates(root)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Vec<CrateNode> {
+        vec![
+            CrateNode {
+                name: "va-cli".into(),
+                description: "CLI".into(),
+                depends_on: vec!["va-core".into(), "va-harness".into()],
+            },
+            CrateNode {
+                name: "va-core".into(),
+                description: "Core".into(),
+                depends_on: vec![],
+            },
+            CrateNode {
+                name: "va-harness".into(),
+                description: "Harness".into(),
+                depends_on: vec!["va-core".into()],
+            },
+        ]
+    }
+
+    #[test]
+    fn export_is_deterministic_layered_and_source_backed() {
+        let a = render_candidate_json(&fixture()).unwrap();
+        let b = render_candidate_json(&fixture()).unwrap();
+        assert_eq!(a, b, "regeneration must be byte-identical");
+        let v: serde_json::Value = serde_json::from_str(&a).unwrap();
+        assert_eq!(v["schema_version"], 1);
+        let comps = v["components"].as_array().unwrap();
+        // Layer order: va-core (0), va-harness (1), va-cli (2).
+        assert_eq!(comps[0]["id"], "va-core");
+        assert_eq!(comps[1]["id"], "va-harness");
+        assert_eq!(comps[2]["id"], "va-cli");
+        assert_eq!(comps[0]["pos"], serde_json::json!([40, 40]));
+        assert_eq!(comps[2]["pos"], serde_json::json!([640, 40]));
+        assert_eq!(comps[2]["sublabel"], "CLI");
+        let conns = v["connections"].as_array().unwrap();
+        assert_eq!(conns.len(), 3);
+        assert!(a.ends_with('\n'));
+    }
+
+    #[test]
+    fn export_fails_closed_on_cycle_and_bad_manifest() {
+        let cyclic = vec![
+            CrateNode {
+                name: "a".into(),
+                description: "A".into(),
+                depends_on: vec!["b".into()],
+            },
+            CrateNode {
+                name: "b".into(),
+                description: "B".into(),
+                depends_on: vec!["a".into()],
+            },
+        ];
+        assert!(render_candidate_json(&cyclic)
+            .unwrap_err()
+            .contains("cycle"));
+        assert!(parse_crate_manifest("[package]\ndescription = \"x\"\n")
+            .unwrap_err()
+            .contains("name"));
+        assert!(
+            parse_crate_manifest("[package]\nname = 3\ndescription = \"x\"\n")
+                .unwrap_err()
+                .contains("quoted")
+        );
+    }
+
+    #[test]
+    fn manifest_parser_reads_members_and_dependencies() {
+        let ws = "[workspace]\nmembers = [\n    \"crates/va-core\",\n    \"crates/va-cli\",\n]\n";
+        assert_eq!(
+            parse_members(ws).unwrap(),
+            ["crates/va-core", "crates/va-cli"]
+        );
+        let krate = parse_crate_manifest(
+            "[package]\nname = \"va-cli\"\ndescription = \"CLI\"\n\n[dependencies]\nva-core = { path = \"../va-core\" }\nserde = { workspace = true }\n",
+        )
+        .unwrap();
+        assert_eq!(krate.name, "va-cli");
+        assert_eq!(krate.depends_on, ["va-core", "serde"]);
+    }
+}

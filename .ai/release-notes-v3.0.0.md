@@ -608,6 +608,11 @@ and the MCP-first agent binary.
   receipts in the audit log. Windows `SendInput`/GDI driver
   compile-checked (live Windows trial pending); Linux X11/XTEST
   driver trial-verified on a harmless Xvfb target.
+- **Architecture diagram spec (ADR-201):**
+  `vibe-assembly graph export-diagram` generates
+  `docs/architecture.candidate.json` from the workspace manifests;
+  a drift guard fails CI when the committed spec and the code
+  disagree.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

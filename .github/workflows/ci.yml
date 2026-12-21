@@ -55,6 +55,8 @@ jobs:
         run: |
           ./target/release/vibe-assembly --version
           ./target/release/vibe-assembly-agent --version
+      - name: Diagram spec drift guard (ADR-201)
+        run: ./target/release/vibe-assembly --root . graph export-diagram --check docs/architecture.candidate.json
       - name: Package Linux CLI
         run: |
           mkdir -p dist

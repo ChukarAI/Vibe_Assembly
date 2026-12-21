@@ -36,6 +36,7 @@ pub mod compress;
 pub mod computer_use;
 pub mod computer_use_live;
 pub mod diagnostics;
+pub mod diagram_export;
 pub mod edit_format;
 pub mod engine;
 pub mod envelope;

@@ -413,6 +413,10 @@ sync stays labelled beta and the bundle moves as a file.
   as chain head + drop/failover only.
 - **Wave 115, DONE (ADR-200):** live computer-use (see scope
   cuts). Slim tools/list 18,091 B, budget 19,000 measured.
+- **Wave 116, DONE (ADR-201):** Archify ideas adopted scoped:
+  diagram spec export from the workspace manifests + CI drift
+  guard; conceptual ecosystem diagram not generated (not in this
+  repo's graph), Archify dependency/runtime stays rejected.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a
