@@ -1513,16 +1513,37 @@ pub fn anthropic_payload(
     payload
 }
 
+/// The provider error carried by a 200 body, bounded for an
+/// error message. Gateways and providers occasionally answer a
+/// failure with a success status and an `error` object (the
+/// Anthropic shape adds `type: "error"`); that is a provider
+/// failure for the fallback chain, never an empty successful
+/// reply the planner re-prompts against the same endpoint.
+fn provider_error_excerpt(value: &serde_json::Value) -> Option<String> {
+    let error = value.get("error").filter(|e| !e.is_null())?;
+    let message = error
+        .get("message")
+        .and_then(|m| m.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| error.to_string());
+    Some(message.trim().chars().take(400).collect())
+}
+
 /// Parse an Anthropic Messages response: the assistant text is the
 /// concatenation of every `type == "text"` content block (other block
 /// kinds, e.g. tool use, carry no user-visible text here), and
-/// `stop_reason` maps onto `finish_reason`.
+/// `stop_reason` maps onto `finish_reason`. An error-shaped body,
+/// and a reply with no text and no thinking, fail closed exactly
+/// like the OpenAI shape (ADR-032): neither is an empty success.
 pub fn parse_anthropic_completion(
     body: &str,
     headers: &BTreeMap<String, String>,
 ) -> Result<ChatCompletion, String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("parse response: {e}"))?;
+    if let Some(excerpt) = provider_error_excerpt(&value) {
+        return Err(format!("anthropic completion failed: {excerpt}"));
+    }
     let mut content = String::new();
     let mut saw_thinking = false;
     if let Some(blocks) = value.get("content").and_then(|c| c.as_array()) {
@@ -1533,10 +1554,16 @@ pub fn parse_anthropic_completion(
                         content.push_str(text);
                     }
                 }
-                Some("thinking") => saw_thinking = true,
+                // Redacted thinking is thinking whose text the
+                // provider withholds; it flags reasoning-only
+                // exactly like a readable thinking block.
+                Some("thinking") | Some("redacted_thinking") => saw_thinking = true,
                 _ => {}
             }
         }
+    }
+    if content.is_empty() && !saw_thinking {
+        return Err("anthropic completion contained no assistant content".to_string());
     }
     let reasoning_only = saw_thinking && content.trim().is_empty();
     Ok(ChatCompletion {
@@ -1620,6 +1647,10 @@ pub fn parse_chat_completion(
         .and_then(|v| v.first());
 
     // Tolerate both the OpenAI chat shape and the legacy completions shape.
+    // Some OpenAI-compatible providers answer with a content-parts
+    // array instead of a string: the text parts are the reply and
+    // other part kinds carry no text here. An array with no text
+    // part is no content at all, not an empty success.
     let content = choice
         .and_then(|c| {
             c.get("message")
@@ -1627,8 +1658,24 @@ pub fn parse_chat_completion(
                 .or_else(|| c.get("text"))
         })
         .or_else(|| json.get("content"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+        .and_then(|v| match v {
+            serde_json::Value::String(text) => Some(text.clone()),
+            serde_json::Value::Array(parts) => {
+                let mut text = String::new();
+                for part in parts {
+                    if matches!(
+                        part.get("type").and_then(|t| t.as_str()),
+                        Some("text") | Some("output_text")
+                    ) {
+                        if let Some(part_text) = part.get("text").and_then(|t| t.as_str()) {
+                            text.push_str(part_text);
+                        }
+                    }
+                }
+                (!text.is_empty()).then_some(text)
+            }
+            _ => None,
+        });
     // ADR-140: reasoning on the wire with no final content is a
     // reasoning-only reply, not a transport failure. Providers
     // split it into `reasoning_content` (DeepSeek/Qwen shape) or
@@ -1652,6 +1699,22 @@ pub fn parse_chat_completion(
         Some(text) => text,
         None if reasoning_only => String::new(),
         None => {
+            // An error-shaped 200 body and a refusal are provider
+            // failures with a stated cause; naming it routes the
+            // run to the fallback chain instead of re-prompting
+            // the same endpoint over a supposedly empty reply.
+            if let Some(excerpt) = provider_error_excerpt(&json) {
+                return Err(format!("chat completion failed: {excerpt}"));
+            }
+            if let Some(refusal) = choice
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("refusal"))
+                .and_then(|r| r.as_str())
+                .filter(|text| !text.trim().is_empty())
+            {
+                let excerpt: String = refusal.trim().chars().take(400).collect();
+                return Err(format!("chat completion refusal: {excerpt}"));
+            }
             return Err("chat completion contained no assistant content".to_string());
         }
     };
@@ -1858,6 +1921,31 @@ impl SseDecoder {
             Some("message_stop") => {
                 self.done = true;
                 events.push(StreamEvent::Done);
+                return;
+            }
+            Some("content_block_start") => {
+                // A thinking block announces itself here; the
+                // redacted kind never sends a readable delta, so
+                // without this its stream reads as empty.
+                if matches!(
+                    value
+                        .get("content_block")
+                        .and_then(|b| b.get("type"))
+                        .and_then(|t| t.as_str()),
+                    Some("thinking") | Some("redacted_thinking")
+                ) {
+                    self.saw_reasoning = true;
+                }
+                if let Some(text) = value
+                    .get("content_block")
+                    .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    .and_then(|b| b.get("text"))
+                    .and_then(|t| t.as_str())
+                {
+                    if !text.is_empty() {
+                        events.push(StreamEvent::Delta(text.to_string()));
+                    }
+                }
                 return;
             }
             Some("content_block_delta") => {
@@ -4088,13 +4176,14 @@ mod tests {
         assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-4-5"));
         assert_eq!(parsed.finish_reason.as_deref(), Some("end_turn"));
 
+        // No text and no thinking is the ADR-032 hard error,
+        // never an empty successful reply.
         let empty = parse_anthropic_completion(
             r#"{"content": [], "stop_reason": "max_tokens"}"#,
             &BTreeMap::new(),
         )
-        .unwrap();
-        assert_eq!(empty.content, "");
-        assert_eq!(empty.finish_reason.as_deref(), Some("max_tokens"));
+        .expect_err("empty anthropic reply must fail");
+        assert!(empty.contains("no assistant content"), "error: {empty}");
         assert!(parse_anthropic_completion("not json", &BTreeMap::new()).is_err());
     }
 
@@ -5466,5 +5555,87 @@ mod tests {
         let err = parse_chat_completion(body, &BTreeMap::new())
             .expect_err("null content must fail parsing");
         assert!(err.contains("no assistant content"), "error: {err}");
+    }
+
+    #[test]
+    fn synchronous_completion_shapes_fail_closed_like_streaming() {
+        // An error-shaped 200 body is a provider failure, never an
+        // empty successful reply the planner re-prompts against
+        // the same broken endpoint while the fallback chain idles.
+        let err = parse_anthropic_completion(
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            &BTreeMap::new(),
+        )
+        .expect_err("anthropic error shape must fail");
+        assert!(err.contains("Overloaded"), "error: {err}");
+        let err = parse_chat_completion(
+            r#"{"error":{"message":"upstream exploded","type":"server_error"}}"#,
+            &BTreeMap::new(),
+        )
+        .expect_err("openai error shape must fail");
+        assert!(err.contains("upstream exploded"), "error: {err}");
+
+        // Anthropic replies with no text and no thinking are the
+        // ADR-032 hard error, exactly like OpenAI null content:
+        // empty blocks, tool-use only (this client sends no
+        // tools), a missing/non-array content field, and a text
+        // block whose text is not a string.
+        for body in [
+            r#"{"content":[],"stop_reason":"max_tokens","model":"m"}"#,
+            r#"{"content":[{"type":"tool_use","id":"t1","name":"noop","input":{}}],"stop_reason":"tool_use","model":"m"}"#,
+            r#"{"stop_reason":"end_turn","model":"m"}"#,
+            r#"{"content":"hello","stop_reason":"end_turn","model":"m"}"#,
+            r#"{"content":[{"type":"text","text":42}],"stop_reason":"end_turn","model":"m"}"#,
+        ] {
+            let err = parse_anthropic_completion(body, &BTreeMap::new())
+                .expect_err("no-text anthropic reply must fail");
+            assert!(err.contains("no assistant content"), "body {body}: {err}");
+        }
+
+        // Redacted thinking is thinking: flagged reasoning-only,
+        // not an empty reply and not a hard error.
+        let completion = parse_anthropic_completion(
+            r#"{"content":[{"type":"redacted_thinking","data":"opaque"}],"stop_reason":"max_tokens","model":"m"}"#,
+            &BTreeMap::new(),
+        )
+        .expect("redacted thinking parses");
+        assert_eq!(completion.content, "");
+        assert!(completion.reasoning_only);
+
+        // OpenAI-compatible providers that answer with a content
+        // parts array: the text parts are the reply, other part
+        // kinds carry no text here.
+        let completion = parse_chat_completion(
+            r#"{"choices":[{"message":{"role":"assistant","content":[{"type":"text","text":"Hello "},{"type":"image_url","image_url":{"url":"x"}},{"type":"output_text","text":"world"}]},"finish_reason":"stop"}],"model":"m"}"#,
+            &BTreeMap::new(),
+        )
+        .expect("content parts parse");
+        assert_eq!(completion.content, "Hello world");
+        assert!(!completion.reasoning_only);
+
+        // A refusal with no content names the refusal instead of
+        // posing as an empty reply.
+        let err = parse_chat_completion(
+            r#"{"choices":[{"message":{"role":"assistant","content":null,"refusal":"I cannot help with that"},"finish_reason":"stop"}],"model":"m"}"#,
+            &BTreeMap::new(),
+        )
+        .expect_err("refusal must fail closed");
+        assert!(err.contains("refusal"), "error: {err}");
+        assert!(err.contains("I cannot help"), "error: {err}");
+
+        // Survivors: ordinary shapes keep parsing byte-exact.
+        let completion = parse_anthropic_completion(
+            r#"{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"{\"done\":true}"}],"stop_reason":"end_turn","model":"m"}"#,
+            &BTreeMap::new(),
+        )
+        .expect("thinking beside text parses");
+        assert_eq!(completion.content, "{\"done\":true}");
+        assert!(!completion.reasoning_only);
+        let completion = parse_chat_completion(
+            r#"{"choices":[{"message":{"role":"assistant","content":"{\"done\":true}"},"finish_reason":"stop"}],"model":"m"}"#,
+            &BTreeMap::new(),
+        )
+        .expect("plain content parses");
+        assert_eq!(completion.content, "{\"done\":true}");
     }
 }
