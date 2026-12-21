@@ -637,27 +637,27 @@ fn fixture_report(fixture: &Fixture, runs: &[EvalRunReport]) -> EvalFixtureRepor
     }
 }
 
-/// Write a report via a sibling temp file + rename, so a crash
-/// mid-write never leaves a torn checkpoint (ADR-158).
+/// Write a report through the shared atomic writer, so a crash
+/// mid-write never leaves a torn checkpoint (ADR-158) and the
+/// checkpoint is actually durable (ADR-232): the previous
+/// hand-rolled temp + rename fsynced neither the file nor the
+/// directory, created its temp at the umask default through a
+/// predictable name `fs::write` would follow if pre-planted as
+/// a symlink, and still called the result a durable record in
+/// its error text. The shared writer creates its temp
+/// owner-only with `create_new`, fsyncs content and parent
+/// directory, and preserves an existing checkpoint's mode; a
+/// brand-new checkpoint lands owner-only like every other
+/// state file.
 fn write_report_atomic(path: &Path, report: &EvalReport) -> Result<(), String> {
     let text = serde_json::to_string_pretty(report)
         .map_err(|e| format!("cannot serialize eval checkpoint: {e}"))?;
-    let tmp = path.with_extension(format!(
-        "json.tmp-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|e| {
-            format!(
-                "cannot write eval checkpoint {}: {e}; aborting rather than burning model calls with no durable record",
-                path.display()
-            )
-        })
+    va_core::runtime::AtomicStateSync::write_atomic(path, text.as_bytes()).map_err(|e| {
+        format!(
+            "cannot write eval checkpoint {}: {e}; aborting rather than burning model calls with no durable record",
+            path.display()
+        )
+    })
 }
 
 fn aggregate_reports(fixture_reports: Vec<EvalFixtureReport>, partial: bool) -> EvalReport {

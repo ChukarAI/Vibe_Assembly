@@ -406,7 +406,20 @@ pub fn setup_portable_environment(root: &Path, is_portable: bool) -> Option<Path
 pub struct AtomicStateSync;
 
 impl AtomicStateSync {
-    /// Write content to path using atomic write-to-temp + fsync + atomic rename.
+    /// Write content to path using atomic write-to-temp + fsync +
+    /// atomic rename + parent-directory fsync (ADR-232): fsyncing
+    /// only the temp file makes the content durable, not the
+    /// rename, so a crash after a success receipt could still
+    /// revert or lose the state file on filesystems that do not
+    /// journal the directory entry with the data. Measured with
+    /// strace on `roles-set`: exactly one fsync (the temp), then
+    /// rename, then exit 0. A failed directory sync is an error,
+    /// never a silent success: the new content is in place, but
+    /// its durability is unconfirmed and the caller must not
+    /// report a durable receipt. Retrying the same write is
+    /// idempotent. Non-Unix has no directory-fsync spelling in
+    /// std, so it keeps the rename-only behaviour, stated not
+    /// hidden.
     ///
     /// ADR-187: the temp name carries pid + a process counter
     /// beside the clock, so parallel writers in one directory
@@ -481,6 +494,46 @@ impl AtomicStateSync {
                 return Err(e);
             }
         }
+        sync_parent_dir(parent)
+    }
+}
+
+/// Fsync a directory so a rename inside it is durable
+/// (ADR-232). An empty parent means the current directory
+/// (a bare relative target name). Unix only: std cannot open
+/// a directory as a `File` on Windows, so non-Unix returns
+/// success without the guarantee, as documented on
+/// [`AtomicStateSync::write_atomic`].
+fn sync_parent_dir(parent: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let handle = std::fs::File::open(dir).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "content renamed into place but cannot open parent directory {} to fsync it, durability unconfirmed: {e}",
+                    dir.display()
+                ),
+            )
+        })?;
+        handle.sync_all().map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "content renamed into place but fsync of parent directory {} failed, durability unconfirmed: {e}",
+                    dir.display()
+                ),
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
         Ok(())
     }
 }
@@ -652,6 +705,33 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".atomic_"))
             .collect();
         assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ADR-232: the rename itself is made durable by fsyncing
+    /// the parent directory. The helper succeeds on a real
+    /// directory (and on the empty-parent spelling of the
+    /// current directory) and fails closed, naming the
+    /// unconfirmed durability, when the directory cannot be
+    /// opened; `write_atomic` propagates that instead of
+    /// reporting a durable success it did not earn.
+    #[cfg(unix)]
+    #[test]
+    fn sync_parent_dir_fails_closed_when_directory_unopenable() {
+        let dir = std::env::temp_dir().join(format!("va-atomic-dirsync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        sync_parent_dir(&dir).unwrap();
+        sync_parent_dir(Path::new("")).unwrap();
+
+        let missing = dir.join("gone");
+        let err = sync_parent_dir(&missing).unwrap_err();
+        assert!(err.to_string().contains("durability unconfirmed"), "{err}");
+
+        // And the full write still lands content in a real dir.
+        let target = dir.join("state.json");
+        AtomicStateSync::write_atomic(&target, b"{}").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
