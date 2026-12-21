@@ -1235,14 +1235,58 @@ pub mod x11 {
         (4 - (len % 4)) % 4
     }
 
+    /// Read exactly `buf` inside one total deadline
+    /// (ADR-223): the socket timeout is per read syscall, so
+    /// a display trickling one byte inside the timeout
+    /// resets it forever; checking the clock between reads
+    /// bounds the whole transfer, however it is paced.
+    pub(crate) fn read_exact_deadline(
+        stream: &mut dyn Read,
+        buf: &mut [u8],
+        deadline: std::time::Instant,
+    ) -> Result<(), ComputerUseError> {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            if std::time::Instant::now() >= deadline {
+                return Err(fail("X11 read exceeded its total deadline; failing closed"));
+            }
+            match stream.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    return Err(fail(
+                        "X11 read failed: unexpected end of stream; failing closed",
+                    ));
+                }
+                Ok(n) => filled += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(fail(format!("X11 read failed: {e}"))),
+            }
+        }
+        Ok(())
+    }
+
     /// Read packets until the reply for `sequence`; X errors
     /// fail closed, events and stale replies are discarded but
     /// bounded (ADR-223): the per-read timeout alone let a
     /// hostile or broken display trickle event packets forever
     /// and hang the session, each read resetting the clock.
+    /// Discards are capped by count and by stale-body size,
+    /// and the whole awaited reply sits inside one 60 s
+    /// deadline, so a trickling body cannot outlive it.
     pub(crate) fn read_reply(
         stream: &mut dyn Read,
         sequence: u16,
+    ) -> Result<Vec<u8>, ComputerUseError> {
+        read_reply_deadline(
+            stream,
+            sequence,
+            std::time::Instant::now() + Duration::from_secs(60),
+        )
+    }
+
+    pub(crate) fn read_reply_deadline(
+        stream: &mut dyn Read,
+        sequence: u16,
+        deadline: std::time::Instant,
     ) -> Result<Vec<u8>, ComputerUseError> {
         let mut discarded = 0usize;
         loop {
@@ -1252,9 +1296,7 @@ pub mod x11 {
                 ));
             }
             let mut head = [0u8; 32];
-            stream
-                .read_exact(&mut head)
-                .map_err(|e| fail(format!("X11 read failed: {e}")))?;
+            read_exact_deadline(stream, &mut head, deadline)?;
             match head[0] {
                 0 => {
                     return Err(fail(format!(
@@ -1278,11 +1320,20 @@ pub mod x11 {
                             "X11 reply claims {extra} extra bytes, over the 256 MiB bound; failing closed"
                         )));
                     }
+                    // A stale reply is discard, not data: this
+                    // driver is synchronous, so a legitimate
+                    // stale body is small. Refuse a large one
+                    // before allocating or reading it, or a
+                    // hostile display forces repeated 256 MiB
+                    // allocations with 32-byte heads.
+                    if reply_sequence != sequence && extra > 1024 * 1024 {
+                        return Err(fail(format!(
+                            "X11 stale reply claims {extra} extra bytes, over the 1 MiB discard bound; failing closed"
+                        )));
+                    }
                     let mut body = vec![0u8; extra];
                     if extra > 0 {
-                        stream
-                            .read_exact(&mut body)
-                            .map_err(|e| fail(format!("X11 read failed: {e}")))?;
+                        read_exact_deadline(stream, &mut body, deadline)?;
                     }
                     if reply_sequence == sequence {
                         let mut full = head.to_vec();
@@ -1471,7 +1522,7 @@ pub mod x11 {
     }
 
     /// Parse `DISPLAY` into (host, display number).
-    fn parse_display(value: &str) -> Option<(String, u32)> {
+    pub(crate) fn parse_display(value: &str) -> Option<(String, u32)> {
         let (host, rest) = value.rsplit_once(':')?;
         let (number, screen) = match rest.split_once('.') {
             Some((number, screen)) => (number, Some(screen)),
@@ -1492,7 +1543,20 @@ pub mod x11 {
         if number > 1023 {
             return None;
         }
-        Some((host.to_string(), number))
+        // Bracketed IPv6 literal (`[2001:db8::1]:10`, the
+        // DISPLAY grammar for v6): unwrap only a valid v6
+        // address, or the resolver is handed the brackets
+        // and a legitimate display fails while the
+        // FamilyInternet6 cookie scoping stays unreachable
+        // for literals. A bracketed non-address fails closed.
+        let host = if host.starts_with('[') {
+            let inner = host.strip_prefix('[')?.strip_suffix(']')?;
+            inner.parse::<std::net::Ipv6Addr>().ok()?;
+            inner.to_string()
+        } else {
+            host.to_string()
+        };
+        Some((host, number))
     }
 
     /// MIT-MAGIC-COOKIE-1 from `~/.Xauthority` for this display,
@@ -1717,15 +1781,18 @@ pub mod x11 {
                 .write_all(&setup)
                 .and_then(|()| stream.flush())
                 .map_err(|e| fail(format!("X11 setup write failed: {e}")))?;
+            // One total deadline for the setup reads: a
+            // trickling head/body resets only the per-read
+            // timeout (ADR-223).
+            let setup_deadline = std::time::Instant::now() + Duration::from_secs(15);
             let mut head = [0u8; 8];
-            stream
-                .read_exact(&mut head)
+            read_exact_deadline(&mut stream, &mut head, setup_deadline)
                 .map_err(|e| fail(format!("X11 setup read failed: {e}")))?;
             if head[0] != 1 {
                 let reason_len = head[1] as usize;
                 let extra = u16::from_le_bytes([head[6], head[7]]) as usize * 4;
                 let mut reason = vec![0u8; extra];
-                let _ = stream.read_exact(&mut reason);
+                let _ = read_exact_deadline(&mut stream, &mut reason, setup_deadline);
                 return Err(fail(format!(
                     "X11 display {display} refused the connection: {}",
                     String::from_utf8_lossy(&reason[..reason_len.min(reason.len())])
@@ -1733,8 +1800,7 @@ pub mod x11 {
             }
             let extra = u16::from_le_bytes([head[6], head[7]]) as usize * 4;
             let mut body = vec![0u8; extra];
-            stream
-                .read_exact(&mut body)
+            read_exact_deadline(&mut stream, &mut body, setup_deadline)
                 .map_err(|e| fail(format!("X11 setup body read failed: {e}")))?;
             // Setup body: release(4) rid-base(4) rid-mask(4)
             // motion(4) vendor-len(2) max-req(2) roots(1) formats(1)
@@ -2176,6 +2242,15 @@ mod tests {
             super::x11::select_xauthority_cookie(&wild, 0, false, Some(remote)),
             Some(b"wild-cookie".to_vec())
         );
+        // Bracketed IPv6 DISPLAY unwraps to the literal the
+        // resolver and FamilyInternet6 scoping need; a
+        // bracketed non-address fails closed.
+        assert_eq!(
+            super::x11::parse_display("[2001:db8::1]:10.0"),
+            Some(("2001:db8::1".to_string(), 10))
+        );
+        assert_eq!(super::x11::parse_display("[not-an-address]:10"), None);
+        assert_eq!(super::x11::parse_display(":0"), Some((String::new(), 0)));
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -2196,8 +2271,28 @@ mod tests {
         reply[0] = 1;
         reply[2..4].copy_from_slice(&7u16.to_le_bytes());
         ok.extend_from_slice(&reply);
-        let mut cursor = std::io::Cursor::new(ok);
+        let mut cursor = std::io::Cursor::new(ok.clone());
         assert_eq!(super::x11::read_reply(&mut cursor, 7).unwrap().len(), 32);
+        // A stale reply claiming a huge body is refused on
+        // the head alone, before allocating or reading it.
+        let mut stale = [0u8; 32];
+        stale[0] = 1;
+        stale[2..4].copy_from_slice(&9u16.to_le_bytes());
+        stale[4..8].copy_from_slice(&(2 * 1024 * 1024u32 / 4).to_le_bytes());
+        let mut cursor = std::io::Cursor::new(stale.to_vec());
+        let err = super::x11::read_reply(&mut cursor, 7).unwrap_err();
+        assert!(format!("{err:?}").contains("discard bound"), "{err:?}");
+        // The total deadline bounds a trickling body that
+        // resets only the per-read timeout: a past deadline
+        // refuses even a ready reply.
+        let mut cursor = std::io::Cursor::new(ok);
+        let err = super::x11::read_reply_deadline(
+            &mut cursor,
+            7,
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(format!("{err:?}").contains("total deadline"), "{err:?}");
     }
 
     #[test]
