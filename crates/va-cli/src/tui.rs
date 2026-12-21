@@ -34,10 +34,15 @@ pub fn run_tui(
         println!(" [1] Mode  [2] Language  [3] Model  [4] Refresh  [5] Quit");
         print!(" select> ");
         let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
+        // ADR-224: bounded prompt line; EOF or an over-cap
+        // line leaves the dashboard instead of accumulating
+        // an endless line in memory.
+        let stdin = std::io::stdin();
+        let mut locked = stdin.lock();
+        let line = match crate::read_bounded_line(&mut locked, crate::MAX_PROMPT_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            _ => break,
+        };
         match line.trim() {
             "1" => {
                 for (i, m) in ExecutionMode::ALL.iter().enumerate() {
@@ -45,8 +50,12 @@ pub fn run_tui(
                 }
                 print!("   mode> ");
                 let _ = std::io::stdout().flush();
-                let mut choice = String::new();
-                let _ = std::io::stdin().read_line(&mut choice);
+                let stdin = std::io::stdin();
+                let mut locked = stdin.lock();
+                let choice = crate::read_bounded_line(&mut locked, crate::MAX_PROMPT_LINE_BYTES)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
                 if let Ok(idx) = choice.trim().parse::<usize>() {
                     if let Some(m) = ExecutionMode::ALL.get(idx.saturating_sub(1)) {
                         mode = *m;
@@ -59,8 +68,12 @@ pub fn run_tui(
                 }
                 print!("   language> ");
                 let _ = std::io::stdout().flush();
-                let mut choice = String::new();
-                let _ = std::io::stdin().read_line(&mut choice);
+                let stdin = std::io::stdin();
+                let mut locked = stdin.lock();
+                let choice = crate::read_bounded_line(&mut locked, crate::MAX_PROMPT_LINE_BYTES)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
                 if let Ok(idx) = choice.trim().parse::<usize>() {
                     if let Some(l) = LanguageLens::ALL.get(idx.saturating_sub(1)) {
                         language = *l;
@@ -70,10 +83,26 @@ pub fn run_tui(
             "3" => {
                 print!("   model (blank = auto-combo)> ");
                 let _ = std::io::stdout().flush();
-                let mut choice = String::new();
-                let _ = std::io::stdin().read_line(&mut choice);
+                let stdin = std::io::stdin();
+                let mut locked = stdin.lock();
+                let choice = crate::read_bounded_line(&mut locked, crate::MAX_PROMPT_LINE_BYTES)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
                 let clean = choice.trim().to_string();
-                model = if clean.is_empty() { None } else { Some(clean) };
+                // ADR-224: same model-id shape the desktop
+                // enforces (ADR-208); a whitespace/control or
+                // over-long id keeps the current model instead
+                // of reaching the Router as a guess.
+                if clean.is_empty() {
+                    model = None;
+                } else if clean.len() <= 512
+                    && !clean.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    model = Some(clean);
+                } else {
+                    println!("   model id must be one token of at most 512 chars; keeping current");
+                }
             }
             "4" => {}
             "5" | "q" | "quit" => break,

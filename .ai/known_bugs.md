@@ -36,6 +36,24 @@
 - **Lesson:** Markdown persistence needs a round-trip test for every field, not
   just the primary payload.
 
+## KB-005 - Parallel-overlap test inferred concurrency from a fixed delay
+- **Date:** 2026-12-21
+- **Symptom:** `parallel_groups_run_concurrently_and_queue_serially` failed
+  intermittently under full-workspace load across many waves (recorded as
+  the unnamed parallel timing flake), always rerunning green standalone.
+- **Root cause:** The fake Router answered each request after a fixed
+  600 ms delay and the test asserted both calls were in flight at once.
+  Under load the second client thread could be starved past 600 ms, the
+  first call finished and decremented the in-flight count, and the
+  maximum read 1. The delay was a guess about scheduler behaviour, not
+  evidence of overlap.
+- **Fix:** The fixture rendezvous both requests (condvar, 30 s bound)
+  before answering either, so overlap holds by construction and a
+  genuinely serial caller fails the assertion instead of deadlocking.
+  No timeout was inflated.
+- **Lesson:** Prove concurrency with synchronization, never with a
+  sleep long enough to usually win the race.
+
 ## Open Environment Caveats
 
 - **GPUI stack on Windows:** the workspace builds with the MSVC toolchain and VS

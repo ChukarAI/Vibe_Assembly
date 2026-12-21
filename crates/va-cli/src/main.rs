@@ -45,6 +45,77 @@ use va_harness::sync_bundle::{
 
 use render::{queue_lines, role_icon, Palette};
 
+/// Chat questions are operator text, not a file transfer: one
+/// line past this is a piped blob, refused whole (ADR-224).
+pub(crate) const MAX_CHAT_LINE_BYTES: usize = 256 * 1024;
+/// Menu and model prompts take a token, never a document.
+pub(crate) const MAX_PROMPT_LINE_BYTES: usize = 4 * 1024;
+
+/// Read one stdin line with a hard byte cap (ADR-224). The
+/// chat REPL and every TUI prompt used `read_line`, which
+/// accumulates until a newline however far away it is: a
+/// piped or pasted endless line grew memory without bound
+/// (the MCP stdio reader was fixed for exactly this in
+/// ADR-219; the human stdin surfaces were the census it
+/// left). `Ok(None)` is clean EOF before any byte. An
+/// over-cap line is drained to its newline in fixed chunks
+/// (bounded memory, bounded drain) and refused naming the
+/// cap, so the next prompt reads the next line, never the
+/// tail of the refused one. Invalid UTF-8 refuses too.
+pub(crate) fn read_bounded_line(
+    reader: &mut impl std::io::BufRead,
+    cap: usize,
+) -> Result<Option<String>, String> {
+    const MAX_DRAIN_BYTES: usize = 64 * 1024 * 1024;
+    let mut line: Vec<u8> = Vec::new();
+    let mut drained = 0usize;
+    let mut over_cap = false;
+    loop {
+        let chunk = reader
+            .fill_buf()
+            .map_err(|e| format!("stdin read failed: {e}"))?;
+        if chunk.is_empty() {
+            if over_cap {
+                return Err(format!(
+                    "stdin line is over the {cap}-byte cap; refusing it whole"
+                ));
+            }
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = chunk.iter().position(|b| *b == b'\n');
+        let take = newline.map(|at| at + 1).unwrap_or(chunk.len());
+        if over_cap {
+            drained += take;
+            if drained > MAX_DRAIN_BYTES {
+                return Err(format!(
+                    "stdin line is over the {cap}-byte cap and past the drain bound; refusing"
+                ));
+            }
+        } else if line.len() + take > cap {
+            over_cap = true;
+            drained = line.len() + take;
+            line = Vec::new();
+        } else {
+            line.extend_from_slice(&chunk[..take]);
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            if over_cap {
+                return Err(format!(
+                    "stdin line is over the {cap}-byte cap; refusing it whole"
+                ));
+            }
+            break;
+        }
+    }
+    let text = String::from_utf8(line)
+        .map_err(|_| "stdin line is not valid UTF-8; refusing".to_string())?;
+    Ok(Some(text.trim_end_matches(['\n', '\r']).to_string()))
+}
+
 #[derive(Parser)]
 #[command(
     name = "vibe-assembly",
@@ -2899,7 +2970,6 @@ fn run_chat(
     judge_model: Option<String>,
     continue_id: Option<String>,
 ) -> ExitCode {
-    use std::io::BufRead as _;
     use std::io::Write as _;
 
     let p = Palette::detect();
@@ -2979,18 +3049,18 @@ fn run_chat(
     );
 
     let stdin = std::io::stdin();
+    let mut stdin = stdin.lock();
     loop {
         print!("{}you>{} ", accent, p.reset);
         let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
+        let line = match read_bounded_line(&mut stdin, MAX_CHAT_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
             Err(e) => {
                 eprintln!(" {}✗ stdin: {}{}", p.red, e, p.reset);
                 return ExitCode::from(1);
             }
-        }
+        };
         let question = line.trim();
         if question.is_empty() {
             continue;
@@ -4154,5 +4224,49 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stdin_line_tests {
+    use super::read_bounded_line;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_line_reads_lines_eof_and_crlf() {
+        let mut input = Cursor::new(b"hello\r\nworld\nlast".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut input, 64).unwrap(),
+            Some("hello".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut input, 64).unwrap(),
+            Some("world".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut input, 64).unwrap(),
+            Some("last".to_string())
+        );
+        assert_eq!(read_bounded_line(&mut input, 64).unwrap(), None);
+    }
+
+    #[test]
+    fn bounded_line_refuses_over_cap_and_drains_to_next_line() {
+        // The refused line's tail must not be read as the next
+        // prompt's answer.
+        let mut input = Cursor::new(format!("{}\n5\n", "x".repeat(10_000)).into_bytes());
+        let err = read_bounded_line(&mut input, 64).unwrap_err();
+        assert!(err.contains("64-byte cap"), "{err}");
+        assert_eq!(
+            read_bounded_line(&mut input, 64).unwrap(),
+            Some("5".to_string())
+        );
+        // Over-cap at EOF (no newline ever) refuses too, and
+        // invalid UTF-8 never reaches a prompt as lossy text.
+        let mut input = Cursor::new("y".repeat(10_000).into_bytes());
+        assert!(read_bounded_line(&mut input, 64).is_err());
+        let mut input = Cursor::new(vec![0xff, 0xfe, b'\n']);
+        let err = read_bounded_line(&mut input, 64).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
     }
 }
