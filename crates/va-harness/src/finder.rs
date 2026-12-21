@@ -45,6 +45,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::envelope::has_duplicate_keys;
 use crate::{display_rel_path, is_secret_path};
 
 /// Finder dispatches per run, across every planning round
@@ -388,6 +389,14 @@ pub struct ClaimedLocation {
 pub fn parse_finder_reply(text: &str) -> Result<Vec<ClaimedLocation>, String> {
     let value: Value = serde_json::from_str(text.trim())
         .map_err(|e| format!("finder reply is not bare JSON: {e}"))?;
+    // Duplicate keys fail closed, never last-wins (ADR-242/245
+    // census, finder side): a repeated `locations` silently
+    // dropped the first list, a repeated `file`/`line` swapped
+    // the claimed target. Key-shaped text inside a string value
+    // stays content.
+    if has_duplicate_keys(text.trim()) {
+        return Err("finder reply has a duplicate object key; send each field once".to_string());
+    }
     let Some(obj) = value.as_object() else {
         return Err("finder reply must be a JSON object".to_string());
     };
@@ -698,6 +707,34 @@ mod tests {
                 .join(",")
         );
         assert!(parse_finder_reply(&many).is_err());
+    }
+
+    /// Duplicate keys in a finder reply must fail closed, never
+    /// last-wins: a repeated `locations` silently drops the first
+    /// list, a repeated `file`/`line` swaps the claimed target.
+    #[test]
+    fn finder_duplicate_reply_keys_fail_closed_never_last_wins() {
+        for bad in [
+            // Real locations, then an empty second copy wins.
+            r#"{"locations":[{"file":"src/a.rs","line":3,"why":"enforces it"}],"locations":[]}"#,
+            // Escaped spelling duplicates the plain key.
+            r#"{"locations":[],"loc\u0061tions":[{"file":"src/a.rs","line":3,"why":"x"}]}"#,
+            // Repeated file swaps the claimed target.
+            r#"{"locations":[{"file":"src/a.rs","file":"src/b.rs","line":3,"why":"x"}]}"#,
+            // Repeated line swaps the claimed line.
+            r#"{"locations":[{"file":"src/a.rs","line":3,"line":9,"why":"x"}]}"#,
+        ] {
+            let err =
+                parse_finder_reply(bad).expect_err(&format!("duplicate keys must refuse: {bad}"));
+            assert!(err.contains("duplicate"), "{bad}: {err}");
+        }
+        // Key-shaped text inside a string value is content.
+        let ok = parse_finder_reply(
+            r#"{"locations":[{"file":"src/a.rs","line":3,"why":"see {\"line\":1,\"line\":2}"}]}"#,
+        )
+        .expect("string content survives");
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].line, 3);
     }
 
     #[test]
