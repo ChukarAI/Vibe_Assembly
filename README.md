@@ -682,7 +682,10 @@ by doctor — not a live-ready claim.
   no node at all is informational, never an error). Only after accept do
   local/LAN models join the pool, `models`, `run --auto-combo`, and the
   desktop catalogue. `up` still probes both nodes and spawns
-  `vibe-local serve` from sibling release paths when offline.
+  `vibe-local serve` (likewise `vibe-router`) only from the install
+  directory beside the Assembly executable when offline — never from
+  the workspace, so a stranger checkout cannot plant a companion
+  binary for a probe command to execute.
 - The role map can target the accepted node: `"model": "local:<model-id>"`
   (fallbacks may mix Router and local candidates), validated against the
   node's live catalogue, priced $0, with the tier stated honestly from

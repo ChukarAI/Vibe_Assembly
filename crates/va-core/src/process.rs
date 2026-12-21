@@ -279,6 +279,140 @@ pub fn scrub_env(command: &mut Command) {
     }
 }
 
+/// The captured result of [`run_bounded`]: at most `cap`
+/// bytes per stream, whether either stream was cut, and
+/// whether the deadline killed the child.
+#[derive(Debug)]
+pub struct BoundedOutput {
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
+/// Run `command` to completion under a wall-clock deadline
+/// with bounded capture (ADR-215). The diagnose and desktop
+/// git/cargo spawns used bare `Command::output()`: a command
+/// that hung (a wedged compiler, a git hook or fsmonitor
+/// that never returns) hung the caller forever, and one
+/// that printed without bound (a huge `git show`, a runaway
+/// build log) was slurped whole into memory. Here both
+/// pipes drain concurrently into capped buffers (the rest
+/// is discarded, `truncated` states it), stdin is null, and
+/// at the deadline the child — its whole process group on
+/// Unix — is killed and `timed_out` states it. Collection
+/// after exit waits only a bounded grace, so a grandchild
+/// holding a pipe open cannot re-hang the caller.
+pub fn run_bounded(
+    command: &mut Command,
+    timeout: std::time::Duration,
+    cap: usize,
+) -> std::io::Result<BoundedOutput> {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Drain {
+        kept: Vec<u8>,
+        truncated: bool,
+        done: bool,
+    }
+    fn spawn_drain<R: std::io::Read + Send + 'static>(
+        mut pipe: R,
+        cap: usize,
+    ) -> Arc<Mutex<Drain>> {
+        let state = Arc::new(Mutex::new(Drain::default()));
+        let writer = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut drain) = writer.lock() {
+                            let room = cap.saturating_sub(drain.kept.len());
+                            let take = room.min(n);
+                            drain.kept.extend_from_slice(&chunk[..take]);
+                            if take < n {
+                                drain.truncated = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut drain) = writer.lock() {
+                drain.done = true;
+            }
+        });
+        state
+    }
+    fn collect(state: &Arc<Mutex<Drain>>) -> (Vec<u8>, bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            if let Ok(drain) = state.lock() {
+                if drain.done || std::time::Instant::now() >= deadline {
+                    return (drain.kept.clone(), drain.truncated);
+                }
+            } else {
+                return (Vec::new(), false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let out_drain = child.stdout.take().map(|pipe| spawn_drain(pipe, cap));
+    let err_drain = child.stderr.take().map(|pipe| spawn_drain(pipe, cap));
+    let deadline = std::time::Instant::now() + timeout;
+    let (status, timed_out) = loop {
+        match child.try_wait()? {
+            Some(status) => break (Some(status), false),
+            None if std::time::Instant::now() >= deadline => {
+                #[cfg(unix)]
+                {
+                    // `--` is load-bearing: without it procps
+                    // kill parses `-<pgid>` as a signal spec.
+                    let group = format!("-{}", child.id());
+                    let killed = Command::new("kill")
+                        .args(["-KILL", "--", &group])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .map(|status| status.success())
+                        .unwrap_or(false);
+                    if !killed {
+                        let _ = child.kill();
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = child.kill();
+                let _ = child.wait();
+                break (None, true);
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    let (stdout, out_truncated) = out_drain.as_ref().map(collect).unwrap_or_default();
+    let (stderr, err_truncated) = err_drain.as_ref().map(collect).unwrap_or_default();
+    Ok(BoundedOutput {
+        status,
+        stdout,
+        stderr,
+        truncated: out_truncated || err_truncated,
+        timed_out,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,5 +646,50 @@ mod tests {
             ExitCode::SUCCESS
         });
         assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn run_bounded_caps_output_and_kills_at_the_deadline() {
+        // ADR-215: the diagnose/desktop spawns slurped output
+        // whole and waited forever. A printing command is
+        // capped with `truncated` stated; a sleeping command
+        // is killed at the deadline with `timed_out` stated,
+        // in bounded wall time.
+        let (prog, arg) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
+        let print = if cfg!(windows) {
+            "for /L %i in (1,1,5000) do @echo 0123456789"
+        } else {
+            "i=0; while [ $i -lt 5000 ]; do echo 0123456789; i=$((i+1)); done"
+        };
+        let mut command = Command::new(prog);
+        command.arg(arg).arg(print);
+        let out = run_bounded(&mut command, std::time::Duration::from_secs(30), 1024)
+            .expect("printing command runs");
+        assert!(out.status.is_some_and(|status| status.success()));
+        assert_eq!(out.stdout.len(), 1024);
+        assert!(out.truncated);
+        assert!(!out.timed_out);
+
+        let sleep = if cfg!(windows) {
+            "ping -n 31 127.0.0.1 >NUL"
+        } else {
+            "sleep 30"
+        };
+        let mut command = Command::new(prog);
+        command.arg(arg).arg(sleep);
+        let started = std::time::Instant::now();
+        let out = run_bounded(&mut command, std::time::Duration::from_millis(300), 1024)
+            .expect("sleeping command spawns");
+        assert!(out.timed_out);
+        assert!(out.status.is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "deadline kill took {:?}",
+            started.elapsed()
+        );
     }
 }

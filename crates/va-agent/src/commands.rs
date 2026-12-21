@@ -3442,9 +3442,70 @@ pub fn up_next_action(
     } else {
         (
             "start_router_or_offline_mock",
-            "no model endpoint answered: start your Vibe Router or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a sibling `vibe-router` binary when present, it cannot start a Router you do not have); `run --offline-mock` works now with no endpoint",
+            "no model endpoint answered: start your Vibe Router or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a `vibe-router` binary installed beside Assembly when present, it cannot start a Router you do not have); `run --offline-mock` works now with no endpoint",
         )
     }
+}
+
+/// Where `up` may auto-spawn a companion binary from
+/// (ADR-215): beside the Assembly executable, or in the
+/// portable install layout under that same directory —
+/// never from the workspace. The old candidate list also
+/// named `<workspace>/portable_data/bin/vibe-router`,
+/// `<workspace>/portable_data/bin/vibe-local`, and
+/// workspace-relative sibling builds
+/// (`../Vibe_Router/target/release/…`), so a stranger
+/// checkout (or an extracted archive planting the sibling)
+/// got arbitrary code execution from a health/probe command
+/// that reads as read-only. A candidate whose canonical
+/// path lands inside the workspace root is refused even
+/// when it sits beside the executable (Assembly dropped
+/// into the checkout, or a symlink pointing in): the
+/// workspace is seeded input, the install directory is the
+/// operator's. Honest limit: a portable install whose
+/// workspace root is the install root itself no longer
+/// auto-spawns; start the companion manually there.
+fn companion_candidates(exe_dir: Option<&Path>, name: &str) -> Vec<PathBuf> {
+    let Some(dir) = exe_dir else {
+        return Vec::new();
+    };
+    vec![
+        dir.join(format!("{name}.exe")),
+        dir.join(name),
+        dir.join("portable_data")
+            .join("bin")
+            .join(format!("{name}.exe")),
+        dir.join("portable_data").join("bin").join(name),
+    ]
+}
+
+fn trusted_companion(root: &Path, candidates: &[PathBuf]) -> Option<PathBuf> {
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    candidates.iter().find_map(|candidate| {
+        let canonical = candidate.canonicalize().ok()?;
+        if canonical.starts_with(&canonical_root) {
+            return None;
+        }
+        let meta = std::fs::metadata(&canonical).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        Some(canonical)
+    })
+}
+
+fn installed_companion(root: &Path, name: &str) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    trusted_companion(root, &companion_candidates(exe_dir.as_deref(), name))
 }
 
 pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> ExitCode {
@@ -3475,30 +3536,9 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
 
     let mut started = false;
     if !is_alive {
-        let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                candidates.push(parent.join("vibe-router.exe"));
-                candidates.push(parent.join("vibe-router"));
-            }
-        }
-        candidates.push(
-            root.join("portable_data")
-                .join("bin")
-                .join("vibe-router.exe"),
-        );
-        candidates.push(root.join("portable_data").join("bin").join("vibe-router"));
-        for dir in [
-            "../Vibe Router",
-            "../Vibe_Router",
-            "../../Vibe Router",
-            "../../Vibe_Router",
-        ] {
-            candidates.push(root.join(dir).join("target/release/vibe-router.exe"));
-            candidates.push(root.join(dir).join("target/release/vibe-router"));
-        }
-
-        let router_bin = candidates.into_iter().find(|p| p.exists());
+        // ADR-215: install-directory companions only; a
+        // workspace-seeded binary is never executed by `up`.
+        let router_bin = installed_companion(root, "vibe-router");
         if let Some(bin) = router_bin {
             let prof = profile.unwrap_or("auto");
             let _ = std::process::Command::new(bin)
@@ -3715,8 +3755,8 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     ExitCode::SUCCESS
 }
 
-/// Probe Vibe Local; when offline, try to spawn `vibe-local serve` from a
-/// sibling release build and wait briefly for the port to open.
+/// Probe Vibe Local; when offline, try to spawn `vibe-local serve` from
+/// the install directory (ADR-215) and wait briefly for the port to open.
 fn ensure_vibe_local(root: &Path) -> (Option<LocalNodeStatus>, bool) {
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
@@ -3736,30 +3776,8 @@ fn ensure_vibe_local(root: &Path) -> (Option<LocalNodeStatus>, bool) {
         return (None, false);
     }
 
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            candidates.push(parent.join("vibe-local.exe"));
-            candidates.push(parent.join("vibe-local"));
-        }
-    }
-    candidates.push(
-        root.join("portable_data")
-            .join("bin")
-            .join("vibe-local.exe"),
-    );
-    candidates.push(root.join("portable_data").join("bin").join("vibe-local"));
-    for dir in [
-        "../Vibe_Local",
-        "../Vibe Local",
-        "../../Vibe_Local",
-        "../../Vibe Local",
-    ] {
-        candidates.push(root.join(dir).join("target/release/vibe-local.exe"));
-        candidates.push(root.join(dir).join("target/release/vibe-local"));
-    }
-
-    let Some(bin) = candidates.into_iter().find(|p| p.exists()) else {
+    // ADR-215: install-directory companions only.
+    let Some(bin) = installed_companion(root, "vibe-local") else {
         return (None, false);
     };
     let mut command = std::process::Command::new(bin);
@@ -3871,6 +3889,62 @@ mod tests {
             "seed must leave the seeded symlink untouched"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_spawn_never_trusts_the_workspace() {
+        // ADR-215: `up` executed `<workspace>/portable_data/
+        // bin/vibe-router`, the workspace-relative sibling
+        // build, and any exe-dir candidate canonicalising
+        // into the checkout. Candidates now come only from
+        // the install directory, and a canonical path inside
+        // the workspace is refused however it was named.
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("companion-root");
+        let install = temp_root("companion-install");
+        let plant = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // Seeded in the workspace, in both old shapes.
+        plant(&root.join("portable_data/bin/vibe-router"));
+        plant(&root.join("vibe-router"));
+        // The candidate list never names the workspace.
+        let candidates = companion_candidates(Some(&install), "vibe-router");
+        assert!(
+            candidates.iter().all(|c| c.starts_with(&install)),
+            "{candidates:?}"
+        );
+        assert_eq!(trusted_companion(&root, &candidates), None);
+        // An install-dir symlink into the workspace refuses.
+        std::os::unix::fs::symlink(
+            root.join("portable_data/bin/vibe-router"),
+            install.join("vibe-router"),
+        )
+        .unwrap();
+        assert_eq!(trusted_companion(&root, &candidates), None);
+        // A real install-dir binary outside the workspace is
+        // the one trusted shape (portable layout included).
+        std::fs::remove_file(install.join("vibe-router")).unwrap();
+        plant(&install.join("portable_data/bin/vibe-router"));
+        assert_eq!(
+            trusted_companion(&root, &candidates),
+            Some(
+                install
+                    .join("portable_data/bin/vibe-router")
+                    .canonicalize()
+                    .unwrap()
+            )
+        );
+        // Assembly dropped into the checkout: its own
+        // directory is inside the root, so nothing beside it
+        // is trusted either.
+        let inside = companion_candidates(Some(&root), "vibe-router");
+        assert_eq!(trusted_companion(&root, &inside), None);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&install);
     }
 
     /// A terminal result with the given error text/kind, for driving

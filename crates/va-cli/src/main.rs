@@ -3306,30 +3306,14 @@ fn run_export_diagram(root: &Path, out: Option<&Path>, check: Option<&Path>) -> 
 
 fn run_diagnose(root: &Path, command: Option<&str>, json: bool) -> ExitCode {
     let cmd = command.unwrap_or("cargo check --message-format=json");
-    let (prog, arg) = if cfg!(windows) {
-        ("cmd", "/C")
-    } else {
-        ("sh", "-c")
-    };
-
-    let output = match std::process::Command::new(prog)
-        .arg(arg)
-        .arg(cmd)
-        .current_dir(root)
-        .output()
-    {
-        Ok(o) => o,
+    // ADR-215: scrubbed env, deadline, capped capture.
+    let (combined, exit_code) = match va_harness::diagnostics::run_diagnose_command(root, cmd) {
+        Ok(pair) => pair,
         Err(e) => {
             eprintln!("❌ Failed to execute `{cmd}`: {e}");
             return ExitCode::from(1);
         }
     };
-
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 
     let pinned = va_harness::diagnostics::DiagnosticPinpointer::pin_from_output(root, &combined);
 
@@ -3353,7 +3337,7 @@ fn run_diagnose(root: &Path, command: Option<&str>, json: bool) -> ExitCode {
         );
         println!();
         if pinned.is_empty() {
-            if output.status.success() {
+            if exit_code == Some(0) {
                 println!(
                     "   {}✔ Workspace compiles cleanly - 0 block errors found.{}",
                     p.green, p.reset
@@ -3361,11 +3345,9 @@ fn run_diagnose(root: &Path, command: Option<&str>, json: bool) -> ExitCode {
             } else {
                 println!(
                     "   {}⚠ Compiler returned non-zero exit code ({:?}):{}",
-                    p.yellow,
-                    output.status.code(),
-                    p.reset
+                    p.yellow, exit_code, p.reset
                 );
-                println!("{}", String::from_utf8_lossy(&output.stderr));
+                println!("{combined}");
             }
         } else {
             let feedback = va_harness::diagnostics::PinnedDiagnostic::format_feedback(&pinned);

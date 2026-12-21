@@ -2229,7 +2229,7 @@ pub fn preview_agent_run(
                 refusal = Some(PreviewRefusal {
                     code: "router_unreachable".to_string(),
                     message: format!("Vibe Router did not answer GET /v1/models: {e}"),
-                    fix: "start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a sibling `vibe-router` binary when one is present, it cannot start a Router you do not have); use --offline-mock for a run that must not touch the Router".to_string(),
+                    fix: "start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a `vibe-router` binary installed beside Assembly when one is present, it cannot start a Router you do not have); use --offline-mock for a run that must not touch the Router".to_string(),
                 });
             }
         }

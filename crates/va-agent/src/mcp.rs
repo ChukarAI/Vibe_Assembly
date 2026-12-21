@@ -3368,22 +3368,11 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("cargo check --message-format=json");
-                let (prog, arg) = if cfg!(windows) {
-                    ("cmd", "/C")
-                } else {
-                    ("sh", "-c")
-                };
-                let out = std::process::Command::new(prog)
-                    .arg(arg)
-                    .arg(cmd)
-                    .current_dir(r)
-                    .output()
-                    .map_err(|e| json!({"code": -32000, "message": format!("Command execution failed: {e}")}))?;
-                format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                )
+                // ADR-215: scrubbed env, deadline, capped
+                // capture — never a bare shell slurp.
+                va_harness::diagnostics::run_diagnose_command(r, cmd)
+                    .map_err(|e| json!({"code": -32000, "message": e}))?
+                    .0
             };
 
             let pinned = DiagnosticPinpointer::pin_from_output(r, &output_text);

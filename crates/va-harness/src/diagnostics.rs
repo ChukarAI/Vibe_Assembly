@@ -27,6 +27,57 @@ pub struct PinnedDiagnostic {
 /// Byte cap for one rendered observation fed to a model (ADR-080).
 pub const OBSERVATION_MAX_BYTES: usize = 4096;
 
+/// Deadline for a diagnose command (ADR-215), matching the
+/// sandbox gate's default bound.
+pub const DIAGNOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Per-stream capture cap for a diagnose command (ADR-215).
+pub const DIAGNOSE_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Run a diagnose compiler command in `root` and return its
+/// combined output (ADR-215). The MCP and CLI diagnose
+/// surfaces each spawned a bare shell with the operator's
+/// full environment, no deadline, and unbounded capture —
+/// the ADR-087 env scrub claimed every harness subprocess,
+/// and these two were the exception: a caller-supplied
+/// command could read credential variables, hang the MCP
+/// server forever, or print the host out of memory. Now
+/// the one shared runner scrubs to the allowlist, bounds
+/// wall time and capture, and states truncation/timeout in
+/// the returned text instead of hiding either.
+/// Returns the combined output and the exit code (`None`
+/// when the deadline killed the command).
+pub fn run_diagnose_command(root: &Path, command: &str) -> Result<(String, Option<i32>), String> {
+    let (prog, arg) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    };
+    let mut cmd = std::process::Command::new(prog);
+    va_core::quiet_command(&mut cmd);
+    va_core::scrub_env(&mut cmd);
+    cmd.arg(arg).arg(command).current_dir(root);
+    let out = va_core::run_bounded(&mut cmd, DIAGNOSE_TIMEOUT, DIAGNOSE_MAX_OUTPUT_BYTES)
+        .map_err(|e| format!("Command execution failed: {e}"))?;
+    let mut text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.truncated {
+        text.push_str(&format!(
+            "\n[diagnose output truncated at {DIAGNOSE_MAX_OUTPUT_BYTES} bytes per stream]"
+        ));
+    }
+    if out.timed_out {
+        text.push_str(&format!(
+            "\n[diagnose command timed out after {}s and was killed]",
+            DIAGNOSE_TIMEOUT.as_secs()
+        ));
+    }
+    Ok((text, out.status.and_then(|status| status.code())))
+}
+
 /// Shape one observation (check/test output, diagnostic feedback)
 /// for a model prompt (ADR-080, mini-swe-agent/DeepSeek shape):
 /// head + tail with the exact elided byte count and one teaching
@@ -513,6 +564,28 @@ fn extract_block_snippet(content: &str, block: &Block) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnose_command_runs_scrubbed_and_bounded() {
+        // ADR-215: the diagnose shell inherited the full
+        // operator environment; a planted credential-shaped
+        // variable must not reach it, while the command
+        // still runs and reports its exit code.
+        std::env::set_var("VA_DIAGNOSE_PLANTED_SECRET", "planted-diagnose-secret");
+        let command = if cfg!(windows) {
+            "echo %VA_DIAGNOSE_PLANTED_SECRET%"
+        } else {
+            "echo $VA_DIAGNOSE_PLANTED_SECRET"
+        };
+        let (text, code) =
+            run_diagnose_command(&std::env::temp_dir(), command).expect("diagnose runs");
+        std::env::remove_var("VA_DIAGNOSE_PLANTED_SECRET");
+        assert_eq!(code, Some(0));
+        assert!(
+            !text.contains("planted-diagnose-secret"),
+            "diagnose child saw the planted secret: {text}"
+        );
+    }
 
     #[test]
     fn feedback_phrases_gate_errors_as_fixes() {

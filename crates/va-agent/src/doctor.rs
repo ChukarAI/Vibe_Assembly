@@ -565,7 +565,7 @@ fn run_doctor_checks_with_assignment(
             checks.push(DoctorCheck::fail(
                 "router_reachable",
                 format!("GET /v1/models failed: {e}"),
-                "start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a sibling `vibe-router` binary when one is present, it cannot start a Router you do not have); use --offline-mock for a run that must not touch the Router; for a slow or non-local Router raise the models-fetch timeout (--models-timeout-ms or VIBE_ROUTER_MODELS_TIMEOUT_MS, 100..=30000, default 900)",
+                "start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a `vibe-router` binary installed beside Assembly when one is present, it cannot start a Router you do not have); use --offline-mock for a run that must not touch the Router; for a slow or non-local Router raise the models-fetch timeout (--models-timeout-ms or VIBE_ROUTER_MODELS_TIMEOUT_MS, 100..=30000, default 900)",
             ));
             checks.push(DoctorCheck::warn(
                 "models_resolvable",
