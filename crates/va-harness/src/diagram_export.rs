@@ -110,10 +110,24 @@ pub fn read_workspace_crates(root: &Path) -> Result<Vec<CrateNode>, String> {
     let mut seen_members: Vec<&str> = Vec::new();
     for member in &members {
         let path = Path::new(member);
+        // Platform-neutral escape shapes: `/abs/path` is not
+        // `is_absolute()` on Windows (root-relative, joins as
+        // `C:/abs/path`), and `C:\\x` / `..\\x` are plain
+        // strings on Unix. Refuse every spelling on every OS.
+        let bytes = member.as_bytes();
+        let drive_prefixed = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
         let escapes = path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir));
+            || member.starts_with(['/', '\\'])
+            || drive_prefixed
+            || member.split(['/', '\\']).any(|part| part == "..")
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            });
         if member.trim().is_empty() || escapes || member.contains(['*', '?']) {
             return Err(format!(
                 "{}: workspace member {member:?} is not a plain relative path inside the workspace",
@@ -576,6 +590,9 @@ mod tests {
         for (members, needle) in [
             ("[\"../outside\"]", "inside the workspace"),
             ("[\"/abs/path\"]", "inside the workspace"),
+            ("[\"\\\\server\\share\"]", "inside the workspace"),
+            ("[\"C:/abs/path\"]", "inside the workspace"),
+            ("[\"..\\\\outside\"]", "inside the workspace"),
             ("[\"crates/*\"]", "inside the workspace"),
             ("[\"crates/a\", \"crates/a\"]", "listed twice"),
             ("[\"crates/a\", \"crates/b\"]", "more than once"),
