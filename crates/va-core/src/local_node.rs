@@ -261,6 +261,11 @@ fn probe_vibe_local_inner(
     if !(200..300).contains(&status) {
         return None;
     }
+    // ADR-250: a catalogue repeating a field last-wins is
+    // not a live node statement this probe may trust.
+    if crate::router_client::has_duplicate_keys(body.trim()) {
+        return None;
+    }
     let json: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     if json.get("data").and_then(|v| v.as_array()).is_none()
         && json.get("models").and_then(|v| v.as_array()).is_none()
@@ -394,6 +399,13 @@ pub fn parse_worker_announcement(
 
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut models: Vec<String> = Vec::new();
+    // ADR-250: an unauthenticated announcement repeating
+    // host/port last-wins aimed the probe at the second
+    // address stated; it refuses instead of falling through
+    // to the key=value reading of the same bytes.
+    if raw.starts_with('{') && crate::router_client::has_duplicate_keys(raw) {
+        return None;
+    }
     if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(raw) {
         for (key, value) in obj {
             match key.as_str() {

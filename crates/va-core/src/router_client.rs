@@ -1549,6 +1549,213 @@ fn provider_error_excerpt(value: &serde_json::Value) -> Option<String> {
     Some(message.trim().chars().take(400).collect())
 }
 
+/// Whether any object in this JSON text repeats a key (ADR-242).
+/// Only called on text `serde_json` already parsed, so syntax is
+/// valid; anything unexpected still answers `true` (fail-closed).
+/// Keys compare decoded, so `"\u0064one"` duplicates `"done"`,
+/// and key-shaped text inside a string value is content, never a
+/// key. Depth is capped where serde's own recursion limit sits.
+/// Shared with the envelope decoder (ADR-242), the MCP request
+/// boundary (ADR-245), and every provider payload this client
+/// parses (ADR-250): a repeated field must never last-wins
+/// away the first value sent.
+pub fn has_duplicate_keys(text: &str) -> bool {
+    struct Scanner<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl Scanner<'_> {
+        fn skip_ws(&mut self) {
+            while self
+                .bytes
+                .get(self.pos)
+                .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                self.pos += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.bytes.get(self.pos).copied()
+        }
+        /// `None` is malformed-or-duplicate: both fail closed.
+        fn value(&mut self, depth: usize) -> Option<()> {
+            if depth > 128 {
+                return None;
+            }
+            match self.peek()? {
+                b'{' => {
+                    self.pos += 1;
+                    let mut keys: Vec<String> = Vec::new();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    loop {
+                        let key = self.string()?;
+                        if keys.contains(&key) {
+                            return None;
+                        }
+                        keys.push(key);
+                        if self.peek() != Some(b':') {
+                            return None;
+                        }
+                        self.pos += 1;
+                        self.value(depth + 1)?;
+                        match self.peek()? {
+                            b',' => self.pos += 1,
+                            b'}' => {
+                                self.pos += 1;
+                                return Some(());
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    loop {
+                        self.value(depth + 1)?;
+                        match self.peek()? {
+                            b',' => self.pos += 1,
+                            b']' => {
+                                self.pos += 1;
+                                return Some(());
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                b'"' => self.skip_string(),
+                _ => {
+                    // Number / true / false / null: consume to a
+                    // structural delimiter; serde already judged
+                    // the literal itself.
+                    let start = self.pos;
+                    while self.bytes.get(self.pos).is_some_and(|b| {
+                        !matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+                    }) {
+                        self.pos += 1;
+                    }
+                    (self.pos > start).then_some(())
+                }
+            }
+        }
+        /// A value string is content: scan past it without
+        /// decoding or allocating (a replacement body can be
+        /// large); only keys are decoded for comparison.
+        fn skip_string(&mut self) -> Option<()> {
+            if self.peek() != Some(b'"') {
+                return None;
+            }
+            self.pos += 1;
+            loop {
+                match *self.bytes.get(self.pos)? {
+                    b'"' => {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    b'\\' => self.pos += 2,
+                    _ => self.pos += 1,
+                }
+            }
+        }
+        fn string(&mut self) -> Option<String> {
+            if self.peek() != Some(b'"') {
+                return None;
+            }
+            self.pos += 1;
+            let mut out = String::new();
+            loop {
+                let byte = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match byte {
+                    b'"' => return Some(out),
+                    b'\\' => {
+                        let esc = *self.bytes.get(self.pos)?;
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{8}'),
+                            b'f' => out.push('\u{c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => out.push(self.unicode_escape()?),
+                            _ => return None,
+                        }
+                    }
+                    _ => {
+                        // Copy one whole UTF-8 scalar; the input
+                        // is a `&str` serde already accepted.
+                        let rest = std::str::from_utf8(&self.bytes[self.pos - 1..]).ok()?;
+                        let ch = rest.chars().next()?;
+                        out.push(ch);
+                        self.pos += ch.len_utf8() - 1;
+                    }
+                }
+            }
+        }
+        fn hex4(&mut self) -> Option<u32> {
+            let digits = self.bytes.get(self.pos..self.pos + 4)?;
+            let mut value = 0u32;
+            for digit in digits {
+                value = value * 16 + (*digit as char).to_digit(16)?;
+            }
+            self.pos += 4;
+            Some(value)
+        }
+        fn unicode_escape(&mut self) -> Option<char> {
+            let first = self.hex4()?;
+            if (0xd800..0xdc00).contains(&first) {
+                // High surrogate: only a following \uDC00..\uDFFF
+                // completes it; serde rejects lone surrogates, so
+                // anything else here is fail-closed `None`.
+                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u".as_slice()) {
+                    return None;
+                }
+                self.pos += 2;
+                let second = self.hex4()?;
+                if !(0xdc00..0xe000).contains(&second) {
+                    return None;
+                }
+                let scalar = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+                char::from_u32(scalar)
+            } else {
+                char::from_u32(first)
+            }
+        }
+    }
+    let mut scanner = Scanner {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    scanner.value(0).is_none() || scanner.peek().is_some()
+}
+
+/// Parse one provider/router JSON payload (ADR-250):
+/// `serde_json` keeps the last duplicate object key, so a
+/// repeated `content`, `boss`, model `id`, or `finish_reason`
+/// silently discarded the first value sent, exactly the
+/// ambiguity ADR-242/245 refused in envelopes and MCP
+/// requests. Every payload this client interprets goes
+/// through here; key-shaped text inside a string value is
+/// content and parses as before.
+fn parse_provider_json(text: &str, invalid: &str) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("{invalid}: {e}"))?;
+    if has_duplicate_keys(text) {
+        return Err("malformed provider JSON: duplicate object keys".to_string());
+    }
+    Ok(value)
+}
+
 /// Parse an Anthropic Messages response: the assistant text is the
 /// concatenation of every `type == "text"` content block (other block
 /// kinds, e.g. tool use, carry no user-visible text here), and
@@ -1559,8 +1766,7 @@ pub fn parse_anthropic_completion(
     body: &str,
     headers: &BTreeMap<String, String>,
 ) -> Result<ChatCompletion, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("parse response: {e}"))?;
+    let value = parse_provider_json(body, "parse response")?;
     if let Some(excerpt) = provider_error_excerpt(&value) {
         return Err(format!("anthropic completion failed: {excerpt}"));
     }
@@ -1686,8 +1892,7 @@ pub fn parse_chat_completion(
     body: &str,
     headers: &BTreeMap<String, String>,
 ) -> Result<ChatCompletion, String> {
-    let json: serde_json::Value =
-        serde_json::from_str(body.trim()).map_err(|e| format!("invalid JSON: {e}"))?;
+    let json = parse_provider_json(body.trim(), "invalid JSON")?;
 
     let choice = json
         .get("choices")
@@ -1815,6 +2020,12 @@ pub struct SseDecoder {
     swallow_lf: bool,
     /// `data:` lines of the frame being accumulated.
     data_lines: Vec<String>,
+    /// `event:` name of the frame being accumulated
+    /// (ADR-250): it decided nothing, so an `event: error`
+    /// frame carrying content read as a successful delta.
+    event_name: Option<String>,
+    /// Two `event:` fields in one frame disagreed.
+    event_conflict: bool,
     /// Set once a frame exceeded the cap; the stream is dead
     /// and further bytes are ignored after the one Error.
     failed: bool,
@@ -1962,6 +2173,13 @@ impl SseDecoder {
             Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
             None => (line, ""),
         };
+        if field == "event" {
+            match &self.event_name {
+                Some(existing) if existing != value => self.event_conflict = true,
+                _ => self.event_name = Some(value.to_string()),
+            }
+            return;
+        }
         if field != "data" {
             return;
         }
@@ -1979,6 +2197,8 @@ impl SseDecoder {
     }
 
     fn dispatch(&mut self, events: &mut Vec<StreamEvent>) {
+        let event_name = self.event_name.take();
+        let event_conflict = std::mem::take(&mut self.event_conflict);
         if self.done {
             self.data_lines.clear();
             return;
@@ -1989,6 +2209,34 @@ impl SseDecoder {
         let payload = std::mem::take(&mut self.data_lines).join("\n");
         let payload = payload.trim();
         if payload.is_empty() {
+            return;
+        }
+        if event_conflict {
+            events.push(StreamEvent::Error(
+                "malformed SSE frame: conflicting event fields".to_string(),
+            ));
+            return;
+        }
+        // ADR-250: an error event is an error whatever its
+        // payload carries; content or [DONE] under it must
+        // never read as a successful delta or finish.
+        let event_norm = event_name
+            .as_deref()
+            .map(|name| name.trim().to_ascii_lowercase());
+        if event_norm.as_deref() == Some("error") {
+            let message = serde_json::from_str::<serde_json::Value>(payload)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                        .or_else(|| value.get("message").and_then(|m| m.as_str()))
+                        .map(|m| m.trim().chars().take(400).collect::<String>())
+                })
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "provider stream error".to_string());
+            events.push(StreamEvent::Error(message));
             return;
         }
         if payload == "[DONE]" {
@@ -2003,6 +2251,35 @@ impl SseDecoder {
                 return;
             }
         };
+        if has_duplicate_keys(payload) {
+            events.push(StreamEvent::Error(
+                "malformed SSE frame: duplicate object keys".to_string(),
+            ));
+            return;
+        }
+        // A known Anthropic event name that disagrees with
+        // the payload's own type is two framings of one
+        // frame; neither may win by being read first.
+        if let (Some(event), Some(payload_type)) = (
+            event_norm.as_deref(),
+            value.get("type").and_then(|t| t.as_str()),
+        ) {
+            const KNOWN_EVENTS: &[&str] = &[
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+                "ping",
+            ];
+            if KNOWN_EVENTS.contains(&event) && event != payload_type {
+                events.push(StreamEvent::Error(
+                    "malformed SSE frame: event name disagrees with payload type".to_string(),
+                ));
+                return;
+            }
+        }
         if let Some(model) = value.get("model").and_then(|m| m.as_str()) {
             self.model = Some(model.to_string());
         }
@@ -2849,8 +3126,7 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
     }
     // Tolerate a JSONL or stray-wrapped response by taking the outermost
     // object we can find.
-    let json: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let json = parse_provider_json(raw, "invalid JSON")?;
 
     if let Some(flag) = json
         .get("offline_fallback_recommended")
@@ -3141,8 +3417,7 @@ pub fn parse_v1_models_detailed(body: &str) -> Result<Vec<GatewayModel>, String>
     if raw.is_empty() {
         return Err("empty body in /v1/models".to_string());
     }
-    let json: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("invalid JSON in /v1/models: {e}"))?;
+    let json = parse_provider_json(raw, "invalid JSON in /v1/models")?;
     let mut models = Vec::new();
 
     // ADR-184: unusable ids (empty/control/overlong) are not
@@ -6246,5 +6521,106 @@ mod tests {
         );
         let streamed = stream(response).unwrap();
         assert_eq!(streamed.completion.content, "a");
+    }
+
+    #[test]
+    fn provider_duplicate_keys_and_sse_event_mismatch_fail_closed() {
+        let headers = BTreeMap::new();
+        // ADR-247's stated limits: duplicate JSON keys inside
+        // a provider frame stayed last-wins, and the SSE
+        // `event:` field decided nothing. A repeated content
+        // field silently discarded the first reply sent, an
+        // assignment repeated its boss model, and an
+        // `event: error` frame carrying content read as a
+        // successful delta.
+        for (shape, body) in [
+            (
+                "chat content repeated",
+                r#"{"choices":[{"message":{"content":"first","content":"second"}}]}"#,
+            ),
+            (
+                "chat model escaped repeat",
+                r#"{"model":"a","mod\u0065l":"b","choices":[{"message":{"content":"hi"}}]}"#,
+            ),
+            (
+                "chat finish reason repeated",
+                r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop","finish_reason":"length"}]}"#,
+            ),
+        ] {
+            let err = parse_chat_completion(body, &headers).unwrap_err();
+            assert!(err.contains("duplicate"), "{shape}: {err}");
+        }
+        let err = parse_anthropic_completion(
+            r#"{"content":[{"type":"text","text":"first","text":"second"}]}"#,
+            &headers,
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+        let err = parse_assignment(r#"{"roles":{"boss":"a","boss":"b"}}"#).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+        let err = parse_v1_models(r#"{"data":[{"id":"a","id":"b"}]}"#).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+        // A LAN announcement repeating its port last-wins
+        // aimed the probe at the second address stated.
+        assert!(crate::local_node::parse_worker_announcement(
+            r#"{"host":"10.0.0.7","port":20129,"port":9999}"#,
+            None,
+        )
+        .is_none());
+        // Key-shaped text inside a string value is content.
+        let completion = parse_chat_completion(
+            r#"{"choices":[{"message":{"content":"{\"content\":\"x\",\"content\":\"y\"}"}}]}"#,
+            &headers,
+        )
+        .unwrap();
+        assert!(completion.content.contains("content"));
+
+        // SSE: duplicate keys in a delta frame, an error
+        // event carrying content or [DONE], a known event
+        // name disagreeing with the payload type, and two
+        // differing event fields all fail closed.
+        for (shape, wire) in [
+            (
+                "duplicate delta content",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"a\",\"content\":\"b\"}}]}\n\n",
+            ),
+            (
+                "error event with content",
+                "event: error\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+            ),
+            ("error event with done", "event: error\ndata: [DONE]\n\n"),
+            (
+                "event/payload type mismatch",
+                "event: message_stop\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\n",
+            ),
+            (
+                "differing repeated event fields",
+                "event: message\nevent: error\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+            ),
+        ] {
+            let mut decoder = SseDecoder::new();
+            let events = decoder.feed(wire.as_bytes());
+            assert!(
+                matches!(&events[..], [StreamEvent::Error(_)]),
+                "{shape}: {events:?}"
+            );
+        }
+        // Survivors: matching Anthropic event/type, the
+        // default message event, an unknown event name, and
+        // a repeated identical event field.
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        );
+        assert_eq!(events, vec![StreamEvent::Delta("hi".to_string())]);
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(
+            b"event: message\nevent: message\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+        );
+        assert_eq!(events, vec![StreamEvent::Delta("a".to_string())]);
+        let mut decoder = SseDecoder::new();
+        let events = decoder
+            .feed(b"event: chunk\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n");
+        assert_eq!(events, vec![StreamEvent::Delta("a".to_string())]);
     }
 }

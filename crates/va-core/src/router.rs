@@ -119,6 +119,11 @@ pub fn fetch_live_assignment(
 }
 
 fn parse_live_assignment(host: &str, port: u16, body: &str) -> Option<RouterAssignment> {
+    // ADR-250: a repeated role field last-wins is not an
+    // assignment this client may act on.
+    if crate::router_client::has_duplicate_keys(body.trim()) {
+        return None;
+    }
     let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
 
     // If router advises offline fallback, honor it immediately
