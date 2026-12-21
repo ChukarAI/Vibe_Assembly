@@ -720,9 +720,8 @@ pub struct ChatCompletion {
 impl ChatCompletion {
     /// Extract `<think>...</think>` reasoning text, if the model emitted any.
     pub fn reasoning(&self) -> Option<String> {
-        let lower = self.content.to_lowercase();
-        let start = lower.find("<think>")? + "<think>".len();
-        let end = lower[start..].find("</think>")? + start;
+        let start = find_ascii_tag(&self.content, "<think>")? + "<think>".len();
+        let end = find_ascii_tag(&self.content[start..], "</think>")? + start;
         Some(self.content[start..end].trim().to_string())
     }
 
@@ -732,19 +731,35 @@ impl ChatCompletion {
     }
 }
 
+/// Byte offset of an ASCII `tag` in `text`, matched
+/// case-insensitively on the original bytes (ADR-235). The
+/// previous shape searched a `to_lowercase()` copy and applied
+/// its offsets to the original: Unicode lowercase changes byte
+/// length (Kelvin sign U+212A shrinks 3 bytes to 1, dotted
+/// capital I U+0130 grows 2 to 3), so model output carrying
+/// such a character before a think tag sliced at a shifted
+/// offset — corrupting the visible reply, leaking reasoning,
+/// or panicking on a non-char-boundary. Tags are ASCII, so
+/// ASCII folding on the original is exact; a lookalike such
+/// as `<thin\u{212A}>` is not a think tag and stays visible.
+fn find_ascii_tag(text: &str, tag: &str) -> Option<usize> {
+    text.as_bytes()
+        .windows(tag.len())
+        .position(|window| window.eq_ignore_ascii_case(tag.as_bytes()))
+}
+
 /// Remove every `<think>...</think>` block from `text` (case-insensitive).
 pub fn strip_think_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     loop {
-        let lower = rest.to_lowercase();
-        let Some(start) = lower.find("<think>") else {
+        let Some(start) = find_ascii_tag(rest, "<think>") else {
             out.push_str(rest);
             break;
         };
         out.push_str(&rest[..start]);
         let after_open = start + "<think>".len();
-        let Some(rel_end) = lower[after_open..].find("</think>") else {
+        let Some(rel_end) = find_ascii_tag(&rest[after_open..], "</think>") else {
             // Unclosed trace: drop the remainder rather than leak it.
             break;
         };
@@ -763,12 +778,15 @@ pub fn visible_stream_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     loop {
-        let lower = rest.to_lowercase();
-        let Some(start) = lower.find("<think>") else {
-            // Hold back a trailing partial "<think" prefix.
+        let Some(start) = find_ascii_tag(rest, "<think>") else {
+            // Hold back a trailing partial "<think" prefix. A
+            // suffix matching ASCII tag bytes is ASCII in the
+            // original too, so the cut is a char boundary.
             let mut cut = rest.len();
             for n in 1.."<think>".len() {
-                if lower.ends_with(&"<think>"[..n]) {
+                if rest.len() >= n
+                    && rest.as_bytes()[rest.len() - n..].eq_ignore_ascii_case(&b"<think>"[..n])
+                {
                     cut = rest.len() - n;
                     break;
                 }
@@ -778,7 +796,7 @@ pub fn visible_stream_text(raw: &str) -> String {
         };
         out.push_str(&rest[..start]);
         let after_open = start + "<think>".len();
-        let Some(rel_end) = lower[after_open..].find("</think>") else {
+        let Some(rel_end) = find_ascii_tag(&rest[after_open..], "</think>") else {
             break;
         };
         rest = &rest[after_open + rel_end + "</think>".len()..];
@@ -3554,6 +3572,50 @@ mod tests {
         assert_eq!(visible_stream_text("<think>secret</think>Hi"), "Hi");
         assert_eq!(visible_stream_text("Hi <thi"), "Hi ");
         assert_eq!(visible_stream_text("a<think>x</think>b<think>y"), "ab");
+    }
+
+    #[test]
+    fn think_extraction_survives_length_changing_lowercase() {
+        // ADR-235: offsets taken from a `to_lowercase()` copy
+        // shift when a character's lowercase form changes byte
+        // length. Kelvin sign U+212A shrinks 3 bytes to 1 (the
+        // old code panicked slicing inside it); dotted capital
+        // I U+0130 grows 2 bytes to 3 (the old code sliced the
+        // visible reply at the wrong offset and leaked or ate
+        // text). Both directions, all three entry points.
+        let kelvin = "\u{212A}\u{212A}é<think>secret</think>Hi";
+        assert_eq!(strip_think_blocks(kelvin), "\u{212A}\u{212A}éHi");
+        assert_eq!(visible_stream_text(kelvin), "\u{212A}\u{212A}éHi");
+        let dotted = "\u{130}<think>secret</think>Hi";
+        assert_eq!(strip_think_blocks(dotted), "\u{130}Hi");
+        assert_eq!(visible_stream_text(dotted), "\u{130}Hi");
+        // Length-changing characters inside the block and after
+        // it must not shift the closing-tag offset either.
+        assert_eq!(
+            strip_think_blocks("<THINK>\u{212A}\u{130}</Think>done \u{212A}"),
+            "done \u{212A}"
+        );
+        // A lookalike tag is not a tag: it stays visible rather
+        // than swallowing the reply as reasoning.
+        assert_eq!(
+            strip_think_blocks("<thin\u{212A}>not reasoning"),
+            "<thin\u{212A}>not reasoning"
+        );
+        // Streamed partial-tag holdback is ASCII-folded too.
+        assert_eq!(visible_stream_text("\u{212A}Hi <THI"), "\u{212A}Hi ");
+        let completion = ChatCompletion {
+            content: kelvin.to_string(),
+            model: None,
+            finish_reason: None,
+            telemetry: RouterTelemetry::default(),
+            raw: serde_json::Value::Null,
+            reasoning_only: false,
+        };
+        assert_eq!(completion.reasoning().as_deref(), Some("secret"));
+        assert_eq!(
+            completion.content_without_reasoning(),
+            "\u{212A}\u{212A}éHi"
+        );
     }
 
     #[test]
