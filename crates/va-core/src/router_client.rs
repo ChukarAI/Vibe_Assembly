@@ -1633,6 +1633,34 @@ pub fn anthropic_chat_completion(
     parse_anthropic_completion(&response_body, &headers)
 }
 
+/// Assistant text from a content value (ADR-244, ADR-247): a
+/// plain string, or a content-parts array whose text and
+/// output_text parts concatenate (other part kinds carry no
+/// text here). An array with no text part is no content at
+/// all, not an empty success. One helper for the synchronous
+/// parser and the streaming delta, so the two shapes cannot
+/// drift apart again.
+fn content_value_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Array(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                if matches!(
+                    part.get("type").and_then(|t| t.as_str()),
+                    Some("text") | Some("output_text")
+                ) {
+                    if let Some(part_text) = part.get("text").and_then(|t| t.as_str()) {
+                        text.push_str(part_text);
+                    }
+                }
+            }
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
 /// Parse an OpenAI-compatible chat completion body plus telemetry headers.
 pub fn parse_chat_completion(
     body: &str,
@@ -1658,24 +1686,7 @@ pub fn parse_chat_completion(
                 .or_else(|| c.get("text"))
         })
         .or_else(|| json.get("content"))
-        .and_then(|v| match v {
-            serde_json::Value::String(text) => Some(text.clone()),
-            serde_json::Value::Array(parts) => {
-                let mut text = String::new();
-                for part in parts {
-                    if matches!(
-                        part.get("type").and_then(|t| t.as_str()),
-                        Some("text") | Some("output_text")
-                    ) {
-                        if let Some(part_text) = part.get("text").and_then(|t| t.as_str()) {
-                            text.push_str(part_text);
-                        }
-                    }
-                }
-                (!text.is_empty()).then_some(text)
-            }
-            _ => None,
-        });
+        .and_then(content_value_text);
     // ADR-140: reasoning on the wire with no final content is a
     // reasoning-only reply, not a transport failure. Providers
     // split it into `reasoning_content` (DeepSeek/Qwen shape) or
@@ -1761,6 +1772,10 @@ pub enum StreamEvent {
 /// (`choices[0].delta.content`, legacy `choices[0].text`) and
 /// Anthropic `content_block_delta` text frames both yield
 /// [`StreamEvent::Delta`]; reasoning fields never do.
+/// Framing is exact (ADR-247): one leading BOM is stripped
+/// (even split across feeds), CR, LF, and CRLF all end lines,
+/// and a line that is not valid UTF-8 is a malformed frame,
+/// never replacement-character content.
 /// Cap on one SSE line / accumulated frame (ADR-184): a
 /// hostile stream that never sends a newline, or sends endless
 /// `data:` lines with no blank-line dispatch, must not grow
@@ -1769,8 +1784,15 @@ const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub struct SseDecoder {
-    /// Bytes not yet terminated by `\n`.
+    /// Bytes of the line being accumulated.
     partial_line: Vec<u8>,
+    /// Leading bytes held while a split BOM is still possible.
+    bom_held: Vec<u8>,
+    /// The stream start (and any BOM) is settled.
+    started: bool,
+    /// The previous byte was CR: a following LF is the second
+    /// half of one CRLF ending, not a blank line.
+    swallow_lf: bool,
     /// `data:` lines of the frame being accumulated.
     data_lines: Vec<String>,
     /// Set once a frame exceeded the cap; the stream is dead
@@ -1803,27 +1825,62 @@ impl SseDecoder {
             return events;
         }
         for &byte in bytes {
-            if byte == b'\n' {
-                let line = std::mem::take(&mut self.partial_line);
-                self.handle_line(&line, &mut events);
-                if self.failed || self.done {
-                    break;
+            if !self.started {
+                // One leading BOM is stripped (ADR-247), even
+                // split across feeds; bytes that stop matching
+                // the BOM prefix are stream content, replayed.
+                const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+                self.bom_held.push(byte);
+                if self.bom_held.len() <= BOM.len() && BOM.starts_with(&self.bom_held) {
+                    if self.bom_held.len() == BOM.len() {
+                        self.bom_held.clear();
+                        self.started = true;
+                    }
+                    continue;
                 }
-            } else {
-                self.partial_line.push(byte);
-                if self.partial_line.len() > MAX_SSE_FRAME_BYTES {
-                    self.failed = true;
-                    self.partial_line.clear();
-                    self.data_lines.clear();
-                    events.push(StreamEvent::Error(format!(
-                        "SSE frame over {} MiB cap",
-                        MAX_SSE_FRAME_BYTES / (1024 * 1024)
-                    )));
-                    break;
+                self.started = true;
+                let held = std::mem::take(&mut self.bom_held);
+                for held_byte in held {
+                    self.feed_byte(held_byte, &mut events);
+                    if self.failed || self.done {
+                        return events;
+                    }
                 }
+                continue;
+            }
+            self.feed_byte(byte, &mut events);
+            if self.failed || self.done {
+                break;
             }
         }
         events
+    }
+
+    fn feed_byte(&mut self, byte: u8, events: &mut Vec<StreamEvent>) {
+        if self.swallow_lf {
+            self.swallow_lf = false;
+            if byte == b'\n' {
+                return;
+            }
+        }
+        if byte == b'\r' || byte == b'\n' {
+            if byte == b'\r' {
+                self.swallow_lf = true;
+            }
+            let line = std::mem::take(&mut self.partial_line);
+            self.handle_line(&line, events);
+        } else {
+            self.partial_line.push(byte);
+            if self.partial_line.len() > MAX_SSE_FRAME_BYTES {
+                self.failed = true;
+                self.partial_line.clear();
+                self.data_lines.clear();
+                events.push(StreamEvent::Error(format!(
+                    "SSE frame over {} MiB cap",
+                    MAX_SSE_FRAME_BYTES / (1024 * 1024)
+                )));
+            }
+        }
     }
 
     /// Flush at end of body: a final unterminated line and a
@@ -1834,6 +1891,16 @@ impl SseDecoder {
             self.partial_line.clear();
             self.data_lines.clear();
             return events;
+        }
+        if !self.started {
+            self.started = true;
+            let held = std::mem::take(&mut self.bom_held);
+            for byte in held {
+                self.feed_byte(byte, &mut events);
+                if self.failed || self.done {
+                    return events;
+                }
+            }
         }
         if !self.partial_line.is_empty() {
             let line = std::mem::take(&mut self.partial_line);
@@ -1847,25 +1914,48 @@ impl SseDecoder {
         if self.done {
             return;
         }
-        let line = String::from_utf8_lossy(raw);
-        let line = line.strip_suffix('\r').unwrap_or(&line);
-        if line.is_empty() {
-            self.dispatch(events);
-        } else if let Some(data) = line.strip_prefix("data:") {
-            let held: usize = self.data_lines.iter().map(|l| l.len() + 1).sum();
-            if held + data.len() > MAX_SSE_FRAME_BYTES {
+        // Strict UTF-8 (ADR-247): lossy decoding turned a
+        // corrupt delta into replacement-character content the
+        // planner then treated as the model's reply.
+        let line = match std::str::from_utf8(raw) {
+            Ok(line) => line,
+            Err(_) => {
                 self.failed = true;
                 self.data_lines.clear();
-                events.push(StreamEvent::Error(format!(
-                    "SSE frame over {} MiB cap",
-                    MAX_SSE_FRAME_BYTES / (1024 * 1024)
-                )));
+                events.push(StreamEvent::Error(
+                    "malformed SSE frame: invalid UTF-8".to_string(),
+                ));
                 return;
             }
-            self.data_lines
-                .push(data.strip_prefix(' ').unwrap_or(data).to_string());
+        };
+        if line.is_empty() {
+            self.dispatch(events);
+            return;
         }
-        // Comments and other fields carry no content here.
+        if line.starts_with(':') {
+            return; // comment / keepalive
+        }
+        // Field grammar: name up to the first colon, one
+        // optional leading space stripped from the value. A
+        // colon-less line is a field name with an empty value.
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        if field != "data" {
+            return;
+        }
+        let held: usize = self.data_lines.iter().map(|l| l.len() + 1).sum();
+        if held + value.len() > MAX_SSE_FRAME_BYTES {
+            self.failed = true;
+            self.data_lines.clear();
+            events.push(StreamEvent::Error(format!(
+                "SSE frame over {} MiB cap",
+                MAX_SSE_FRAME_BYTES / (1024 * 1024)
+            )));
+            return;
+        }
+        self.data_lines.push(value.to_string());
     }
 
     fn dispatch(&mut self, events: &mut Vec<StreamEvent>) {
@@ -1949,21 +2039,25 @@ impl SseDecoder {
                 return;
             }
             Some("content_block_delta") => {
-                if value
-                    .get("delta")
-                    .and_then(|d| d.get("thinking"))
-                    .and_then(|t| t.as_str())
-                    .is_some_and(|text| !text.trim().is_empty())
+                let delta = value.get("delta");
+                let delta_type = delta.and_then(|d| d.get("type")).and_then(|t| t.as_str());
+                if delta_type == Some("thinking_delta")
+                    || delta
+                        .and_then(|d| d.get("thinking"))
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|text| !text.trim().is_empty())
                 {
                     self.saw_reasoning = true;
                 }
-                if let Some(text) = value
-                    .get("delta")
-                    .and_then(|d| d.get("text"))
-                    .and_then(|t| t.as_str())
-                {
-                    if !text.is_empty() {
-                        events.push(StreamEvent::Delta(text.to_string()));
+                // Only a text delta emits (ADR-247): a
+                // thinking_delta carrying a text field leaked
+                // reasoning as content. A missing type keeps
+                // the old tolerance for loose gateways.
+                if matches!(delta_type, None | Some("text_delta")) {
+                    if let Some(text) = delta.and_then(|d| d.get("text")).and_then(|t| t.as_str()) {
+                        if !text.is_empty() {
+                            events.push(StreamEvent::Delta(text.to_string()));
+                        }
                     }
                 }
                 return;
@@ -1995,20 +2089,48 @@ impl SseDecoder {
         {
             self.saw_reasoning = true;
         }
-        let delta = value
+        let choice = value
             .get("choices")
             .and_then(|c| c.as_array())
-            .and_then(|c| c.first())
-            .and_then(|choice| {
-                choice
-                    .get("delta")
-                    .and_then(|d| d.get("content"))
-                    .or_else(|| choice.get("text"))
-            })
-            .and_then(|v| v.as_str());
-        if let Some(text) = delta {
-            if !text.is_empty() {
-                events.push(StreamEvent::Delta(text.to_string()));
+            .and_then(|c| c.first());
+        // A refusal delta names the refusal (ADR-247), the
+        // streaming twin of the synchronous refusal ADR-244
+        // surfaces, instead of vanishing into an empty stream.
+        if let Some(refusal) = choice
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("refusal"))
+            .and_then(|r| r.as_str())
+            .filter(|text| !text.trim().is_empty())
+        {
+            let excerpt: String = refusal.trim().chars().take(400).collect();
+            events.push(StreamEvent::Error(format!(
+                "chat completion refusal: {excerpt}"
+            )));
+            return;
+        }
+        let content = choice.and_then(|c| {
+            c.get("delta")
+                .and_then(|d| d.get("content"))
+                .or_else(|| c.get("text"))
+        });
+        if let Some(content) = content {
+            if !content.is_null() {
+                match content_value_text(content) {
+                    Some(text) => {
+                        if !text.is_empty() {
+                            events.push(StreamEvent::Delta(text));
+                        }
+                    }
+                    // A parts array with no text part is an
+                    // empty delta; any other non-text shape is
+                    // malformed, never silently dropped.
+                    None if content.is_array() => {}
+                    None => {
+                        events.push(StreamEvent::Error(
+                            "malformed SSE frame: delta content is not text".to_string(),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -5865,5 +5987,112 @@ mod tests {
             assert_eq!(out, expected);
             assert!(decoder.finished);
         }
+    }
+    #[test]
+    fn sse_framing_and_delta_shapes_fail_closed() {
+        // ADR-247: the SSE decoder split lines on LF only and
+        // lossy-decoded each line, so a BOM or CR-only stream
+        // silently dropped its frames and invalid UTF-8 inside
+        // a content delta reached the planner as replacement
+        // characters; a content-parts delta (the shape ADR-244
+        // taught the synchronous parser) was dropped, a
+        // thinking_delta carrying a text field leaked reasoning
+        // as content, and a refusal delta vanished. All fail
+        // closed or decode exactly now.
+        let frame = "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}";
+        // BOM (whole, and split across feeds) and CR-only,
+        // CRLF, and LF line endings all decode the same frame.
+        for wire in [
+            format!("\u{feff}data: {frame}\n\n"),
+            format!("data: {frame}\r\r"),
+            format!("data: {frame}\r\n\r\ndata: [DONE]\r\n\r\n"),
+            format!("data: {frame}\n\ndata: [DONE]\n\n"),
+        ] {
+            let mut decoder = SseDecoder::new();
+            let events = decoder.feed(wire.as_bytes());
+            assert_eq!(
+                events.first(),
+                Some(&StreamEvent::Delta("hi".to_string())),
+                "{wire:?}"
+            );
+        }
+        let mut decoder = SseDecoder::new();
+        assert!(decoder.feed(&[0xef]).is_empty());
+        assert!(decoder.feed(&[0xbb]).is_empty());
+        let mut rest = vec![0xbf];
+        rest.extend_from_slice(format!("data: {frame}\n\n").as_bytes());
+        let events = decoder.feed(&rest);
+        assert_eq!(events, vec![StreamEvent::Delta("hi".to_string())]);
+        // A CR at the end of one feed and its LF in the next is
+        // one line ending, not a blank line dispatching early.
+        let mut decoder = SseDecoder::new();
+        assert!(decoder
+            .feed(format!("data: {frame}\r").as_bytes())
+            .is_empty());
+        assert_eq!(
+            decoder.feed(b"\n\r\n"),
+            vec![StreamEvent::Delta("hi".to_string())]
+        );
+
+        // Invalid UTF-8 inside a delta is malformed, never
+        // replacement-character content; the decoder stays dead.
+        let mut decoder = SseDecoder::new();
+        let mut wire = b"data: {\"choices\":[{\"delta\":{\"content\":\"h".to_vec();
+        wire.push(0xff);
+        wire.extend_from_slice(b"\"}}]}\n\n");
+        let events = decoder.feed(&wire);
+        assert!(
+            matches!(&events[..], [StreamEvent::Error(m)] if m.contains("UTF-8")),
+            "{events:?}"
+        );
+        assert!(decoder
+            .feed(format!("data: {frame}\n\n").as_bytes())
+            .is_empty());
+
+        // Content-parts delta: ADR-244 parity for streaming.
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(
+            b"data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"Hel\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}},{\"type\":\"output_text\",\"text\":\"lo\"}]}}]}\n\n",
+        );
+        assert_eq!(events, vec![StreamEvent::Delta("Hello".to_string())]);
+
+        // A thinking_delta never emits its text field as
+        // content; it flags reasoning-only like ADR-241.
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(
+            b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"secret\",\"text\":\"secret\"}}\n\n",
+        );
+        assert!(events.is_empty(), "{events:?}");
+        assert!(decoder.saw_reasoning);
+        // A text_delta still emits.
+        let events = decoder.feed(
+            b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        );
+        assert_eq!(events, vec![StreamEvent::Delta("hi".to_string())]);
+
+        // A refusal delta names the refusal instead of
+        // vanishing into an empty stream, and a non-text
+        // content shape is malformed instead of dropped.
+        let mut decoder = SseDecoder::new();
+        let events =
+            decoder.feed(b"data: {\"choices\":[{\"delta\":{\"refusal\":\"I cannot help\"}}]}\n\n");
+        assert!(
+            matches!(&events[..], [StreamEvent::Error(m)] if m.contains("refusal")),
+            "{events:?}"
+        );
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(b"data: {\"choices\":[{\"delta\":{\"content\":42}}]}\n\n");
+        assert!(
+            matches!(&events[..], [StreamEvent::Error(m)] if m.contains("malformed")),
+            "{events:?}"
+        );
+
+        // Survivors: comments, keepalives, role-only and
+        // empty deltas, and [DONE] behave as before.
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(
+            b": keepalive\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        assert_eq!(events, vec![StreamEvent::Done]);
     }
 }
