@@ -1250,11 +1250,17 @@ fn open_external(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return;
     }
+    // ADR-221: the resolved absolute opener only; a bare
+    // name could resolve to a planted `./xdg-open` (or
+    // `./rundll32`) in the launch directory through a
+    // relative PATH entry. Unresolvable opens nothing.
     #[cfg(windows)]
     {
-        let mut command = Command::new("rundll32");
-        va_core::quiet_command(&mut command);
-        let _ = command.args(["url.dll,FileProtocolHandler", url]).spawn();
+        if let Some(rundll32) = va_core::trusted_tool_on_child_path("rundll32") {
+            let mut command = Command::new(rundll32);
+            va_core::quiet_command(&mut command);
+            let _ = command.args(["url.dll,FileProtocolHandler", url]).spawn();
+        }
     }
     #[cfg(not(windows))]
     {
@@ -1263,7 +1269,9 @@ fn open_external(url: &str) {
         } else {
             "xdg-open"
         };
-        let _ = Command::new(opener).arg(url).spawn();
+        if let Some(opener) = va_core::trusted_tool_on_child_path(opener) {
+            let _ = Command::new(opener).arg(url).spawn();
+        }
     }
 }
 

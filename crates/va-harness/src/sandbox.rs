@@ -386,11 +386,25 @@ impl SandboxExecutor {
     /// shim) fails the probe and confinement is not claimed.
     /// Windows: no-op with an honest note.
     fn wrap(&self, command: &str, work_dir: &Path) -> (Vec<String>, String) {
+        // ADR-221: the resolved absolute shell, never a
+        // bare name. The executor spawns argv[0] with the
+        // workspace as cwd, so a planted `./sh` answered
+        // for the shell itself through a relative PATH
+        // entry; an unresolvable shell is an absolute
+        // sentinel whose spawn fails closed and names it.
         let plain = || {
             if cfg!(windows) {
-                vec!["cmd".into(), "/C".into(), command.to_string()]
+                vec![
+                    va_core::trusted_program("cmd").display().to_string(),
+                    "/C".into(),
+                    command.to_string(),
+                ]
             } else {
-                vec!["sh".into(), "-c".into(), command.to_string()]
+                vec![
+                    va_core::trusted_program("sh").display().to_string(),
+                    "-c".into(),
+                    command.to_string(),
+                ]
             }
         };
         match self.config.mode {
@@ -420,10 +434,25 @@ impl SandboxExecutor {
         work_dir: &Path,
         plain: impl Fn() -> Vec<String>,
     ) -> (Vec<String>, String) {
-        static PROBE: OnceLock<bool> = OnceLock::new();
-        let probed = *PROBE.get_or_init(|| {
-            std::process::Command::new("bwrap")
-                .args([
+        // ADR-221: only the resolved absolute bwrap is
+        // probed or spawned. A bare name let a planted
+        // `./bwrap` in the workspace answer for the
+        // confinement wrapper itself (the executor spawns
+        // argv[0] with the workspace as cwd), so the note
+        // claimed `via bwrap` while the planted binary ran
+        // unconfined with the operator's rights. The probe
+        // is also deadline- and capture-bounded with the
+        // scrubbed child environment: a wedged namesake
+        // hung every gate forever on the old bare
+        // `.status()` wait.
+        static PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
+        let probed = PROBE
+            .get_or_init(|| {
+                let binary = va_core::trusted_tool_on_child_path("bwrap")?;
+                let mut probe = std::process::Command::new(&binary);
+                va_core::quiet_command(&mut probe);
+                va_core::scrub_env(&mut probe);
+                probe.args([
                     "--die-with-parent",
                     "--ro-bind",
                     "/",
@@ -435,26 +464,26 @@ impl SandboxExecutor {
                     "--tmpfs",
                     "/tmp",
                     "true",
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        });
-        if !probed {
+                ]);
+                let ok = va_core::run_bounded(&mut probe, Duration::from_secs(10), 64 * 1024)
+                    .map(|out| !out.timed_out && out.status.is_some_and(|status| status.success()))
+                    .unwrap_or(false);
+                ok.then_some(binary)
+            })
+            .clone();
+        let Some(bwrap) = probed else {
             return (
                 plain(),
                 format!("{mode} requested; bwrap probe failed — unconfined"),
             );
-        }
+        };
         let root = self
             .config
             .root
             .canonicalize()
             .unwrap_or_else(|_| self.config.root.clone());
         let mut argv: Vec<String> = vec![
-            "bwrap".into(),
+            bwrap.display().to_string(),
             "--die-with-parent".into(),
             "--ro-bind".into(),
             "/".into(),
@@ -493,7 +522,11 @@ impl SandboxExecutor {
                 .display()
                 .to_string(),
         );
-        argv.push("sh".into());
+        // ADR-221: absolute shell inside the sandbox too
+        // (the read-only bind of `/` keeps it reachable);
+        // a bare `sh` would resolve through the confined
+        // child's PATH in the workspace cwd.
+        argv.push(va_core::trusted_program("sh").display().to_string());
         argv.push("-c".into());
         argv.push(command.to_string());
         (argv, format!("{mode} via bwrap"))
@@ -505,22 +538,30 @@ impl SandboxExecutor {
         command: &str,
         plain: impl Fn() -> Vec<String>,
     ) -> (Vec<String>, String) {
-        static PROBE: OnceLock<bool> = OnceLock::new();
-        let probed = *PROBE.get_or_init(|| {
-            std::process::Command::new("sandbox-exec")
-                .args(["-p", "(version 1)(allow default)(deny file-write*)", "true"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        });
-        if !probed {
+        // ADR-221: the bwrap rule on macOS — only the
+        // resolved absolute sandbox-exec is probed (bounded,
+        // scrubbed) or spawned; a planted `./sandbox-exec`
+        // must not answer for the confinement wrapper.
+        static PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
+        let probed = PROBE
+            .get_or_init(|| {
+                let binary = va_core::trusted_tool_on_child_path("sandbox-exec")?;
+                let mut probe = std::process::Command::new(&binary);
+                va_core::quiet_command(&mut probe);
+                va_core::scrub_env(&mut probe);
+                probe.args(["-p", "(version 1)(allow default)(deny file-write*)", "true"]);
+                let ok = va_core::run_bounded(&mut probe, Duration::from_secs(10), 64 * 1024)
+                    .map(|out| !out.timed_out && out.status.is_some_and(|status| status.success()))
+                    .unwrap_or(false);
+                ok.then_some(binary)
+            })
+            .clone();
+        let Some(sandbox_exec) = probed else {
             return (
                 plain(),
                 format!("{mode} requested; sandbox-exec probe failed — unconfined"),
             );
-        }
+        };
         let root = self
             .config
             .root
@@ -549,10 +590,10 @@ impl SandboxExecutor {
         }
         (
             vec![
-                "sandbox-exec".into(),
+                sandbox_exec.display().to_string(),
                 "-p".into(),
                 profile,
-                "sh".into(),
+                va_core::trusted_program("sh").display().to_string(),
                 "-c".into(),
                 command.to_string(),
             ],
@@ -586,7 +627,9 @@ fn kill_child_tree(child: &mut std::process::Child) {
         // `-<pgid>` as a signal spec and the group survives
         // (wave-44 test: 30 s sleep outlived the timeout).
         let group = format!("-{}", child.id());
-        let killed = std::process::Command::new("kill")
+        // ADR-221: absolute kill only; unresolvable falls
+        // back to killing the child itself below.
+        let killed = std::process::Command::new(va_core::trusted_program("kill"))
             .args(["-KILL", "--", &group])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -968,6 +1011,41 @@ mod tests {
                 let did = crate::baseline::gate_did_not_run(&res.stdout, &res.stderr)
                     .unwrap_or_else(|| panic!("wrapper failure must classify: {res:?}"));
                 assert_eq!(did.kind, crate::baseline::DidNotRunKind::SandboxSpawn);
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_argv_zero_is_always_an_absolute_program() {
+        // ADR-221: the executor spawns argv[0] with the
+        // workspace as cwd, so a bare `sh`/`bwrap`/
+        // `sandbox-exec` could resolve to a planted
+        // namesake in the checkout through a relative PATH
+        // entry — in the wrapper case claiming confinement
+        // the planted binary never enforced. Every mode's
+        // argv[0] (and the confined shell) is absolute.
+        let temp = std::env::temp_dir();
+        for mode in [
+            SandboxMode::DangerFullAccess,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::ReadOnly,
+        ] {
+            let sandbox = SandboxExecutor::new(
+                SandboxConfig::default_for(&temp)
+                    .with_mode(mode)
+                    .with_timeout(Duration::from_secs(15)),
+            );
+            let (argv, _note) = sandbox.wrap("echo hi", &temp);
+            assert!(
+                Path::new(&argv[0]).is_absolute(),
+                "{mode} argv[0] must be absolute: {argv:?}"
+            );
+            if argv.iter().any(|arg| arg == "-c") {
+                let shell = &argv[argv.len() - 3];
+                assert!(
+                    Path::new(shell).is_absolute(),
+                    "{mode} shell must be absolute: {argv:?}"
+                );
             }
         }
     }

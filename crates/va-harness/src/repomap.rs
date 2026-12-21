@@ -3958,7 +3958,7 @@ fn call_names_in_line(line: &str) -> Vec<String> {
 /// graph probe whenever the operator's PATH carried such an
 /// entry. Only an absolute resolved path is ever spawned.
 fn rust_analyzer_binary() -> Option<PathBuf> {
-    va_core::tool_on_child_path("rust-analyzer").filter(|path| path.is_absolute())
+    va_core::trusted_tool_on_child_path("rust-analyzer")
 }
 
 /// Probe one resolved binary: it exists AND runs (rustup

@@ -595,7 +595,11 @@ pub fn run_eval(fixtures: &[Fixture], options: &EvalOptions) -> Result<EvalRepor
     // any attempt, so an A/B arm is never silently the
     // registry format.
     crate::edit_format::validate_edit_format_env()?;
-    preflight_check_programs(fixtures, std::env::var_os("PATH").as_deref())?;
+    // ADR-221: preflight against the child PATH the check
+    // shell actually runs with (absolute entries only),
+    // not the parent PATH whose relative entries the
+    // scrubbed check environment no longer carries.
+    preflight_check_programs(fixtures, Some(va_core::child_path().as_os_str()))?;
     let mut fixture_reports = Vec::new();
     for fixture in fixtures {
         let mut runs = Vec::new();
@@ -1132,12 +1136,18 @@ fn program_resolves(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
     let Some(path) = path else {
         return false;
     };
-    std::env::split_paths(path).any(|dir| dir.join(program).is_file())
+    // ADR-221: a relative PATH entry resolves against the
+    // attempt workspace; it is not on the child PATH and
+    // must not make a planted namesake look resolvable.
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .any(|dir| dir.join(program).is_file())
 }
 
 /// Refuse the eval before any attempt when a fixture check names a
 /// program the scrubbed check environment cannot resolve. The
-/// check shell inherits this process's `PATH` (ADR-087 allowlist),
+/// check shell runs with the child `PATH` (ADR-087/168/221:
+/// absolute inherited entries plus toolchain bin directories),
 /// so resolving against it here is the same lookup the check
 /// would do — only earlier, before model calls are spent.
 /// Windows `cmd` resolution (PATHEXT, builtins) is not modelled;
@@ -1181,12 +1191,15 @@ fn preflight_check_programs(
 fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
     const STDOUT_CAP: usize = 4 * 1024 * 1024;
     const STDERR_CAP: usize = 256 * 1024;
+    // ADR-221: the resolved absolute shell, never a bare
+    // name a planted `./sh` in the attempt workspace could
+    // answer for through a relative PATH entry.
     let mut command = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
+        let mut c = std::process::Command::new(va_core::trusted_program("cmd"));
         c.arg("/C").arg(&fixture.check_command);
         c
     } else {
-        let mut c = std::process::Command::new("sh");
+        let mut c = std::process::Command::new(va_core::trusted_program("sh"));
         c.arg("-c").arg(&fixture.check_command);
         c
     };
@@ -1331,7 +1344,9 @@ fn kill_check_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let group = format!("-{}", child.id());
-        let killed = std::process::Command::new("kill")
+        // ADR-221: absolute kill only; unresolvable falls
+        // back to killing the shell itself below.
+        let killed = std::process::Command::new(va_core::trusted_program("kill"))
             .args(["-KILL", "--", &group])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -2114,6 +2129,18 @@ mod tests {
         assert!(program_resolves("true", None));
         assert!(!program_resolves("cargo", None));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn preflight_ignores_relative_path_entries() {
+        // ADR-221: a check program resolvable only through
+        // a relative PATH entry is not resolvable for the
+        // scrubbed check shell (absolute child PATH), so
+        // the preflight refuses instead of blessing a
+        // planted namesake in the attempt workspace.
+        let relative = std::ffi::OsString::from(".:bin:");
+        assert!(!program_resolves("cargo", Some(relative.as_os_str())));
     }
 
     #[test]

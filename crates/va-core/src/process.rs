@@ -146,17 +146,29 @@ fn toolchain_bin_dirs_from(
 }
 
 /// The `PATH` a harness-spawned child actually runs with: the
-/// inherited entries verbatim, plus any existing toolchain
-/// bin directory (see [`toolchain_bin_dirs`]) not already
-/// present, appended in that fixed order. An inherited entry
-/// is never removed, reordered, or rewritten.
+/// inherited absolute entries in their original order, plus
+/// any existing toolchain bin directory (see
+/// [`toolchain_bin_dirs`]) not already present, appended in
+/// that fixed order. A relative inherited entry (`.`, an
+/// empty entry, `bin`) is dropped (ADR-221): it resolves
+/// against the child's working directory, which for harness
+/// children is the workspace under inspection, so a stranger
+/// checkout planting `./cargo` (or `./git`, `./sh`) would
+/// have it executed by a gate, a doctor probe, or a repo
+/// snapshot whenever the operator's `PATH` carried such an
+/// entry. The same rule ADR-168 already applied to a
+/// relative `HOME`/`CARGO_HOME` toolchain directory.
 pub fn child_path() -> OsString {
     augmented_path(std::env::var_os("PATH").as_deref(), &toolchain_bin_dirs())
 }
 
 fn augmented_path(inherited: Option<&OsStr>, extra_dirs: &[PathBuf]) -> OsString {
     let mut entries: Vec<PathBuf> = inherited
-        .map(|path| std::env::split_paths(path).collect())
+        .map(|path| {
+            std::env::split_paths(path)
+                .filter(|entry| entry.is_absolute())
+                .collect()
+        })
         .unwrap_or_default();
     for dir in extra_dirs {
         if !entries.contains(dir) {
@@ -175,8 +187,48 @@ pub fn tool_on_child_path(tool: &str) -> Option<PathBuf> {
     tool_in_path(tool, &child_path())
 }
 
+/// Resolve an internal tool Assembly itself spawns (`git`,
+/// `sh`/`cmd`, `kill`, `bwrap`, `sandbox-exec`, `cargo`, the
+/// desktop opener) to an absolute path, or `None` (ADR-221).
+/// A bare-name spawn resolves a relative `PATH` entry
+/// against the process working directory and, on Windows,
+/// can resolve against the working directory itself, so a
+/// checkout planting `./git` or `./bwrap` executed it on a
+/// repo snapshot or as the supposed confinement wrapper
+/// whenever the operator's `PATH` carried a relative entry.
+/// Only an absolute resolved path is ever spawned.
+pub fn trusted_tool_on_child_path(tool: &str) -> Option<PathBuf> {
+    tool_on_child_path(tool).filter(|path| path.is_absolute())
+}
+
+/// [`trusted_tool_on_child_path`] for callers whose shape
+/// cannot report absence (a `Command` builder, an argv
+/// vector): the resolved absolute path, or an absolute
+/// sentinel that does not exist, so the spawn fails closed
+/// with `NotFound` naming the missing tool instead of
+/// falling back to a bare name the workspace could plant.
+/// The sentinel sits at the filesystem root, where planting
+/// it needs privileges the workspace does not confer.
+pub fn trusted_program(tool: &str) -> PathBuf {
+    if let Some(path) = trusted_tool_on_child_path(tool) {
+        return path;
+    }
+    if cfg!(windows) {
+        PathBuf::from(format!("C:\\vibe-assembly-{tool}-not-found.exe"))
+    } else {
+        PathBuf::from(format!("/vibe-assembly-{tool}-not-found"))
+    }
+}
+
 fn tool_in_path(tool: &str, path: &OsStr) -> Option<PathBuf> {
     for dir in std::env::split_paths(path) {
+        // ADR-221: a relative entry resolves against the
+        // caller's working directory (often the workspace);
+        // never resolve a trusted tool through it, and keep
+        // searching so a later absolute install still wins.
+        if !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(tool);
         if is_executable_file(&candidate) {
             return Some(candidate);
@@ -208,6 +260,12 @@ pub fn tool_shadow_on_child_path(tool: &str) -> Option<PathBuf> {
 
 fn tool_shadow_in_path(tool: &str, path: &OsStr) -> Option<PathBuf> {
     for dir in std::env::split_paths(path) {
+        // ADR-221: relative entries are not on the child
+        // PATH at all, so a namesake behind one shadows
+        // nothing.
+        if !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(tool);
         if candidate.is_file() {
             return if is_executable_file(&candidate) {
@@ -315,7 +373,9 @@ pub fn scrub_env(command: &mut Command) {
 pub fn git_command(root: &Path) -> Command {
     let worktree = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let hooks_path = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let mut command = Command::new("git");
+    // ADR-221: the resolved absolute git, never a bare name
+    // a planted `./git` in the checkout could answer for.
+    let mut command = Command::new(trusted_program("git"));
     quiet_command(&mut command);
     scrub_env(&mut command);
     command
@@ -483,7 +543,11 @@ pub fn run_bounded(
                     // `--` is load-bearing: without it procps
                     // kill parses `-<pgid>` as a signal spec.
                     let group = format!("-{}", child.id());
-                    let killed = Command::new("kill")
+                    // ADR-221: absolute kill only; a planted
+                    // `./kill` must not run at a deadline, and
+                    // an unresolvable kill falls back to
+                    // killing the child itself below.
+                    let killed = Command::new(trusted_program("kill"))
                         .args(["-KILL", "--", &group])
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
@@ -617,6 +681,60 @@ mod tests {
         assert_eq!(
             augmented_path(None, &extra),
             std::env::join_paths([&cargo_bin]).unwrap()
+        );
+    }
+
+    #[test]
+    fn relative_path_entries_never_reach_a_child_or_a_trusted_tool() {
+        // ADR-221: `.`, an empty entry, and `bin` resolve
+        // against the child's working directory (the
+        // workspace), so they are dropped from the child
+        // PATH and skipped by tool resolution even when a
+        // planted executable sits behind them; a later
+        // absolute install still resolves.
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let abs = std::env::temp_dir();
+        let inherited = std::ffi::OsString::from(format!(".{sep}{sep}bin{sep}{}", abs.display()));
+        let joined = augmented_path(Some(&inherited), &[]);
+        assert_eq!(
+            std::env::split_paths(&joined).collect::<Vec<_>>(),
+            vec![abs.clone()],
+            "relative entries must be dropped, absolute kept in order"
+        );
+        // A planted executable behind a relative entry does
+        // not resolve; the same name in the absolute entry
+        // after it does.
+        let dir = std::env::temp_dir().join(format!("va-adr221-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join(if cfg!(windows) {
+            "va-fake-git.exe"
+        } else {
+            "va-fake-git"
+        });
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let planted_only = std::ffi::OsString::from(format!(".{sep}bin{sep}"));
+        assert_eq!(tool_in_path("va-fake-git", &planted_only), None);
+        assert_eq!(tool_shadow_in_path("va-fake-git", &planted_only), None);
+        let planted_then_real = std::ffi::OsString::from(format!(".{sep}{}", dir.display()));
+        assert_eq!(tool_in_path("va-fake-git", &planted_then_real), Some(tool));
+        let _ = std::fs::remove_dir_all(&dir);
+        // An unresolvable internal tool is an absolute
+        // sentinel, never the bare name.
+        let sentinel = trusted_program("va-no-such-tool-221");
+        assert!(sentinel.is_absolute(), "{sentinel:?}");
+        assert_ne!(sentinel.as_os_str(), "va-no-such-tool-221");
+        // git_command spawns an absolute program.
+        let git = git_command(&abs);
+        assert!(
+            Path::new(git.get_program()).is_absolute(),
+            "git program must be absolute: {:?}",
+            git.get_program()
         );
     }
 

@@ -48,10 +48,13 @@ pub const DIAGNOSE_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Returns the combined output and the exit code (`None`
 /// when the deadline killed the command).
 pub fn run_diagnose_command(root: &Path, command: &str) -> Result<(String, Option<i32>), String> {
+    // ADR-221: the resolved absolute shell, never a bare
+    // name a planted `./sh` in the workspace could answer
+    // for through a relative PATH entry.
     let (prog, arg) = if cfg!(windows) {
-        ("cmd", "/C")
+        (va_core::trusted_program("cmd"), "/C")
     } else {
-        ("sh", "-c")
+        (va_core::trusted_program("sh"), "-c")
     };
     let mut cmd = std::process::Command::new(prog);
     va_core::quiet_command(&mut cmd);

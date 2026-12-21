@@ -1844,7 +1844,10 @@ impl WorkbenchState {
         self.show_bottom = true;
         self.bottom_tab = BottomTab::Problems;
         self.status_message = "Running cargo check --workspace…".to_string();
-        let mut command = Command::new("cargo");
+        // ADR-221: the resolved absolute cargo, never a
+        // bare name a planted `./cargo` in the workspace
+        // could answer for through a relative PATH entry.
+        let mut command = Command::new(va_core::trusted_program("cargo"));
         va_core::quiet_command(&mut command);
         // ADR-216: scrubbed environment, deadline, capped
         // capture — the desktop diagnostics spawn was the
