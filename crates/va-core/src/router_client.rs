@@ -533,7 +533,7 @@ impl RouterAuth {
         }
 
         let from_legacy = legacy_token_path(workspace_root)
-            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|(path, workspace_seeded)| read_legacy_token_file(&path, workspace_seeded))
             .map(|token| token.trim().to_string())
             .filter(|token| usable_credential(token))
             .map(|token| Self {
@@ -565,36 +565,81 @@ impl RouterAuth {
     }
 }
 
-fn legacy_token_path(workspace_root: Option<&Path>) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
+/// Bounded legacy-token read (ADR-212): a token file is a few
+/// dozen bytes, so 64 KiB is generous. A workspace-seeded
+/// candidate must be a regular file, never a symlink: a
+/// stranger checkout could otherwise point it at a single-line
+/// secret outside the workspace and have it sent to the Router
+/// as a bearer credential, or at a FIFO/huge file and hang or
+/// OOM discovery. Home candidates are the operator's own
+/// dotfiles, where a symlink is legitimate; the target must
+/// still be a regular file within the cap.
+fn read_legacy_token_file(path: &Path, workspace_seeded: bool) -> Option<String> {
+    const MAX_TOKEN_BYTES: u64 = 64 * 1024;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if workspace_seeded && meta.file_type().is_symlink() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_TOKEN_BYTES {
+        return None;
+    }
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut raw = String::new();
+    file.take(MAX_TOKEN_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_TOKEN_BYTES {
+        return None;
+    }
+    Some(raw)
+}
+
+fn legacy_token_path(workspace_root: Option<&Path>) -> Option<(PathBuf, bool)> {
+    // (path, workspace_seeded): seeded candidates are held to
+    // the no-symlink rule in read_legacy_token_file.
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
     if let Some(root) = workspace_root {
-        candidates.push(root.join(".vibe_router_token"));
-        candidates.push(root.join(".ai").join(".vibe_router_token"));
-        candidates.push(root.join("portable_data").join(".vibe_router_token"));
+        candidates.push((root.join(".vibe_router_token"), true));
+        candidates.push((root.join(".ai").join(".vibe_router_token"), true));
+        candidates.push((root.join("portable_data").join(".vibe_router_token"), true));
     }
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
-        candidates.push(PathBuf::from(userprofile).join(".vibe_router_token"));
+        candidates.push((PathBuf::from(userprofile).join(".vibe_router_token"), false));
     }
     if let Ok(home) = std::env::var("HOME") {
-        candidates.push(PathBuf::from(&home).join(".vibe_router_token"));
-        candidates.push(
+        candidates.push((PathBuf::from(&home).join(".vibe_router_token"), false));
+        candidates.push((
             PathBuf::from(&home)
                 .join(".config")
                 .join("vibe_router")
                 .join("token"),
-        );
+            false,
+        ));
     }
-    candidates
-        .into_iter()
-        .filter(|path| path.is_file())
-        .find(|path| {
-            // ADR-204: an unusable (whitespace/control-bearing)
-            // token file does not mask a later usable candidate,
-            // the same rule the empty-file case already had.
-            std::fs::read_to_string(path)
-                .map(|token| usable_credential(token.trim()))
-                .unwrap_or(false)
-        })
+    candidates.into_iter().find(|(path, seeded)| {
+        // A seeded candidate under a symlinked subdirectory
+        // (.ai, portable_data) is outside state wearing a
+        // workspace path; the root itself may be a symlink.
+        if *seeded {
+            if let (Some(root), Some(parent)) = (workspace_root, path.parent()) {
+                if parent != root
+                    && std::fs::symlink_metadata(parent)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+        }
+        // ADR-204: an unusable (whitespace/control-bearing)
+        // token file does not mask a later usable candidate,
+        // the same rule the empty-file case already had.
+        read_legacy_token_file(path, *seeded)
+            .map(|token| usable_credential(token.trim()))
+            .unwrap_or(false)
+    })
 }
 
 /// A single OpenAI-compatible chat message.
@@ -4184,6 +4229,39 @@ mod tests {
         assert_eq!(auth.bearer.as_deref(), Some("legacy-token"));
         assert_eq!(auth.api_key, None);
 
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_seeded_symlink_token_is_never_read() {
+        // ADR-212: a seeded symlink must not exfiltrate a
+        // single-line secret outside the workspace as a bearer
+        // credential; the operator's own home symlink may.
+        let temp = std::env::temp_dir().join(format!(
+            "va_test_token_symlink_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let secret = temp.join("secret.txt");
+        std::fs::write(&secret, "outside-secret\n").unwrap();
+        let seeded = temp.join(".vibe_router_token");
+        std::os::unix::fs::symlink(&secret, &seeded).unwrap();
+        assert_eq!(read_legacy_token_file(&seeded, true), None);
+        assert_eq!(
+            read_legacy_token_file(&seeded, false).as_deref(),
+            Some("outside-secret\n")
+        );
+        // Oversize refuses on both paths.
+        let big = temp.join("big-token");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(64 * 1024 + 1).unwrap();
+        drop(file);
+        assert_eq!(read_legacy_token_file(&big, false), None);
         let _ = std::fs::remove_dir_all(&temp);
     }
 

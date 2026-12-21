@@ -53,7 +53,6 @@ use va_core::router_client::{
     RequestContext, RouterAuth, RouterEndpoint, RouterStatus, DEFAULT_CHAT_TIMEOUT_MS,
     DEFAULT_MODELS_TIMEOUT_MS,
 };
-use va_core::runtime::AtomicStateSync;
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::agent_runs::{
@@ -3429,8 +3428,14 @@ fn finalize_run(
 }
 
 fn persist_session(root: &Path, session: &Session) {
-    let path = root.join(".ai").join("session.jsonl");
-    let _ = AtomicStateSync::write_atomic(&path, session.to_jsonl().as_bytes());
+    // ADR-212: never write the session through a symlinked
+    // .ai or session file.
+    let _ = va_core::router::write_ai_text(
+        root,
+        "session.jsonl",
+        &session.to_jsonl(),
+        va_core::router::AI_SESSION_MAX_BYTES,
+    );
 }
 
 #[cfg(test)]

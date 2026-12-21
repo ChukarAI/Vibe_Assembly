@@ -10838,8 +10838,14 @@ impl LiveRouterPlanner {
         if self.offline_patched {
             return Ok(Action::Done);
         }
-        let raw = std::fs::read_to_string(self.config.repo_root.join(".ai").join("active_task.md"))
-            .unwrap_or_default();
+        let raw = va_core::router::read_ai_text(
+            &self.config.repo_root,
+            "active_task.md",
+            va_core::router::AI_STATE_MAX_BYTES,
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default();
         let task = parse_active_task(&raw);
         let file = task
             .active

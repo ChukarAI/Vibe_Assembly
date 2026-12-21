@@ -23,7 +23,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::model_profile::{parse_param_billions, ModelSignals, StrengthTier};
-use crate::runtime::AtomicStateSync;
 
 pub const DEFAULT_LOCAL_HOST: &str = "127.0.0.1";
 pub const DEFAULT_LOCAL_PORT: u16 = 20129;
@@ -581,23 +580,16 @@ fn local_offer_path(root: &Path) -> PathBuf {
 /// malformed file is an error: callers fail closed — no offer, no
 /// local routing — and surface the reason instead of guessing.
 pub fn load_local_offer(root: &Path) -> Result<Option<LocalOfferRecord>, String> {
-    let path = local_offer_path(root);
     // The offer record is a few hundred bytes; a huge file is
-    // corrupt, not a record to slurp (ADR-185).
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 64 * 1024 {
-            return Err(format!(
-                "invalid {LOCAL_OFFER_FILE}: {} bytes exceeds the 64 KiB cap",
-                meta.len()
-            ));
-        }
+    // corrupt, not a record to slurp (ADR-185). ADR-212: the
+    // shared bounded reader also refuses a symlinked .ai or
+    // record (the old metadata check followed both) and a
+    // FIFO, which hung the read.
+    match crate::router::read_ai_text(root, LOCAL_OFFER_FILE, 64 * 1024) {
+        Ok(Some(text)) => parse_local_offer(&text).map(Some),
+        Ok(None) => Ok(None),
+        Err(reason) => Err(format!("invalid {LOCAL_OFFER_FILE}: {reason}")),
     }
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
-    parse_local_offer(&text).map(Some)
 }
 
 /// Parse and validate one offer document. Strict, like the role map:
@@ -701,19 +693,20 @@ pub fn serialize_local_offer(record: &LocalOfferRecord) -> String {
 /// when missing: answering the offer in a fresh workspace must not fail
 /// for want of a directory the answer itself belongs in.
 pub fn save_local_offer(root: &Path, record: &LocalOfferRecord) -> Result<(), String> {
-    let path = local_offer_path(root);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
-    AtomicStateSync::write_atomic(&path, serialize_local_offer(record).as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    crate::router::write_ai_text(
+        root,
+        LOCAL_OFFER_FILE,
+        &serialize_local_offer(record),
+        64 * 1024,
+    )
 }
 
 /// Forget the persisted answer (explicit reset): the next detection
 /// offers again. Resetting when nothing was recorded is a no-op, not
 /// an error — the state the caller asked for already holds.
 pub fn clear_local_offer(root: &Path) -> Result<(), String> {
+    // ADR-212: never delete through a symlinked .ai.
+    crate::router::refuse_symlinked_ai_dir(root)?;
     let path = local_offer_path(root);
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),

@@ -93,7 +93,6 @@ use crate::local_node::{is_local_model, local_model_id, LOCAL_MODEL_PREFIX};
 use crate::model_profile::StrengthTier;
 use crate::modes::ReasoningEffort;
 use crate::router_client::{validate_call_timeout_ms, validate_max_tokens, GatewayModel};
-use crate::runtime::AtomicStateSync;
 use crate::sandbox::SandboxMode;
 
 /// File name (inside `.ai/`) holding the agent role map.
@@ -1145,11 +1144,12 @@ fn roles_path(root: &Path) -> std::path::PathBuf {
 /// Load the role map for a workspace root. `Ok(None)` when the file is
 /// absent (no overrides). A present-but-invalid file is an error.
 pub fn load_agent_roles(root: &Path) -> Result<Option<AgentRoles>, String> {
-    let path = roles_path(root);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => parse_agent_roles(&text).map(Some),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    // ADR-212: bounded regular-file read; a symlinked .ai or
+    // roles file must not route roles from outside state.
+    match crate::router::read_ai_text(root, AGENT_ROLES_FILE, 1024 * 1024) {
+        Ok(Some(text)) => parse_agent_roles(&text).map(Some),
+        Ok(None) => Ok(None),
+        Err(reason) => Err(reason),
     }
 }
 
@@ -1165,8 +1165,12 @@ pub fn save_agent_roles(root: &Path, roles: &AgentRoles) -> Result<(), String> {
             root.display()
         ));
     }
-    AtomicStateSync::write_atomic(&path, serialize_agent_roles(roles).as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    crate::router::write_ai_text(
+        root,
+        AGENT_ROLES_FILE,
+        &serialize_agent_roles(roles),
+        1024 * 1024,
+    )
 }
 
 /// One role's validation outcome against a live Router model list.

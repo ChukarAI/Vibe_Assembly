@@ -23,7 +23,7 @@ use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::parser::{parse_active_task, validate_contract, verified_steps};
 use va_core::router::fetch_live_assignment;
 use va_core::router_client::resolve_router_endpoint;
-use va_core::runtime::{detect_system_specs, AtomicStateSync};
+use va_core::runtime::detect_system_specs;
 use va_core::state::Workspace;
 use va_harness::chat_store::{
     append_message, create_conversation, list_conversations, load_conversation,
@@ -2264,9 +2264,24 @@ fn build_planner(
 }
 
 fn persist_session(root: &Path, session: &Session) {
-    let path = root.join(".ai").join("session.jsonl");
-    let jsonl = session.to_jsonl();
-    let _ = AtomicStateSync::write_atomic(&path, jsonl.as_bytes());
+    // ADR-212: bounded, symlink-refusing session write.
+    let _ = va_core::router::write_ai_text(
+        root,
+        "session.jsonl",
+        &session.to_jsonl(),
+        va_core::router::AI_SESSION_MAX_BYTES,
+    );
+}
+
+/// Load `.ai/session.jsonl` bounded (ADR-212); a refused or
+/// corrupt file reads as an empty session on these display
+/// surfaces, and writes refuse to overwrite it.
+fn load_ai_session(root: &Path) -> Session {
+    va_core::router::read_ai_text(root, "session.jsonl", va_core::router::AI_SESSION_MAX_BYTES)
+        .ok()
+        .flatten()
+        .and_then(|raw| Session::from_jsonl(&raw).ok())
+        .unwrap_or_default()
 }
 
 fn context_percent(tokens: usize, config: &ContextWindowConfig) -> usize {
@@ -3934,13 +3949,7 @@ fn run_harness(root: &Path, command: &HarnessCommand) -> ExitCode {
 }
 
 fn run_recursive(root: &Path, k: usize, language: LanguageLens) {
-    let session_path = root.join(".ai").join("session.jsonl");
-    let mut session = if session_path.exists() {
-        Session::from_jsonl(&std::fs::read_to_string(&session_path).unwrap_or_default())
-            .unwrap_or_default()
-    } else {
-        Session::new()
-    };
+    let mut session = load_ai_session(root);
     let mut verifier = va_harness::recursive::SandboxJudgeVerifier::new(root);
     let recursive = va_harness::recursive::RecursiveLoop::new(
         root,
@@ -3948,7 +3957,7 @@ fn run_recursive(root: &Path, k: usize, language: LanguageLens) {
     );
     let command = language.verification_command(root);
     let outcome = recursive.execute_step(&mut session, &mut verifier, &command, &[], None);
-    let _ = std::fs::write(&session_path, session.to_jsonl());
+    persist_session(root, &session);
     let p = Palette::detect();
     println!(
         "{}🔁 recursive k={k} fast_path={} probes={} winner={:?}{}",
@@ -3957,13 +3966,7 @@ fn run_recursive(root: &Path, k: usize, language: LanguageLens) {
 }
 
 fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
-    let session_path = root.join(".ai").join("session.jsonl");
-    let mut session = if session_path.exists() {
-        let raw = std::fs::read_to_string(&session_path).unwrap_or_default();
-        Session::from_jsonl(&raw).unwrap_or_default()
-    } else {
-        Session::new()
-    };
+    let mut session = load_ai_session(root);
 
     match command {
         SessionCommand::Status { json } => {
@@ -4018,7 +4021,12 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
             match session.fork(*node_id, r) {
                 Ok(new_id) => {
                     let jsonl = session.to_jsonl();
-                    let _ = AtomicStateSync::write_atomic(&session_path, jsonl.as_bytes());
+                    let _ = va_core::router::write_ai_text(
+                        root,
+                        "session.jsonl",
+                        &jsonl,
+                        va_core::router::AI_SESSION_MAX_BYTES,
+                    );
                     if *json {
                         println!(
                             "{}",
@@ -4058,7 +4066,12 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
             match outcome {
                 Ok(new_head) => {
                     let jsonl = session.to_jsonl();
-                    let _ = AtomicStateSync::write_atomic(&session_path, jsonl.as_bytes());
+                    let _ = va_core::router::write_ai_text(
+                        root,
+                        "session.jsonl",
+                        &jsonl,
+                        va_core::router::AI_SESSION_MAX_BYTES,
+                    );
                     if *json {
                         println!(
                             "{}",
@@ -4101,7 +4114,12 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                     });
                     let _ = session.commit();
                     let jsonl = session.to_jsonl();
-                    let _ = AtomicStateSync::write_atomic(&session_path, jsonl.as_bytes());
+                    let _ = va_core::router::write_ai_text(
+                        root,
+                        "session.jsonl",
+                        &jsonl,
+                        va_core::router::AI_SESSION_MAX_BYTES,
+                    );
 
                     if *json {
                         println!(

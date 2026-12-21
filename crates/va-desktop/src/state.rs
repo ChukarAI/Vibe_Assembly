@@ -933,8 +933,13 @@ impl WorkbenchState {
         if self.verify_output.trim().is_empty() {
             self.verify_output = latest_verification
                 .or_else(|| {
-                    let path = self.root.join(".ai").join("verification.md");
-                    std::fs::read_to_string(path).ok()
+                    va_core::router::read_ai_text(
+                        &self.root,
+                        "verification.md",
+                        va_core::router::AI_STATE_MAX_BYTES,
+                    )
+                    .ok()
+                    .flatten()
                 })
                 .unwrap_or_default();
         }
@@ -1446,8 +1451,13 @@ impl WorkbenchState {
     }
 
     fn persist_session(&self) {
-        let path = self.root.join(".ai").join("session.jsonl");
-        let _ = AtomicStateSync::write_atomic(&path, self.session.to_jsonl().as_bytes());
+        // ADR-212: bounded, symlink-refusing session write.
+        let _ = va_core::router::write_ai_text(
+            &self.root,
+            "session.jsonl",
+            &self.session.to_jsonl(),
+            va_core::router::AI_SESSION_MAX_BYTES,
+        );
     }
 
     pub fn clear_thread(&mut self) {
@@ -2794,9 +2804,10 @@ fn first_file(nodes: &[FileNode]) -> Option<PathBuf> {
 }
 
 fn load_session(root: &Path) -> Session {
-    let path = root.join(".ai").join("session.jsonl");
-    std::fs::read_to_string(path)
+    // ADR-212: bounded, symlink-refusing session read.
+    va_core::router::read_ai_text(root, "session.jsonl", va_core::router::AI_SESSION_MAX_BYTES)
         .ok()
+        .flatten()
         .and_then(|raw| Session::from_jsonl(&raw).ok())
         .unwrap_or_default()
 }
@@ -2814,7 +2825,10 @@ fn read_git_branch(root: &Path) -> String {
 }
 
 fn read_verification_file(root: &Path) -> String {
-    std::fs::read_to_string(root.join(".ai").join("verification.md")).unwrap_or_default()
+    va_core::router::read_ai_text(root, "verification.md", va_core::router::AI_STATE_MAX_BYTES)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 fn read_git_file(root: &Path, rel: &str) -> Result<String, String> {

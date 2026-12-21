@@ -124,13 +124,13 @@ fn render_dashboard(
     );
 
     // Section 0: active execution profile, accent theme, and context meter.
-    let session_path = root.join(".ai").join("session.jsonl");
-    let session = if session_path.exists() {
-        let raw = std::fs::read_to_string(&session_path).unwrap_or_default();
-        Session::from_jsonl(&raw).unwrap_or_default()
-    } else {
-        Session::new()
-    };
+    // ADR-212: bounded, symlink-refusing session read.
+    let session =
+        va_core::router::read_ai_text(root, "session.jsonl", va_core::router::AI_SESSION_MAX_BYTES)
+            .ok()
+            .flatten()
+            .and_then(|raw| Session::from_jsonl(&raw).ok())
+            .unwrap_or_default();
     let active_model = model.clone().unwrap_or_else(|| "auto-combo".to_string());
     let window = context_window_tokens(&active_model);
     let context = ContextWindowConfig::new(window);
@@ -290,13 +290,13 @@ fn render_dashboard(
     }
 
     // Section 3: Live Session Trajectory DAG & Spend
-    let session_path = root.join(".ai").join("session.jsonl");
-    let session = if session_path.exists() {
-        let raw = std::fs::read_to_string(&session_path).unwrap_or_default();
-        Session::from_jsonl(&raw).unwrap_or_default()
-    } else {
-        Session::new()
-    };
+    // ADR-212: bounded, symlink-refusing session read.
+    let session =
+        va_core::router::read_ai_text(root, "session.jsonl", va_core::router::AI_SESSION_MAX_BYTES)
+            .ok()
+            .flatten()
+            .and_then(|raw| Session::from_jsonl(&raw).ok())
+            .unwrap_or_default();
 
     println!();
     println!(

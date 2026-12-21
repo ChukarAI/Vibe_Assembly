@@ -54,15 +54,24 @@ impl Workspace {
     }
 
     pub fn load(root: &Path) -> Workspace {
-        let ai = root.join(".ai");
         let mut missing = Vec::new();
-
-        let read = |name: &str, missing: &mut Vec<String>| -> String {
-            let p = ai.join(name);
-            match std::fs::read_to_string(&p) {
-                Ok(s) => s,
-                Err(_) => {
+        // ADR-212: bounded regular-file reads; a symlinked
+        // .ai/state file or an over-cap file is refused and
+        // stated as a violation, never read from outside the
+        // workspace or slurped whole into status/desktop.
+        let mut refusal: Option<String> = None;
+        let mut read = |name: &str, missing: &mut Vec<String>| -> String {
+            match crate::router::read_ai_text(root, name, crate::router::AI_STATE_MAX_BYTES) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
                     missing.push(name.to_string());
+                    String::new()
+                }
+                Err(reason) => {
+                    missing.push(name.to_string());
+                    if refusal.is_none() {
+                        refusal = Some(format!(".ai/{name} refused: {reason}"));
+                    }
                     String::new()
                 }
             }
@@ -75,7 +84,9 @@ impl Workspace {
         let progress_raw = read("progress.md", &mut missing);
 
         let active_task = parse_active_task(&active_raw);
-        let violation = validate_contract(&active_task);
+        // A refused state file is the root cause; the contract
+        // verdict on the empty substitute would mask it.
+        let violation = refusal.or_else(|| validate_contract(&active_task));
 
         // Progress is a git-log-shaped list; keep only the historical lines
         // and drop the section scaffolding.

@@ -606,9 +606,15 @@ const EXPERIENCE_HEADER: &str = "# EXPERIENCE\n\nDurable, evidence-backed recove
 /// Persistent `.ai/EXPERIENCE.md` store.
 #[derive(Debug, Clone)]
 pub struct ExperienceStore {
-    path: PathBuf,
+    root: PathBuf,
     entries: Vec<ExperienceEntry>,
 }
+
+/// Entry/evidence caps for a parsed EXPERIENCE.md (ADR-212):
+/// the byte cap alone still allows millions of tiny entries
+/// into prompt-adjacent rendering loops.
+pub const EXPERIENCE_MAX_ENTRIES: usize = 10_000;
+const EXPERIENCE_MAX_EVIDENCE_PER_ENTRY: usize = 100;
 
 impl ExperienceStore {
     pub fn path_for(root: &Path) -> PathBuf {
@@ -616,12 +622,24 @@ impl ExperienceStore {
     }
 
     /// Load existing entries; a missing file is an empty store.
+    /// ADR-212: bounded regular-file read — a symlinked .ai or
+    /// EXPERIENCE.md, a FIFO, or an over-cap file loads as an
+    /// empty store (history must not break the run it informs)
+    /// and `write` refuses to overwrite it.
     pub fn load(root: &Path) -> Self {
-        let path = Self::path_for(root);
-        let entries = std::fs::read_to_string(&path)
-            .map(|raw| Self::parse(&raw))
-            .unwrap_or_default();
-        Self { path, entries }
+        let entries = va_core::router::read_ai_text(
+            root,
+            "EXPERIENCE.md",
+            va_core::router::AI_STATE_MAX_BYTES,
+        )
+        .ok()
+        .flatten()
+        .map(|raw| Self::parse(&raw))
+        .unwrap_or_default();
+        Self {
+            root: root.to_path_buf(),
+            entries,
+        }
     }
 
     /// Parse lessons from the markdown log (tolerant of hand edits).
@@ -630,6 +648,9 @@ impl ExperienceStore {
         let mut current: Option<ExperienceEntry> = None;
         for line in raw.lines() {
             if let Some(rest) = line.strip_prefix("### ") {
+                if entries.len() >= EXPERIENCE_MAX_ENTRIES {
+                    break;
+                }
                 if let Some(entry) = current.take() {
                     entries.push(entry);
                 }
@@ -658,7 +679,9 @@ impl ExperienceStore {
             } else if let Some(v) = trimmed.strip_prefix("- **Lesson:**") {
                 entry.lesson = v.trim().to_string();
             } else if let Some(v) = trimmed.strip_prefix("- **Evidence:**") {
-                entry.evidence.push(v.trim().to_string());
+                if entry.evidence.len() < EXPERIENCE_MAX_EVIDENCE_PER_ENTRY {
+                    entry.evidence.push(v.trim().to_string());
+                }
             } else if let Some(v) = trimmed.strip_prefix("- **Rationale:**") {
                 entry.rationale = v.trim().to_string();
             }
@@ -684,10 +707,15 @@ impl ExperienceStore {
         for entry in &self.entries {
             body.push_str(&entry.render_markdown());
         }
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&self.path, body).map_err(|e| e.to_string())
+        // ADR-212: atomic, symlink-refusing, capped — the old
+        // plain write truncated a symlinked EXPERIENCE.md
+        // target outside the workspace.
+        va_core::router::write_ai_text(
+            &self.root,
+            "EXPERIENCE.md",
+            &body,
+            va_core::router::AI_STATE_MAX_BYTES,
+        )
     }
 
     /// Lessons relevant to a language/domain pair, newest first, de-duplicated.

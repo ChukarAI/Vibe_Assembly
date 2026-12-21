@@ -1876,16 +1876,38 @@ fn read_bundle_for_tool(path: &Path) -> Result<String, Value> {
 /// an empty session: the old `unwrap_or_default` discarded
 /// the recorded history and the tool then wrote the empty
 /// session back over it.
-fn load_mcp_session(session_path: &Path) -> Result<Session, Value> {
-    if !session_path.exists() {
-        return Ok(Session::new());
-    }
-    let raw = std::fs::read_to_string(session_path).map_err(|e| {
-        json!({"code": -32000, "message": format!("cannot read {}: {e}; fix or remove the file, nothing was overwritten", session_path.display())})
-    })?;
+fn load_mcp_session(root: &Path) -> Result<Session, Value> {
+    // ADR-212: bounded regular-file read; a symlinked .ai or
+    // session file, a FIFO, or an over-cap file is an error,
+    // never followed or slurped.
+    let session_path = root.join(".ai").join("session.jsonl");
+    let raw = match va_core::router::read_ai_text(
+        root,
+        "session.jsonl",
+        va_core::router::AI_SESSION_MAX_BYTES,
+    ) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return Ok(Session::new()),
+        Err(reason) => {
+            return Err(
+                json!({"code": -32000, "message": format!("cannot read {}: {reason}; fix or remove the file, nothing was overwritten", session_path.display())}),
+            )
+        }
+    };
     Session::from_jsonl(&raw).map_err(|e| {
         json!({"code": -32000, "message": format!("{} is corrupt ({e}); fix or remove the file, nothing was overwritten", session_path.display())})
     })
+}
+
+/// Persist the MCP session DAG bounded and symlink-refusing
+/// (ADR-212).
+fn persist_mcp_session(root: &Path, session: &Session) -> Result<(), String> {
+    va_core::router::write_ai_text(
+        root,
+        "session.jsonl",
+        &session.to_jsonl(),
+        va_core::router::AI_SESSION_MAX_BYTES,
+    )
 }
 
 fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> {
@@ -2098,11 +2120,9 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             let action = args.get("action").and_then(|v| v.as_str()).ok_or_else(
                 || json!({"code": -32602, "message": "Missing required argument `action` (status|fork|rollback|compact)"}),
             )?;
-            let session_path = workspace_root(root, start, name)?
-                .join(".ai")
-                .join("session.jsonl");
+            let session_root = workspace_root(root, start, name)?;
 
-            let mut session = load_mcp_session(&session_path)?;
+            let mut session = load_mcp_session(session_root)?;
 
             match action {
                 "status" => {
@@ -2139,8 +2159,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     let fork_id = session.fork(node_id, reason).map_err(
                         |e| json!({"code": -32000, "message": format!("Fork error: {e}")}),
                     )?;
-                    let _ =
-                        AtomicStateSync::write_atomic(&session_path, session.to_jsonl().as_bytes());
+                    let _ = persist_mcp_session(session_root, &session);
 
                     Ok(json!({
                         "content": [{
@@ -2161,8 +2180,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                             json!({"code": -32000, "message": format!("Rollback to verified error: {e}")})
                         })?;
                     }
-                    let _ =
-                        AtomicStateSync::write_atomic(&session_path, session.to_jsonl().as_bytes());
+                    let _ = persist_mcp_session(session_root, &session);
 
                     Ok(json!({
                         "content": [{
@@ -2197,8 +2215,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         summary: summary.to_string(),
                     });
                     let _ = session.commit();
-                    let _ =
-                        AtomicStateSync::write_atomic(&session_path, session.to_jsonl().as_bytes());
+                    let _ = persist_mcp_session(session_root, &session);
 
                     Ok(json!({
                         "content": [{
@@ -3324,8 +3341,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 });
             }
 
-            let session_path = r.join(".ai").join("session.jsonl");
-            let mut session = load_mcp_session(&session_path)?;
+            let mut session = load_mcp_session(r)?;
 
             let mut tournament = SpeculativeTournament::new(r);
             match args.get("verification_command") {
@@ -3342,8 +3358,8 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 |e| json!({"code": -32000, "message": format!("Tournament failed: {e}")}),
             )?;
 
-            std::fs::write(&session_path, session.to_jsonl()).map_err(|e| {
-                json!({"code": -32000, "message": format!("step ran but the session could not be persisted to {}: {e}", session_path.display())})
+            persist_mcp_session(r, &session).map_err(|e| {
+                json!({"code": -32000, "message": format!("step ran but the session could not be persisted: {e}")})
             })?;
 
             Ok(json!({
@@ -3364,8 +3380,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 .unwrap_or("cargo check")
                 .to_string();
 
-            let session_path = r.join(".ai").join("session.jsonl");
-            let mut session = load_mcp_session(&session_path)?;
+            let mut session = load_mcp_session(r)?;
 
             let mut verifier = va_harness::recursive::SandboxJudgeVerifier::new(r);
             let recursive = va_harness::recursive::RecursiveLoop::new(
@@ -3373,8 +3388,8 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 va_harness::recursive::RecursiveConfig { k },
             );
             let outcome = recursive.execute_step(&mut session, &mut verifier, &command, &[], None);
-            std::fs::write(&session_path, session.to_jsonl()).map_err(|e| {
-                json!({"code": -32000, "message": format!("step ran but the session could not be persisted to {}: {e}", session_path.display())})
+            persist_mcp_session(r, &session).map_err(|e| {
+                json!({"code": -32000, "message": format!("step ran but the session could not be persisted: {e}")})
             })?;
 
             Ok(json!({

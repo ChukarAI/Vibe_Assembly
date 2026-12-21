@@ -246,16 +246,46 @@ fn canonical_mode(mode: &str) -> String {
     }
 }
 
+/// Bounds for top-level `.ai` state files (ADR-212): the
+/// markdown state a stranger checkout can seed before first
+/// run, and the session DAG beside it. Generous for real
+/// workspaces (this repo's decisions.md is under 1 MiB).
+pub const AI_STATE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const AI_SESSION_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Refuse a symlinked (or non-directory) `.ai` below the
+/// workspace root (ADR-212): following one reads state from
+/// outside the workspace into prompts and status, and writes
+/// session/experience/role state there. The root itself may
+/// be a symlink (a legitimately linked checkout).
+pub fn refuse_symlinked_ai_dir(root: &Path) -> Result<(), String> {
+    let ai = root.join(".ai");
+    match fs::symlink_metadata(&ai) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{} is a symlink; workspace state must live inside the workspace - replace it with a real directory",
+            ai.display()
+        )),
+        Ok(meta) if !meta.is_dir() => Err(format!(
+            "{} is not a directory; refusing to use it for workspace state",
+            ai.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot stat {}: {e}", ai.display())),
+    }
+}
+
 /// Read a small `.ai` text file bounded, regular-file only, with
 /// a symlinked `.ai` or file refused. `Ok(None)` is absence.
+/// The read itself is capped too (ADR-212), so a file growing
+/// between stat and read cannot exceed the bound, and `name`
+/// must be one file name, never a path out of `.ai`.
 pub fn read_ai_text(root: &Path, name: &str, cap: u64) -> Result<Option<String>, String> {
-    let ai = root.join(".ai");
-    if let Ok(meta) = fs::symlink_metadata(&ai) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("{} is a symlink", ai.display()));
-        }
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err(format!("invalid .ai file name `{name}`"));
     }
-    let path = ai.join(name);
+    refuse_symlinked_ai_dir(root)?;
+    let path = root.join(".ai").join(name);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -274,9 +304,63 @@ pub fn read_ai_text(root: &Path, name: &str, cap: u64) -> Result<Option<String>,
             meta.len()
         ));
     }
-    fs::read_to_string(&path)
-        .map(Some)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+    use std::io::Read as _;
+    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut raw = String::new();
+    file.take(cap + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if raw.len() as u64 > cap {
+        return Err(format!(
+            "{} grew past the {cap}-byte cap while reading; refusing",
+            path.display()
+        ));
+    }
+    Ok(Some(raw))
+}
+
+/// Persist one top-level `.ai` state file (ADR-212): refuse a
+/// symlinked `.ai`, a symlinked/non-regular existing file
+/// (the old plain writes truncated the symlink target outside
+/// the workspace), an existing file already over the cap
+/// (overwriting it would silently discard history the reader
+/// refuses), and content over the cap. Atomic, like every
+/// other state write. Creates `.ai` when absent.
+pub fn write_ai_text(root: &Path, name: &str, text: &str, cap: u64) -> Result<(), String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err(format!("invalid .ai file name `{name}`"));
+    }
+    if text.len() as u64 > cap {
+        return Err(format!(
+            ".ai/{name} would be {} bytes, over the {cap}-byte cap; refusing to persist state the reader would refuse",
+            text.len()
+        ));
+    }
+    refuse_symlinked_ai_dir(root)?;
+    let ai = root.join(".ai");
+    fs::create_dir_all(&ai).map_err(|e| format!("cannot create {}: {e}", ai.display()))?;
+    refuse_symlinked_ai_dir(root)?;
+    let path = ai.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!(
+                "{} is a symlink or special file, not a regular file; refusing to write through it",
+                path.display()
+            ));
+        }
+        Ok(meta) if meta.len() > cap => {
+            return Err(format!(
+                "{} is {} bytes, over the {cap}-byte cap; refusing to overwrite it",
+                path.display(),
+                meta.len()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+    }
+    crate::runtime::AtomicStateSync::write_atomic(&path, text.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Parse `.ai/model_combo.txt`: plain model ids plus
@@ -479,6 +563,61 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_or_oversize_ai_state_fails_closed() {
+        // ADR-212: seeded .ai state must not read/write outside.
+        let dir = std::env::temp_dir().join("va-router-ai-state-symlink-test");
+        let _ = fs::remove_dir_all(&dir);
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".ai")).unwrap();
+        assert!(read_ai_text(&dir, "active_task.md", AI_STATE_MAX_BYTES)
+            .unwrap_err()
+            .contains("symlink"));
+        assert!(write_ai_text(&dir, "session.jsonl", "x", AI_SESSION_MAX_BYTES).is_err());
+        let ws = crate::state::Workspace::load(&dir);
+        assert!(
+            ws.violation
+                .as_deref()
+                .is_some_and(|v| v.contains("refused")),
+            "{:?}",
+            ws.violation
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Symlinked file: read/write refuse, victim untouched;
+        // oversize and FIFO refuse by shape; traversal names refuse.
+        let dir = std::env::temp_dir().join("va-router-ai-state-file-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".ai")).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep me\n").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(".ai/session.jsonl")).unwrap();
+        assert!(read_ai_text(&dir, "session.jsonl", AI_SESSION_MAX_BYTES).is_err());
+        assert!(write_ai_text(&dir, "session.jsonl", "x", AI_SESSION_MAX_BYTES).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me\n");
+        let big = dir.join(".ai/decisions.md");
+        let file = fs::File::create(&big).unwrap();
+        file.set_len(AI_STATE_MAX_BYTES + 1).unwrap();
+        drop(file);
+        assert!(read_ai_text(&dir, "decisions.md", AI_STATE_MAX_BYTES)
+            .unwrap_err()
+            .contains("cap"));
+        assert!(write_ai_text(&dir, "decisions.md", "x", AI_STATE_MAX_BYTES).is_err());
+        let fifo = dir.join(".ai/progress.md");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(read_ai_text(&dir, "progress.md", AI_STATE_MAX_BYTES).is_err());
+        assert!(read_ai_text(&dir, "../victim.txt", AI_STATE_MAX_BYTES).is_err());
+        assert!(write_ai_text(&dir, "../victim.txt", "x", AI_STATE_MAX_BYTES).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn offline_fallback_without_any_model_source_lists_no_roles() {

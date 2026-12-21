@@ -336,7 +336,14 @@ pub struct TemplateInfo {
 
 pub fn load_template_catalog(templates_dir: &Path) -> Vec<TemplateInfo> {
     let catalog_path = templates_dir.join("catalog.json");
-    if let Ok(c) = fs::read_to_string(&catalog_path) {
+    // ADR-212: bounded regular-file read; a symlinked/FIFO/
+    // huge catalog is no catalog, never a hang or OOM.
+    let bounded = fs::symlink_metadata(&catalog_path)
+        .ok()
+        .filter(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= 1024 * 1024)
+        .and_then(|_| fs::read_to_string(&catalog_path).ok())
+        .filter(|c| c.len() <= 1024 * 1024);
+    if let Some(c) = bounded {
         #[derive(serde::Deserialize)]
         struct Cat {
             templates: Vec<TemplateInfo>,
@@ -503,16 +510,21 @@ fn collect_template_copy(
 }
 
 pub fn init_metadata(project_name: &str, project_dir: &Path) {
-    let config_path = project_dir.join(".ai").join("project_config.md");
-    if let Ok(c) = fs::read_to_string(&config_path) {
-        let updated = c.replace("CHANGE_ME_PROJECT_NAME", project_name);
-        let _ = fs::write(&config_path, updated);
-    }
-
-    let overview_path = project_dir.join(".ai").join("project_overview.md");
-    if let Ok(c) = fs::read_to_string(&overview_path) {
-        let updated = c.replace("CHANGE_ME_PROJECT_NAME", project_name);
-        let _ = fs::write(&overview_path, updated);
+    // ADR-212: bounded, symlink-refusing read/write; a seeded
+    // symlinked config/overview must not be read from or
+    // truncated outside the new workspace.
+    for name in ["project_config.md", "project_overview.md"] {
+        if let Ok(Some(c)) =
+            crate::router::read_ai_text(project_dir, name, crate::router::AI_STATE_MAX_BYTES)
+        {
+            let updated = c.replace("CHANGE_ME_PROJECT_NAME", project_name);
+            let _ = crate::router::write_ai_text(
+                project_dir,
+                name,
+                &updated,
+                crate::router::AI_STATE_MAX_BYTES,
+            );
+        }
     }
 }
 
