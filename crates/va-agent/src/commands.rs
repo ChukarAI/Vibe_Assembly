@@ -21,8 +21,8 @@ use va_core::agent_roles::{
 use va_core::bootstrap;
 use va_core::knowledge::Role;
 use va_core::local_node::{
-    discover_lan_workers, discovery_port, host_port_authority, local_endpoint, probe_vibe_local,
-    LocalNodeStatus,
+    discover_lan_workers, discovery_port, host_port_authority, probe_vibe_local,
+    resolve_local_endpoint, LocalNodeStatus,
 };
 use va_core::model_recommend::{metadata_for, recommend};
 use va_core::modes::{ExecutionMode, ReasoningEffort};
@@ -3583,14 +3583,20 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
                 "device": node.device,
                 "models": node.models,
                 "spawned": spawned_local,
-            })).unwrap_or_else(|| serde_json::json!({
-                "status": "offline",
-                "endpoint": format!(
-                    "http://{}",
-                    host_port_authority(&local_endpoint().0, local_endpoint().1)
-                ),
-                "spawned": spawned_local,
-            })),
+            })).unwrap_or_else(|| match resolve_local_endpoint() {
+                Ok((host, port)) => serde_json::json!({
+                    "status": "offline",
+                    "endpoint": format!("http://{}", host_port_authority(&host, port)),
+                    "spawned": spawned_local,
+                }),
+                // ADR-205: a malformed VIBE_LOCAL_* value states
+                // itself; no default endpoint is invented.
+                Err(e) => serde_json::json!({
+                    "status": "invalid_configuration",
+                    "detail": e,
+                    "spawned": spawned_local,
+                }),
+            }),
             "lan_workers": lan_workers.iter().map(|w| serde_json::json!({
                 "host": w.host,
                 "port": w.port,
@@ -3655,11 +3661,16 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             style.reset
         );
     } else {
-        let (host, port) = local_endpoint();
-        println!(
-            "   {}Local:{}      {}⚠ Vibe Local offline ({host}:{port}){}",
-            style.dim, style.reset, style.yellow, style.reset
-        );
+        match resolve_local_endpoint() {
+            Ok((host, port)) => println!(
+                "   {}Local:{}      {}⚠ Vibe Local offline ({host}:{port}){}",
+                style.dim, style.reset, style.yellow, style.reset
+            ),
+            Err(e) => println!(
+                "   {}Local:{}      {}⚠ Vibe Local configuration invalid: {e}{}",
+                style.dim, style.reset, style.yellow, style.reset
+            ),
+        }
     }
     if !lan_workers.is_empty() {
         let listed = lan_workers
@@ -3704,7 +3715,11 @@ fn ensure_vibe_local(root: &Path) -> (Option<LocalNodeStatus>, bool) {
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
 
-    let (host, port) = local_endpoint();
+    // ADR-205: malformed VIBE_LOCAL_* spawns nothing and
+    // probes nothing; `up` states the reason.
+    let Ok((host, port)) = resolve_local_endpoint() else {
+        return (None, false);
+    };
     if let Some(node) = probe_vibe_local(&host, port, 300) {
         return (Some(node), false);
     }

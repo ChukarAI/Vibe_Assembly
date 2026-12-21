@@ -440,6 +440,11 @@ sync stays labelled beta and the bundle moves as a file.
   duplicate delegated to va-core; userinfo/query/CRLF refuse),
   and Router credential producers (whitespace tokens refused
   whole, empty primary no longer masks an alias).
+- **Wave 120, DONE (ADR-205):** hostile hunt on environment
+  resolution: malformed VIBE_LOCAL_* refuses naming the
+  variable on doctor/up/offer surfaces instead of probing or
+  spawning against the default; malformed VIBE_ASSEMBLY_DEPTH
+  refuses instead of reading as not nested.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

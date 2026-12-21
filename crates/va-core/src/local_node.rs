@@ -92,36 +92,110 @@ pub fn usable_host(host: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
 }
 
-/// Resolve the local node endpoint from the environment. Empty or
-/// whitespace counts as unset; a bracketed IPv6 host is unbracketed
-/// for storage ([`host_port_authority`] re-brackets on use).
-pub fn local_endpoint() -> (String, u16) {
-    let host = std::env::var("VIBE_LOCAL_HOST")
-        .ok()
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty())
-        .map(|h| {
-            h.strip_prefix('[')
-                .and_then(|x| x.strip_suffix(']'))
-                .unwrap_or(&h)
-                .to_string()
-        })
-        .unwrap_or_else(|| DEFAULT_LOCAL_HOST.to_string());
-    let port = std::env::var("VIBE_LOCAL_PORT")
-        .ok()
-        .and_then(|p| p.trim().parse().ok())
-        .filter(|p| *p != 0)
-        .unwrap_or(DEFAULT_LOCAL_PORT);
-    (host, port)
+/// Resolve the local node endpoint from the environment
+/// (ADR-205): `VIBE_LOCAL_HOST` / `VIBE_LOCAL_PORT`, empty or
+/// whitespace counts as unset, a bracketed IPv6 host is
+/// unbracketed for storage ([`host_port_authority`] re-brackets
+/// on use). A set-but-malformed value is an error naming the
+/// variable and the offending value, never a silent fallback
+/// to the default: a typo'd port used to probe (and send the
+/// local token to) whatever answered on 127.0.0.1:20129, the
+/// same fail-open shape ADR-057 killed for the Router.
+pub fn resolve_local_endpoint() -> Result<(String, u16), String> {
+    resolve_local_endpoint_from(&env_value)
 }
 
-/// Resolve the LAN discovery port from the environment.
+/// The pure core of [`resolve_local_endpoint`]: `get` reads one
+/// variable by name (`None` = unset, `Err` = not valid UTF-8).
+pub fn resolve_local_endpoint_from(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+) -> Result<(String, u16), String> {
+    let host = match env_trimmed(get, "VIBE_LOCAL_HOST")? {
+        None => DEFAULT_LOCAL_HOST.to_string(),
+        Some(raw) => {
+            let bare = raw
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(&raw);
+            if !usable_host(bare) {
+                return Err(format!(
+                    "invalid VIBE_LOCAL_HOST `{raw}`: expected a bare host name or IP                      (default {DEFAULT_LOCAL_HOST})"
+                ));
+            }
+            bare.to_string()
+        }
+    };
+    let port = match env_trimmed(get, "VIBE_LOCAL_PORT")? {
+        None => DEFAULT_LOCAL_PORT,
+        Some(raw) => parse_env_port("VIBE_LOCAL_PORT", &raw, DEFAULT_LOCAL_PORT)?,
+    };
+    Ok((host, port))
+}
+
+/// Resolve the LAN discovery port from the environment
+/// (ADR-205): same fail-closed rule as the endpoint.
+pub fn resolve_discovery_port() -> Result<u16, String> {
+    resolve_discovery_port_from(&env_value)
+}
+
+/// The pure core of [`resolve_discovery_port`].
+pub fn resolve_discovery_port_from(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+) -> Result<u16, String> {
+    match env_trimmed(get, "VIBE_LOCAL_DISCOVERY_PORT")? {
+        None => Ok(DEFAULT_DISCOVERY_PORT),
+        Some(raw) => parse_env_port("VIBE_LOCAL_DISCOVERY_PORT", &raw, DEFAULT_DISCOVERY_PORT),
+    }
+}
+
+fn env_value(name: &str) -> Result<Option<String>, String> {
+    match std::env::var_os(name) {
+        None => Ok(None),
+        Some(value) => value.into_string().map(Some).map_err(|_| {
+            format!("invalid {name}: value is not valid UTF-8; unset it or set a plain-text value")
+        }),
+    }
+}
+
+fn env_trimmed(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    name: &str,
+) -> Result<Option<String>, String> {
+    Ok(get(name)?
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty()))
+}
+
+/// Decimal digits only, 1..=65535: `+20129`, `20129.0`, and `0`
+/// are typos to name, not shapes to guess at.
+fn parse_env_port(name: &str, raw: &str, default: u16) -> Result<u16, String> {
+    let parsed = if raw.bytes().all(|b| b.is_ascii_digit()) {
+        raw.parse::<u32>().ok()
+    } else {
+        None
+    };
+    match parsed {
+        Some(p) if (1..=65_535).contains(&p) => Ok(p as u16),
+        _ => Err(format!(
+            "invalid {name} `{raw}`: expected a port number 1..=65535 (default {default})"
+        )),
+    }
+}
+
+/// The environment-resolved endpoint, or the fail-closed
+/// sentinel `("", 0)` when a set variable is malformed
+/// (ADR-205). Probing the sentinel refuses before any socket;
+/// surfaces that can report the reason use
+/// [`resolve_local_endpoint`] instead. Never the default: a
+/// typo must not redirect the probe or the local token.
+pub fn local_endpoint() -> (String, u16) {
+    resolve_local_endpoint().unwrap_or_default()
+}
+
+/// The discovery port, or `0` (discovery disabled) when the
+/// set variable is malformed (ADR-205).
 pub fn discovery_port() -> u16 {
-    std::env::var("VIBE_LOCAL_DISCOVERY_PORT")
-        .ok()
-        .and_then(|p| p.trim().parse().ok())
-        .filter(|p| *p != 0)
-        .unwrap_or(DEFAULT_DISCOVERY_PORT)
+    resolve_discovery_port().unwrap_or(0)
 }
 
 /// Optional shared token for the local node, never logged.
@@ -219,6 +293,11 @@ fn probe_vibe_local_inner(
 /// Sends to the limited broadcast address plus loopback, then listens until
 /// the receive window closes. No replies is a normal outcome (empty list).
 pub fn discover_lan_workers(discovery_port: u16, timeout_ms: u64) -> Vec<LocalNodeStatus> {
+    if discovery_port == 0 {
+        // ADR-205: the malformed-env sentinel; no broadcast to
+        // port 0 and no receive window burned waiting for it.
+        return Vec::new();
+    }
     let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
         return Vec::new();
     };
@@ -689,6 +768,18 @@ pub fn local_offer_target(root: &Path) -> (String, u16) {
     }
 }
 
+/// [`local_offer_target`] with the environment error stated
+/// (ADR-205): a recorded answer wins and the environment is
+/// never consulted; without one, a malformed `VIBE_LOCAL_*`
+/// value is an error the caller surfaces instead of probing
+/// or recording the sentinel endpoint.
+pub fn resolve_local_offer_target(root: &Path) -> Result<(String, u16), String> {
+    match load_local_offer(root) {
+        Ok(Some(record)) => Ok((record.host, record.port)),
+        _ => resolve_local_endpoint(),
+    }
+}
+
 /// The accepted local node, probed live, or `None` when the offer was
 /// never accepted, was declined, the record is corrupt, or the node is
 /// unreachable. This is the gate every consumer (pool, catalogue,
@@ -1148,6 +1239,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(node.models, vec!["qwen3-8b"]);
+    }
+
+    #[test]
+    fn local_env_resolution_is_fail_closed() {
+        // ADR-205: unset/blank keeps defaults; set-but-malformed
+        // names the variable instead of probing the default.
+        let unset = |_: &str| Ok(None);
+        assert_eq!(
+            resolve_local_endpoint_from(&unset),
+            Ok((DEFAULT_LOCAL_HOST.to_string(), DEFAULT_LOCAL_PORT))
+        );
+        assert_eq!(
+            resolve_discovery_port_from(&unset),
+            Ok(DEFAULT_DISCOVERY_PORT)
+        );
+        let blank = |_: &str| Ok(Some("  ".to_string()));
+        assert_eq!(
+            resolve_local_endpoint_from(&blank),
+            Ok((DEFAULT_LOCAL_HOST.to_string(), DEFAULT_LOCAL_PORT))
+        );
+        let set = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |name: &str| {
+                Ok(pairs
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone()))
+            }
+        };
+        assert_eq!(
+            resolve_local_endpoint_from(&set(&[
+                ("VIBE_LOCAL_HOST", "[::1]"),
+                ("VIBE_LOCAL_PORT", " 20130 "),
+            ])),
+            Ok(("::1".to_string(), 20130))
+        );
+        for (pairs, var) in [
+            (
+                vec![("VIBE_LOCAL_HOST", "evil.com/path")],
+                "VIBE_LOCAL_HOST",
+            ),
+            (vec![("VIBE_LOCAL_HOST", "user@host")], "VIBE_LOCAL_HOST"),
+            (vec![("VIBE_LOCAL_PORT", "2013O")], "VIBE_LOCAL_PORT"),
+            (vec![("VIBE_LOCAL_PORT", "+20129")], "VIBE_LOCAL_PORT"),
+            (vec![("VIBE_LOCAL_PORT", "0")], "VIBE_LOCAL_PORT"),
+            (vec![("VIBE_LOCAL_PORT", "99999")], "VIBE_LOCAL_PORT"),
+        ] {
+            let err = resolve_local_endpoint_from(&set(&pairs)).unwrap_err();
+            assert!(err.contains(var), "{err}");
+        }
+        let err =
+            resolve_discovery_port_from(&set(&[("VIBE_LOCAL_DISCOVERY_PORT", "abc")])).unwrap_err();
+        assert!(err.contains("VIBE_LOCAL_DISCOVERY_PORT"), "{err}");
+        // The sentinel discovers nothing and probes nothing.
+        assert!(discover_lan_workers(0, 50).is_empty());
+        assert!(probe_vibe_local("", 0, 50).is_none());
     }
 
     #[test]

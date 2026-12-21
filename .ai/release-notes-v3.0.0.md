@@ -633,6 +633,11 @@ and the MCP-first agent binary.
   refuse userinfo/query/fragment shapes on every surface (one
   parser), and whitespace-bearing Router tokens are refused
   whole instead of being sent mangled.
+- **Hostile-hunt hardening (ADR-205):** malformed
+  `VIBE_LOCAL_HOST`/`VIBE_LOCAL_PORT`/`VIBE_LOCAL_DISCOVERY_PORT`
+  values refuse naming the variable instead of silently probing
+  the default local endpoint, and a malformed
+  `VIBE_ASSEMBLY_DEPTH` refuses instead of reading as not nested.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

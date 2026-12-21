@@ -27,8 +27,9 @@ use va_core::agent_roles::{
 };
 use va_core::local_node::{
     clear_local_offer, load_local_offer, local_health_label, local_model_id, local_offer_decision,
-    local_offer_target, local_tier_statement, local_token, probe_vibe_local, save_local_offer,
-    LocalNodeStatus, LocalOfferDecision, LocalOfferRecord, LocalOfferState,
+    local_tier_statement, local_token, probe_vibe_local, resolve_local_offer_target,
+    save_local_offer, LocalNodeStatus, LocalOfferDecision, LocalOfferRecord, LocalOfferState,
+    DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT,
 };
 use va_core::modes::{LanguageLens, ReasoningEffort};
 use va_core::router_client::{
@@ -94,29 +95,46 @@ pub struct LocalDoctorState {
     pub record: Result<Option<LocalOfferRecord>, String>,
     pub host: String,
     pub port: u16,
+    /// Why the environment-resolved endpoint cannot be used
+    /// (ADR-205), when no recorded answer supplied the target.
+    /// Doctor warns naming the variable instead of probing the
+    /// default endpoint a typo pointed away from.
+    pub endpoint_error: Option<String>,
 }
 
 impl LocalDoctorState {
     /// Probe the workspace's offer target and read its record.
     pub fn gather(root: &Path) -> Self {
-        let (host, port) = local_offer_target(root);
-        let node = probe_vibe_local(&host, port, 300);
+        let record = load_local_offer(root);
+        let (host, port, endpoint_error) = match &record {
+            Ok(Some(record)) => (record.host.clone(), record.port, None),
+            _ => match va_core::local_node::resolve_local_endpoint() {
+                Ok((host, port)) => (host, port, None),
+                Err(e) => (String::new(), 0, Some(e)),
+            },
+        };
+        let node = if endpoint_error.is_none() {
+            probe_vibe_local(&host, port, 300)
+        } else {
+            None
+        };
         Self {
             node,
-            record: load_local_offer(root),
+            record,
             host,
             port,
+            endpoint_error,
         }
     }
 
     /// No node, no answer: the normal optional case.
     pub fn absent() -> Self {
-        let (host, port) = va_core::local_node::local_endpoint();
         Self {
             node: None,
             record: Ok(None),
-            host,
-            port,
+            host: DEFAULT_LOCAL_HOST.to_string(),
+            port: DEFAULT_LOCAL_PORT,
+            endpoint_error: None,
         }
     }
 }
@@ -163,7 +181,7 @@ pub fn apply_local_offer_action(root: &Path, action: LocalOfferAction) -> Result
             )
         }
         LocalOfferAction::Accept => {
-            let (host, port) = local_offer_target(root);
+            let (host, port) = resolve_local_offer_target(root)?;
             let node = probe_vibe_local(&host, port, 400).ok_or_else(|| {
                 format!(
                     "no Vibe Local detected at {host}:{port} — start it first; nothing was recorded"
@@ -177,7 +195,7 @@ pub fn apply_local_offer_action(root: &Path, action: LocalOfferAction) -> Result
             ))
         }
         LocalOfferAction::Decline => {
-            let (host, port) = local_offer_target(root);
+            let (host, port) = resolve_local_offer_target(root)?;
             let node = probe_vibe_local(&host, port, 300);
             let record = match &node {
                 Some(node) => LocalOfferRecord::for_node(LocalOfferState::Declined, node),
@@ -431,11 +449,22 @@ fn run_doctor_checks_with_assignment(
 
     // 4. Depth sane: the parser guarantees 1..=5, and a run already
     // nested in this process is worth knowing about.
-    let depth = std::env::var(va_core::agent_roles::AGENT_DEPTH_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(0);
-    if depth >= roles.limits.max_depth {
+    // ADR-205: a malformed depth warns naming the value; it
+    // never reads as 0 (not nested) while check_depth refuses.
+    let depth = match va_core::agent_roles::resolve_current_depth() {
+        Ok(depth) => depth,
+        Err(e) => {
+            checks.push(DoctorCheck::warn(
+                "depth_sane",
+                format!("{e} — a run started here would be refused"),
+                "unset VIBE_ASSEMBLY_DEPTH or set it to the real nesting depth, then re-run `vibe-assembly-agent doctor --json`",
+            ));
+            u32::MAX
+        }
+    };
+    if depth == u32::MAX {
+        // Already warned above; do not also claim the limit.
+    } else if depth >= roles.limits.max_depth {
         checks.push(DoctorCheck::warn(
             "depth_sane",
             format!(
@@ -556,7 +585,14 @@ fn run_doctor_checks_with_assignment(
     // pass; an accepted node that stopped answering warns, because
     // local roles now depend on it.
     let health = local_health_label(local.node.as_ref());
-    match &local.record {
+    if let Some(e) = &local.endpoint_error {
+        checks.push(DoctorCheck::warn(
+            "vibe_local_reachable",
+            format!("local endpoint configuration is invalid: {e} (no probe was made)"),
+            "fix or unset VIBE_LOCAL_HOST / VIBE_LOCAL_PORT, then re-run `vibe-assembly-agent doctor --json`",
+        ));
+    } else {
+        match &local.record {
         Err(e) => checks.push(DoctorCheck::warn(
             "vibe_local_reachable",
             format!("{health} · offer record unreadable: {e}"),
@@ -600,6 +636,7 @@ fn run_doctor_checks_with_assignment(
                     format!("{health} · offer declined (remembered)"),
                 )),
             }
+        }
         }
     }
 
@@ -2156,6 +2193,7 @@ mod tests {
             record,
             host: "127.0.0.1".to_string(),
             port: 20129,
+            endpoint_error: None,
         }
     }
 
@@ -2185,6 +2223,33 @@ mod tests {
         std::fs::create_dir_all(root.join(".ai")).unwrap();
         std::fs::write(root.join(".ai").join("agent_roles.json"), roles_doc).unwrap();
         root
+    }
+
+    #[test]
+    fn doctor_local_env_error_warns_and_names_the_variable() {
+        // ADR-205: malformed VIBE_LOCAL_* is a warning naming
+        // the variable, with no probe and no invented endpoint.
+        let root = doctor_root(
+            "local-env-error",
+            r#"{"version":3,"roles":{"code":{"model":"healthy-model"}}}"#,
+        );
+        let advertised = Ok(vec![GatewayModel {
+            id: "healthy-model".to_string(),
+            ..Default::default()
+        }]);
+        let mut state = local_state(None, Ok(None));
+        state.host = String::new();
+        state.port = 0;
+        state.endpoint_error =
+            Some("invalid VIBE_LOCAL_PORT `2013O`: expected a port number".to_string());
+        let checks = run_doctor_checks_with(&root, &advertised, &state);
+        let local = checks
+            .iter()
+            .find(|c| c.name == "vibe_local_reachable")
+            .unwrap();
+        assert_eq!(local.status, "warn", "{checks:?}");
+        assert!(local.detail.contains("VIBE_LOCAL_PORT"), "{}", local.detail);
+        assert!(local.detail.contains("no probe"), "{}", local.detail);
     }
 
     #[test]

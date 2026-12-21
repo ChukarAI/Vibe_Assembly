@@ -690,8 +690,8 @@ by doctor — not a live-ready claim.
 
 | Variable | Purpose |
 |---|---|
-| `VIBE_LOCAL_HOST` / `VIBE_LOCAL_PORT` | Local node address (default `127.0.0.1:20129`) |
-| `VIBE_LOCAL_DISCOVERY_PORT` | LAN UDP discovery port (default `20131`) |
+| `VIBE_LOCAL_HOST` / `VIBE_LOCAL_PORT` | Local node address (default `127.0.0.1:20129`); a malformed value refuses naming the variable, never silently defaults (ADR-205) |
+| `VIBE_LOCAL_DISCOVERY_PORT` | LAN UDP discovery port (default `20131`); malformed refuses as above |
 | `VIBE_LOCAL_TOKEN` | Sent as `X-Vibe-Local-Token` and `Authorization: Bearer` |
 
 ## Assembly as an agent's tool

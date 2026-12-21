@@ -1337,20 +1337,54 @@ pub fn is_free_model(id: &str, advertised: &[GatewayModel]) -> bool {
     })
 }
 
-/// Current Assembly nesting depth from the environment. Absent or
-/// unparseable counts as 0 (outside any run); see the [`AGENT_DEPTH_ENV`]
-/// note — this is a guardrail, not a sandbox.
+/// Parse one [`AGENT_DEPTH_ENV`] value (ADR-205). Absent or
+/// empty/whitespace counts as 0 (outside any run); a set but
+/// malformed value is an error, never 0: the guardrail reading
+/// a corrupted depth as "not nested" is exactly the fail-open
+/// shape that lets Assembly-in-Assembly recursion run away.
+/// Decimal digits only, so `+1`, ` 1x`, and `-1` name
+/// themselves instead of being guessed at. (Still a guardrail,
+/// not a sandbox: a caller can unset the variable.)
+pub fn parse_depth(value: Option<&str>) -> Result<u32, String> {
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(0);
+    };
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(depth) = raw.parse::<u32>() {
+            return Ok(depth);
+        }
+    }
+    Err(format!(
+        "invalid {AGENT_DEPTH_ENV} `{raw}`: expected a nesting depth (decimal digits);          refusing to read a malformed depth as not nested"
+    ))
+}
+
+/// Current Assembly nesting depth from the environment, or why
+/// the set value cannot be trusted (ADR-205).
+pub fn resolve_current_depth() -> Result<u32, String> {
+    match std::env::var_os(AGENT_DEPTH_ENV) {
+        None => Ok(0),
+        Some(value) => match value.into_string() {
+            Ok(text) => parse_depth(Some(&text)),
+            Err(_) => Err(format!(
+                "invalid {AGENT_DEPTH_ENV}: value is not valid UTF-8; refusing to read a                  malformed depth as not nested"
+            )),
+        },
+    }
+}
+
+/// Current Assembly nesting depth for display: a malformed
+/// value reads as `u32::MAX` (certainly nested), never 0.
 pub fn current_depth() -> u32 {
-    std::env::var(AGENT_DEPTH_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(0)
+    resolve_current_depth().unwrap_or(u32::MAX)
 }
 
 /// Refuse the run when the nesting depth already reached the configured
-/// maximum. Returns the depth value the run must set for its children.
+/// maximum, or when the depth value itself is malformed
+/// (ADR-205). Returns the depth value the run must set for its
+/// children.
 pub fn check_depth(max_depth: u32) -> Result<u32, String> {
-    let depth = current_depth();
+    let depth = resolve_current_depth()?;
     if depth >= max_depth {
         return Err(format!(
             "refusing nested Assembly run: {AGENT_DEPTH_ENV}={depth} reached max_depth={max_depth} (an agent run may not start another Assembly run)"
@@ -2257,5 +2291,23 @@ mod tests {
         assert_eq!(check_depth(2).unwrap(), 2);
         std::env::remove_var(AGENT_DEPTH_ENV);
         assert_eq!(check_depth(1).unwrap(), 1);
+        // ADR-205: a malformed depth refuses, never reads as 0.
+        std::env::set_var(AGENT_DEPTH_ENV, "garbage");
+        let err = check_depth(5).unwrap_err();
+        assert!(err.contains("VIBE_ASSEMBLY_DEPTH"), "{err}");
+        assert_eq!(current_depth(), u32::MAX);
+        std::env::remove_var(AGENT_DEPTH_ENV);
+    }
+
+    #[test]
+    fn depth_parse_is_fail_closed() {
+        assert_eq!(parse_depth(None), Ok(0));
+        assert_eq!(parse_depth(Some("")), Ok(0));
+        assert_eq!(parse_depth(Some("  ")), Ok(0));
+        assert_eq!(parse_depth(Some("0")), Ok(0));
+        assert_eq!(parse_depth(Some(" 2 ")), Ok(2));
+        for bad in ["garbage", "+1", "-1", "1.0", "99999999999999999999"] {
+            assert!(parse_depth(Some(bad)).is_err(), "{bad:?}");
+        }
     }
 }

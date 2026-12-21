@@ -14,8 +14,8 @@ use va_core::allocator::{allocate, load_knowledge};
 use va_core::bootstrap;
 use va_core::knowledge::context_window_tokens;
 use va_core::local_node::{
-    accepted_local_node, discover_lan_workers, discovery_port, load_local_offer,
-    local_health_label, local_offer_decision, local_offer_target, probe_vibe_local,
+    accepted_local_node, discover_lan_workers, load_local_offer, local_health_label,
+    local_offer_decision, probe_vibe_local, resolve_discovery_port, resolve_local_offer_target,
     LocalOfferDecision, LocalOfferState,
 };
 use va_core::lock::check_task_lock;
@@ -1506,10 +1506,21 @@ fn run_doctor(
     // Vibe Local health + offer state (ADR-113, informational):
     // absence is the normal optional case; a detected node with no
     // recorded answer is the one offer; a decline is remembered.
-    let (local_host, local_port) = local_offer_target(root);
-    let local_node = probe_vibe_local(&local_host, local_port, 300);
+    // ADR-205: a malformed VIBE_LOCAL_* value states itself
+    // and probes nothing, instead of probing the default.
+    let (local_host, local_port, local_env_error) = match resolve_local_offer_target(root) {
+        Ok((host, port)) => (host, port, None),
+        Err(e) => (String::new(), 0, Some(e)),
+    };
+    let local_node = if local_env_error.is_none() {
+        probe_vibe_local(&local_host, local_port, 300)
+    } else {
+        None
+    };
     let health = local_health_label(local_node.as_ref());
-    let detail = match load_local_offer(root) {
+    let detail = match &local_env_error {
+        Some(e) => format!("configuration invalid: {e} (no probe was made)"),
+        None => match load_local_offer(root) {
         Err(e) => format!(
             "{health} — offer record unreadable: {e} (reset with `doctor --reset-local-offer`)"
         ),
@@ -1536,9 +1547,20 @@ fn run_doctor(
                 format!("{health} — offer declined (remembered)")
             }
         },
+        },
     };
     checks.push((true, "Vibe Local inference node".to_string(), detail));
-    let workers = discover_lan_workers(discovery_port(), 200);
+    let workers = match resolve_discovery_port() {
+        Ok(port) => discover_lan_workers(port, 200),
+        Err(e) => {
+            checks.push((
+                true,
+                "LAN discovery".to_string(),
+                format!("configuration invalid: {e} (discovery skipped)"),
+            ));
+            Vec::new()
+        }
+    };
     if !workers.is_empty() {
         let listed = workers
             .iter()
