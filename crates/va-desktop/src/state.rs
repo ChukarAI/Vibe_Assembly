@@ -1846,10 +1846,18 @@ impl WorkbenchState {
         self.status_message = "Running cargo check --workspace…".to_string();
         let mut command = Command::new("cargo");
         va_core::quiet_command(&mut command);
-        let output = command
+        // ADR-216: scrubbed environment, deadline, capped
+        // capture — the desktop diagnostics spawn was the
+        // last bare `output()` slurp.
+        va_core::scrub_env(&mut command);
+        command
             .args(["check", "--workspace", "--message-format=json"])
-            .current_dir(&self.root)
-            .output();
+            .current_dir(&self.root);
+        let output = va_core::run_bounded(
+            &mut command,
+            std::time::Duration::from_secs(300),
+            4 * 1024 * 1024,
+        );
 
         match output {
             Ok(output) => {
@@ -1858,6 +1866,12 @@ impl WorkbenchState {
                 if !output.stderr.is_empty() {
                     combined.push('\n');
                     combined.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+                if output.truncated {
+                    combined.push_str("\n[cargo check output truncated at 4 MiB per stream]");
+                }
+                if output.timed_out {
+                    combined.push_str("\n[cargo check timed out after 300s and was killed]");
                 }
                 self.verify_output = if combined.trim().is_empty() {
                     "cargo check produced no output.".to_string()
@@ -2915,15 +2929,20 @@ fn read_verification_file(root: &Path) -> String {
 }
 
 fn read_git_file(root: &Path, rel: &str) -> Result<String, String> {
-    let mut command = Command::new("git");
-    va_core::quiet_command(&mut command);
-    let output = command
-        .arg("-C")
-        .arg(root)
-        .args(["show", &format!("HEAD:{rel}")])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
+    // ADR-216: hardened git, deadline, capped capture (a
+    // huge HEAD blob must not slurp whole into the editor).
+    let mut command = va_core::git_command(root);
+    command.args(["show", &format!("HEAD:{rel}")]);
+    let output = va_core::run_bounded(
+        &mut command,
+        std::time::Duration::from_secs(15),
+        16 * 1024 * 1024,
+    )
+    .map_err(|e| e.to_string())?;
+    if output.timed_out || output.truncated {
+        return Err("file at HEAD is too large or git timed out".to_string());
+    }
+    if !output.status.is_some_and(|status| status.success()) {
         return Err("file not present at HEAD".to_string());
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -3043,18 +3062,39 @@ fn model_choices(root: &Path, current: &str) -> Vec<String> {
 }
 
 fn git_diff(root: &Path, rel_path: &str, commit: bool) -> Vec<DiffLineView> {
-    let mut command = Command::new("git");
-    va_core::quiet_command(&mut command);
-    command.current_dir(root);
+    // ADR-216: hardened git with external-diff/textconv
+    // drivers disabled (repo-configured commands), a
+    // deadline, and capped capture.
+    let mut command = va_core::git_command(root);
     if commit {
-        command.args(["show", "--format=", "--unified=3", "HEAD", "--", rel_path]);
+        command.args([
+            "show",
+            "--format=",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=3",
+            "HEAD",
+            "--",
+            rel_path,
+        ]);
     } else {
-        command.args(["diff", "--unified=3", "--", rel_path]);
+        command.args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=3",
+            "--",
+            rel_path,
+        ]);
     }
-    let Ok(output) = command.output() else {
+    let Ok(output) = va_core::run_bounded(
+        &mut command,
+        std::time::Duration::from_secs(15),
+        4 * 1024 * 1024,
+    ) else {
         return Vec::new();
     };
-    if !output.status.success() {
+    if output.timed_out || !output.status.is_some_and(|status| status.success()) {
         return Vec::new();
     }
     parse_diff(&String::from_utf8_lossy(&output.stdout))

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1067,18 +1067,14 @@ fn workspace_name(root: Option<&Path>) -> Option<String> {
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Option<String> {
-    let mut command = Command::new("git");
-    va_core::quiet_command(&mut command);
-    let output = command
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    // ADR-216: hardened git (repo config cannot select
+    // code to run or redirect the worktree), scrubbed
+    // environment, deadline, capped capture. Merely
+    // opening a stranger checkout runs this snapshot.
+    let mut command = va_core::git_command(root);
+    command.args(args);
+    let output = va_core::run_bounded(&mut command, Duration::from_secs(15), 1024 * 1024).ok()?;
+    if output.timed_out || output.truncated || !output.status.is_some_and(|s| s.success()) {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -1274,52 +1270,37 @@ fn open_external(url: &str) {
 /// Runs the push off the UI thread. Returns whether a ref actually moved, so
 /// an already-current branch is reported as such.
 fn push_repo_blocking(root: &Path, has_upstream: bool) -> Result<bool, String> {
-    let mut command = Command::new("git");
-    va_core::quiet_command(&mut command);
-    command.arg("-C").arg(root);
+    // ADR-216: hardened git, and always an explicit
+    // `origin HEAD` refspec — a bare `git push` lets
+    // repo config (`push.default`, `branch.*.remote`,
+    // `remote.pushDefault`) choose what moves and where.
+    // Repo hooks, credential helpers, askpass, custom ssh
+    // commands, and proxies do not run; a push needing
+    // those belongs in the operator's terminal git.
+    let mut command = va_core::git_command(root);
     if has_upstream {
-        command.args(["push", "--porcelain"]);
+        command.args(["push", "--porcelain", "origin", "HEAD"]);
     } else {
         command.args(["push", "--porcelain", "-u", "origin", "HEAD"]);
     }
-    command
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
+    let output = va_core::run_bounded(&mut command, Duration::from_secs(60), 256 * 1024)
         .map_err(|error| format!("Could not run git: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|error| format!("Could not read git output: {error}"))?;
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if output.status.success() {
-                    let quiet = stdout.contains("[up to date]") || stdout.trim().is_empty();
-                    return Ok(!quiet);
-                }
-                let message = stderr
-                    .lines()
-                    .map(str::trim)
-                    .rfind(|line| !line.is_empty())
-                    .or_else(|| stdout.lines().map(str::trim).rfind(|line| !line.is_empty()))
-                    .unwrap_or("git push failed");
-                return Err(message.to_string());
-            }
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Push timed out after 60 seconds".to_string());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
-            Err(error) => return Err(format!("git push failed: {error}")),
-        }
+    if output.timed_out {
+        return Err("Push timed out after 60 seconds".to_string());
     }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.is_some_and(|status| status.success()) {
+        let quiet = stdout.contains("[up to date]") || stdout.trim().is_empty();
+        return Ok(!quiet);
+    }
+    let message = stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .or_else(|| stdout.lines().map(str::trim).rfind(|line| !line.is_empty()))
+        .unwrap_or("git push failed");
+    Err(message.to_string())
 }
 
 // ------------------------------------------------------------------- screen

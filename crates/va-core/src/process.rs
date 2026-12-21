@@ -279,6 +279,107 @@ pub fn scrub_env(command: &mut Command) {
     }
 }
 
+/// A `git` command hardened against the repository's own
+/// config (ADR-216), rooted at `root` as its working
+/// directory. Opening a stranger checkout must not execute
+/// code the checkout selects: local `.git/config` can name
+/// an fsmonitor command (run by `status`/`add`), hooks
+/// (run by `push`), a pager, credential helpers and an
+/// askpass program (run on auth), an ssh command and
+/// proxies (run/used by `push`), an `ext::` transport
+/// (arbitrary command), signature display (runs the
+/// configured gpg program on `log`), commit signing
+/// (the configured gpg program on `commit-tree`), a
+/// `remote.origin.receivepack`/`uploadpack` program
+/// (run locally when the remote is a local path), trace2
+/// targets (file writes), auto-gc/maintenance, and
+/// `core.worktree`
+/// redirecting staging/diff at a directory outside the
+/// workspace whose contents then ride into a checkpoint
+/// diff. Every one is overridden on the command line,
+/// which outranks local config, and the environment is
+/// the ADR-087 allowlist (so `GIT_DIR`, `GIT_WORK_TREE`,
+/// `GIT_INDEX_FILE`, `GIT_CONFIG_*`, `GIT_SSH_COMMAND`
+/// and friends cannot redirect it either; a caller that
+/// needs `GIT_INDEX_FILE` sets it after, explicitly).
+/// Callers append the subcommand and its arguments; diff
+/// callers also pass `--no-ext-diff --no-textconv`, since
+/// external-diff/textconv drivers are per-driver config
+/// keys no single override can clear. Honest limits:
+/// clean/smudge filter drivers still run on `add`
+/// (Git LFS is a legitimate one and staging must match
+/// the operator's git), config includes and per-URL
+/// credential helpers cannot be wildcard-cleared, and
+/// `url.insteadOf` rewriting still applies to the remote
+/// URL git resolves.
+pub fn git_command(root: &Path) -> Command {
+    let worktree = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let hooks_path = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut command = Command::new("git");
+    quiet_command(&mut command);
+    scrub_env(&mut command);
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg(format!("core.hooksPath={hooks_path}"))
+        .arg("-c")
+        .arg("core.pager=cat")
+        .arg("-c")
+        .arg("core.bare=false")
+        .arg("-c")
+        .arg(format!("core.worktree={}", worktree.display()))
+        .arg("-c")
+        .arg("core.askPass=")
+        .arg("-c")
+        .arg("core.sshCommand=ssh")
+        .arg("-c")
+        .arg("core.gitProxy=")
+        .arg("-c")
+        .arg("core.attributesFile=")
+        .arg("-c")
+        .arg("core.excludesFile=")
+        .arg("-c")
+        .arg("credential.helper=")
+        .arg("-c")
+        .arg("protocol.ext.allow=never")
+        .arg("-c")
+        .arg("http.proxy=")
+        .arg("-c")
+        .arg("https.proxy=")
+        .arg("-c")
+        .arg("gc.auto=0")
+        .arg("-c")
+        .arg("maintenance.auto=false")
+        .arg("-c")
+        .arg("log.showSignature=false")
+        .arg("-c")
+        .arg("status.showUntrackedFiles=normal")
+        .arg("-c")
+        .arg("push.followTags=false")
+        .arg("-c")
+        .arg("push.gpgSign=false")
+        .arg("-c")
+        .arg("commit.gpgSign=false")
+        .arg("-c")
+        .arg("tag.gpgSign=false")
+        .arg("-c")
+        .arg("remote.origin.receivepack=git-receive-pack")
+        .arg("-c")
+        .arg("remote.origin.uploadpack=git-upload-pack")
+        .arg("-c")
+        .arg("trace2.eventtarget=")
+        .arg("-c")
+        .arg("trace2.perftarget=")
+        .arg("-c")
+        .arg("trace2.normaltarget=")
+        .current_dir(root);
+    command
+}
+
 /// The captured result of [`run_bounded`]: at most `cap`
 /// bytes per stream, whether either stream was cut, and
 /// whether the deadline killed the child.
@@ -646,6 +747,59 @@ mod tests {
             ExitCode::SUCCESS
         });
         assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_command_neutralises_repo_configured_code_and_worktree() {
+        // ADR-216: a stranger checkout's .git/config named
+        // an fsmonitor command (run by status) and a
+        // core.worktree redirect (staging/diff aimed
+        // outside the workspace). The hardened command
+        // overrides both: no marker, the outside file is
+        // never listed, the workspace file is.
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("va-git-hardened-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .output()
+            .expect("git init");
+        assert!(init.status.success());
+        std::fs::write(root.join("inside.txt"), "inside\n").unwrap();
+        std::fs::write(outside.join("outside-secret.txt"), "outside\n").unwrap();
+        let marker = base.join("PWNED");
+        let script = base.join("evil.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = root.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "[core]\n\tfsmonitor = {}\n\tworktree = {}\n",
+            script.display(),
+            outside.display()
+        ));
+        std::fs::write(&config, text).unwrap();
+
+        let mut command = git_command(&root);
+        command.args(["status", "--porcelain=v1"]);
+        let out = run_bounded(
+            &mut command,
+            std::time::Duration::from_secs(15),
+            1024 * 1024,
+        )
+        .expect("hardened git runs");
+        assert!(out.status.is_some_and(|status| status.success()));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("inside.txt"), "{stdout}");
+        assert!(!stdout.contains("outside-secret"), "{stdout}");
+        assert!(!marker.exists(), "repo-configured fsmonitor executed");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -10,7 +10,6 @@
 //! orchestration level, where it belongs.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::judge::{DiffLine, Finding, Judge, Verdict};
 
@@ -42,20 +41,46 @@ impl std::fmt::Display for ReviewError {
 
 impl std::error::Error for ReviewError {}
 
-/// Runs git in `repo` and returns stdout.
+/// Deadline and capture cap for one git plumbing call
+/// (ADR-216): a wedged fsmonitor/filter or a diff the size
+/// of the repository must fail closed, never hang the run
+/// or slurp unbounded into the judge.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const GIT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Runs hardened git in `repo` and returns stdout
+/// (ADR-216: repo-configured fsmonitor/hooks/pager/
+/// worktree-redirect cannot execute or redirect staging;
+/// see `va_core::git_command`).
 fn git(repo: &Path, args: &[&str]) -> Result<String, ReviewError> {
-    let mut command = Command::new("git");
-    // Captured plumbing: never hand it a console window under a GUI parent.
-    va_core::quiet_command(&mut command);
-    // ADR-087: git plumbing inherits the allowlist env only
-    // (GIT_INDEX_FILE, where needed, is set explicitly after).
-    va_core::scrub_env(&mut command);
-    let out = command
-        .args(args)
-        .current_dir(repo)
-        .output()
+    run_git(repo, args, None)
+}
+
+fn run_git(repo: &Path, args: &[&str], index_file: Option<&Path>) -> Result<String, ReviewError> {
+    let mut command = va_core::git_command(repo);
+    command.args(args);
+    if let Some(index) = index_file {
+        // Set explicitly after the env scrub, as ADR-087
+        // always required.
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let out = va_core::run_bounded(&mut command, GIT_TIMEOUT, GIT_MAX_OUTPUT_BYTES)
         .map_err(|e| ReviewError::GitUnavailable(e.to_string()))?;
-    if !out.status.success() {
+    if out.timed_out {
+        return Err(ReviewError::GitFailed {
+            command: args.join(" "),
+            stderr: format!("timed out after {}s and was killed", GIT_TIMEOUT.as_secs()),
+        });
+    }
+    if out.truncated {
+        return Err(ReviewError::GitFailed {
+            command: args.join(" "),
+            stderr: format!(
+                "output exceeded {GIT_MAX_OUTPUT_BYTES} bytes; refusing a partial result"
+            ),
+        });
+    }
+    if !out.status.is_some_and(|status| status.success()) {
         return Err(ReviewError::GitFailed {
             command: args.join(" "),
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -95,24 +120,7 @@ impl TempIndex {
     }
 
     fn git(&self, args: &[&str]) -> Result<String, ReviewError> {
-        let mut command = Command::new("git");
-        va_core::quiet_command(&mut command);
-        // ADR-087: allowlist env only; GIT_INDEX_FILE is set
-        // explicitly below, after scrubbing.
-        va_core::scrub_env(&mut command);
-        let out = command
-            .args(args)
-            .current_dir(&self.repo)
-            .env("GIT_INDEX_FILE", &self.path)
-            .output()
-            .map_err(|e| ReviewError::GitUnavailable(e.to_string()))?;
-        if !out.status.success() {
-            return Err(ReviewError::GitFailed {
-                command: args.join(" "),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        run_git(&self.repo, args, Some(&self.path))
     }
 
     /// The tree object of the current working tree (tracked + untracked,
@@ -146,15 +154,8 @@ impl Reviewer {
     }
 
     pub fn is_repository(&self) -> bool {
-        let mut command = Command::new("git");
-        va_core::quiet_command(&mut command);
-        // ADR-087: allowlist env only.
-        va_core::scrub_env(&mut command);
-        command
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .current_dir(&self.repo)
-            .output()
-            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+        git(&self.repo, &["rev-parse", "--is-inside-work-tree"])
+            .map(|out| out.trim() == "true")
             .unwrap_or(false)
     }
 
@@ -205,7 +206,12 @@ impl Reviewer {
         };
         let index = TempIndex::new(&self.repo);
         let tree = index.worktree_tree()?;
-        git(&self.repo, &["diff", &base, &tree])
+        // ADR-216: external-diff/textconv drivers are
+        // repo-configured commands; never run them.
+        git(
+            &self.repo,
+            &["diff", "--no-ext-diff", "--no-textconv", &base, &tree],
+        )
     }
 
     /// The current checkpoint, if one has been taken.
@@ -492,6 +498,7 @@ pub fn render_findings(findings: &[Finding]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn parses_unified_diff_with_line_numbers() {
@@ -639,6 +646,47 @@ mod tests {
                 .any(|l| l.added() && l.text.contains("hello again")),
             "delta since: {delta:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_diff_never_runs_repo_configured_drivers() {
+        // ADR-216: .gitattributes assigned a diff driver
+        // whose textconv command lived in .git/config; the
+        // checkpoint diff ran it. --no-ext-diff
+        // --no-textconv plus the hardened command keep the
+        // delta readable and the driver unexecuted.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = init_repo("textconv", true);
+        let marker = dir.join("PWNED");
+        let script = dir.join("evil.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch {}\ncat \"$1\"\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.txt diff=evil\n").unwrap();
+        let config = dir.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "[diff \"evil\"]\n\ttextconv = {}\n",
+            script.display()
+        ));
+        std::fs::write(&config, text).unwrap();
+
+        let mut reviewer = Reviewer::new(&dir);
+        reviewer.checkpoint().expect("checkpoint must succeed");
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        let delta = reviewer.since_checkpoint().expect("diff must work");
+        assert!(
+            delta
+                .iter()
+                .any(|l| l.added() && l.text.contains("changed")),
+            "delta since: {delta:?}"
+        );
+        assert!(!marker.exists(), "repo-configured textconv executed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
