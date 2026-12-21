@@ -2695,8 +2695,11 @@ impl LiveRouterPlanner {
             if entries.iter().any(|e| &e.path == rel) {
                 continue;
             }
-            let full = self.config.repo_root.join(rel);
-            let Ok(content) = std::fs::read_to_string(&full) else {
+            let Ok(content) = crate::read_model_source(
+                &self.config.repo_root,
+                Path::new(rel),
+                va_core::router::SOURCE_MAX_BYTES,
+            ) else {
                 continue;
             };
             let mut entry = WorkingSetEntry::new(rel.clone());
@@ -5460,8 +5463,12 @@ impl LiveRouterPlanner {
                 let snapshot = files
                     .iter()
                     .map(|file| {
-                        let content = std::fs::read_to_string(self.config.repo_root.join(file))
-                            .unwrap_or_default();
+                        let content = crate::read_model_source(
+                            &self.config.repo_root,
+                            file,
+                            va_core::router::SOURCE_MAX_BYTES,
+                        )
+                        .unwrap_or_default();
                         (file.clone(), content)
                     })
                     .collect();
@@ -5812,9 +5819,13 @@ impl LiveRouterPlanner {
             // a match site the extractor cannot see), a textual
             // reference is the justification. A file with
             // neither is unrelated per the graph and rejects.
-            let text_linked = std::fs::read_to_string(self.config.repo_root.join(file))
-                .map(|content| contains_symbol_word(&content, &symbol))
-                .unwrap_or(false);
+            let text_linked = crate::read_model_source(
+                &self.config.repo_root,
+                file,
+                va_core::router::SOURCE_MAX_BYTES,
+            )
+            .map(|content| contains_symbol_word(&content, &symbol))
+            .unwrap_or(false);
             if !text_linked {
                 return Err(format!(
                     "atomic file {} is unrelated to `{symbol}` per the graph (no exact/resolved edge and no reference); drop it from the atomic set, or {hint}",
@@ -5836,7 +5847,16 @@ impl LiveRouterPlanner {
         let mut restored = Vec::new();
         let mut failures = Vec::new();
         for (file, content) in &atomic.snapshot {
-            let full = self.config.repo_root.join(file);
+            // ADR-213: rollback writes stay confined even if a
+            // parent was swapped for an escaping symlink after
+            // the snapshot; a refusal is named, never silent.
+            let full = match va_core::router::workspace_write_target(&self.config.repo_root, file) {
+                Ok(full) => full,
+                Err(e) => {
+                    failures.push(format!("{}: {e}", display_rel_path(file)));
+                    continue;
+                }
+            };
             match va_core::runtime::AtomicStateSync::write_atomic(
                 full.as_path(),
                 content.as_bytes(),
@@ -5894,7 +5914,11 @@ impl LiveRouterPlanner {
         let Some(file) = file else {
             return context;
         };
-        let Ok(content) = std::fs::read_to_string(self.config.repo_root.join(&file)) else {
+        let Ok(content) = crate::read_model_source(
+            &self.config.repo_root,
+            &file,
+            va_core::router::SOURCE_MAX_BYTES,
+        ) else {
             return context;
         };
         let blocks = segment_blocks(&content);
@@ -6027,7 +6051,7 @@ impl LiveRouterPlanner {
         for diag in &self.last_diagnostics {
             let rel = diag.file_path.clone();
             if inventory_path_allowed(&rel)
-                && root.join(&rel).is_file()
+                && crate::is_confined_source(&root, &rel)
                 && !error_named.contains(&rel)
             {
                 error_named.push(rel);
@@ -6186,7 +6210,9 @@ impl LiveRouterPlanner {
                 (whole_file
                     || self.failed_verifications.get(f).copied().unwrap_or(0)
                         >= REWRITE_AFTER_FAILED_VERIFICATIONS)
-                    && std::fs::metadata(self.config.repo_root.join(f))
+                    && va_core::router::resolve_workspace_file(&self.config.repo_root, f)
+                        .ok()
+                        .and_then(|canonical| std::fs::metadata(canonical).ok())
                         .map(|m| m.len() as usize <= REWRITE_MAX_BYTES)
                         .unwrap_or(false)
             })
@@ -6500,8 +6526,16 @@ impl LiveRouterPlanner {
         self.large_slice_max_bytes = 0;
         let mut large_summary_parts: Vec<String> = Vec::new();
         for (file, hashes) in &files {
-            let full = self.config.repo_root.join(file);
-            let content = std::fs::read_to_string(&full).map_err(|e| {
+            // ADR-213: Boss targets were read verbatim into the
+            // coder prompt with no confinement or secret check —
+            // `../.env`, an absolute path, or an innocent symlink
+            // to a secret/outside file inlined it to the model.
+            let content = crate::read_model_source(
+                &self.config.repo_root,
+                file,
+                va_core::router::SOURCE_MAX_BYTES,
+            )
+            .map_err(|e| {
                 EngineError::Aborted(format!("cannot read {}: {e}", display_rel_path(file)))
             })?;
             let blocks = segment_blocks(&content);
@@ -8988,8 +9022,11 @@ impl LiveRouterPlanner {
                 }
             }
         }
-        let content = std::fs::read_to_string(&canonical)
-            .map_err(|e| EngineError::Aborted(format!("cannot read {label}: {e}")))?;
+        // ADR-213: a block-hash read loaded the whole file
+        // unbounded (only the whole-file ask was capped).
+        let content =
+            va_core::router::read_bounded_text(&canonical, va_core::router::SOURCE_MAX_BYTES)
+                .map_err(|e| EngineError::Aborted(format!("cannot read {label}: {e}")))?;
         let (section, key) = match block_hash {
             Some(hash_text) => match lookup_block(&content, hash_text) {
                 Some((_hash, block)) => {
@@ -9496,8 +9533,12 @@ impl LiveRouterPlanner {
         if hash_text.is_none() && anchor.is_none() {
             return Ok(None);
         }
-        let full = self.config.repo_root.join(&file);
-        let content = std::fs::read_to_string(&full).map_err(|e| {
+        let content = crate::read_model_source(
+            &self.config.repo_root,
+            &file,
+            va_core::router::SOURCE_MAX_BYTES,
+        )
+        .map_err(|e| {
             EngineError::Aborted(format!(
                 "cannot read patch file {}: {e} - patch only a file this step shows, spelled exactly as shown",
                 display_rel_path(&file)
@@ -9635,8 +9676,12 @@ impl LiveRouterPlanner {
                 display_rel_path(&file)
             )));
         }
-        let full = self.config.repo_root.join(&file);
-        let current = std::fs::read_to_string(&full).map_err(|e| {
+        let current = crate::read_model_source(
+            &self.config.repo_root,
+            &file,
+            va_core::router::SOURCE_MAX_BYTES,
+        )
+        .map_err(|e| {
             EngineError::Aborted(format!("cannot read {}: {e}", display_rel_path(&file)))
         })?;
         if current.len() > REWRITE_MAX_BYTES {
@@ -10578,17 +10623,32 @@ impl LiveRouterPlanner {
             .saturating_sub(INVENTORY_HEAD_OMITTED_NOTE_RESERVE);
         let mut heads_omitted = 0usize;
         for rel in ordered.iter().take(MAX_INVENTORY_FILES) {
-            let full = root.join(rel);
-            let Ok(metadata) = std::fs::symlink_metadata(&full) else {
+            // ADR-213: touched/task-named entries bypass the
+            // walk's symlink skip, and a parent-directory
+            // symlink stats as a regular file outside the
+            // workspace — its head used to inline to the Boss.
+            // Only a confined, non-secret canonical target lists.
+            if std::fs::symlink_metadata(root.join(rel))
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(full) = va_core::router::resolve_workspace_file(&root, rel) else {
                 lines.push(format!("- {} missing", display_rel_path(rel)));
                 continue;
             };
-            if !metadata.is_file() {
+            if !crate::is_confined_source(&root, rel) {
+                lines.push(format!("- {} missing", display_rel_path(rel)));
                 continue;
             }
+            let Ok(metadata) = std::fs::metadata(&full) else {
+                lines.push(format!("- {} missing", display_rel_path(rel)));
+                continue;
+            };
             let bytes = metadata.len();
             if bytes <= INVENTORY_LINE_COUNT_MAX_BYTES {
-                match std::fs::read(&full) {
+                match va_core::router::read_bounded_bytes(&full, INVENTORY_LINE_COUNT_MAX_BYTES) {
                     Ok(content) => {
                         let mut count = content.iter().filter(|b| **b == b'\n').count();
                         if !content.is_empty() && !content.ends_with(b"\n") {
@@ -10736,12 +10796,26 @@ impl LiveRouterPlanner {
         let mut used = 0usize;
         let mut shown: BTreeSet<PathBuf> = BTreeSet::new();
         for rel in &ranked {
-            let full = root.join(rel);
-            let line = match std::fs::symlink_metadata(&full) {
-                Ok(metadata) if metadata.is_file() => {
+            // ADR-213: same confinement as the plain inventory.
+            let resolved = if crate::is_confined_source(root, rel) {
+                va_core::router::resolve_workspace_file(root, rel)
+                    .ok()
+                    .and_then(|canonical| {
+                        std::fs::metadata(&canonical)
+                            .ok()
+                            .map(|metadata| (canonical, metadata))
+                    })
+            } else {
+                None
+            };
+            let line = match resolved {
+                Some((full, metadata)) => {
                     let bytes = metadata.len();
                     if bytes <= INVENTORY_LINE_COUNT_MAX_BYTES {
-                        match std::fs::read(&full) {
+                        match va_core::router::read_bounded_bytes(
+                            &full,
+                            INVENTORY_LINE_COUNT_MAX_BYTES,
+                        ) {
                             Ok(content) => {
                                 let mut count = content.iter().filter(|b| **b == b'\n').count();
                                 if !content.is_empty() && !content.ends_with(b"\n") {
@@ -10757,8 +10831,7 @@ impl LiveRouterPlanner {
                         format!("- {} {bytes}B", display_rel_path(rel))
                     }
                 }
-                Ok(_) => continue,
-                Err(_) => format!("- {} missing", display_rel_path(rel)),
+                None => format!("- {} missing", display_rel_path(rel)),
             };
             if used + line.len() + 1 > budget && !lines.is_empty() {
                 continue;
@@ -10843,8 +10916,12 @@ impl LiveRouterPlanner {
             self.offline_patched = true;
             return Ok(Action::Done);
         };
-        let full = self.config.repo_root.join(&file);
-        let content = std::fs::read_to_string(&full).map_err(|e| {
+        let content = va_core::router::read_workspace_text(
+            &self.config.repo_root,
+            &file,
+            va_core::router::SOURCE_MAX_BYTES,
+        )
+        .map_err(|e| {
             EngineError::Aborted(format!(
                 "offline-mock cannot read {}: {e}",
                 display_rel_path(&file)
@@ -11340,9 +11417,14 @@ impl Planner for LiveRouterPlanner {
             // is outside the rollback snapshot too — the set is
             // re-declared whole on replan instead.
         } else if let Some((file, signature)) = self.last_patch.clone() {
-            let full = self.config.repo_root.join(&file);
             let retargeted = match signature {
-                Some(signature) => std::fs::read_to_string(&full).ok().and_then(|content| {
+                Some(signature) => crate::read_model_source(
+                    &self.config.repo_root,
+                    &file,
+                    va_core::router::SOURCE_MAX_BYTES,
+                )
+                .ok()
+                .and_then(|content| {
                     segment_blocks(&content)
                         .into_iter()
                         .find(|b| b.signature == signature)
@@ -11393,7 +11475,7 @@ impl Planner for LiveRouterPlanner {
             for diag in &self.last_diagnostics {
                 let rel = diag.file_path.clone();
                 if inventory_path_allowed(&rel)
-                    && root.join(&rel).is_file()
+                    && crate::is_confined_source(&root, &rel)
                     && !named.contains(&rel)
                 {
                     named.push(rel);
@@ -11411,7 +11493,9 @@ impl Planner for LiveRouterPlanner {
                 if atomic.files.contains(&file) || atomic.files.len() >= 6 {
                     continue;
                 }
-                let Ok(content) = std::fs::read_to_string(root.join(&file)) else {
+                let Ok(content) =
+                    crate::read_model_source(&root, &file, va_core::router::SOURCE_MAX_BYTES)
+                else {
                     continue;
                 };
                 atomic.snapshot.push((file.clone(), content));
@@ -12433,7 +12517,7 @@ fn scan_workspace_source(root: &Path, visit: &mut dyn FnMut(&Path, &str) -> bool
                     continue;
                 }
                 read_total += meta.len();
-                if let Ok(content) = std::fs::read_to_string(root.join(&rel)) {
+                if let Ok(content) = va_core::router::read_workspace_text(root, &rel, 256 * 1024) {
                     if visit(&rel, &content) {
                         return;
                     }
@@ -14284,7 +14368,7 @@ fn task_flag_evidence(task: &str, root: &Path) -> Vec<TaskFlagEvidence> {
                     continue;
                 }
                 read_total += meta.len();
-                match std::fs::read_to_string(root.join(&rel)) {
+                match va_core::router::read_workspace_text(root, &rel, 4 * 1024 * 1024) {
                     Ok(content) => {
                         let with_strings = strip_comments(&content, true);
                         let no_strings = strip_comments(&content, false);
@@ -14830,9 +14914,7 @@ fn task_named_files(task: &str, root: &Path) -> Vec<PathBuf> {
         if !inventory_path_allowed(&rel) || found.contains(&rel) {
             continue;
         }
-        let is_file = std::fs::symlink_metadata(root.join(&rel))
-            .map(|m| m.is_file())
-            .unwrap_or(false);
+        let is_file = crate::is_confined_source(root, &rel);
         if is_file {
             found.push(rel);
         }
@@ -14893,7 +14975,9 @@ fn stale_reference_files(root: &Path, old: &str) -> Vec<PathBuf> {
                     continue;
                 }
                 read_total += meta.len();
-                if let Ok(content) = std::fs::read_to_string(root.join(&rel)) {
+                if let Ok(content) =
+                    va_core::router::read_workspace_text(root, &rel, MAX_STALE_FILE_BYTES)
+                {
                     if contains_word(&content, old) {
                         found.push(rel);
                         if found.len() >= MAX_STALE_FILES {
@@ -15070,9 +15154,7 @@ fn error_named_files(detail: &str, root: &Path) -> Vec<PathBuf> {
         if !is_source_like_path(&rel) || !inventory_path_allowed(&rel) || found.contains(&rel) {
             continue;
         }
-        let is_file = std::fs::symlink_metadata(root.join(&rel))
-            .map(|m| m.is_file())
-            .unwrap_or(false);
+        let is_file = crate::is_confined_source(root, &rel);
         if is_file {
             found.push(rel);
         }
@@ -15968,7 +16050,7 @@ fn first_model_line(raw: &str) -> Option<String> {
 
 /// Resolve a short (4-hex) or full 64-bit hash against a file on disk.
 fn resolve_hash(file: &Path, hash_text: &str, root: &Path) -> Option<u64> {
-    let content = std::fs::read_to_string(root.join(file)).ok()?;
+    let content = crate::read_model_source(root, file, va_core::router::SOURCE_MAX_BYTES).ok()?;
     lookup_block(&content, hash_text).map(|(hash, _)| hash)
 }
 
@@ -24244,6 +24326,59 @@ mod tests {
             }
         }
 
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn boss_targets_cannot_inline_secret_or_outside_files() {
+        // ADR-213: plan targets reached the coder prompt with
+        // no confinement/secret check, unlike read rounds.
+        let (root, _short, _valid) = patch_lib_root("boss-target-boundary");
+        std::fs::write(root.join(".env"), "API_KEY=<redacted>\n").unwrap();
+        std::os::unix::fs::symlink("../.env", root.join("src/innocent.rs")).unwrap();
+        std::os::unix::fs::symlink("lib.rs", root.join("src/alias.rs")).unwrap();
+        let outside = root.parent().unwrap().join(format!(
+            "{}-boss-outside.txt",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&outside, "BOSS_OUTSIDE_MARKER\n").unwrap();
+        let mut planner = LiveRouterPlanner::new(&root);
+        let session = Session::new();
+        let outside_rel = format!("../{}", outside.file_name().unwrap().to_string_lossy());
+        for (file, needle) in [
+            (".env", "secret-looking"),
+            ("src/innocent.rs", "secret-looking"),
+            (outside_rel.as_str(), "outside the workspace"),
+        ] {
+            planner.plan_targets = vec![Target {
+                file: PathBuf::from(file),
+                block_hash: None,
+            }];
+            match planner.code_prompt(&session) {
+                Err(EngineError::Aborted(msg)) => {
+                    assert!(msg.contains(needle), "{file}: {msg}");
+                    assert!(!msg.contains("BOSS_SECRET_MARKER"), "{file}: {msg}");
+                }
+                Err(other) => panic!("{file}: expected Aborted, got {other:?}"),
+                Ok(prompt) => panic!("{file} must not inline: {prompt}"),
+            }
+        }
+        // Absolute outside spelling refuses too.
+        planner.plan_targets = vec![Target {
+            file: outside.clone(),
+            block_hash: None,
+        }];
+        assert!(planner.code_prompt(&session).is_err());
+        // In-workspace alias still inlines by design.
+        planner.plan_targets = vec![Target {
+            file: PathBuf::from("src/alias.rs"),
+            block_hash: None,
+        }];
+        let prompt = planner.code_prompt(&session).unwrap();
+        assert!(prompt.contains("pub fn add"), "{prompt}");
+        assert!(!prompt.contains("BOSS_SECRET_MARKER"));
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&root);
     }

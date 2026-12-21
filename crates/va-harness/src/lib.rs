@@ -134,6 +134,57 @@ pub fn is_secret_path(relative: &Path) -> bool {
     })
 }
 
+/// Read a workspace source file for a model-facing surface
+/// (ADR-213): confined to the workspace, bounded, regular
+/// file only, and secret-refusing on BOTH the requested
+/// spelling and the canonical target, so an innocent-named
+/// symlink to `.env` (or a parent-directory symlink out of
+/// the workspace) inlines nothing. An in-workspace symlink
+/// to a non-secret in-workspace file resolves by design.
+pub(crate) fn read_model_source(root: &Path, rel: &Path, cap: u64) -> Result<String, String> {
+    if is_secret_path(rel) {
+        return Err(format!(
+            "{} is secret-looking; secret files are never inlined",
+            display_rel_path(rel)
+        ));
+    }
+    let canonical = va_core::router::resolve_workspace_file(root, rel)?;
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve workspace root {}: {e}", root.display()))?;
+    if let Ok(canonical_rel) = canonical.strip_prefix(&canonical_root) {
+        if is_secret_path(canonical_rel) {
+            return Err(format!(
+                "{} resolves to a secret-looking file; secret files are never inlined",
+                display_rel_path(rel)
+            ));
+        }
+    }
+    va_core::router::read_bounded_text(&canonical, cap)
+}
+
+/// Whether `rel` is a confined, non-secret workspace source
+/// file (ADR-213), for listing/targeting surfaces that name
+/// files without reading them yet. A parent-directory
+/// symlink escaping the workspace, or an alias to a secret
+/// file, does not qualify even though the final component
+/// stats as a regular file.
+pub(crate) fn is_confined_source(root: &Path, rel: &Path) -> bool {
+    if is_secret_path(rel) {
+        return false;
+    }
+    let Ok(canonical) = va_core::router::resolve_workspace_file(root, rel) else {
+        return false;
+    };
+    let Ok(canonical_root) = root.canonicalize() else {
+        return false;
+    };
+    canonical
+        .strip_prefix(&canonical_root)
+        .map(|canonical_rel| !is_secret_path(canonical_rel))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

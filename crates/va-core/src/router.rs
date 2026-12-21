@@ -363,6 +363,158 @@ pub fn write_ai_text(root: &Path, name: &str, text: &str, cap: u64) -> Result<()
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Bound for one workspace source file read whole (ADR-213):
+/// generous for real source (the graph cap is 4 MiB, the
+/// largest dogfood file seen is ~136 KiB), finite against a
+/// crafted multi-GB target a model or checkout names.
+pub const SOURCE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read one regular file bounded, refusing a symlink or
+/// special file at the final component (ADR-213). Callers
+/// that legitimately follow an in-workspace symlink resolve
+/// it first (`resolve_workspace_file`) and read the canonical
+/// target through here, so a swap to a symlink/FIFO between
+/// resolve and read still refuses instead of following or
+/// hanging. The read is growth-capped like `read_ai_text`.
+pub fn read_bounded_bytes(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "{} is a symlink or special file, not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > cap {
+        return Err(format!(
+            "{} is {} bytes, over the {cap}-byte cap",
+            path.display(),
+            meta.len()
+        ));
+    }
+    use std::io::Read as _;
+    let file = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut raw = Vec::new();
+    file.take(cap + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if raw.len() as u64 > cap {
+        return Err(format!(
+            "{} grew past the {cap}-byte cap while reading; refusing",
+            path.display()
+        ));
+    }
+    Ok(raw)
+}
+
+/// Text form of `read_bounded_bytes`: non-UTF-8 refuses
+/// naming the file, never lossy-substitutes source.
+pub fn read_bounded_text(path: &Path, cap: u64) -> Result<String, String> {
+    let raw = read_bounded_bytes(path, cap)?;
+    String::from_utf8(raw).map_err(|_| format!("{} is not valid UTF-8 text", path.display()))
+}
+
+/// Resolve a workspace-relative source path to its canonical
+/// regular file inside the workspace (ADR-213). This is the
+/// boundary ADR-212 stated: an in-workspace symlink (file or
+/// parent directory) to another in-workspace file is by
+/// design and resolves; a symlink, `..`, or absolute spelling
+/// that lands outside the canonical root refuses, as does a
+/// directory/FIFO/special file. The root itself may be a
+/// symlink (a legitimately linked checkout). Secret-name
+/// policy is the caller's layer (the harness denylist runs
+/// on both the requested and canonical relative paths).
+pub fn resolve_workspace_file(root: &Path, rel: &Path) -> Result<std::path::PathBuf, String> {
+    if rel.as_os_str().is_empty() || rel.is_absolute() {
+        return Err(format!(
+            "{} is not a workspace-relative source path",
+            rel.display()
+        ));
+    }
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|e| format!("cannot resolve workspace root {}: {e}", root.display()))?;
+    let canonical = fs::canonicalize(root.join(rel))
+        .map_err(|e| format!("cannot read {}: {e}", rel.display()))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(format!(
+            "{} resolves outside the workspace; source reads stay inside the workspace",
+            rel.display()
+        ));
+    }
+    let meta =
+        fs::metadata(&canonical).map_err(|e| format!("cannot inspect {}: {e}", rel.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", rel.display()));
+    }
+    Ok(canonical)
+}
+
+/// Read a workspace source file whole, bounded and confined
+/// (`resolve_workspace_file` + `read_bounded_text` on the
+/// canonical target, ADR-213).
+pub fn read_workspace_text(root: &Path, rel: &Path, cap: u64) -> Result<String, String> {
+    let canonical = resolve_workspace_file(root, rel)?;
+    read_bounded_text(&canonical, cap)
+}
+
+/// Bytes form of `read_workspace_text`.
+pub fn read_workspace_bytes(root: &Path, rel: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let canonical = resolve_workspace_file(root, rel)?;
+    read_bounded_bytes(&canonical, cap)
+}
+
+/// Validate a workspace-relative write target and return the
+/// path to write (ADR-213). The parent directory must
+/// resolve inside the workspace (an in-workspace symlinked
+/// directory writes to its real in-workspace location; a
+/// parent symlink escaping the workspace refuses, where the
+/// old lexical check let an atomic rename land outside). A
+/// symlinked final component refuses: the atomic rename
+/// would silently detach the link instead of writing its
+/// target, and following it could leave the workspace. A
+/// missing final component is allowed (creation inside a
+/// confined parent); a non-regular existing one refuses.
+pub fn workspace_write_target(root: &Path, rel: &Path) -> Result<std::path::PathBuf, String> {
+    if rel.as_os_str().is_empty() || rel.is_absolute() {
+        return Err(format!(
+            "{} is not a workspace-relative source path",
+            rel.display()
+        ));
+    }
+    let Some(file_name) = rel.file_name() else {
+        return Err(format!(
+            "{} does not name a file inside the workspace",
+            rel.display()
+        ));
+    };
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|e| format!("cannot resolve workspace root {}: {e}", root.display()))?;
+    let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+    let canonical_parent = fs::canonicalize(root.join(parent_rel))
+        .map_err(|e| format!("cannot resolve parent of {}: {e}", rel.display()))?;
+    if !canonical_parent.starts_with(&canonical_root) || !canonical_parent.is_dir() {
+        return Err(format!(
+            "{} resolves outside the workspace; writes stay inside the workspace",
+            rel.display()
+        ));
+    }
+    match fs::symlink_metadata(root.join(rel)) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "{} is a symlink; refusing to write through or detach it - patch the real file it points to",
+                rel.display()
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!("{} is not a regular file", rel.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot inspect {}: {e}", rel.display())),
+    }
+    Ok(canonical_parent.join(file_name))
+}
+
 /// Parse `.ai/model_combo.txt`: plain model ids plus
 /// `mode=model` locks. Fail-closed (ADR-192): a blank lock
 /// model, an unknown lock mode, a duplicate lock (including
@@ -616,6 +768,75 @@ mod tests {
         assert!(read_ai_text(&dir, "progress.md", AI_STATE_MAX_BYTES).is_err());
         assert!(read_ai_text(&dir, "../victim.txt", AI_STATE_MAX_BYTES).is_err());
         assert!(write_ai_text(&dir, "../victim.txt", "x", AI_STATE_MAX_BYTES).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_source_boundary_confines_symlink_escapes() {
+        // ADR-213: in-workspace symlinks resolve by design;
+        // escapes, FIFO, oversize, and escaping writes refuse.
+        let dir = std::env::temp_dir().join("va-router-source-boundary-test");
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("ws");
+        let outside = dir.join("outside");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("src/real.rs"), "fn real() {}\n").unwrap();
+        fs::write(outside.join("secret.txt"), "outside\n").unwrap();
+        std::os::unix::fs::symlink("real.rs", root.join("src/alias.rs")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("src/escape.rs")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked-out")).unwrap();
+        std::os::unix::fs::symlink("src", root.join("linked-in")).unwrap();
+        assert_eq!(
+            read_workspace_text(&root, Path::new("src/alias.rs"), SOURCE_MAX_BYTES).unwrap(),
+            "fn real() {}\n"
+        );
+        assert_eq!(
+            read_workspace_text(&root, Path::new("linked-in/real.rs"), SOURCE_MAX_BYTES).unwrap(),
+            "fn real() {}\n"
+        );
+        for escape in [
+            "src/escape.rs",
+            "linked-out/secret.txt",
+            "../outside/secret.txt",
+        ] {
+            assert!(
+                read_workspace_text(&root, Path::new(escape), SOURCE_MAX_BYTES)
+                    .unwrap_err()
+                    .contains("outside the workspace"),
+                "{escape}"
+            );
+        }
+        assert!(read_workspace_text(&root, Path::new("/etc/hostname"), SOURCE_MAX_BYTES).is_err());
+        let fifo = root.join("src/pipe.rs");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(read_workspace_text(&root, Path::new("src/pipe.rs"), SOURCE_MAX_BYTES).is_err());
+        let big = root.join("src/big.rs");
+        let file = fs::File::create(&big).unwrap();
+        file.set_len(SOURCE_MAX_BYTES + 1).unwrap();
+        drop(file);
+        assert!(
+            read_workspace_text(&root, Path::new("src/big.rs"), SOURCE_MAX_BYTES)
+                .unwrap_err()
+                .contains("cap")
+        );
+        // Writes: escaping parent and symlinked final refuse;
+        // in-workspace parent symlink lands on the real file.
+        assert!(workspace_write_target(&root, Path::new("linked-out/secret.txt")).is_err());
+        assert!(workspace_write_target(&root, Path::new("src/alias.rs"))
+            .unwrap_err()
+            .contains("symlink"));
+        let target = workspace_write_target(&root, Path::new("linked-in/real.rs")).unwrap();
+        assert_eq!(target, root.canonicalize().unwrap().join("src/real.rs"));
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "outside\n"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

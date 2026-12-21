@@ -2217,8 +2217,12 @@ impl Engine {
                 Action::Patch { path, op } => {
                     self.stats.patch_attempts += 1;
                     self.check_write(&path, session)?;
-                    let full = self.repo.join(&path);
-                    let before = std::fs::read_to_string(&full)?;
+                    let before = va_core::router::read_workspace_text(
+                        &self.repo,
+                        &path,
+                        va_core::router::SOURCE_MAX_BYTES,
+                    )
+                    .map_err(|e| EngineError::Io(std::io::Error::other(e)))?;
                     let (after, edit_tier) = match apply_patch_with_tier(&before, &op) {
                         Ok(resolved) => resolved,
                         Err(e) => {
@@ -2281,8 +2285,12 @@ impl Engine {
                 } => {
                     self.stats.patch_attempts += 1;
                     self.check_write(&path, session)?;
-                    let full = self.repo.join(&path);
-                    let before = std::fs::read_to_string(&full)?;
+                    let before = va_core::router::read_workspace_text(
+                        &self.repo,
+                        &path,
+                        va_core::router::SOURCE_MAX_BYTES,
+                    )
+                    .map_err(|e| EngineError::Io(std::io::Error::other(e)))?;
                     // Fail-closed before touching disk: an empty
                     // rewrite would delete the file, and a drifted
                     // file means someone else edited it since the
@@ -2361,8 +2369,12 @@ impl Engine {
                     // check, then the shared finish path.
                     self.stats.patch_attempts += 1;
                     self.check_write(&path, session)?;
-                    let full = self.repo.join(&path);
-                    let before = std::fs::read_to_string(&full)?;
+                    let before = va_core::router::read_workspace_text(
+                        &self.repo,
+                        &path,
+                        va_core::router::SOURCE_MAX_BYTES,
+                    )
+                    .map_err(|e| EngineError::Io(std::io::Error::other(e)))?;
                     let after = match apply_hashline(&before, &op) {
                         Ok(updated) => updated,
                         Err(e) => {
@@ -2782,6 +2794,16 @@ impl Engine {
                 ),
             )));
         }
+        // ADR-213: lexical shape is not confinement. A parent
+        // directory symlinked out of the workspace used to let
+        // the atomic rename land outside, and a symlinked final
+        // component was silently detached by the rename (its
+        // target read into the run first). Both refuse here,
+        // before any read; an in-workspace parent symlink
+        // writes to its real in-workspace location.
+        va_core::router::workspace_write_target(&self.repo, path).map_err(|e| {
+            EngineError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+        })?;
         Ok(())
     }
 
@@ -2870,7 +2892,8 @@ impl Engine {
             }
             None => self.sandbox.config_timeout(),
         };
-        let full = self.repo.join(path);
+        let full = va_core::router::workspace_write_target(&self.repo, path)
+            .map_err(|e| EngineError::Io(std::io::Error::other(e)))?;
         va_core::runtime::AtomicStateSync::write_atomic(full.as_path(), after.as_bytes())?;
         let command = self.language.verification_command(&self.repo);
         let res = self
@@ -2943,12 +2966,18 @@ impl Engine {
         // before touching disk. A snapshot is observability, not
         // a safety gate: the sink is best-effort and a failure to
         // persist must never block the write it describes.
-        if let Some(sink) = self.snapshot_sink.as_mut() {
-            sink(path, before);
+        // ADR-213: the snapshot denylist runs on the canonical
+        // target too — an innocent-named alias to a secret file
+        // must not persist its before-image into the run record.
+        if !crate::is_secret_path(path) && !canonical_secret(&self.repo, path) {
+            if let Some(sink) = self.snapshot_sink.as_mut() {
+                sink(path, before);
+            }
         }
         // Atomic replace: a crash mid-write must never corrupt the
         // source file the harness is trusted to edit.
-        let full = self.repo.join(path);
+        let full = va_core::router::workspace_write_target(&self.repo, path)
+            .map_err(|e| EngineError::Io(std::io::Error::other(e)))?;
         va_core::runtime::AtomicStateSync::write_atomic(full.as_path(), after.as_bytes())?;
         self.stats.patches_applied += 1;
         if edit_tier == "rewrite" {
@@ -3344,7 +3373,7 @@ impl Engine {
         if checkpoint.incomplete.is_some() || checkpoint.files.iter().any(|(p, _)| p == path) {
             return;
         }
-        let refuse = if crate::is_secret_path(path) {
+        let refuse = if crate::is_secret_path(path) || canonical_secret(&self.repo, path) {
             Some(format!(
                 "{} is secret-looking; its before-image is withheld (ADR-042 denylist)",
                 display_rel_path(path)
@@ -3436,19 +3465,51 @@ impl Engine {
         // discovered midway.
         for (path, _) in &checkpoint.files {
             let full = self.repo.join(path);
-            if full.is_dir() {
+            if full.is_dir() && !full.is_symlink() {
                 return Err(EngineError::Io(std::io::Error::other(format!(
                     "slice checkpoint restore refused: {} is now a directory; no files were restored",
                     display_rel_path(path)
                 ))));
             }
             if let Some(parent) = full.parent() {
+                // ADR-213: never create directories through a
+                // parent symlink that escapes the workspace;
+                // the nearest existing ancestor must resolve
+                // inside before anything is created.
+                let mut ancestor = parent;
+                while !ancestor.exists() {
+                    match ancestor.parent() {
+                        Some(next) => ancestor = next,
+                        None => break,
+                    }
+                }
+                let confined = match (
+                    std::fs::canonicalize(ancestor),
+                    std::fs::canonicalize(&self.repo),
+                ) {
+                    (Ok(ancestor), Ok(root)) => ancestor.starts_with(&root),
+                    _ => false,
+                };
+                if !confined {
+                    return Err(EngineError::Io(std::io::Error::other(format!(
+                        "slice checkpoint restore refused: {} resolves outside the workspace; no files were restored",
+                        display_rel_path(path)
+                    ))));
+                }
                 std::fs::create_dir_all(parent)?;
             }
+            // A final component swapped for a symlink since the
+            // checkpoint refuses whole, before any restore.
+            va_core::router::workspace_write_target(&self.repo, path).map_err(|e| {
+                EngineError::Io(std::io::Error::other(format!(
+                    "slice checkpoint restore refused: {e}; no files were restored"
+                )))
+            })?;
         }
         let mut restored: Vec<PathBuf> = Vec::new();
         for (path, content) in &checkpoint.files {
-            let full = self.repo.join(path);
+            let full = va_core::router::workspace_write_target(&self.repo, path)
+                .map_err(|e| EngineError::Io(std::io::Error::other(e)))?;
             va_core::runtime::AtomicStateSync::write_atomic(full.as_path(), content.as_bytes())?;
             restored.push(path.clone());
         }
@@ -3495,8 +3556,11 @@ impl Engine {
     /// Re-hash every block of a just-modified file so the pinned working-set
     /// tail never carries stale hashes.
     fn refresh_working_set(&mut self, path: &Path) {
-        let full = self.repo.join(path);
-        let Ok(content) = std::fs::read_to_string(&full) else {
+        let Ok(content) = va_core::router::read_workspace_text(
+            &self.repo,
+            path,
+            va_core::router::SOURCE_MAX_BYTES,
+        ) else {
             return;
         };
         let blocks: Vec<crate::session::WorkingSetBlock> = segment_blocks(&content)
@@ -3515,6 +3579,23 @@ impl Engine {
             self.working_set.push(WorkingSetEntry { path: rel, blocks });
         }
     }
+}
+
+/// Whether `path`'s canonical target inside the workspace
+/// is secret-looking (ADR-213), whatever its requested
+/// spelling. Unresolvable paths are not secret by this check;
+/// the write/read boundary refuses them separately.
+fn canonical_secret(root: &Path, path: &Path) -> bool {
+    let Ok(canonical) = va_core::router::resolve_workspace_file(root, path) else {
+        return false;
+    };
+    let Ok(canonical_root) = root.canonicalize() else {
+        return false;
+    };
+    canonical
+        .strip_prefix(&canonical_root)
+        .map(crate::is_secret_path)
+        .unwrap_or(false)
 }
 
 /// The structured stagnation diagnosis (ADR-117): the normalized
