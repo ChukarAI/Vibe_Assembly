@@ -28634,6 +28634,17 @@ mod tests {
         let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let server_max = max_in_flight.clone();
+        // Rendezvous: neither response is sent until both
+        // requests have arrived, so overlap is proven by
+        // construction. The old shape inferred overlap from a
+        // fixed 600 ms server delay; under full-suite load the
+        // second client thread could be starved past that
+        // delay, the first call finished, and max_in_flight
+        // read 1 (the recurring parallel timing flake). The
+        // wait is bounded so a genuinely serial caller fails
+        // the assertion instead of deadlocking the suite.
+        let rendezvous =
+            std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
         let handle = std::thread::spawn(move || {
             for _ in 0..2 {
                 let Ok((mut stream, _)) = listener.accept() else {
@@ -28643,6 +28654,7 @@ mod tests {
                 let beta_reply = beta_reply.clone();
                 let in_flight = in_flight.clone();
                 let max_in_flight = max_in_flight.clone();
+                let rendezvous = rendezvous.clone();
                 std::thread::spawn(move || {
                     let now = in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     max_in_flight.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
@@ -28671,6 +28683,23 @@ mod tests {
                     } else {
                         beta_reply
                     };
+                    {
+                        let (lock, ready) = &*rendezvous;
+                        let mut arrived = lock.lock().unwrap();
+                        *arrived += 1;
+                        ready.notify_all();
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        while *arrived < 2 {
+                            let remaining =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            let (guard, _) = ready.wait_timeout(arrived, remaining).unwrap();
+                            arrived = guard;
+                        }
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
