@@ -39,7 +39,8 @@ use va_harness::engine::{Engine, EngineError, StagnationPolicy};
 use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use va_harness::session::{ContextWindowConfig, NodeKind, Session};
 use va_harness::sync_bundle::{
-    export_bundle, import_bundle, inspect_bundle, ExportOptions, ImportOptions, SyncError,
+    export_bundle, import_bundle, inspect_bundle, read_bundle_text, ExportOptions, ImportOptions,
+    SyncError,
 };
 
 use render::{queue_lines, role_icon, Palette};
@@ -2530,17 +2531,7 @@ fn print_json_report<T: serde::Serialize>(report: &T) -> ExitCode {
 }
 
 fn read_bundle_file(path: &Path) -> Result<String, SyncError> {
-    let bytes = std::fs::read(path).map_err(|e| SyncError {
-        kind: "io".to_string(),
-        message: format!("cannot read bundle {}: {e}", path.display()),
-    })?;
-    String::from_utf8(bytes).map_err(|_| SyncError {
-        kind: "corrupt_bundle".to_string(),
-        message: format!(
-            "bundle {} is not UTF-8 text; a sync bundle is JSONL",
-            path.display()
-        ),
-    })
+    read_bundle_text(path)
 }
 
 /// `sync export|import|inspect` (ADR-114, beta). Export and

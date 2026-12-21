@@ -48,6 +48,19 @@ pub const CHATS_DIR: &str = "chats";
 /// top of this at run time.
 pub const HANDOFF_MAX_BYTES: usize = 6_000;
 
+/// Bounds for a conversation file (ADR-210): a stranger
+/// checkout can seed `.ai/chats/` before first run, and list /
+/// load / sync-export read every file there. Without caps one
+/// crafted file (or a FIFO, or a symlink to a huge outside
+/// file) hangs or OOMs first touch and rides into prompts and
+/// sync bundles. The caps are generous for real threads: a
+/// 16 MiB transcript, 1 MiB for one message, 1,000 threads.
+pub const CONVERSATION_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const CONVERSATION_MESSAGE_MAX_BYTES: usize = 1024 * 1024;
+pub const CONVERSATION_MAX_FILES: usize = 1_000;
+pub const CONVERSATION_TITLE_MAX_CHARS: usize = 512;
+pub const CONVERSATION_WORKSPACE_ID_MAX_CHARS: usize = 128;
+
 /// Who wrote one message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -408,6 +421,133 @@ pub fn valid_conversation_id(id: &str) -> bool {
 /// text. The hash suffix keeps two conversations started in
 /// the same millisecond apart; `create_conversation` refuses
 /// to overwrite an existing file either way.
+fn bounded_field(value: &str, max_chars: usize, what: &str) -> Result<(), String> {
+    if value.chars().count() > max_chars {
+        return Err(format!(
+            "{what} is over the {max_chars}-character cap; refusing"
+        ));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(format!("{what} contains control characters; refusing"));
+    }
+    Ok(())
+}
+
+/// Shape bounds every conversation must satisfy, wherever it
+/// came from: a file on disk, a sync bundle payload, or a
+/// caller about to persist one (ADR-210). One validator so the
+/// surfaces cannot drift.
+pub fn validate_conversation_shape(conversation: &Conversation) -> Result<(), String> {
+    if !valid_conversation_id(&conversation.id) {
+        return Err(format!("invalid conversation id `{}`", conversation.id));
+    }
+    bounded_field(
+        &conversation.title,
+        CONVERSATION_TITLE_MAX_CHARS,
+        "conversation title",
+    )?;
+    if let Some(workspace_id) = &conversation.workspace_id {
+        bounded_field(
+            workspace_id,
+            CONVERSATION_WORKSPACE_ID_MAX_CHARS,
+            "conversation workspace_id",
+        )?;
+    }
+    for message in &conversation.messages {
+        validate_message_shape(message)?;
+    }
+    Ok(())
+}
+
+pub fn validate_message_shape(message: &ChatMessage) -> Result<(), String> {
+    if message.text.len() > CONVERSATION_MESSAGE_MAX_BYTES {
+        return Err(format!(
+            "chat message is {} bytes, over the {CONVERSATION_MESSAGE_MAX_BYTES}-byte cap; refusing",
+            message.text.len()
+        ));
+    }
+    if let Some(call) = &message.call {
+        bounded_field(&call.role, 128, "chat call role")?;
+        bounded_field(&call.model, CONVERSATION_TITLE_MAX_CHARS, "chat call model")?;
+    }
+    Ok(())
+}
+
+/// Refuse a symlinked `.ai` or `.ai/chats` below the workspace
+/// root (ADR-210): following one reads conversation text from
+/// outside the workspace into prompts and sync exports, and
+/// appends new messages there. The root itself may be a
+/// symlink (a legitimately linked checkout); only the state
+/// directories below it are held.
+fn refuse_symlinked_state_dirs(root: &Path) -> Result<(), String> {
+    for part in [root.join(".ai"), chats_dir(root)] {
+        match std::fs::symlink_metadata(&part) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "{} is a symlink; conversations must live inside the workspace - replace it with a real directory",
+                    part.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!(
+                    "{} is not a directory; refusing to use it for conversations",
+                    part.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot stat {}: {e}", part.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Bounded regular-file read (ADR-210): symlink, FIFO/device,
+/// and over-cap files refuse naming the path, instead of
+/// hanging, following outside the workspace, or reading
+/// unbounded into memory. The read itself is capped too, so a
+/// file growing between stat and read cannot exceed the bound.
+fn read_conversation_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "{} is a symlink; refusing to read a conversation through it - replace it with a real file",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "{} is not a regular file; refusing to read it as a conversation",
+            path.display()
+        ));
+    }
+    if meta.len() > CONVERSATION_MAX_BYTES {
+        return Err(format!(
+            "{} is {} bytes, over the {CONVERSATION_MAX_BYTES}-byte conversation cap; refusing to load it",
+            path.display(),
+            meta.len()
+        ));
+    }
+    use std::io::Read as _;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut raw = String::new();
+    file.take(CONVERSATION_MAX_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if raw.len() as u64 > CONVERSATION_MAX_BYTES {
+        return Err(format!(
+            "{} grew past the {CONVERSATION_MAX_BYTES}-byte conversation cap while reading; refusing",
+            path.display()
+        ));
+    }
+    Ok(raw)
+}
+
 pub fn new_conversation_id(opening_text: &str) -> String {
     let stamp = now_ms();
     let hash = fnv1a64(format!("{stamp}:{opening_text}").as_bytes());
@@ -445,9 +585,12 @@ struct MessageLine {
 /// the id already exists — a conversation is never silently
 /// overwritten or merged.
 pub fn create_conversation(root: &Path, conversation: &Conversation) -> Result<PathBuf, String> {
+    validate_conversation_shape(conversation)?;
     let path = conversation_path(root, &conversation.id)?;
+    refuse_symlinked_state_dirs(root)?;
     let dir = chats_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    refuse_symlinked_state_dirs(root)?;
     let header = HeaderLine {
         kind: "conversation".to_string(),
         conversation: conversation.clone(),
@@ -481,7 +624,26 @@ pub fn create_conversation(root: &Path, conversation: &Conversation) -> Result<P
 /// missing id is an error, not a silent create, so a lost
 /// header is never papered over.
 pub fn append_message(root: &Path, id: &str, message: &ChatMessage) -> Result<(), String> {
+    validate_message_shape(message)?;
     let path = conversation_path(root, id)?;
+    refuse_symlinked_state_dirs(root)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!(
+                "{} is not a regular file; refusing to append a message through it",
+                path.display()
+            ));
+        }
+        Ok(meta) if meta.len() > CONVERSATION_MAX_BYTES => {
+            return Err(format!(
+                "conversation {id} is {} bytes, over the {CONVERSATION_MAX_BYTES}-byte cap; start a new conversation instead of appending",
+                meta.len()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
+    }
     if !path.exists() {
         return Err(format!(
             "conversation {id} does not exist at {}",
@@ -494,6 +656,12 @@ pub fn append_message(root: &Path, id: &str, message: &ChatMessage) -> Result<()
     };
     let raw =
         serde_json::to_string(&line).map_err(|e| format!("cannot serialize chat message: {e}"))?;
+    if raw.len() > CONVERSATION_MESSAGE_MAX_BYTES + 4096 {
+        return Err(format!(
+            "serialized chat message is {} bytes, over the per-message cap; refusing to append",
+            raw.len()
+        ));
+    }
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -525,8 +693,9 @@ pub fn append_message(root: &Path, id: &str, message: &ChatMessage) -> Result<()
 /// and line. History is never partially invented.
 pub fn load_conversation(root: &Path, id: &str) -> Result<Conversation, String> {
     let path = conversation_path(root, id)?;
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("cannot read conversation {id} at {}: {e}", path.display()))?;
+    refuse_symlinked_state_dirs(root)?;
+    let raw =
+        read_conversation_file(&path).map_err(|e| format!("cannot read conversation {id}: {e}"))?;
     parse_conversation(&raw, &path)
 }
 
@@ -595,6 +764,7 @@ fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
         }
         conversation.messages.push(parsed.message);
     }
+    validate_conversation_shape(&conversation).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(conversation)
 }
 
@@ -612,6 +782,10 @@ pub struct ConversationList {
 pub fn list_conversations(root: &Path) -> ConversationList {
     let dir = chats_dir(root);
     let mut list = ConversationList::default();
+    if let Err(error) = refuse_symlinked_state_dirs(root) {
+        list.errors.push(error);
+        return list;
+    }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return list;
     };
@@ -621,15 +795,21 @@ pub fn list_conversations(root: &Path) -> ConversationList {
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
         .collect();
     paths.sort();
+    if paths.len() > CONVERSATION_MAX_FILES {
+        list.errors.push(format!(
+            "{} holds {} conversation files, over the {CONVERSATION_MAX_FILES}-file cap; listing the first {CONVERSATION_MAX_FILES} by name only",
+            dir.display(),
+            paths.len()
+        ));
+        paths.truncate(CONVERSATION_MAX_FILES);
+    }
     for path in paths {
-        match std::fs::read_to_string(&path) {
+        match read_conversation_file(&path) {
             Ok(raw) => match parse_conversation(&raw, &path) {
                 Ok(conversation) => list.conversations.push(conversation),
                 Err(error) => list.errors.push(error),
             },
-            Err(error) => list
-                .errors
-                .push(format!("cannot read {}: {error}", path.display())),
+            Err(error) => list.errors.push(error),
         }
     }
     list.conversations
@@ -867,6 +1047,94 @@ mod tests {
         }
         assert!(truncate_bytes(&"é".repeat(10), 2).len() <= 2);
         assert!(truncate_bytes(&"é".repeat(10), 3).len() <= 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_or_oversize_conversation_state_fails_closed() {
+        // Symlinked .ai/chats: list reports, create/append/load
+        // refuse, and nothing is written outside.
+        let root = temp_root("symlink_dir");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, chats_dir(&root)).unwrap();
+        let conversation = Conversation::new("chat-x".to_string(), "X".to_string(), None);
+        let error = create_conversation(&root, &conversation).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert!(load_conversation(&root, "chat-x").is_err());
+        let list = list_conversations(&root);
+        assert!(list.conversations.is_empty() && list.errors.len() == 1);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Symlinked conversation file: load/list refuse it and
+        // append never writes through to the victim.
+        let root = temp_root("symlink_file");
+        std::fs::create_dir_all(chats_dir(&root)).unwrap();
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, "keep me\n").unwrap();
+        std::os::unix::fs::symlink(&victim, conversation_path(&root, "chat-y").unwrap()).unwrap();
+        assert!(load_conversation(&root, "chat-y")
+            .unwrap_err()
+            .contains("symlink"));
+        assert!(append_message(&root, "chat-y", &ChatMessage::new(ChatRole::User, "hi")).is_err());
+        let list = list_conversations(&root);
+        assert!(list.conversations.is_empty() && list.errors.len() == 1);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
+
+        // Oversize file (sparse) and FIFO refuse by shape,
+        // without reading or hanging.
+        let big = conversation_path(&root, "chat-big").unwrap();
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(CONVERSATION_MAX_BYTES + 1).unwrap();
+        drop(file);
+        assert!(load_conversation(&root, "chat-big")
+            .unwrap_err()
+            .contains("cap"));
+        let fifo = conversation_path(&root, "chat-fifo").unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(load_conversation(&root, "chat-fifo")
+            .unwrap_err()
+            .contains("not a regular file"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conversation_shape_caps_refuse_on_create_append_and_load() {
+        let root = temp_root("shape_caps");
+        let mut conversation = Conversation::new(
+            "chat-cap".to_string(),
+            "t".repeat(CONVERSATION_TITLE_MAX_CHARS + 1),
+            None,
+        );
+        assert!(create_conversation(&root, &conversation).is_err());
+        conversation.title = "ok".to_string();
+        create_conversation(&root, &conversation).unwrap();
+        let huge = ChatMessage::new(
+            ChatRole::User,
+            "x".repeat(CONVERSATION_MESSAGE_MAX_BYTES + 1),
+        );
+        assert!(append_message(&root, "chat-cap", &huge).is_err());
+        // A crafted file carrying the same shape fails on load.
+        let path = conversation_path(&root, "chat-cap").unwrap();
+        let line = serde_json::json!({
+            "type": "message", "role": "user",
+            "text": "x".repeat(CONVERSATION_MESSAGE_MAX_BYTES + 1), "at_ms": 1
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+        drop(file);
+        assert!(load_conversation(&root, "chat-cap")
+            .unwrap_err()
+            .contains("cap"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

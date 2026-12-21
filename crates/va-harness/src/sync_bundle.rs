@@ -91,7 +91,8 @@ use serde_json::{Map, Value};
 use crate::agent_runs::{list_run_ids, load_record, now_ms, record_path, save_record, RunRecord};
 use crate::chat_store::{
     append_message, chats_dir, create_conversation, list_conversations, load_conversation,
-    valid_conversation_id, ChatMessage, Conversation,
+    valid_conversation_id, validate_conversation_shape, ChatMessage, Conversation,
+    CONVERSATION_MAX_FILES,
 };
 
 /// Bundle format identifier written in the header line.
@@ -110,6 +111,65 @@ pub const MAX_WALK_ENTRIES: usize = 250_000;
 /// omission stated per file in the entry and the report.
 pub const MAX_CONTENT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_CONTENT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Whole-bundle byte cap (ADR-210): CLI and MCP read the
+/// bundle file whole before parsing, so an unbounded read let
+/// a crafted multi-GB bundle OOM inspect/import. 128 MiB
+/// covers the 64 MiB contents cap base64-expanded plus chats,
+/// runs, and a 100k-file manifest with room to spare.
+pub const MAX_BUNDLE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Read one bundle file bounded (ADR-210), shared by CLI and
+/// MCP so the surfaces cannot drift. The path is explicitly
+/// named by the caller, so a symlink to a bundle is honoured;
+/// a FIFO/device or an over-cap file refuses instead of
+/// hanging or reading unbounded.
+pub fn read_bundle_text(path: &Path) -> Result<String, SyncError> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| SyncError::new("io", format!("cannot read bundle {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(SyncError::new(
+            "io",
+            format!(
+                "bundle {} is not a regular file; refusing to read it",
+                path.display()
+            ),
+        ));
+    }
+    if meta.len() > MAX_BUNDLE_BYTES {
+        return Err(SyncError::new(
+            "corrupt_bundle",
+            format!(
+                "bundle {} is {} bytes, over the {MAX_BUNDLE_BYTES}-byte bundle cap; refusing to read it",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| SyncError::new("io", format!("cannot read bundle {}: {e}", path.display())))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BUNDLE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| SyncError::new("io", format!("cannot read bundle {}: {e}", path.display())))?;
+    if bytes.len() as u64 > MAX_BUNDLE_BYTES {
+        return Err(SyncError::new(
+            "corrupt_bundle",
+            format!(
+                "bundle {} grew past the {MAX_BUNDLE_BYTES}-byte bundle cap while reading; refusing",
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        SyncError::new(
+            "corrupt_bundle",
+            format!(
+                "bundle {} is not UTF-8 text; a sync bundle is JSONL",
+                path.display()
+            ),
+        )
+    })
+}
 
 /// One structured sync failure. `kind` is stable for
 /// scripting (`corrupt_bundle`, `checksum_mismatch`,
@@ -990,13 +1050,18 @@ fn parse_chat_payload(id: &str, payload: &Value) -> Result<Conversation, SyncErr
     let messages_value = field(payload, "messages", &context)?;
     let messages: Vec<ChatMessage> = serde_json::from_value(messages_value.clone())
         .map_err(|e| invalid(format!("{context} messages do not parse: {e}")))?;
-    Ok(Conversation {
+    let conversation = Conversation {
         id: id.to_string(),
         title,
         created_ms,
         workspace_id,
         messages,
-    })
+    };
+    // Same shape bounds as the on-disk store (ADR-210), checked
+    // at parse time so a crafted bundle fails before any write
+    // instead of mid-import at create/append.
+    validate_conversation_shape(&conversation).map_err(|e| invalid(format!("{context}: {e}")))?;
+    Ok(conversation)
 }
 
 fn parse_run_payload(id: &str, payload: &Value) -> Result<RunRecord, SyncError> {
@@ -1136,6 +1201,12 @@ fn parse_manifest_payload(
 /// semantics. Any failure is a structured error and nothing
 /// has been written anywhere.
 pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
+    if text.len() as u64 > MAX_BUNDLE_BYTES {
+        return Err(corrupt(format!(
+            "bundle is {} bytes, over the {MAX_BUNDLE_BYTES}-byte bundle cap; refusing to parse it",
+            text.len()
+        )));
+    }
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() < 2 {
         return Err(corrupt(
@@ -1172,6 +1243,11 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
         .ok_or_else(|| corrupt("bundle header field `includes_contents` is not a boolean"))?;
     let counts = field(&header, "counts", "bundle header")?.clone();
     let expected_chats = field_usize(&counts, "chats", "bundle header counts")?;
+    if expected_chats > CONVERSATION_MAX_FILES {
+        return Err(invalid(format!(
+            "bundle header counts {expected_chats} chats, over the {CONVERSATION_MAX_FILES}-conversation cap an honest export enforces"
+        )));
+    }
     let expected_runs = field_usize(&counts, "runs", "bundle header counts")?;
     let expected_manifest_raw = field_u64(&counts, "manifest_files", "bundle header counts")?;
     if expected_manifest_raw > MAX_MANIFEST_FILES as u64 {
@@ -2149,6 +2225,27 @@ mod tests {
             "size": size,
             "sha256": sha256_hex(b"x"),
         })
+    }
+
+    #[test]
+    fn oversize_or_non_regular_bundle_refuses_before_parse() {
+        let root = temp_root("bundle_cap");
+        let big = root.join("big.va-sync.jsonl");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_BUNDLE_BYTES + 1).unwrap();
+        drop(file);
+        let error = read_bundle_text(&big).unwrap_err();
+        assert!(error.message.contains("cap"), "{}", error.message);
+        let error = read_bundle_text(&root).unwrap_err();
+        assert!(
+            error.message.contains("not a regular file"),
+            "{}",
+            error.message
+        );
+        // parse_bundle holds the same cap for in-memory callers.
+        let huge = "x".repeat((MAX_BUNDLE_BYTES + 1) as usize);
+        assert!(parse_bundle(&huge).is_err());
+        cleanup(&root);
     }
 
     #[test]

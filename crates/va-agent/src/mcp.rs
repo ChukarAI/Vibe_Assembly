@@ -108,7 +108,8 @@ use va_harness::repomap::RepoMap;
 use va_harness::review::parse_unified_diff;
 use va_harness::session::{NodeKind, Session};
 use va_harness::sync_bundle::{
-    export_bundle, import_bundle, inspect_bundle, ExportOptions, ImportOptions, SyncError,
+    export_bundle, import_bundle, inspect_bundle, read_bundle_text, ExportOptions, ImportOptions,
+    SyncError,
 };
 
 use crate::doctor::{
@@ -1867,21 +1868,7 @@ fn resolve_bundle_path(path_arg: &str, root: &Path) -> Result<PathBuf, Value> {
 /// Read one bundle file for inspect/import, with the CLI's
 /// structured `io` / `corrupt_bundle` kinds.
 fn read_bundle_for_tool(path: &Path) -> Result<String, Value> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        sync_error_json(&SyncError {
-            kind: "io".to_string(),
-            message: format!("cannot read bundle {}: {e}", path.display()),
-        })
-    })?;
-    String::from_utf8(bytes).map_err(|_| {
-        sync_error_json(&SyncError {
-            kind: "corrupt_bundle".to_string(),
-            message: format!(
-                "bundle {} is not UTF-8 text; a sync bundle is JSONL",
-                path.display()
-            ),
-        })
-    })
+    read_bundle_text(path).map_err(|e| sync_error_json(&e))
 }
 
 /// Load the workspace session DAG for a tool (ADR-184). A
