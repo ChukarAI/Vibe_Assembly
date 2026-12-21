@@ -3950,18 +3950,70 @@ fn call_names_in_line(line: &str) -> Vec<String> {
 // only workspace-internal edges. Any failure — absent, shim, timeout,
 // malformed index — falls back to text edges; the caller logs why.
 
-/// Probe: binary exists AND runs (rustup shims fail this).
-pub fn probe_rust_analyzer() -> bool {
-    let mut command = std::process::Command::new("rust-analyzer");
+/// Resolve the rust-analyzer binary the way a gate child
+/// would, refusing a relative PATH hit (ADR-220): a bare
+/// name spawn resolves a relative PATH entry (`.`, an empty
+/// entry, `bin`) against the process working directory, so
+/// a checkout planting `./rust-analyzer` executed it on a
+/// graph probe whenever the operator's PATH carried such an
+/// entry. Only an absolute resolved path is ever spawned.
+fn rust_analyzer_binary() -> Option<PathBuf> {
+    va_core::tool_on_child_path("rust-analyzer").filter(|path| path.is_absolute())
+}
+
+/// Probe one resolved binary: it exists AND runs (rustup
+/// shims fail this), inside a deadline with bounded capture
+/// (ADR-220: the old bare `.output()` let a wedged or
+/// spewing namesake hang the caller forever or print the
+/// host out of memory, before any SCIP timeout applied).
+fn probe_rust_analyzer_at(binary: &Path, timeout: std::time::Duration) -> bool {
+    let mut command = std::process::Command::new(binary);
     // ADR-087: tool probes inherit the allowlist env only.
     va_core::scrub_env(&mut command);
-    command
-        .arg("--version")
-        .output()
+    command.arg("--version");
+    va_core::run_bounded(&mut command, timeout, 64 * 1024)
         .map(|out| {
-            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("rust-analyzer")
+            !out.timed_out
+                && out.status.map(|status| status.success()).unwrap_or(false)
+                && String::from_utf8_lossy(&out.stdout).contains("rust-analyzer")
         })
         .unwrap_or(false)
+}
+
+/// Probe: binary exists AND runs (rustup shims fail this).
+pub fn probe_rust_analyzer() -> bool {
+    rust_analyzer_binary()
+        .map(|binary| probe_rust_analyzer_at(&binary, std::time::Duration::from_secs(10)))
+        .unwrap_or(false)
+}
+
+/// Create the SCIP scratch directory exclusively (ADR-220).
+/// The old predictable `temp_dir()/va-graph-scip-<pid>-<fp>`
+/// path was `create_dir_all`ed, so a pre-seeded symlink at
+/// that name redirected the index write into the directory
+/// it named and the cleanup `remove_dir_all` then emptied
+/// that directory. `create_dir` fails on any existing path
+/// (symlink included), so a seeded name is skipped for the
+/// next suffix and only a directory this call created is
+/// ever written to or removed.
+fn create_scip_scratch(base: &Path, fingerprint: u64) -> Option<PathBuf> {
+    for attempt in 0..100u32 {
+        let name = if attempt == 0 {
+            format!("va-graph-scip-{}-{fingerprint}", std::process::id())
+        } else {
+            format!(
+                "va-graph-scip-{}-{fingerprint}-{attempt}",
+                std::process::id()
+            )
+        };
+        let candidate = base.join(name);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Some(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Environment variable bounding the rust-analyzer SCIP
@@ -4022,60 +4074,80 @@ pub fn rust_analyzer_edges(
     map: &RepoMap,
     timeout: std::time::Duration,
 ) -> Result<Vec<RepoEdge>, String> {
-    if !probe_rust_analyzer() {
+    let Some(binary) = rust_analyzer_binary() else {
+        return Err("rust-analyzer not available".to_string());
+    };
+    if !probe_rust_analyzer_at(&binary, std::time::Duration::from_secs(10)) {
         return Err("rust-analyzer not available".to_string());
     }
-    let scratch = std::env::temp_dir().join(format!(
-        "va-graph-scip-{}-{}",
-        std::process::id(),
-        map.fingerprint()
-    ));
-    let _ = std::fs::create_dir_all(&scratch);
+    // ADR-220: exclusively created scratch (a seeded symlink
+    // at the predictable name is skipped, never followed or
+    // emptied), and the child runs with the scratch as cwd
+    // so an older build that ignores --output writes
+    // ./index.scip there, not into the workspace (where a
+    // seeded index.scip symlink would redirect the write)
+    // or the operator's launch directory.
+    let Some(scratch) = create_scip_scratch(&std::env::temp_dir(), map.fingerprint()) else {
+        return Err("rust-analyzer scip scratch directory unavailable".to_string());
+    };
     let index_path = scratch.join("index.scip");
-    let mut command = std::process::Command::new("rust-analyzer");
+    let mut command = std::process::Command::new(&binary);
     va_core::scrub_env(&mut command);
-    let mut child = command
+    command
         .arg("scip")
         .arg(root)
         .arg("--output")
         .arg(&index_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("rust-analyzer spawn failed: {e}"))?;
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_dir_all(&scratch);
-                    return Err(format!(
-                        "rust-analyzer scip timed out after {}s",
-                        timeout.as_secs()
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(e) => return Err(format!("rust-analyzer wait failed: {e}")),
+        .current_dir(&scratch);
+    // ADR-220: run_bounded kills the whole process group at
+    // the deadline (cargo/build-script grandchildren of a
+    // wedged export kept running under the old direct-child
+    // kill) and caps capture (the old null stdio hid why an
+    // export failed; a bounded stderr tail now rides the
+    // no-index error).
+    let output = va_core::run_bounded(&mut command, timeout, 64 * 1024)
+        .map_err(|e| format!("rust-analyzer spawn failed: {e}"));
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err(error);
         }
     };
-    // Older builds ignore --output and write ./index.scip in cwd.
+    if output.timed_out {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(format!(
+            "rust-analyzer scip timed out after {}s",
+            timeout.as_secs()
+        ));
+    }
+    let status = output
+        .status
+        .map(|status| status.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
     // ADR-214: a seeded index.scip symlink/FIFO/huge file is
-    // not an index; bounded regular-file reads only.
-    let bytes = va_core::router::read_bounded_bytes(&index_path, 64 * 1024 * 1024)
-        .or_else(|_| {
-            va_core::router::read_workspace_bytes(
-                root,
-                std::path::Path::new("index.scip"),
-                64 * 1024 * 1024,
-            )
-        })
-        .map_err(|e| format!("rust-analyzer scip produced no index (status {status}): {e}"))?;
+    // not an index; bounded regular-file reads only. The
+    // scratch cwd makes the --output path and the older
+    // ./index.scip fallback the same file.
+    let bytes = va_core::router::read_bounded_bytes(&index_path, 64 * 1024 * 1024).map_err(|e| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr
+            .trim()
+            .chars()
+            .rev()
+            .take(300)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if tail.is_empty() {
+            format!("rust-analyzer scip produced no index (status {status}): {e}")
+        } else {
+            format!("rust-analyzer scip produced no index (status {status}): {e}; stderr: {tail}")
+        }
+    });
     let _ = std::fs::remove_dir_all(&scratch);
-    parse_scip_edges(&bytes, map)
+    parse_scip_edges(&bytes?, map)
 }
 
 /// Minimal SCIP (protobuf) reader. Index: documents=2.
@@ -4371,6 +4443,81 @@ pub fn store_graph_cache(root: &Path, fingerprint: u64, edges: &[RepoEdge]) {
 #[cfg(test)]
 mod edge_tests {
     use super::*;
+
+    /// ADR-220: a seeded symlink (or file) at the predictable
+    /// scratch name is skipped, never followed: the created
+    /// directory is a fresh real directory and the symlink
+    /// target keeps its contents.
+    #[cfg(unix)]
+    #[test]
+    fn scip_scratch_skips_seeded_symlink_and_file() {
+        let base = std::env::temp_dir().join(format!("va-scip-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "keep\n").unwrap();
+        let fingerprint = 4242u64;
+        let seeded = base.join(format!(
+            "va-graph-scip-{}-{fingerprint}",
+            std::process::id()
+        ));
+        std::os::unix::fs::symlink(&victim, &seeded).unwrap();
+        let scratch = create_scip_scratch(&base, fingerprint).expect("scratch created");
+        assert_ne!(scratch, seeded);
+        assert!(scratch.is_dir());
+        assert!(!scratch.is_symlink());
+        // Cleanup of the created scratch must not empty the victim.
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+            "keep\n"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ADR-220: the probe is deadline- and capture-bounded: a
+    /// namesake that hangs fails fast instead of hanging the
+    /// caller, and one that spews past the cap before naming
+    /// itself is not accepted on truncated output.
+    #[cfg(unix)]
+    #[test]
+    fn rust_analyzer_probe_is_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("va-ra-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let write_tool = |name: &str, body: &str| {
+            let path = base.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let good = write_tool("good", "#!/bin/sh\necho 'rust-analyzer 0.0.0'\n");
+        assert!(probe_rust_analyzer_at(
+            &good,
+            std::time::Duration::from_secs(5)
+        ));
+        let hang = write_tool("hang", "#!/bin/sh\nsleep 30\n");
+        let started = std::time::Instant::now();
+        assert!(!probe_rust_analyzer_at(
+            &hang,
+            std::time::Duration::from_millis(300)
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "probe returned inside its deadline"
+        );
+        let spew = write_tool(
+            "spew",
+            "#!/bin/sh\ndd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'x'\necho rust-analyzer\n",
+        );
+        assert!(!probe_rust_analyzer_at(
+            &spew,
+            std::time::Duration::from_secs(5)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn rust_analyzer_timeout_malformed_refuses_never_defaults() {
