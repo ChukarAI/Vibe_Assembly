@@ -937,11 +937,24 @@ fn parse_line(line: &str, line_number: usize) -> Result<Value, SyncError> {
             "line {line_number} is empty; a sync bundle is one JSON object per line"
         )));
     }
-    serde_json::from_str(line).map_err(|e| {
+    let value: Value = serde_json::from_str(line).map_err(|e| {
         corrupt(format!(
             "line {line_number} is not valid JSON ({e}); the bundle is corrupt or truncated"
         ))
-    })
+    })?;
+    // ADR-254: a repeated key last-wins parsed, so the first
+    // copy of a header flag, entry id, chat/run field, or
+    // manifest path/content was invisible to import while a
+    // reader of the raw bundle saw it, and both checksums
+    // still verified. An ambiguous line is corrupt, whole
+    // bundle refused before any write.
+    if crate::envelope::has_duplicate_keys(line) {
+        return Err(corrupt(format!(
+            "line {line_number} repeats a field (duplicate JSON key); \
+             send each field once"
+        )));
+    }
+    Ok(value)
 }
 
 fn field<'a>(value: &'a Value, key: &str, context: &str) -> Result<&'a Value, SyncError> {
@@ -2456,5 +2469,133 @@ mod tests {
             Ok(n) => assert_eq!(n, usize::MAX, "64-bit usize holds u64::MAX exactly"),
             Err(e) => assert_eq!(e.kind, "corrupt_bundle"),
         }
+    }
+
+    #[test]
+    fn duplicate_keys_in_bundle_lines_fail_closed() {
+        // ADR-254: every bundle line parsed into a free-form
+        // value, so serde last-wins applied at every level:
+        // the first copy of a repeated field was invisible to
+        // import while a reader of the raw bundle saw it, and
+        // both checksums still verified (the entry checksum
+        // covers the collapsed payload, the trailer checksum
+        // the raw lines a crafter recomputes).
+        let source = temp_root("dup_src");
+        seed_workspace(&source);
+        // Key-shaped text inside a message stays content.
+        append_message(
+            &source,
+            "chat-alpha",
+            &message(ChatRole::User, "{\"path\":\"a\",\"path\":\"b\"}", 1_400),
+        )
+        .unwrap();
+        let (bundle, _) = export_at(&source, true);
+        assert!(parse_bundle(&bundle).is_ok(), "clean bundle refused");
+
+        fn rebuild(lines: &[String]) -> String {
+            let body: String = lines[..lines.len() - 1]
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let trailer = serde_json::json!({
+                "type": "sync_bundle_trailer",
+                "entry_count": lines.len() - 2,
+                "bundle_checksum": format!("sha256:{}", sha256_hex(body.as_bytes())),
+            });
+            format!("{body}{}\n", canonical_json(&trailer))
+        }
+        fn reseal_entry(line: &str) -> String {
+            let value: Value = serde_json::from_str(line).unwrap();
+            let old = value["checksum"].as_str().unwrap();
+            line.replace(old, &entry_checksum(&value["payload"]))
+        }
+        let base: Vec<String> = bundle.lines().map(str::to_string).collect();
+        let find = |needle: &str| {
+            base.iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("no bundle line contains {needle}"))
+        };
+        let chat = find("\"type\":\"chat\"");
+        let run = find("\"type\":\"run\"");
+        let manifest = find("\"path\":\"src/main.rs\"");
+        // (line index, needle, replacement, reseal entry checksum)
+        let cases: Vec<(usize, &str, &str, bool)> = vec![
+            // Header: contents off, then on.
+            (
+                0,
+                "\"includes_contents\":true",
+                "\"includes_contents\":false,\"includes_contents\":true",
+                false,
+            ),
+            // Header counts: zero chats, then one.
+            (0, "\"chats\":1", "\"chats\":0,\"chats\":1", false),
+            // Entry envelope: another chat id, then the real one.
+            (
+                chat,
+                "\"id\":\"chat-alpha\"",
+                "\"id\":\"chat-evil\",\"id\":\"chat-alpha\"",
+                false,
+            ),
+            // Chat payload: an escaped-spelling title first.
+            (
+                chat,
+                "\"title\":\"Alpha\"",
+                "\"tit\\u006ce\":\"Fake\",\"title\":\"Alpha\"",
+                false,
+            ),
+            // Chat message: a safe text, then the real one.
+            (
+                chat,
+                "\"text\":\"hello\"",
+                "\"text\":\"safe\",\"text\":\"hello\"",
+                false,
+            ),
+            // Run payload map: recorded spend reset 900 to 0,
+            // the ADR-251 shape arriving through import.
+            (
+                run,
+                "\"cost_by_role\":{}",
+                "\"cost_by_role\":{\"code\":900,\"code\":0}",
+                true,
+            ),
+            // Manifest payload: another path, then the real one.
+            (
+                manifest,
+                "\"path\":\"src/main.rs\"",
+                "\"path\":\"src/evil.rs\",\"path\":\"src/main.rs\"",
+                false,
+            ),
+            // Manifest contents: benign bytes, then the real ones.
+            (
+                manifest,
+                "\"content_base64\":\"",
+                "\"content_base64\":\"c2FmZQ==\",\"content_base64\":\"",
+                false,
+            ),
+        ];
+        for (index, needle, replacement, reseal) in cases {
+            let mut lines = base.clone();
+            assert!(lines[index].contains(needle), "case needle {needle}");
+            lines[index] = lines[index].replacen(needle, replacement, 1);
+            if reseal {
+                lines[index] = reseal_entry(&lines[index]);
+            }
+            let error = parse_bundle(&rebuild(&lines)).unwrap_err();
+            assert_eq!(error.kind, "corrupt_bundle", "case {needle}: {error}");
+            assert!(
+                error.message.contains("duplicate"),
+                "case {needle}: {error}"
+            );
+        }
+        // Trailer: a false entry count, then the real one.
+        let forged = rebuild(&base).replacen(
+            "\"entry_count\":4",
+            "\"entry_count\":999,\"entry_count\":4",
+            1,
+        );
+        let error = parse_bundle(&forged).unwrap_err();
+        assert_eq!(error.kind, "corrupt_bundle", "{error}");
+        assert!(error.message.contains("duplicate"), "{error}");
+        cleanup(&source);
     }
 }
