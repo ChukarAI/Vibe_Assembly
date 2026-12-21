@@ -1211,11 +1211,7 @@ fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
     va_core::process::quiet_command(&mut command);
     // ADR-087: fixture checks run with the allowlist env only.
     va_core::process::scrub_env(&mut command);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    va_core::own_process_group(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -1277,13 +1273,19 @@ fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    kill_check_tree(&mut child);
+                    va_core::kill_child_tree(&mut child);
                     let _ = child.wait();
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => break None,
+            Err(_) => {
+                // ADR-233: a wait failure is not a licence
+                // to leave the tree running.
+                va_core::kill_child_tree(&mut child);
+                let _ = child.wait();
+                break None;
+            }
         }
     };
     // Bounded collection: pipes normally EOF at once after exit
@@ -1335,30 +1337,6 @@ fn run_check(fixture: &Fixture, workspace: &Path) -> CheckOutcome {
         exit,
         output_tail: combined[start..].to_string(),
     }
-}
-
-/// Kill the check's whole process group on Unix (the `--` is
-/// load-bearing for procps kill, as in the sandbox executor);
-/// fall back to killing the shell alone.
-fn kill_check_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let group = format!("-{}", child.id());
-        // ADR-221: absolute kill only; unresolvable falls
-        // back to killing the shell itself below.
-        let killed = std::process::Command::new(va_core::trusted_program("kill"))
-            .args(["-KILL", "--", &group])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-        if killed {
-            return;
-        }
-    }
-    let _ = child.kill();
 }
 
 /// Serve scripted model replies on an ephemeral localhost port: one

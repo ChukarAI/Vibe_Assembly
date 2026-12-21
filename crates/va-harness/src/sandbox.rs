@@ -312,12 +312,9 @@ impl SandboxExecutor {
         // ADR-129: own process group on Unix, so a timeout can
         // kill the whole tree (shell + cargo + test binaries),
         // not just the shell whose grandchildren then hold the
-        // output pipes open past the bound.
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+        // output pipes open past the bound. The shared helper
+        // (ADR-233) is the one statement of that shape.
+        va_core::own_process_group(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|source| SandboxError::SpawnFailed {
             program: argv[0].clone(),
@@ -366,7 +363,7 @@ impl SandboxExecutor {
                 }
                 Ok(None) => {
                     if start.elapsed() >= timeout {
-                        kill_child_tree(&mut child);
+                        va_core::kill_child_tree(&mut child);
                         let _ = child.wait();
                         // The group kill closes the pipes in the
                         // normal case; collection is bounded
@@ -389,7 +386,13 @@ impl SandboxExecutor {
                     }
                     std::thread::sleep(Duration::from_millis(30));
                 }
-                Err(e) => return Err(SandboxError::Io(e)),
+                Err(e) => {
+                    // ADR-233: a wait failure is not a
+                    // licence to leave the tree running.
+                    va_core::kill_child_tree(&mut child);
+                    let _ = child.wait();
+                    return Err(SandboxError::Io(e));
+                }
             }
         }
     }
@@ -648,37 +651,6 @@ fn cargo_home() -> Option<PathBuf> {
         std::env::var_os("CARGO_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
-}
-
-/// Kill a timed-out child and, on Unix, its whole process
-/// group (ADR-129): `sh -c "cargo test"` killed alone leaves
-/// cargo and its test binaries running — holding the output
-/// pipes, the target-dir lock, and the CPU — long past the
-/// timeout that was supposed to bound them. Best-effort: the
-/// external `kill` is the std-only route to `killpg`; any
-/// failure falls back to killing the child itself.
-fn kill_child_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        // `--` is load-bearing: without it procps kill parses
-        // `-<pgid>` as a signal spec and the group survives
-        // (wave-44 test: 30 s sleep outlived the timeout).
-        let group = format!("-{}", child.id());
-        // ADR-221: absolute kill only; unresolvable falls
-        // back to killing the child itself below.
-        let killed = std::process::Command::new(va_core::trusted_program("kill"))
-            .args(["-KILL", "--", &group])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-        if killed {
-            return;
-        }
-    }
-    let _ = child.kill();
 }
 
 /// Shared state of one pipe drain (ADR-129): the drain thread

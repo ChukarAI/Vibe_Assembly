@@ -561,6 +561,63 @@ pub fn null_stdio(command: &mut Command) {
         .stderr(std::process::Stdio::null());
 }
 
+/// Put `command` in its own process group on Unix
+/// (ADR-233), so a deadline can kill the whole tree with
+/// [`kill_child_tree`] instead of only the direct child.
+/// Every bounded spawn states this the same way: the gate
+/// (ADR-129), eval checks, `run_bounded`, and doctor's
+/// gate-tool probe, which was the last hand-rolled
+/// deadline missing it — its grandchildren outlived the
+/// stated kill. No-op off Unix, where the deadline kill
+/// reaches the child itself.
+pub fn own_process_group(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+    }
+}
+
+/// Kill a bounded child and, on Unix, its whole process
+/// group (ADR-233; the gate's ADR-129 rule, shared):
+/// `sh -c "cargo test"` killed alone leaves cargo and its
+/// test binaries running — holding the output pipes, the
+/// target-dir lock, and the CPU — long past the timeout
+/// that was supposed to bound them, and a version probe's
+/// backgrounded grandchild wrote on after doctor reported
+/// the tool killed. The child must have been spawned
+/// after [`own_process_group`] for the group to be its
+/// own. Best-effort: the external `kill` is the std-only
+/// route to `killpg`; any failure (including an
+/// unresolvable `kill`, ADR-221) falls back to killing
+/// the child itself.
+pub fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // `--` is load-bearing: without it procps kill
+        // parses `-<pgid>` as a signal spec and the group
+        // survives (wave-44 test: a 30 s sleep outlived
+        // the timeout).
+        let group = format!("-{}", child.id());
+        let killed = Command::new(trusted_program("kill"))
+            .args(["-KILL", "--", &group])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if killed {
+            return;
+        }
+    }
+    let _ = child.kill();
+}
+
 /// Prepare `command` for a non-interactive spawn whose output is captured
 /// through pipes: on Windows, suppress the console window a GUI parent
 /// would otherwise allocate for it. Never use this for a spawn whose
@@ -1117,46 +1174,27 @@ pub fn run_bounded(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    own_process_group(command);
     let mut child = command.spawn()?;
     let out_drain = child.stdout.take().map(|pipe| spawn_drain(pipe, cap));
     let err_drain = child.stderr.take().map(|pipe| spawn_drain(pipe, cap));
     let deadline = std::time::Instant::now() + timeout;
     let (status, timed_out) = loop {
-        match child.try_wait()? {
-            Some(status) => break (Some(status), false),
-            None if std::time::Instant::now() >= deadline => {
-                #[cfg(unix)]
-                {
-                    // `--` is load-bearing: without it procps
-                    // kill parses `-<pgid>` as a signal spec.
-                    let group = format!("-{}", child.id());
-                    // ADR-221: absolute kill only; a planted
-                    // `./kill` must not run at a deadline, and
-                    // an unresolvable kill falls back to
-                    // killing the child itself below.
-                    let killed = Command::new(trusted_program("kill"))
-                        .args(["-KILL", "--", &group])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .map(|status| status.success())
-                        .unwrap_or(false);
-                    if !killed {
-                        let _ = child.kill();
-                    }
-                }
-                #[cfg(not(unix))]
-                let _ = child.kill();
+        match child.try_wait() {
+            Ok(Some(status)) => break (Some(status), false),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                kill_child_tree(&mut child);
                 let _ = child.wait();
                 break (None, true);
             }
-            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => {
+                // ADR-233: a wait failure is not a licence
+                // to leave the tree running.
+                kill_child_tree(&mut child);
+                let _ = child.wait();
+                return Err(error);
+            }
         }
     };
     let (stdout, out_truncated) = out_drain.as_ref().map(collect).unwrap_or_default();

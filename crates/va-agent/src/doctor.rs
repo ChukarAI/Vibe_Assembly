@@ -818,8 +818,10 @@ fn spawn_capped_reader<R: std::io::Read + Send + 'static>(
 /// the scrubbed child environment gate commands run with
 /// (ADR-087/168), so HOME/CARGO_HOME/RUSTUP_HOME/PATH are
 /// the gate's, not this shell's. Bounded by `timeout_ms`;
-/// a tool that outlives the bound is killed, never waited
-/// on. `Ok` carries the version line the tool answered
+/// a tool that outlives the bound is killed with its whole
+/// process group (ADR-233), never waited on, and a
+/// grandchild still holding the pipes after an answered
+/// exit is killed the same way before collection retries. `Ok` carries the version line the tool answered
 /// with; `Err` carries the failure with its remediation —
 /// the ADR-169 did-not-run classifier's, when the output is
 /// one of its measured shapes (broken rustup shim, missing
@@ -855,6 +857,13 @@ fn probe_gate_tool(
     // rustup's own default.
     cmd.env("RUSTUP_AUTO_INSTALL", "0");
     va_core::quiet_command(&mut cmd);
+    // ADR-233: own process group, so the deadline kill
+    // reaches grandchildren too. This probe was the last
+    // hand-rolled deadline killing only the direct child:
+    // a backgrounded grandchild outlived the stated kill,
+    // and one holding the pipes past an answered exit was
+    // read as the tool printing nothing.
+    va_core::own_process_group(&mut cmd);
     // ADR-176 (CI-measured): ETXTBSY is transient — a tool
     // binary being written/replaced (or a just-written script
     // still open in a parallel process) refuses exec for
@@ -890,19 +899,26 @@ fn probe_gate_tool(
     })?;
     let stdout_rx = child.stdout.take().map(spawn_capped_reader);
     let stderr_rx = child.stderr.take().map(spawn_capped_reader);
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(Duration::from_millis(timeout_ms))
+        .unwrap_or_else(|| started + Duration::from_secs(3600));
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    va_core::kill_child_tree(&mut child);
                     let _ = child.wait();
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
+                // ADR-233: a wait failure is not a licence
+                // to leave the tree running.
+                va_core::kill_child_tree(&mut child);
+                let _ = child.wait();
                 return Err(format!(
                     "`{tool}` (gate `{command}`) resolves for gate children at {} but doctor could not wait on `{version_call}` ({e}); {repair}",
                     path.display()
@@ -912,14 +928,38 @@ fn probe_gate_tool(
     };
     // Readers finish when the pipes close. A grandchild that
     // inherited a pipe (npm spawning node) can hold one open
-    // past the child's death, so collection is bounded too;
-    // whatever arrived is what gets classified and stated.
-    let collect = |rx: Option<std::sync::mpsc::Receiver<String>>| -> String {
-        rx.and_then(|rx| rx.recv_timeout(Duration::from_millis(500)).ok())
-            .unwrap_or_default()
+    // past the child's death, so collection is bounded too.
+    // ADR-233: a pipe still held after the grace means a
+    // grandchild of this probe is still alive; a version
+    // probe has no legitimate long-lived offspring, so the
+    // group is killed and collection retried — the reader
+    // then reaches EOF with whatever the tool printed,
+    // instead of the probe reporting an answered tool as
+    // silent and leaving the grandchild running.
+    // One shared grace for both pipes: collecting them
+    // sequentially at 500 ms each gave a grandchild a
+    // full second of life after the tool exited.
+    let collect = |stdout: &mut Option<String>, stderr: &mut Option<String>| {
+        let grace_end = Instant::now() + Duration::from_millis(500);
+        for (slot, rx) in [(stdout, &stdout_rx), (stderr, &stderr_rx)] {
+            if slot.is_none() {
+                if let Some(rx) = rx {
+                    let remaining = grace_end.saturating_duration_since(Instant::now());
+                    *slot = rx.recv_timeout(remaining).ok();
+                }
+            }
+        }
     };
-    let stdout = collect(stdout_rx);
-    let stderr = collect(stderr_rx);
+    let mut stdout = None;
+    let mut stderr = None;
+    collect(&mut stdout, &mut stderr);
+    if stdout.is_none() || stderr.is_none() {
+        va_core::kill_child_tree(&mut child);
+        let _ = child.wait();
+        collect(&mut stdout, &mut stderr);
+    }
+    let stdout = stdout.unwrap_or_default();
+    let stderr = stderr.unwrap_or_default();
     let Some(status) = status else {
         return Err(format!(
             "`{tool}` (gate `{command}`) resolves for gate children at {} but `{version_call}` did not answer within {timeout_ms} ms and was killed; a gate command would hang the same way; {repair}",
@@ -1291,14 +1331,15 @@ fn probe_roles(
     report
 }
 
-/// Run `call` with a hard wall-clock bound. The socket timeouts inside
-/// `chat_completion` bound each phase (connect, write, read-idle), but
-/// a slow-drip upstream can reset the read-idle timer indefinitely;
-/// the probe's promise is that one call never holds doctor longer
-/// than the timeout, so the call runs on a thread and the wait is
-/// bounded here. On timeout the thread is detached — its socket
-/// timeouts still end it once the upstream goes quiet, and process
-/// exit ends it regardless.
+/// Run `call` with a hard wall-clock bound. `chat_completion`
+/// draws from one total exchange budget (ADR-184/231), but
+/// name resolution inside it is the system resolver's
+/// unbounded call and the WinHTTP phases each carry their
+/// own timeout; the probe's promise is that one call never
+/// holds doctor longer than the timeout, so the call runs
+/// on a thread and the wait is bounded here. On timeout the
+/// thread is detached — its own budget still ends it, and
+/// process exit ends it regardless.
 fn call_bounded<T, F>(timeout_ms: u64, call: F) -> Result<T, String>
 where
     T: Send + 'static,
@@ -1789,6 +1830,79 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "probe outlived its bound: {:?}",
             started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_tool_probe_kills_grandchildren_it_spawned() {
+        // ADR-233: the probe was the last hand-rolled
+        // deadline that killed only the direct child. A
+        // tool whose version command backgrounds a
+        // grandchild and then hangs left that grandchild
+        // running past the stated kill (it wrote its marker
+        // a second later); a tool that answered and exited
+        // while its grandchild held the pipes was read as
+        // "printed nothing" because collection gave up
+        // before EOF, and the grandchild still lived. Both
+        // shapes must end with the whole process group
+        // dead and, for the answering tool, its version
+        // line read.
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("va-adr233-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let write_tool = |name: &str, body: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let hung_marker = root.join("hung-grandchild-ran");
+        let hung = write_tool(
+            "cargo-hung-tree",
+            &format!(
+                "#!/bin/sh\n(sleep 1; touch {}) &\nsleep 30\n",
+                hung_marker.display()
+            ),
+        );
+        let failure =
+            probe_gate_tool(&hung, "cargo", "cargo check --all-targets", &root, 300).unwrap_err();
+        assert!(
+            failure.contains("did not answer within 300 ms"),
+            "{failure}"
+        );
+
+        let answered_marker = root.join("answered-grandchild-ran");
+        let answered = write_tool(
+            "cargo-answered-tree",
+            &format!(
+                "#!/bin/sh\necho 'cargo 1.100.0 (fake)'\n(sleep 1; touch {}) &\nexit 0\n",
+                answered_marker.display()
+            ),
+        );
+        let line = probe_gate_tool(
+            &answered,
+            "cargo",
+            "cargo check --all-targets",
+            &root,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(line, "cargo 1.100.0 (fake)");
+
+        // Long enough for either surviving grandchild to
+        // write its marker (1 s after its spawn).
+        std::thread::sleep(Duration::from_millis(1_600));
+        assert!(
+            !hung_marker.exists(),
+            "grandchild of a timed-out probe survived the kill"
+        );
+        assert!(
+            !answered_marker.exists(),
+            "grandchild of an answered probe outlived the probe"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
