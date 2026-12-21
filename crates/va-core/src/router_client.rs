@@ -2014,11 +2014,157 @@ impl SseDecoder {
     }
 }
 
+/// Parse one chunk-size line (ADR-246), without its CRLF:
+/// `1*HEXDIG` then chunk extensions only (`;` token with an
+/// optional token/quoted-string value, BWS around the
+/// separators). The old parser trimmed the line, split on the
+/// first `;`, and let `from_str_radix` accept a leading `+`,
+/// while the decoder stripped every CR anywhere in the line,
+/// so `1\r0`, `+5`, ` 5 `, and `5;ext=<control>` all framed a
+/// body a stricter proxy frames differently (ADR-240 made the
+/// head strict; the body under it stayed loose). A chunk
+/// larger than the whole-response cap refuses at the size
+/// line instead of after megabytes of drip. The line itself
+/// is never echoed: it is hostile input.
+fn parse_chunk_size_line(line: &[u8]) -> Result<usize, String> {
+    let malformed = || "malformed chunk size line".to_string();
+    let mut at = 0usize;
+    let mut size = 0usize;
+    while at < line.len() && line[at].is_ascii_hexdigit() {
+        let digit = (line[at] as char).to_digit(16).ok_or_else(malformed)? as usize;
+        size = size
+            .checked_mul(16)
+            .and_then(|s| s.checked_add(digit))
+            .ok_or_else(malformed)?;
+        if size > MAX_HTTP_RESPONSE_BYTES {
+            return Err("chunk size over response cap".to_string());
+        }
+        at += 1;
+    }
+    if at == 0 {
+        return Err(malformed());
+    }
+    let token_end = |mut at: usize| -> usize {
+        while at < line.len()
+            && (line[at].is_ascii_alphanumeric()
+                || matches!(
+                    line[at],
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                ))
+        {
+            at += 1;
+        }
+        at
+    };
+    let skip_bws = |mut at: usize| -> usize {
+        while at < line.len() && matches!(line[at], b' ' | b'\t') {
+            at += 1;
+        }
+        at
+    };
+    loop {
+        // BWS belongs around an extension separator, never as
+        // trailing padding on the size or the last extension.
+        let before_bws = at;
+        at = skip_bws(at);
+        if at == line.len() {
+            if at == before_bws {
+                return Ok(size);
+            }
+            return Err(malformed());
+        }
+        if line[at] != b';' {
+            return Err(malformed());
+        }
+        at = skip_bws(at + 1);
+        let end = token_end(at);
+        if end == at {
+            return Err(malformed());
+        }
+        at = skip_bws(end);
+        if at < line.len() && line[at] == b'=' {
+            at = skip_bws(at + 1);
+            if at < line.len() && line[at] == b'"' {
+                at += 1;
+                loop {
+                    if at >= line.len() {
+                        return Err(malformed());
+                    }
+                    match line[at] {
+                        b'"' => {
+                            at += 1;
+                            break;
+                        }
+                        b'\\' => {
+                            at += 1;
+                            if at >= line.len()
+                                || !(matches!(line[at], b'\t' | b' ') || line[at] >= 0x21)
+                                || line[at] == 0x7f
+                            {
+                                return Err(malformed());
+                            }
+                            at += 1;
+                        }
+                        b'\t' | 0x20..=0x7e | 0x80..=0xff => at += 1,
+                        _ => return Err(malformed()),
+                    }
+                }
+            } else {
+                let end = token_end(at);
+                if end == at {
+                    return Err(malformed());
+                }
+                at = end;
+            }
+        }
+    }
+}
+
+/// Validate one trailer line (ADR-246), without its CRLF, to
+/// the same grammar ADR-240 applies to head lines: token name,
+/// no space before the colon, no folded or colon-less lines,
+/// no controls. Trailers decide nothing here, but an
+/// unvalidated trailer is where a smuggled second head hides.
+fn validate_trailer_line(line: &[u8]) -> Result<(), String> {
+    let malformed = || "malformed chunk trailer line".to_string();
+    if line.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
+        return Err(malformed());
+    }
+    let colon = line.iter().position(|b| *b == b':').ok_or_else(malformed)?;
+    let name = std::str::from_utf8(&line[..colon]).map_err(|_| malformed())?;
+    if !header_name_ok(name) {
+        return Err(malformed());
+    }
+    if line[colon + 1..]
+        .iter()
+        .any(|b| (*b < 0x20 && *b != b'\t') || *b == 0x7f)
+    {
+        return Err(malformed());
+    }
+    Ok(())
+}
+
 /// Incremental chunked-transfer decoder: the streaming path
 /// cannot wait for the whole body the way `decode_chunked`
 /// does. Feed arbitrary slices; decoded body bytes come back
-/// as they complete. A malformed size line is an error, never
-/// a silent truncation.
+/// as they complete. Framing is strict (ADR-246): CRLF line
+/// endings only, the size-line and trailer grammars above,
+/// and any byte after the terminal chunk refuses instead of
+/// being dropped, so a second response smuggled behind the
+/// first is an error, never invisible.
 #[derive(Debug)]
 pub struct ChunkedDecoder {
     state: ChunkedState,
@@ -2031,7 +2177,8 @@ enum ChunkedState {
     SizeLine(Vec<u8>),
     Data(usize),
     DataEnd(u8),
-    Trailer(Vec<u8>),
+    /// Current trailer line plus total trailer bytes so far.
+    Trailer(Vec<u8>, usize),
     Done,
 }
 
@@ -2058,16 +2205,19 @@ impl ChunkedDecoder {
                     let byte = rest[0];
                     rest = &rest[1..];
                     if byte == b'\n' {
-                        let text = String::from_utf8_lossy(line);
-                        let size_text = text.trim().split(';').next().unwrap_or("");
-                        let size = usize::from_str_radix(size_text, 16)
-                            .map_err(|_| format!("malformed chunk size line: {}", text.trim()))?;
+                        // CRLF only: a bare LF, or a CR anywhere
+                        // but immediately before the LF, refuses
+                        // in the grammar below.
+                        if line.last() != Some(&b'\r') {
+                            return Err("malformed chunk size line".to_string());
+                        }
+                        let size = parse_chunk_size_line(&line[..line.len() - 1])?;
                         self.state = if size == 0 {
-                            ChunkedState::Trailer(Vec::new())
+                            ChunkedState::Trailer(Vec::new(), 0)
                         } else {
                             ChunkedState::Data(size)
                         };
-                    } else if byte != b'\r' {
+                    } else {
                         line.push(byte);
                         if line.len() > 64 {
                             return Err("chunk size line over 64 bytes".to_string());
@@ -2086,8 +2236,10 @@ impl ChunkedDecoder {
                 ChunkedState::DataEnd(seen) => {
                     let byte = rest[0];
                     rest = &rest[1..];
-                    // Expect CRLF; tolerate a bare LF.
-                    if byte == b'\n' {
+                    // CRLF only, exactly as the head (ADR-240):
+                    // a bare LF here frames the next chunk for
+                    // this client and not for a stricter proxy.
+                    if byte == b'\n' && *seen == 1 {
                         self.state = ChunkedState::SizeLine(Vec::new());
                     } else if byte == b'\r' && *seen == 0 {
                         *seen = 1;
@@ -2095,25 +2247,30 @@ impl ChunkedDecoder {
                         return Err("malformed chunk terminator".to_string());
                     }
                 }
-                ChunkedState::Trailer(line) => {
+                ChunkedState::Trailer(line, total) => {
                     let byte = rest[0];
                     rest = &rest[1..];
                     if byte == b'\n' {
-                        if line.is_empty() || line == b"\r" {
+                        if line.last() != Some(&b'\r') {
+                            return Err("malformed chunk trailer line".to_string());
+                        }
+                        if line.len() == 1 {
                             self.state = ChunkedState::Done;
                             self.finished = true;
                         } else {
+                            validate_trailer_line(&line[..line.len() - 1])?;
                             line.clear();
                         }
                     } else {
                         line.push(byte);
-                        if line.len() > 64 * 1024 {
-                            return Err("chunk trailer line over 64 KiB".to_string());
+                        *total += 1;
+                        if line.len() > 64 * 1024 || *total > 64 * 1024 {
+                            return Err("chunk trailers over 64 KiB".to_string());
                         }
                     }
                 }
                 ChunkedState::Done => {
-                    rest = &[];
+                    return Err("malformed HTTP response: bytes after terminal chunk".to_string());
                 }
             }
         }
@@ -5637,5 +5794,76 @@ mod tests {
         )
         .expect("plain content parses");
         assert_eq!(completion.content, "{\"done\":true}");
+    }
+    #[test]
+    fn chunked_framing_ambiguity_fails_closed() {
+        // ADR-246: ADR-240 made the response head strict, but the
+        // chunked body framing under it stayed loose: a CR inside
+        // the size line was silently stripped (`1\r0` read as
+        // 0x10), signs/spaces around the size were trimmed into
+        // acceptance, bare-LF terminators framed chunks, trailer
+        // lines were never validated, and bytes after the
+        // terminal chunk were dropped, so a second response
+        // smuggled behind the first was invisible. Every shape a
+        // stricter proxy would frame differently refuses now.
+        for wire in [
+            &b"1\r0\r\n0123456789abcdef\r\n0\r\n\r\n"[..],
+            b"+5\r\nhello\r\n0\r\n\r\n",
+            b" 5\r\nhello\r\n0\r\n\r\n",
+            b"5 \r\nhello\r\n0\r\n\r\n",
+            b"5\nhello\n0\n\n",
+            b"5\r\nhello\n0\r\n\r\n",
+            b"5\r\nhello\r\n0\n\n",
+            b"5;ext=\x01bad\r\nhello\r\n0\r\n\r\n",
+            b"5;bad ext\r\nhello\r\n0\r\n\r\n",
+            b"5;\r\nhello\r\n0\r\n\r\n",
+            b"5\r\nhello\r\n0\r\nGarbageTrailer\r\n\r\n",
+            b"5\r\nhello\r\n0\r\n X-Folded: 1\r\n\r\n",
+            b"5\r\nhello\r\n0\r\nX-Trailer : 1\r\n\r\n",
+            b"5\r\nhello\r\n0\r\nX-Trailer: \x01\r\n\r\n",
+            b"5\r\nhello\r\n0\r\n\r\nHTTP/1.1 200 OK\r\n\r\n{}",
+            b"5\r\nhello\r\n0\r\n\r\nx",
+            b"1000001\r\nhello\r\n0\r\n\r\n",
+        ] {
+            assert!(
+                decode_chunked(wire).is_err(),
+                "ambiguous chunked body must refuse: {:?}",
+                String::from_utf8_lossy(wire)
+            );
+        }
+        // Bytes arriving after the terminal chunk in a later
+        // feed refuse too, not just in the same buffer.
+        let mut decoder = ChunkedDecoder::new();
+        assert_eq!(decoder.feed(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), b"hello");
+        assert!(decoder.finished);
+        assert!(
+            decoder.feed(b"x").is_err(),
+            "trailing byte after terminal chunk"
+        );
+
+        // Survivors: canonical chunking, extensions (token and
+        // quoted values, BWS around the separators), leading
+        // zeros, and well-formed trailers decode byte-exact,
+        // fed whole or byte by byte.
+        for wire in [
+            &b"5\r\nhello\r\n0\r\n\r\n"[..],
+            b"005;ext=1;flag\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n",
+            b"5 ; ext = \"a b\"\r\nhello\r\n0;done=yes\r\n\r\n",
+            b"A\r\n0123456789\r\n0\r\n\r\n",
+        ] {
+            let expected: &[u8] = if wire.starts_with(b"A") {
+                b"0123456789"
+            } else {
+                b"hello"
+            };
+            assert_eq!(decode_chunked(wire).unwrap(), expected);
+            let mut decoder = ChunkedDecoder::new();
+            let mut out = Vec::new();
+            for byte in wire {
+                out.extend(decoder.feed(&[*byte]).unwrap());
+            }
+            assert_eq!(out, expected);
+            assert!(decoder.finished);
+        }
     }
 }
