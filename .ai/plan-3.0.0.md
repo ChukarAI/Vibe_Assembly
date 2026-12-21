@@ -394,6 +394,14 @@ sync stays labelled beta and the bundle moves as a file.
   producer constants. Slim tools/list 15,509 B, budget 16,000
   (raised, measured). Release notes and this plan current to
   ADR-197.
+- **Wave 113, DONE (ADR-198):** null-as-omitted semantics
+  explicit and consistent, closing the ADR-197 honest limit:
+  top-level null = omitted on every tool (stripped at the
+  boundary), nested null refuses with its exact path unless
+  schema-nullable (only target domain/field_hint), unknown
+  key refuses even carrying null. Slim tools/list 15,542 B,
+  budget 16,000. Release notes and this plan current to
+  ADR-198.
 - **Launch day (owner):** version bump 2.9.0 → 3.0.0, remove
   the DRAFT marker from `.ai/release-notes-v3.0.0.md` (the release
   verify job refuses it), dispatch the Release workflow once as a

@@ -1432,3 +1432,35 @@ fn readme_range_and_default_claims_match_the_producers() {
         "README must not claim there is no token cap"
     );
 }
+
+/// ADR-198: null semantics are stated where a caller forms the
+/// call (initialize instructions + README) and the schema's
+/// nullable set stays exactly the computer-use target's
+/// domain/field_hint, so a new nullable field, or a surface
+/// that stops stating the rule, fails here instead of making a
+/// caller guess whether null means omitted at nested depth.
+#[test]
+fn null_semantics_stated_and_nullable_set_pinned() {
+    let mcp = read("crates/va-agent/src/mcp.rs");
+    let readme = read("README.md");
+    assert!(
+        mcp.contains("A top-level argument given as null counts as omitted; a nested null"),
+        "initialize instructions must state the null rule"
+    );
+    assert!(
+        readme.contains("A top-level argument\ngiven as `null` counts as omitted"),
+        "README must state the null rule"
+    );
+    assert_eq!(
+        mcp.matches("\"type\": \"string\", \"nullable\": true")
+            .count(),
+        2,
+        "only target domain/field_hint may be schema-nullable"
+    );
+    for field in [
+        "\"domain\": { \"type\": \"string\", \"nullable\": true",
+        "\"field_hint\": { \"type\": \"string\", \"nullable\": true",
+    ] {
+        assert!(mcp.contains(field), "nullable field missing: {field}");
+    }
+}

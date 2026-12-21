@@ -583,6 +583,12 @@ and the MCP-first agent binary.
   variants, target fields) in the slim MCP catalog; a typo'd
   key refuses with its exact path instead of being silently
   dropped. No catalog object argument is free-form anymore.
+- **Null semantics explicit (ADR-198):** a top-level MCP
+  argument given as `null` counts as omitted on every tool; a
+  nested `null` refuses with its exact path unless the schema
+  states `nullable` (only the computer-use target's
+  `domain`/`field_hint`), and an unknown argument refuses even
+  when its value is `null`.
 - **Eval baseline** — repeat-3 live baseline, wave 37: 46/48 fixtures
   pass (95.8%) at 30,831 prompt bytes per pass; wave-41 launch audit
   re-ran repeat 3: again **46/48 (96%)**, 34,421 prompt bytes per pass

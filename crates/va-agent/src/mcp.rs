@@ -679,8 +679,8 @@ fn tool_catalog() -> Value {
                         "properties": {
                             "app_name": { "type": "string", "description": "Application name, matched case-insensitively against the allowlist (required when target is given)" },
                             "window_title": { "type": "string", "description": "Active window title (required when target is given; sensitive markers in it force takeover)" },
-                            "domain": { "type": "string", "description": "Domain of the target when it is a web surface (optional, may be null; a named domain outside the domain allowlist is denied)" },
-                            "field_hint": { "type": "string", "description": "Hint about the focused field, e.g. an accessibility label (optional, may be null; sensitive markers in it force takeover)" },
+                            "domain": { "type": "string", "nullable": true, "description": "Domain of the target when it is a web surface (optional, may be null; a named domain outside the domain allowlist is denied)" },
+                            "field_hint": { "type": "string", "nullable": true, "description": "Hint about the focused field, e.g. an accessibility label (optional, may be null; sensitive markers in it force takeover)" },
                             "is_password_or_payment": { "type": "boolean", "description": "True when the focused field is a password or payment field (required when target is given; true always requires human takeover)" }
                         },
                         "required": ["app_name", "window_title", "is_password_or_payment"],
@@ -832,8 +832,21 @@ fn tool_catalog() -> Value {
 /// `invalid_models_timeout`, `confirmation_required`) a caller
 /// switches on, and a generic -32602 would erase it. Unknown
 /// tools skip this (they
-/// earn the unknown-tool error). `null` counts as omitted,
-/// matching how handlers read optional arguments.
+/// earn the unknown-tool error). Null semantics (ADR-198): a
+/// top-level argument given as `null` counts as omitted (the
+/// boundary strips it before any handler runs, so every handler
+/// reads it the same way), but a nested `null` — inside an
+/// object argument, a map value, or an array item — refuses
+/// here with its exact path, exactly like a wrong type, unless
+/// the schema states `"nullable": true` (only the computer-use
+/// target's `domain`/`field_hint`). Before this, a nested null
+/// slipped past the validator and reached whichever handler
+/// happened to parse that shape, so `limits.max_steps: null`
+/// and `roles.code.model: null` refused in handler prose with
+/// no dotted path while `target.app_name: null` read as a
+/// missing required field only by accident of its parser, and
+/// an unknown key carrying `null` bypassed key closure
+/// entirely — a typo the caller never heard about.
 fn validate_tool_args(name: &str, args: &Value) -> Result<(), Value> {
     let catalog = tool_catalog();
     let Some(entry) = catalog
@@ -865,10 +878,19 @@ fn validate_arg_value(
     value: &Value,
     depth: usize,
 ) -> Result<(), Value> {
-    if value.is_null() {
-        return Ok(());
-    }
     let refuse = |message: String| json!({ "code": -32602, "message": message });
+    if value.is_null() {
+        // ADR-198: depth 0 is the arguments object, 1 a
+        // top-level argument (null = omitted, stripped at the
+        // boundary); deeper is nested, where null refuses with
+        // its exact path unless the schema states nullable.
+        if depth <= 1 || spec["nullable"].as_bool() == Some(true) {
+            return Ok(());
+        }
+        return Err(refuse(format!(
+            "argument `{path}` for {name} must not be null (omit it instead)"
+        )));
+    }
     if let Some(want) = spec["type"].as_str() {
         let ok = match want {
             "string" => value.is_string(),
@@ -1015,17 +1037,23 @@ fn validate_arg_value(
                     )?;
                 }
             } else if let Some(item_type) = item_spec["type"].as_str() {
-                let bad = items.iter().any(|item| match item_type {
-                    "string" => !item.is_string(),
-                    "integer" => item.as_u64().is_none(),
-                    "boolean" => !item.is_boolean(),
-                    "object" => !item.is_object(),
-                    _ => false,
-                });
-                if bad {
-                    return Err(refuse(format!(
-                        "argument `{path}` for {name} must be an array of {item_type}"
-                    )));
+                // ADR-198: name the exact item, so a null (or
+                // wrong-typed) entry points at `files_touched[1]`,
+                // not at the whole array the caller then guesses
+                // inside.
+                for (idx, item) in items.iter().enumerate() {
+                    let bad = match item_type {
+                        "string" => !item.is_string(),
+                        "integer" => item.as_u64().is_none(),
+                        "boolean" => !item.is_boolean(),
+                        "object" => !item.is_object(),
+                        _ => false,
+                    };
+                    if bad {
+                        return Err(refuse(format!(
+                            "argument `{path}[{idx}]` for {name} must be of type {item_type} (the array is {item_type} items; null is not an item, omit it)"
+                        )));
+                    }
                 }
             }
         }
@@ -1045,9 +1073,10 @@ fn validate_arg_value(
             }
         }
         for (key, child) in given {
-            if child.is_null() {
-                continue;
-            }
+            // ADR-198: no null skip here — key closure below
+            // must fire for an unknown key even when its value
+            // is null, and the recursion decides whether a
+            // known key may be null at this depth.
             let child_path = if path.is_empty() {
                 key.clone()
             } else {
@@ -1096,6 +1125,13 @@ fn validate_arg_value(
                         known.join(", ")
                     )
                 }));
+            } else if child.is_null() && depth >= 1 {
+                // ADR-198: a nested null under a schema that
+                // states no shape for it still refuses with its
+                // exact path instead of reaching a handler.
+                return Err(refuse(format!(
+                    "argument `{child_path}` for {name} must not be null (omit it instead)"
+                )));
             }
             // No properties and no additionalProperties rule: a
             // free-form map value (`role_models.<role>` is a
@@ -1289,7 +1325,7 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
                 "name": "vibe-assembly",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "tools/list is a slim catalog (name, one-line summary, schema shape with machine-readable minimum/maximum/default where an argument has them): before the first use of a tool, or whenever a summary leaves any doubt about arguments, ranges, defaults, or side effects, call vibe_assembly_tool_detail with its name for the full description instead of guessing. Tools whose summary ends in [workspace] (plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Unmarked tools work anywhere. On any error, switch on data.next_action when present instead of parsing prose."
+            "instructions": "tools/list is a slim catalog (name, one-line summary, schema shape with machine-readable minimum/maximum/default where an argument has them): before the first use of a tool, or whenever a summary leaves any doubt about arguments, ranges, defaults, or side effects, call vibe_assembly_tool_detail with its name for the full description instead of guessing. Tools whose summary ends in [workspace] (plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Unmarked tools work anywhere. A top-level argument given as null counts as omitted; a nested null (inside an object, map, or array argument) refuses with its exact path unless the schema states nullable, so omit nested fields instead of nulling them. On any error, switch on data.next_action when present instead of parsing prose."
         })),
         "notifications/initialized" => return None,
         "tools/list" => Ok(json!({ "tools": slim_tool_catalog() })),
@@ -1815,6 +1851,29 @@ fn load_mcp_session(session_path: &Path) -> Result<Session, Value> {
 
 fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> {
     validate_tool_args(name, args)?;
+    // ADR-198: a top-level argument given as null counts as
+    // omitted — strip it here, once, so every handler reads it
+    // that way. Before this, handlers that matched `Some(v)`
+    // (max_tokens, models_timeout_ms, probe, target, …)
+    // refused a top-level null while `and_then` handlers read
+    // it as omitted, so the same call shape meant two things
+    // depending on which tool received it. Nested nulls never
+    // reach here: the validator refuses them with their exact
+    // path (except schema-nullable target domain/field_hint,
+    // whose parser already reads null as absent).
+    let stripped;
+    let args = match args.as_object() {
+        Some(obj) if obj.values().any(|v| v.is_null()) => {
+            stripped = Value::Object(
+                obj.iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
+            &stripped
+        }
+        _ => args,
+    };
     // ADR-165: discover per call, so `init .` while the server
     // runs is picked up on the next call; a bound tool outside a
     // workspace refuses before touching anything.
@@ -6296,6 +6355,192 @@ mod tests {
         let body: Value = serde_json::from_str(text).unwrap();
         assert_eq!(body["verdict"], "allowed", "{body}");
         assert_eq!(body["executed"], 9, "{body}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ADR-198: null semantics are explicit and consistent. A
+    /// top-level argument given as null counts as omitted on
+    /// every tool (stripped at the boundary); a nested null
+    /// refuses in the validator with its exact path instead of
+    /// reaching whichever handler parses that shape, unless the
+    /// schema states `"nullable": true`. An unknown key refuses
+    /// even when its value is null.
+    #[test]
+    fn mcp_null_semantics_are_explicit_and_consistent() {
+        let root = mcp_temp_root("null-semantics");
+        let refusals: Vec<(&str, Value, &str)> = vec![
+            // Nested object fields, required and optional alike.
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "limits": {"max_steps": null}}),
+                "limits.max_steps",
+            ),
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "roles": {"code": {"model": null}}}),
+                "roles.code.model",
+            ),
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "roles": {"code": {"model": "m", "effort": null}}}),
+                "roles.code.effort",
+            ),
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "roles": {"code": {"model": "m", "tools": {"patch": null}}}}),
+                "roles.code.tools.patch",
+            ),
+            // Map values and map entries themselves.
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "t", "role_models": {"code": null}}),
+                "role_models.code",
+            ),
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "roles": {"code": null}}),
+                "roles.code",
+            ),
+            // Array items, rich and plain alike.
+            (
+                "vibe_assembly_plan",
+                json!({"action": "create", "steps": [{"role": null, "task": "t"}]}),
+                "steps[0].role",
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "create", "steps": [null]}),
+                "steps[0]",
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "step", "plan_id": "plan-x", "files_touched": ["a.rs", null]}),
+                "files_touched[1]",
+            ),
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "roles": {"code": {"model": "m", "fallbacks": [null]}}}),
+                "roles.code.fallbacks[0]",
+            ),
+            // Discriminated items and their required fields.
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [{"type": "click", "button": null, "x": 1, "y": 2}]}),
+                "actions[0].button",
+            ),
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [null]}),
+                "actions[0]",
+            ),
+            (
+                "vibe_assembly_computer_use_dry_run",
+                json!({"actions": [{"type": "screenshot"}],
+                       "target": {"app_name": null, "window_title": "Doc",
+                                  "is_password_or_payment": false}}),
+                "target.app_name",
+            ),
+            (
+                "vibe_assembly_tournament_step",
+                json!({"candidates": [{"id": null, "description": "d", "patches": []}]}),
+                "candidates[0].id",
+            ),
+            // An unknown key refuses even carrying null, at top
+            // level and nested: null never bypasses key closure.
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "t", "offline_mok": null}),
+                "offline_mok",
+            ),
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "set", "limits": {"max_step": null}}),
+                "limits.max_step",
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "t", "role_models": {"cod": null}}),
+                "role_models.cod",
+            ),
+        ];
+        for (tool, args, path) in refusals {
+            let resp = call_tool(&root, tool, args);
+            assert_eq!(resp["error"]["code"], -32602, "{path}: {resp}");
+            let message = resp["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(path),
+                "refusal must name {path}: {message}"
+            );
+        }
+        // No refused set wrote the role map.
+        assert!(
+            !root.join(".ai").join("agent_roles.json").exists(),
+            "refused nested nulls must not write the role map"
+        );
+        // Top-level null counts as omitted, uniformly: a
+        // Some(v)-matching handler (doctor probe/local_offer,
+        // computer-use target/approved) and an and_then handler
+        // read it the same way.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_agent_doctor",
+            json!({"probe": null, "local_offer": null, "models_timeout_ms": null}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_computer_use_dry_run",
+            json!({"actions": [{"type": "screenshot"}], "target": null, "approved": null}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_agent_roles",
+            json!({"action": "get", "roles": null, "limits": null}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        // The two schema-nullable nested fields accept null as
+        // absent, and they are the only nullable fields in the
+        // catalog, so a new one is a deliberate schema change.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_computer_use_dry_run",
+            json!({"actions": [{"type": "screenshot"}],
+                   "target": {"app_name": "TestApp", "window_title": "Doc",
+                              "domain": null, "field_hint": null,
+                              "is_password_or_payment": false},
+                   "approved": true, "allowed_apps": ["TestApp"]}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        fn nullable_paths(value: &Value, path: &str, out: &mut Vec<String>) {
+            match value {
+                Value::Object(map) => {
+                    if map.get("nullable").and_then(|v| v.as_bool()) == Some(true) {
+                        out.push(path.to_string());
+                    }
+                    for (key, child) in map {
+                        nullable_paths(child, &format!("{path}.{key}"), out);
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        nullable_paths(item, path, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut nullable = Vec::new();
+        nullable_paths(&tool_catalog(), "", &mut nullable);
+        nullable.sort();
+        assert_eq!(
+            nullable,
+            vec![
+                ".inputSchema.properties.target.properties.domain".to_string(),
+                ".inputSchema.properties.target.properties.field_hint".to_string(),
+            ],
+            "only target domain/field_hint may be schema-nullable"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1287 tests in the workspace (1285 passing locally; the 2
+**Current status:** 1290 tests in the workspace (1288 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -864,7 +864,11 @@ The same surface exists as 26 MCP tools over stdio (`vibe-assembly-agent` with
 no args, or `vibe-assembly mcp`); `tools/list` is a slim catalog (schema shape with machine-readable
 `minimum`/`maximum`/`default` kept, prose descriptions stripped) and
 `vibe_assembly_tool_detail` loads any tool's full description on demand
-(ADR-166) instead of guessing argument semantics:
+(ADR-166) instead of guessing argument semantics. A top-level argument
+given as `null` counts as omitted; a nested `null` (inside an object, map,
+or array argument) refuses with its exact path unless the schema states
+`nullable` (only the computer-use target's `domain`/`field_hint`), and an
+unknown argument refuses even when its value is `null`:
 `vibe_assembly_agent_roles` (get / validate / set), `vibe_assembly_router_models`,
 `vibe_assembly_recommend_models`, `vibe_assembly_run_task` (with
 `stream_events: true` it emits `notifications/message` lines as the run
@@ -1063,7 +1067,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1287 tests (1285 passing locally; 2 pre-existing sandbox
+Current workspace: **1290 tests (1288 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
