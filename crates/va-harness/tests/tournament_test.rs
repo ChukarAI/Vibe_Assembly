@@ -288,3 +288,62 @@ fn cumulative_patches_to_one_file_are_what_verification_judges() {
     assert!(final_content.contains("20"), "{final_content}");
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn duplicate_and_reordered_lines_are_judged_and_counted() {
+    // ADR-311: the tournament diff was set-based, so a second
+    // copy of an existing production `unwrap()` line was never
+    // shown to the judge, and swapping two statements stated
+    // zero churn and won on minimality it never had.
+    let (repo, mut session) = setup_tournament_test_repo("dup-reorder");
+    std::fs::write(
+        repo.join("lib.rs"),
+        "pub fn f(x: Option<i32>) -> i32 {\n    let a = x.unwrap();\n    let b = a + 1;\n    b\n}\n",
+    )
+    .unwrap();
+    let content = std::fs::read_to_string(repo.join("lib.rs")).unwrap();
+    let target = segment_blocks(&content)[0].hash;
+    let candidate = |id: &str, text: &str, cost: u64| CandidatePatch {
+        id: id.into(),
+        description: id.into(),
+        patches: vec![(PathBuf::from("lib.rs"), PatchOp::new(target, text))],
+        cost_micros: cost,
+        latency_ms: 1,
+    };
+    let candidates = vec![
+        candidate(
+            "duplicate-unwrap",
+            "pub fn f(x: Option<i32>) -> i32 {\n    let a = x.unwrap();\n    let a = x.unwrap();\n    let b = a + 1;\n    b\n}",
+            500,
+        ),
+        candidate(
+            "reorder",
+            "pub fn f(x: Option<i32>) -> i32 {\n    let b = a + 1;\n    let a = x.unwrap();\n    b\n}",
+            999,
+        ),
+        candidate(
+            "clean",
+            "pub fn f(x: Option<i32>) -> i32 {\n    let a = x.unwrap();\n    let b = a + 2;\n    b\n}",
+            1,
+        ),
+    ];
+    let mut tournament = SpeculativeTournament::new(&repo);
+    let outcome = tournament.run(&mut session, &candidates).unwrap();
+    let duplicate = outcome
+        .evaluations
+        .iter()
+        .find(|e| e.candidate_id == "duplicate-unwrap")
+        .unwrap();
+    assert!(
+        duplicate.disqualified && !duplicate.judge_passed,
+        "duplicate unwrap must reach the judge: {duplicate:?}"
+    );
+    let reorder = outcome
+        .evaluations
+        .iter()
+        .find(|e| e.candidate_id == "reorder")
+        .unwrap();
+    assert_eq!(reorder.lines_churn, 2, "reorder churn: {reorder:?}");
+    assert_eq!(outcome.winner_id.as_deref(), Some("clean"));
+    let _ = std::fs::remove_dir_all(&repo);
+}

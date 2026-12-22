@@ -232,15 +232,18 @@ impl SpeculativeTournament {
             }
 
             let mut diff_lines = Vec::new();
+            let mut line_numbers = Vec::new();
             for (rel_path, (original, final_content)) in &files {
-                diff_lines.extend(compute_simple_diff(rel_path, original, final_content));
+                for (line, lineno) in compute_diff(rel_path, original, final_content) {
+                    diff_lines.push(line);
+                    line_numbers.push(lineno);
+                }
             }
             eval.lines_churn = diff_lines
                 .iter()
                 .filter(|l| l.marker == '+' || l.marker == '-')
                 .count();
 
-            let line_numbers: Vec<usize> = (1..=diff_lines.len()).collect();
             match self.judge.review(&diff_lines, &line_numbers) {
                 Verdict::Pass => {
                     eval.judge_passed = true;
@@ -576,32 +579,49 @@ impl TournamentScorer {
     }
 }
 
-fn compute_simple_diff(rel_path: &Path, before: &str, after: &str) -> Vec<DiffLine> {
-    // Set-based (ADR-184): the old `contains` scan was
-    // quadratic in file lines, so a large target file made
-    // judging itself the hang.
-    let before_lines: Vec<&str> = before.lines().collect();
-    let after_lines: Vec<&str> = after.lines().collect();
-    let before_set: HashSet<&str> = before_lines.iter().copied().collect();
-    let after_set: HashSet<&str> = after_lines.iter().copied().collect();
+/// Order-aware line diff for judging and churn (ADR-311),
+/// reusing the run-diff LCS (`agent_runs::diff_ops`, capped
+/// with a whole-block-replace fallback). The previous
+/// set-based diff never showed the judge a second copy of an
+/// existing line (a duplicated production `unwrap()` or a
+/// removed duplicate assertion was invisible) and stated
+/// zero churn for a pure reorder, so such a candidate won on
+/// minimality it never had. Line equality includes the line
+/// ending, so a final-newline-only change is judged and
+/// counted too; the rendered text strips the ending. Each
+/// line carries its real 1-based number (old file for
+/// removals, new file for additions), not its diff position.
+fn compute_diff(rel_path: &Path, before: &str, after: &str) -> Vec<(DiffLine, usize)> {
+    use crate::agent_runs::DiffOp;
+    let before_lines: Vec<&str> = before.split_inclusive('\n').collect();
+    let after_lines: Vec<&str> = after.split_inclusive('\n').collect();
     let path_str = crate::display_rel_path(rel_path);
+    let text_of = |line: &str| {
+        line.strip_suffix('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .unwrap_or(line)
+            .to_string()
+    };
     let mut lines = Vec::new();
-    for b in &before_lines {
-        if !after_set.contains(b) {
-            lines.push(DiffLine {
-                marker: '-',
-                path: path_str.clone(),
-                text: b.to_string(),
-            });
-        }
-    }
-    for a in &after_lines {
-        if !before_set.contains(a) {
-            lines.push(DiffLine {
-                marker: '+',
-                path: path_str.clone(),
-                text: a.to_string(),
-            });
+    for op in crate::agent_runs::diff_ops(&before_lines, &after_lines) {
+        match op {
+            DiffOp::Equal(..) => {}
+            DiffOp::Delete(b, _) => lines.push((
+                DiffLine {
+                    marker: '-',
+                    path: path_str.clone(),
+                    text: text_of(before_lines[b]),
+                },
+                b + 1,
+            )),
+            DiffOp::Insert(_, a) => lines.push((
+                DiffLine {
+                    marker: '+',
+                    path: path_str.clone(),
+                    text: text_of(after_lines[a]),
+                },
+                a + 1,
+            )),
         }
     }
     lines

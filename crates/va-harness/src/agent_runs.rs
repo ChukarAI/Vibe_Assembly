@@ -1087,7 +1087,7 @@ pub fn run_diff(root: &Path, run_id: &str) -> Result<RunDiff, AgentError> {
 /// One diff operation with the before/after line cursors at its
 /// position, so hunk headers need no second pass.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DiffOp {
+pub(crate) enum DiffOp {
     Equal(usize, usize),
     Delete(usize, usize),
     Insert(usize, usize),
@@ -1169,7 +1169,7 @@ fn unified_diff(path: &str, before: &str, after: &str, deleted: bool) -> String 
 /// line-count product exceeds the cap falls back to a whole-block
 /// replace (every old line deleted, every new line inserted) —
 /// still a valid unified diff, just without inner context.
-fn diff_ops(before: &[&str], after: &[&str]) -> Vec<DiffOp> {
+pub(crate) fn diff_ops(before: &[&str], after: &[&str]) -> Vec<DiffOp> {
     let mut ops = Vec::new();
     let mut prefix = 0;
     while prefix < before.len() && prefix < after.len() && before[prefix] == after[prefix] {
