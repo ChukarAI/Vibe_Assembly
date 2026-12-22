@@ -2931,3 +2931,9 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** The event-log loader aggregated any hand-edited slice receipt, so a forged receipt claiming measured $0 for unpriced calls stated a measured zero in the summary when no ModelCall events stood beside it, breaking the ADR-143 rule that unknown cost is never $0; gate trees, outcomes, splits, and quota signals were likewise read as stated.
 - **Decision:** One `validate_receipt_shape` boundary for event-log load (incoherent lines skipped and counted) and append (never persisted) refuses cost/outcome/gate/split/quota disagreement naming it, with cost_state held to the accumulator's own derivation and unknown fields denied.
 - **Consequence:** Honest accumulator receipts validate unchanged, including the legacy pre-split shape and a done_verified without a tree hash; a coherent forgery still loads, since shape binds coherence, not authorship.
+## [ADR-306] Experience entries must state one coherent lesson
+- **Date:** 2026-12-22
+- **Status:** Implemented (wave 221, unreleased)
+- **Context:** EXPERIENCE.md is an input to every future prompt, but parse last-won duplicate fields, counted entries with no lesson/signature/kind, loaded bogus kinds and impossible dates, and a field carrying a newline forged a second entry on round-trip.
+- **Decision:** One `validate_experience_entry_shape` boundary for parse (incoherent entries drop whole) and record (refuses, writing nothing) requires each structured field exactly once, no unknown structured fields, kind invariant/domain, a real YYYY-MM-DD date, and single-line unpadded non-blank fields free of the heading/backtick separators they are rendered inside.
+- **Consequence:** Honest writer entries round-trip unchanged; a coherent forged entry still loads, since the file is operator-owned history and shape binds coherence, not authorship.
