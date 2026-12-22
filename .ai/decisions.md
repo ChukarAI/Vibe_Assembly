@@ -2918,3 +2918,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** A baseline excludes gate failures, but the cache loader rewrote any stored source to `cache` and reused its exclusions, and the run record persisted any source/shape for a resume segment to inherit verbatim; a seeded `off`/`skipped`/`config` baseline beside failing tests or signatures excluded failures nobody proved pre-existing.
 - **Decision:** One `validate_gate_baseline_shape` boundary for cache load/store and run-record validation refuses source/exclusion disagreement naming it: cache holds only captured, records only captured/cache, off/skipped exclude nothing, config carries only declared names, captured/cache/resumed carry the sha256 workspace fingerprint and capture-shaped names, fingerprints, and signatures; unknown fields are denied and store persists only a coherent captured baseline.
 - **Consequence:** Honest captured/cache/config/off/skipped/resumed writer shapes validate unchanged; an incoherent cache is a stated recapture and an incoherent record refuses.
+
+## [ADR-304] Live-envelope alias copies must agree
+- **Date:** 2026-12-22
+- **Status:** Implemented (wave 219, unreleased)
+- **Context:** Legacy aliases (file/path/filename, target_hash/block_hash/hash, replacement/content/text) state one fact, but strict decoding accepted them all and the planner silently kept the first copy by precedence; a null or malformed first copy even shadowed a readable alias, so a patch, read, rewrite, or plan target could act on a file, hash, or replacement the reply also contradicted.
+- **Decision:** `check_envelope` refuses alias copies present and disagreeing, naming the group and the one sanctioned next move (state only one), through the existing denial re-prompt; an extracted conflicting envelope poisons the reply like a duplicate key (ADR-242), and a conflicting closing-repair competitor is ambiguous, never keep-the-first.
+- **Consequence:** Agreeing copies, each alias alone, and empty optional placeholders repair removes parse unchanged. Not live-model-proven: no Router completion was run for this wave.

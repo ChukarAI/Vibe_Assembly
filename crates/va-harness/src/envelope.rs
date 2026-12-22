@@ -49,6 +49,16 @@
 //!   (re-emit with only known fields); the planner spends one
 //!   denial re-prompt on it, then stops as `envelope_rejected`.
 //!
+//! Conflicting legacy-alias copies refuse (ADR-304): file/path/
+//! filename, target_hash/block_hash/hash, and replacement/content/
+//! text state one fact, so copies present and disagreeing are a
+//! structured rejection naming the group instead of the planner's
+//! silent first-copy precedence (a null or malformed first copy
+//! even shadowed a readable alias). Agreeing copies and each alias
+//! alone parse as before, and an extracted conflicting envelope
+//! poisons the reply like a duplicate key, never discarded past a
+//! trailing bare `done` marker.
+//!
 //! Duplicate object keys anywhere in a live envelope refuse
 //! (ADR-242): `serde_json` keeps the last copy, so a repeated
 //! `patches`/`done`/patch-item field silently discarded the
@@ -458,7 +468,14 @@ pub fn parse_envelope_reply(kind: EnvelopeKind, text: &str) -> ReplyParse {
         // exactly as sent.
         let mut judged = value.clone();
         repair_envelope(kind, &mut judged);
-        if check_envelope(kind, &judged).is_err() {
+        if let Err(rejection) = check_envelope(kind, &judged) {
+            // ADR-304: an alias-conflicting envelope is the
+            // action the model sent, not a prose example;
+            // discarding it would let a trailing bare `done`
+            // marker win. Poison exactly like a duplicate key.
+            if rejection.alias_conflict.is_some() {
+                return ReplyParse::Unparseable;
+            }
             discarded_objects += 1;
             continue;
         }
@@ -542,10 +559,10 @@ pub fn parse_envelope_reply(kind: EnvelopeKind, text: &str) -> ReplyParse {
                 return ReplyParse::Unparseable;
             }
         }
-        // ADR-242: a duplicate-key envelope trailing the
-        // retained candidate is a competing envelope whose
-        // fields already lost a copy; never keep the first.
-        ClosingRepairOutcome::AmbiguousDuplicate => {
+        // ADR-242/304: a duplicate-key or alias-conflicting
+        // envelope trailing the retained candidate is a
+        // competing envelope; never keep the first.
+        ClosingRepairOutcome::Ambiguous => {
             return ReplyParse::Unparseable;
         }
         ClosingRepairOutcome::None => {}
@@ -590,9 +607,10 @@ struct ClosingRepair {
 enum ClosingRepairOutcome {
     Repaired(ClosingRepair),
     /// The repair-parseable envelope carries duplicate keys
-    /// (ADR-242) and passes strict candidacy: ambiguous, never
-    /// a silent keep-the-first or discard-as-prose guess.
-    AmbiguousDuplicate,
+    /// (ADR-242) or conflicting alias copies (ADR-304):
+    /// ambiguous, never a silent keep-the-first or
+    /// discard-as-prose guess.
+    Ambiguous,
     None,
 }
 
@@ -676,11 +694,16 @@ fn closing_repair_candidate(
     };
     let mut judged = value.clone();
     repair_envelope(kind, &mut judged);
-    if check_envelope(kind, &judged).is_err() {
+    if let Err(rejection) = check_envelope(kind, &judged) {
+        // ADR-304: a conflicting trailing envelope competes;
+        // it is never discarded past the retained candidate.
+        if rejection.alias_conflict.is_some() {
+            return ClosingRepairOutcome::Ambiguous;
+        }
         return ClosingRepairOutcome::None;
     }
     if has_duplicate_keys(&repaired_text) {
-        return ClosingRepairOutcome::AmbiguousDuplicate;
+        return ClosingRepairOutcome::Ambiguous;
     }
     ClosingRepairOutcome::Repaired(ClosingRepair {
         value,
@@ -1006,12 +1029,30 @@ fn repair_value(slot: &mut Value, spec: &FieldSpec, path: &str, repairs: &mut Ve
 pub struct EnvelopeRejection {
     pub field: String,
     pub known: Vec<&'static str>,
+    /// ADR-304: the alias group whose copies disagree, when
+    /// the rejection is a conflict rather than an unknown
+    /// field. Extraction poisons on it (below): a conflicting
+    /// envelope is the action the model sent, never prose to
+    /// discard past a trailing bare `done` marker.
+    pub alias_conflict: Option<Vec<&'static str>>,
 }
 
 impl EnvelopeRejection {
     /// The denial-with-hint detail: what was rejected and the
     /// one sanctioned next move.
     pub fn detail(&self) -> String {
+        if let Some(group) = &self.alias_conflict {
+            return format!(
+                "conflicting alias copies at `{}` ({} state one fact and disagree); \
+                 re-emit and state only one of them",
+                self.field,
+                group
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            );
+        }
         format!(
             "unknown field `{}`; re-emit with only known fields: {}",
             self.field,
@@ -1038,11 +1079,57 @@ pub fn check_envelope(kind: EnvelopeKind, value: &Value) -> Result<(), EnvelopeR
     Ok(())
 }
 
+/// Legacy alias groups (ADR-304): names stating one fact,
+/// in the planner's precedence order. A group applies at a
+/// level only through the names that level's schema carries
+/// (a Boss target states file/path and block_hash/hash; a
+/// patch states the full trios).
+const ALIAS_GROUPS: &[&[&str]] = &[
+    &["file", "path", "filename"],
+    &["target_hash", "block_hash", "hash"],
+    &["replacement", "content", "text"],
+];
+
 fn check_fields(
     map: &serde_json::Map<String, Value>,
     specs: &[FieldSpec],
     prefix: &str,
 ) -> Result<(), EnvelopeRejection> {
+    // ADR-304: alias copies present and disagreeing refuse
+    // whole instead of the planner's silent precedence
+    // picking the first copy (a null or malformed first copy
+    // even shadowed a readable alias). Exact agreement and
+    // a single alias parse as before; repair has already
+    // removed empty optional placeholders, so an empty
+    // optional alias beside a stated one never reaches here.
+    for group in ALIAS_GROUPS {
+        let present: Vec<&&str> = group
+            .iter()
+            .filter(|name| specs.iter().any(|s| s.name == **name) && map.contains_key(**name))
+            .collect();
+        if present.len() < 2 {
+            continue;
+        }
+        let first = &map[*present[0]];
+        if let Some(conflicting) = present[1..].iter().find(|name| &map[***name] != first) {
+            let field = if prefix.is_empty() {
+                (*conflicting).to_string()
+            } else {
+                format!("{prefix}.{conflicting}")
+            };
+            return Err(EnvelopeRejection {
+                field,
+                known: specs.iter().map(|s| s.name).collect(),
+                alias_conflict: Some(
+                    group
+                        .iter()
+                        .filter(|name| specs.iter().any(|s| s.name == **name))
+                        .copied()
+                        .collect(),
+                ),
+            });
+        }
+    }
     for (key, slot) in map {
         let path = if prefix.is_empty() {
             key.clone()
@@ -1053,6 +1140,7 @@ fn check_fields(
             return Err(EnvelopeRejection {
                 field: path,
                 known: specs.iter().map(|s| s.name).collect(),
+                alias_conflict: None,
             });
         };
         match slot {
@@ -1837,6 +1925,100 @@ mod tests {
             repair_value(&mut slot, &spec, "count", &mut repairs);
             assert!(repairs.is_empty(), "{bad:?} must not coerce");
             assert_eq!(slot, json!(bad));
+        }
+    }
+
+    #[test]
+    fn conflicting_alias_copies_fail_closed() {
+        // ADR-304: legacy aliases state one fact two ways.
+        // The planner's silent precedence (file over path over
+        // filename, target_hash over block_hash over hash,
+        // replacement over content over text) patched, read,
+        // or targeted the first copy while the reply also
+        // stated another; a null or malformed first copy
+        // shadowed a readable alias entirely. Copies present
+        // and disagreeing refuse whole, naming the group;
+        // copies agreeing and each alias alone parse as before.
+        let conflicts: &[(EnvelopeKind, Value, &str)] = &[
+            (
+                EnvelopeKind::BossPlan,
+                json!({"targets":[{"file":"src/a.rs","path":"src/b.rs"}],"done":false}),
+                "targets[0].path",
+            ),
+            (
+                EnvelopeKind::BossPlan,
+                json!({"targets":[{"file":"src/a.rs","block_hash":null,"hash":"1A2B"}],"done":false}),
+                "targets[0].hash",
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                json!({"patches":[{"file":"src/a.rs","filename":"src/b.rs","target_hash":"1A2B","replacement":"x"}],"done":false}),
+                "patches[0].filename",
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                json!({"patches":[{"file":"src/a.rs","target_hash":"1A2B","hash":"3C4D","replacement":"x"}],"done":false}),
+                "patches[0].hash",
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                json!({"patches":[{"file":"src/a.rs","target_hash":"1A2B","replacement":"x","text":"y"}],"done":false}),
+                "patches[0].text",
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                json!({"read":{"file":7,"path":"src/a.rs"},"done":false}),
+                "read.path",
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                json!({"rewrite":{"file":"src/a.rs","content":"x","replacement":"y"},"done":false}),
+                "rewrite.content",
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                json!({"hashline":[{"file":"src/a.rs","start":"2#AB34","replacement":"x","content":"y"}],"done":false}),
+                "hashline[0].content",
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                json!({"file":"src/a.rs","path":"src/b.rs","hash":"1A2B","content":"x","done":false}),
+                "path",
+            ),
+        ];
+        for (kind, value, field) in conflicts {
+            let rejection = check_envelope(*kind, value).unwrap_err();
+            assert_eq!(&rejection.field, field, "{value}");
+            assert!(
+                rejection.detail().contains("state only one"),
+                "{}",
+                rejection.detail()
+            );
+        }
+        // An extracted conflicting envelope poisons the reply:
+        // discarding it as prose would let a trailing bare
+        // done marker win over the action the model sent.
+        let reply = "here: {\"patches\":[{\"file\":\"src/a.rs\",\"path\":\"src/b.rs\",\"target_hash\":\"1A2B\",\"replacement\":\"x\"}],\"done\":false} {\"done\":true}";
+        assert_eq!(
+            parse_envelope_reply(EnvelopeKind::CodePatch, reply),
+            ReplyParse::Unparseable
+        );
+        // Agreeing copies and single aliases survive.
+        for (kind, value) in [
+            (
+                EnvelopeKind::BossPlan,
+                json!({"targets":[{"file":"src/a.rs","path":"src/a.rs","block_hash":"1A2B","hash":"1A2B"}],"done":false}),
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                json!({"patches":[{"path":"src/a.rs","hash":"1A2B","text":"x"}],"done":false}),
+            ),
+            (
+                EnvelopeKind::CodePatch,
+                json!({"rewrite":{"filename":"src/a.rs","content":"x","text":"x"},"done":false}),
+            ),
+        ] {
+            assert!(check_envelope(kind, &value).is_ok(), "{value}");
         }
     }
 }
