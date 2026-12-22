@@ -1451,12 +1451,13 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
 /// that exact step (word-boundary matched, so "step 12" never satisfies
 /// "step 1") and carries success evidence. Cross-note leakage is impossible.
 pub fn verified_steps(steps: &[Step], relay_notes: &[String]) -> Vec<i64> {
-    // ADR-269/271/272: mention and evidence must sit outside
-    // inline code spans, struck-through text, and markup
-    // internals - a quoted example entry states what success
-    // would look like, a crossed-out claim is retracted, and
-    // a link destination or HTML attribute is never rendered;
-    // none of them states that it happened. Code spans blank
+    // ADR-269/271/273/275: mention and evidence must sit
+    // outside inline code spans, struck-through text, markup
+    // internals, and hidden HTML - a quoted example entry
+    // states what success would look like, a crossed-out
+    // claim is retracted, and a link destination, an HTML
+    // attribute, or a hidden element's body is never
+    // rendered; none of them states that it happened. Code spans blank
     // first, so a tilde or tag quoted as code strikes nothing
     // outside it, and struck text blanks before markup so a
     // deletion tag is read as retraction, not as a bare tag.
@@ -1643,14 +1644,19 @@ fn strip_struck(note: &str) -> String {
     out.into_iter().collect()
 }
 
-/// Blank markup internals (ADR-273): link destinations and
-/// titles, reference labels and definitions, HTML tags with
-/// their attributes, and HTML comments. None of that text is
-/// rendered, so evidence hiding in `[Step 1](/pass)`, a link
-/// title, or `<span title="PASS">` states nothing; the link
-/// text and HTML inner text stay, as rendered. An autolink
-/// (`<https://...>`) shows its URL and stays, and an escaped
-/// bracket is literal text.
+/// Blank markup internals (ADR-273, ADR-275): link
+/// destinations and titles, reference labels and
+/// definitions, HTML tags with their attributes, HTML
+/// comments, and the body of an element that renders
+/// nothing (a `hidden` attribute, `display:none` /
+/// `visibility:hidden` styling, or a script/style/
+/// template/title body). None of that text is rendered,
+/// so evidence hiding in `[Step 1](/pass)`, a link title,
+/// `<span title="PASS">`, or `<span hidden>Step 1: PASS`
+/// states nothing; the link text and visible HTML inner
+/// text stay, as rendered. An autolink (`<https://...>`)
+/// shows its URL and stays, and an escaped bracket is
+/// literal text.
 fn strip_markup_internals(note: &str) -> String {
     fn escaped(chars: &[char], i: usize) -> bool {
         chars[..i].iter().rev().take_while(|c| **c == '\\').count() % 2 == 1
@@ -1680,6 +1686,137 @@ fn strip_markup_internals(note: &str) -> String {
         }
         None
     }
+
+    /// Index just past the `>` ending the tag that starts
+    /// at `i` (`<`), honouring quoted attribute values, or
+    /// `None` when the tag never completes.
+    fn tag_end(chars: &[char], i: usize) -> Option<usize> {
+        let mut quote: Option<char> = None;
+        let mut k = i + 1;
+        while k < chars.len() {
+            match quote {
+                Some(q) if chars[k] == q && !escaped(chars, k) => quote = None,
+                Some(_) => {}
+                None if chars[k] == '"' || chars[k] == '\'' => quote = Some(chars[k]),
+                None if chars[k] == '>' => return Some(k + 1),
+                None => {}
+            }
+            k += 1;
+        }
+        None
+    }
+    /// Does this opening tag hide its body (ADR-275)? A
+    /// script/style/template/title body renders nothing,
+    /// and so does any element carrying the boolean
+    /// `hidden` attribute (present hides, whatever its
+    /// value) or a `display:none` / `visibility:hidden`
+    /// style declaration. The word hidden inside another
+    /// attribute's value, a `data-hidden` attribute, and
+    /// `aria-hidden` (shown to a reader, hidden only from
+    /// assistive tech) hide nothing. `attrs` is the text
+    /// between the tag name and its `>`, already lowered.
+    fn hides_body(name: &str, attrs: &[char]) -> bool {
+        if matches!(name, "script" | "style" | "template" | "title") {
+            return true;
+        }
+        let mut i = 0;
+        while i < attrs.len() {
+            while i < attrs.len() && (attrs[i].is_whitespace() || attrs[i] == '/') {
+                i += 1;
+            }
+            let start = i;
+            while i < attrs.len()
+                && (attrs[i].is_ascii_alphanumeric() || matches!(attrs[i], '-' | '_' | ':' | '.'))
+            {
+                i += 1;
+            }
+            if start == i {
+                i += 1;
+                continue;
+            }
+            let attr: String = attrs[start..i].iter().collect();
+            while i < attrs.len() && attrs[i].is_whitespace() {
+                i += 1;
+            }
+            let mut value = String::new();
+            if i < attrs.len() && attrs[i] == '=' {
+                i += 1;
+                while i < attrs.len() && attrs[i].is_whitespace() {
+                    i += 1;
+                }
+                if i < attrs.len() && (attrs[i] == '"' || attrs[i] == '\'') {
+                    let quote = attrs[i];
+                    i += 1;
+                    let value_start = i;
+                    while i < attrs.len() && attrs[i] != quote {
+                        i += 1;
+                    }
+                    value = attrs[value_start..i].iter().collect();
+                    i = (i + 1).min(attrs.len());
+                } else {
+                    let value_start = i;
+                    while i < attrs.len() && !attrs[i].is_whitespace() {
+                        i += 1;
+                    }
+                    value = attrs[value_start..i].iter().collect();
+                }
+            }
+            if attr == "hidden" {
+                return true;
+            }
+            if attr == "style" {
+                for declaration in value.split(';') {
+                    let Some((property, setting)) = declaration.split_once(':') else {
+                        continue;
+                    };
+                    let setting = setting.trim().trim_end_matches("!important").trim();
+                    if (property.trim() == "display" && setting == "none")
+                        || (property.trim() == "visibility"
+                            && matches!(setting, "hidden" | "collapse"))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    /// Index just past the close tag matching the hidden
+    /// element `name` whose body starts at `from`, counting
+    /// nested elements of the same name. An unclosed hidden
+    /// element hides to the end of the note, fail-closed.
+    fn hidden_body_end(chars: &[char], name: &str, from: usize) -> usize {
+        let name_chars: Vec<char> = name.chars().collect();
+        let mut depth = 1usize;
+        let mut i = from;
+        while i < chars.len() {
+            if chars[i] == '<' && !escaped(chars, i) {
+                let closing = chars.get(i + 1) == Some(&'/');
+                let name_at = i + 1 + usize::from(closing);
+                if chars[name_at..].starts_with(&name_chars)
+                    && chars
+                        .get(name_at + name_chars.len())
+                        .is_some_and(|c| c.is_whitespace() || *c == '>' || *c == '/')
+                {
+                    let Some(end) = tag_end(chars, i) else {
+                        return chars.len();
+                    };
+                    if closing {
+                        depth -= 1;
+                        if depth == 0 {
+                            return end;
+                        }
+                    } else if chars[end - 2] != '/' {
+                        depth += 1;
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        chars.len()
+    }
     let chars: Vec<char> = note.chars().collect();
     let mut out: Vec<char> = chars.clone();
     // A link reference definition states nothing on the page:
@@ -1708,11 +1845,14 @@ fn strip_markup_internals(note: &str) -> String {
                 continue;
             }
             // A complete HTML tag: blank it with its attributes,
-            // keep the inner text. An autolink is no tag (the
-            // name runs into `:`/`@`), and an incomplete tag is
-            // literal text as rendered.
+            // keep the visible inner text. An element that
+            // renders nothing (ADR-275) blanks its body too,
+            // nested same-name elements included. An autolink
+            // is no tag (the name runs into `:`/`@`), and an
+            // incomplete tag is literal text as rendered.
             let mut j = i + 1;
-            if chars.get(j) == Some(&'/') {
+            let closing = chars.get(j) == Some(&'/');
+            if closing {
                 j += 1;
             }
             let name_start = j;
@@ -1728,21 +1868,36 @@ fn strip_markup_internals(note: &str) -> String {
                     .get(j)
                     .is_some_and(|c| c.is_whitespace() || *c == '>' || *c == '/');
             if is_tag {
-                let mut quote: Option<char> = None;
-                let mut k = j;
-                while k < chars.len() {
-                    match quote {
-                        Some(q) if chars[k] == q && !escaped(&chars, k) => quote = None,
-                        Some(_) => {}
-                        None if chars[k] == '"' || chars[k] == '\'' => quote = Some(chars[k]),
-                        None if chars[k] == '>' => break,
-                        None => {}
-                    }
-                    k += 1;
-                }
-                if k < chars.len() {
-                    blank(&mut out, i, k + 1);
-                    i = k + 1;
+                if let Some(end) = tag_end(&chars, i) {
+                    let name: String = chars[name_start..j].iter().collect();
+                    let void = matches!(
+                        name.as_str(),
+                        "area"
+                            | "base"
+                            | "br"
+                            | "col"
+                            | "embed"
+                            | "hr"
+                            | "img"
+                            | "input"
+                            | "link"
+                            | "meta"
+                            | "param"
+                            | "source"
+                            | "track"
+                            | "wbr"
+                    );
+                    let end = if !closing
+                        && !void
+                        && chars[end - 2] != '/'
+                        && hides_body(&name, &chars[j..end - 1])
+                    {
+                        hidden_body_end(&chars, &name, end)
+                    } else {
+                        end
+                    };
+                    blank(&mut out, i, end);
+                    i = end;
                     continue;
                 }
             }

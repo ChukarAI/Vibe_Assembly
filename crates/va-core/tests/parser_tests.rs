@@ -1317,3 +1317,59 @@ fn escaped_pipe_queue_title_never_shifts_cells() {
     assert!(p.queue.is_empty(), "surplus cell silently dropped");
     assert!(validate_contract(&p).is_some());
 }
+
+#[test]
+fn hidden_html_evidence_never_verifies_steps() {
+    // Hidden HTML is not stated text (ADR-275): markup
+    // internals blanked the tag (ADR-273) but kept its inner
+    // text, so evidence inside a hidden element, a
+    // display:none span, or a script/style/template body
+    // verified a step no reader ever sees.
+    let steps = vec![step(1), step(2), step(3), step(4), step(5), step(6)];
+    let notes = vec![
+        "<span hidden>Step 1: PASS, exit 0</span>".to_string(),
+        "<span style=\"display:none\">Step 2: PASS, exit 0</span>".to_string(),
+        "<span style='visibility: hidden !important'>Step 3: PASS</span>".to_string(),
+        "<script>Step 4: PASS, exit 0</script>".to_string(),
+        "<template>Step 5: PASS, exit 0</template>".to_string(),
+        "Step 6 ran the suite; PASS, exit 0".to_string(),
+    ];
+    assert_eq!(verified_steps(&steps, &notes), vec![6]);
+
+    // Nested same-name elements, a style body, a hidden
+    // mention with real evidence outside, and an unclosed
+    // hidden element (blanked to the end, fail-closed).
+    let nested = vec!["<span hidden><span>Step 1: PASS</span> exit 0</span>".to_string()];
+    assert!(verified_steps(&steps, &nested).is_empty());
+    let style = vec!["<style>Step 1: PASS, exit 0</style>".to_string()];
+    assert!(verified_steps(&steps, &style).is_empty());
+    let hidden_mention = vec!["<span hidden>Step 1</span> reran: PASS, exit 0".to_string()];
+    assert!(verified_steps(&steps, &hidden_mention).is_empty());
+    let unclosed = vec!["<span hidden>Step 1: PASS, exit 0".to_string()];
+    assert!(verified_steps(&steps, &unclosed).is_empty());
+
+    // Survivors: the word hidden in an attribute value or a
+    // data attribute hides nothing, aria-hidden text is
+    // still shown to a reader, a visible style stays, and
+    // plain inner text verifies as rendered.
+    let title = vec!["<span title=\"hidden\">Step 1: PASS</span>, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &title), vec![1]);
+    let data = vec!["<span data-hidden=\"1\">Step 1: PASS</span>, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &data), vec![1]);
+    let aria = vec!["<span aria-hidden=\"true\">Step 1: PASS</span>, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &aria), vec![1]);
+    let visible = vec!["<span style=\"display:block\">Step 1: PASS</span>, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &visible), vec![1]);
+    let after = vec!["<span hidden>old claim</span> Step 1 reran: PASS, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &after), vec![1]);
+
+    // End to end: a relay bullet whose only evidence is
+    // hidden leaves the resume point on step 1.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | in_progress | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. Do it.\n\n### relay_notes\n- <span hidden>Step 1: PASS, exit 0</span>\n";
+    let p = parse_active_task(raw);
+    assert!(
+        p.verified_steps().is_empty(),
+        "hidden evidence forged verification"
+    );
+    assert_eq!(p.resume_step(), Some(1));
+}
