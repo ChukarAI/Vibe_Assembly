@@ -1951,3 +1951,92 @@ fn offscreen_clipped_and_zero_size_style_never_states_structure_or_evidence() {
     assert_eq!(p.active_id.as_deref(), Some("T-500"));
     assert_eq!(validate_contract(&p), None);
 }
+
+#[test]
+fn non_rendering_and_self_closing_elements_never_state_structure_or_evidence() {
+    // ADR-290: an element whose body the browser never
+    // renders as page text (a datalist's options, the
+    // head/noembed/noframes/rp fallback bodies, and the
+    // SVG description/definition bodies) states no
+    // contract structure and no prose evidence, the
+    // element-name twin of the hidden/style mask
+    // (ADR-275, ADR-283, ADR-286). And a self-closing
+    // slash on a non-void HTML element is ignored by the
+    // browser, so `<span hidden/>` still opens a hidden
+    // element whose body renders nothing.
+    for (opener, closer) in [
+        ("<div><datalist>", "</datalist>\n</div>"),
+        ("<div><head>", "</head>\n</div>"),
+        ("<div><noframes>", "</noframes>\n</div>"),
+        ("<div><noembed>", "</noembed>\n</div>"),
+        ("<div><svg><desc>", "</desc></svg>\n</div>"),
+        ("<div><svg><defs>", "</defs></svg>\n</div>"),
+        ("<div><svg><metadata>", "</metadata></svg>\n</div>"),
+        ("<div><svg><symbol>", "</symbol></svg>\n</div>"),
+        ("<div hidden/>", "</div>"),
+        ("<div style=\"display:none\"/>", "</div>"),
+    ] {
+        let raw = format!(
+            "{opener}\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n{closer}\n"
+        );
+        let p = parse_active_task(&raw);
+        assert_eq!(p.active_id, None, "non-rendering pointer forged: {opener}");
+        assert!(p.queue.is_empty(), "non-rendering queue forged: {opener}");
+        assert!(validate_contract(&p).is_some());
+    }
+
+    let steps = vec![step(1)];
+    for note in [
+        "<datalist>Step 1: PASS, exit 0</datalist>",
+        "<head>Step 1: PASS, exit 0</head>",
+        "<noframes>Step 1: PASS, exit 0</noframes>",
+        "<noembed>Step 1: PASS, exit 0</noembed>",
+        "<ruby>base<rp>Step 1: PASS, exit 0</rp></ruby>",
+        "<svg><desc>Step 1: PASS, exit 0</desc></svg>",
+        "<svg><defs>Step 1: PASS, exit 0</defs></svg>",
+        "<svg><metadata>Step 1: PASS, exit 0</metadata></svg>",
+        "<svg><symbol>Step 1: PASS, exit 0</symbol></svg>",
+        "<svg><marker>Step 1: PASS, exit 0</marker></svg>",
+        "<svg><pattern>Step 1: PASS, exit 0</pattern></svg>",
+        "<svg><clipPath>Step 1: PASS, exit 0</clipPath></svg>",
+        "<svg><mask>Step 1: PASS, exit 0</mask></svg>",
+        "<svg><filter>Step 1: PASS, exit 0</filter></svg>",
+        "<svg><linearGradient>Step 1: PASS, exit 0</linearGradient></svg>",
+        // The slash is ignored on a non-void element, and
+        // a same-name self-closing tag inside a hidden
+        // element closes nothing.
+        "<span hidden/>Step 1: PASS, exit 0",
+        "<span hidden/>Step 1: PASS, exit 0</span>",
+        "<script/>Step 1: PASS, exit 0</script>",
+        "<template/>Step 1: PASS, exit 0</template>",
+        "<span hidden><span/>Step 1: PASS, exit 0</span>",
+    ] {
+        assert!(
+            verified_steps(&steps, &[note.to_string()]).is_empty(),
+            "non-rendering evidence verified: {note}"
+        );
+    }
+
+    // Survivors: rendered SVG text, a visible element, and
+    // the real contract after a closed non-rendering
+    // element still state as written; a void element's
+    // slash closes nothing because it opens nothing.
+    for note in [
+        "<svg><text>Step 1: PASS, exit 0</text></svg>",
+        "<span>Step 1: PASS, exit 0</span>",
+        "<datalist>old</datalist> Step 1: PASS, exit 0",
+        "<br/>Step 1: PASS, exit 0",
+        "<param hidden>Step 1: PASS, exit 0",
+        "<span hidden>old</span> Step 1: PASS, exit 0",
+    ] {
+        assert_eq!(
+            verified_steps(&steps, &[note.to_string()]),
+            vec![1],
+            "visible evidence blanked: {note}"
+        );
+    }
+    let raw = "<div><datalist>\n\n## Active Ticket\n- **id:** T-999\n\n</datalist>\n</div>\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+}

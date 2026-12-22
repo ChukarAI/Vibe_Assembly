@@ -411,6 +411,9 @@ fn normalize(raw: &str) -> String {
 /// the two boundaries cannot drift apart.
 /// Does this opening tag hide its body (ADR-275)? A
 /// script/style/template/title body renders nothing, a
+/// datalist/head/noembed/noframes/rp or SVG
+/// desc/metadata/defs/symbol/marker/pattern/clipPath/
+/// mask/filter/gradient body renders nothing (ADR-290), a
 /// code/pre/textarea/xmp/listing/plaintext body is
 /// literal text stating no structure and no prose
 /// evidence (ADR-284, the HTML spelling of the fenced
@@ -446,6 +449,28 @@ fn tag_hides_body(name: &str, attrs: &str) -> bool {
             | "xmp"
             | "listing"
             | "plaintext"
+            // ADR-290: bodies the browser never renders as
+            // page text: a datalist's options, the
+            // head/noembed/noframes/rp fallback bodies,
+            // and the SVG description/definition bodies
+            // (names arrive lowered, so clipPath and the
+            // gradients state in their lowered spelling).
+            | "datalist"
+            | "head"
+            | "noembed"
+            | "noframes"
+            | "rp"
+            | "desc"
+            | "metadata"
+            | "defs"
+            | "symbol"
+            | "marker"
+            | "pattern"
+            | "clippath"
+            | "mask"
+            | "filter"
+            | "lineargradient"
+            | "radialgradient"
     ) {
         return true;
     }
@@ -1082,8 +1107,8 @@ fn mask_fenced(text: &str) -> String {
     /// elements never open.
     fn scan_elements(line: &str, stack: &mut Vec<(String, bool)>, leading_only: bool) {
         const VOID: &[&str] = &[
-            "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
-            "track", "wbr",
+            "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+            "source", "track", "wbr",
         ];
         let lower = line.to_ascii_lowercase();
         let bytes = lower.as_bytes();
@@ -2465,7 +2490,11 @@ fn strip_markup_internals(note: &str) -> String {
                         if depth == 0 {
                             return end;
                         }
-                    } else if chars[end - 2] != '/' {
+                    } else {
+                        // ADR-290: the slash is ignored on a
+                        // non-void element, so a same-name
+                        // self-closing tag still opens one
+                        // more level the close must match.
                         depth += 1;
                     }
                     i = end;
@@ -2579,11 +2608,11 @@ fn strip_markup_internals(note: &str) -> String {
                         i = body_end;
                         continue;
                     }
-                    let end = if !closing
-                        && !void
-                        && chars[end - 2] != '/'
-                        && hides_body(&name, &chars[j..end - 1])
-                    {
+                    // ADR-290: a self-closing slash on a
+                    // non-void element is ignored by the
+                    // browser, so `<span hidden/>` still
+                    // opens a hidden element.
+                    let end = if !closing && !void && hides_body(&name, &chars[j..end - 1]) {
                         hidden_body_end(&chars, &name, end)
                     } else {
                         end
