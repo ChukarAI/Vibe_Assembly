@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_events::AgentEventKind;
 use crate::agent_runs::now_ms;
+use crate::envelope::has_duplicate_keys;
 use crate::session::fnv1a64;
 
 /// Directory (inside `.ai/`) holding conversation files, next
@@ -707,6 +708,17 @@ fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
             path.display()
         )
     })?;
+    // ADR-255: a repeated key is ambiguous recorded history.
+    // Serde's derive already refuses a repeated known field,
+    // but a repeated unknown field is dropped silently, so
+    // the file states a field no reader can resolve; the
+    // shared decoded-key scanner refuses either shape.
+    if has_duplicate_keys(first) {
+        return Err(format!(
+            "{} line 1 carries duplicate object keys; the conversation is corrupt",
+            path.display()
+        ));
+    }
     let header: HeaderLine = serde_json::from_str(first).map_err(|e| {
         format!(
             "{} line 1 is not a conversation header: {e}",
@@ -746,6 +758,13 @@ fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
     for (index, line) in lines {
         if line.trim().is_empty() {
             continue;
+        }
+        if has_duplicate_keys(line) {
+            return Err(format!(
+                "{} line {} carries duplicate object keys; the conversation is corrupt",
+                path.display(),
+                index + 1
+            ));
         }
         let parsed: MessageLine = serde_json::from_str(line).map_err(|e| {
             format!(
@@ -1144,5 +1163,69 @@ mod tests {
         assert!(cut.len() <= 51);
         assert!(cut.ends_with("..."));
         assert_eq!(truncate_bytes("short", 51), "short");
+    }
+
+    #[test]
+    fn duplicate_keys_in_chat_lines_fail_closed() {
+        // ADR-255: serde refuses a repeated known field, but a
+        // repeated unknown field is dropped silently; either
+        // shape is ambiguous recorded history.
+        let root = temp_root("dup_keys");
+        let conversation = Conversation::new("chat-dup".to_string(), "T".to_string(), None);
+        create_conversation(&root, &conversation).unwrap();
+        let path = conversation_path(&root, "chat-dup").unwrap();
+        let header = r#"{"type":"conversation","id":"chat-dup","title":"First","created_ms":1}"#;
+        let message = r#"{"type":"message","role":"user","text":"hi","at_ms":2}"#;
+        let cases = [
+            // Repeated title: first copy invisible to the loader.
+            format!(
+                "{}\n{message}\n",
+                r#"{"type":"conversation","id":"chat-dup","title":"First","title":"Second","created_ms":1}"#
+            ),
+            // Escaped spelling of the same key.
+            format!(
+                "{}\n{message}\n",
+                r#"{"type":"conversation","id":"chat-dup","tit\u006ce":"First","title":"Second","created_ms":1}"#
+            ),
+            // Repeated message text / role.
+            format!(
+                "{header}\n{}\n",
+                r#"{"type":"message","role":"user","text":"first","text":"second","at_ms":2}"#
+            ),
+            format!(
+                "{header}\n{}\n",
+                r#"{"type":"message","role":"user","role":"assistant","text":"hi","at_ms":2}"#
+            ),
+            // Repeated unknown key: serde drops both copies, so
+            // the file states a field no reader can resolve.
+            format!(
+                "{header}\n{}\n",
+                r#"{"type":"message","role":"user","text":"hi","at_ms":2,"note":"a","note":"b"}"#
+            ),
+            // Repeated call-record model inside a message.
+            format!(
+                "{header}\n{}\n",
+                r#"{"type":"message","role":"assistant","text":"hi","at_ms":2,"call":{"role":"chat","model":"a","model":"b","system_bytes":1,"user_bytes":1,"completion_bytes":1,"latency_ms":1,"succeeded":true}}"#
+            ),
+        ];
+        for case in &cases {
+            std::fs::write(&path, case).unwrap();
+            let error = load_conversation(&root, "chat-dup").unwrap_err();
+            assert!(error.contains("duplicate"), "case {case}: {error}");
+        }
+        // Key-shaped text inside a message is content, not keys.
+        std::fs::write(
+            &path,
+            format!(
+                "{header}\n{}\n",
+                r#"{"type":"message","role":"user","text":"{\"text\":\"x\",\"text\":\"y\"}","at_ms":2}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            load_conversation(&root, "chat-dup").unwrap().messages.len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
