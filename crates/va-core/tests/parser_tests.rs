@@ -1373,3 +1373,66 @@ fn hidden_html_evidence_never_verifies_steps() {
     );
     assert_eq!(p.resume_step(), Some(1));
 }
+
+#[test]
+fn queue_header_order_never_reinterprets_cells() {
+    // The Queue header states which column is which
+    // (ADR-276): rows were read positionally, so a table
+    // whose header puts depends_on and status in other
+    // columns was read as the opposite of what it renders.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| order | id | title | depends_on | effort | status |\n|------:|----|-------|------------|--------|--------|\n| 1 | T-499 | Base | none | S | pending |\n| 2 | T-500 | Wire | T-499 | S | in_progress |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.queue.len(), 2);
+    assert_eq!(p.queue[1].status, "in_progress");
+    assert_eq!(p.queue[1].depends_on, "T-499");
+    assert!(
+        validate_contract(&p).is_some_and(|v| v.contains("depends_on T-499")),
+        "reordered header hid the dependency"
+    );
+
+    // A reordered header can also state done where the
+    // positional read forged pending work.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| status | effort | depends_on | title | id | order |\n|--------|--------|------------|-------|----|------:|\n| done | S | none | Wire | T-500 | 1 |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.queue[0].status, "done");
+    assert_eq!(p.queue[0].id, "T-500");
+    assert!(validate_contract(&p).is_some());
+
+    // A malformed header states no rows, fail-closed: a
+    // duplicated status column, a missing column, an
+    // unknown extra column, and a delimiter row that does
+    // not match the header all refuse the table instead of
+    // guessing which cell the author meant.
+    for header in [
+        "| order | id | title | status | effort | status |\n|------:|----|-------|--------|--------|--------|",
+        "| order | id | title | status | depends_on |\n|------:|----|-------|--------|------------|",
+        "| order | id | title | status | effort | depends_on | owner |\n|------:|----|-------|--------|--------|------------|-------|",
+        "| order | id | title | status | effort | depends_on |\n|------:|----|-------|--------|--------|",
+    ] {
+        let raw = format!(
+            "## Active Ticket\n- **id:** T-500\n\n## Queue\n{header}\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n"
+        );
+        let p = parse_active_task(&raw);
+        assert!(p.queue.is_empty(), "malformed header stated rows: {header}");
+        assert!(validate_contract(&p).is_some());
+    }
+
+    // Survivors: a formatted canonical header (case, bold,
+    // code span, alignment colons) parses as rendered, a
+    // headerless legacy row still parses positionally, and
+    // a second table's header remaps its own rows.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| **Order** | `id` | Title | STATUS | effort | depends_on |\n|:------:|----|-------|--------|--------|------------|\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.queue[0].status, "pending");
+    assert_eq!(validate_contract(&p), None);
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.queue[0].status, "pending");
+    assert_eq!(validate_contract(&p), None);
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| order | id | title | depends_on | effort | status |\n|------:|----|-------|------------|--------|--------|\n| 1 | T-499 | Base | none | S | done |\n\n| order | id | title | status | effort | depends_on |\n|------:|----|-------|--------|--------|------------|\n| 2 | T-500 | Wire | pending | S | T-499 |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.queue.len(), 2);
+    assert_eq!(p.queue[0].status, "done");
+    assert_eq!(p.queue[1].depends_on, "T-499");
+    assert_eq!(validate_contract(&p), None);
+}

@@ -732,19 +732,12 @@ fn is_ticket_id(id: &str) -> bool {
 }
 
 fn parse_queue_rows(section: &str) -> Vec<QueueRow> {
-    let mut rows = Vec::new();
-    for line in section.lines() {
-        let line = line.trim();
-        if !line.starts_with('|') {
-            continue;
-        }
-        // | order | id | title | status | effort | depends_on |
-        // An escaped pipe is title text, not a cell boundary
-        // (ADR-274): splitting on it shifted every later cell,
-        // so a title whose escaped fragments lined up with the
-        // status vocabulary forged the row's status and
-        // depends_on. A surplus unescaped cell is malformed
-        // and states no row, fail-closed, never a dropped cell.
+    // Split one table line into trimmed cells. An escaped
+    // pipe is title text, not a cell boundary (ADR-274):
+    // splitting on it shifted every later cell, so a title
+    // whose escaped fragments lined up with the status
+    // vocabulary forged the row's status and depends_on.
+    fn cells_of(line: &str) -> Vec<String> {
         let body = line.strip_prefix('|').unwrap_or(line);
         let body = match body.strip_suffix('|') {
             Some(head) if !head.ends_with('\\') => head,
@@ -762,27 +755,111 @@ fn parse_queue_rows(section: &str) -> Vec<QueueRow> {
                 _ => cells.last_mut().expect("cell").push(c),
             }
         }
-        let cells: Vec<&str> = cells.iter().map(|c| c.trim()).collect();
+        cells.iter().map(|c| c.trim().to_string()).collect()
+    }
+    // A header cell as the contract names it: case, bold,
+    // and code-span dressing state the same column.
+    fn header_name(cell: &str) -> String {
+        cell.trim()
+            .trim_matches('*')
+            .trim_matches('`')
+            .trim()
+            .to_ascii_lowercase()
+    }
+    fn is_delimiter(cells: &[String]) -> bool {
+        !cells.is_empty()
+            && cells.iter().all(|cell| {
+                let cell = cell.trim().trim_start_matches(':').trim_end_matches(':');
+                !cell.is_empty() && cell.bytes().all(|b| b == b'-')
+            })
+    }
+    const COLUMNS: [&str; 6] = ["order", "id", "title", "status", "effort", "depends_on"];
+    let mut rows = Vec::new();
+    // The column map the current table's header states
+    // (ADR-276): canonical column -> cell index. `None` is
+    // the headerless legacy shape, read positionally as
+    // before; `Some(None)` is a malformed header (a
+    // duplicated, missing, or unknown column, or a
+    // delimiter row that does not match it), whose rows
+    // state nothing, fail-closed, instead of being guessed
+    // positionally against the rendered table. A non-table
+    // line ends the table and its map.
+    let mut columns: Option<Option<[usize; 6]>> = None;
+    let lines: Vec<&str> = section.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index].trim();
+        index += 1;
+        if !line.starts_with('|') {
+            columns = None;
+            continue;
+        }
+        let cells = cells_of(line);
+        // A header is a row naming the contract columns
+        // directly above a delimiter row, as Markdown
+        // renders a table. A data row cannot name four of
+        // them, so it is never mistaken for a header.
+        let names: Vec<String> = cells.iter().map(|c| header_name(c)).collect();
+        let named = names
+            .iter()
+            .filter(|n| COLUMNS.contains(&n.as_str()))
+            .count();
+        if named >= 4 {
+            if let Some(next) = lines.get(index) {
+                let next = next.trim();
+                if next.starts_with('|') && is_delimiter(&cells_of(next)) {
+                    index += 1;
+                    let mut map = [usize::MAX; 6];
+                    let mut malformed =
+                        cells.len() != COLUMNS.len() || cells_of(next).len() != cells.len();
+                    for (cell_index, name) in names.iter().enumerate() {
+                        match COLUMNS.iter().position(|c| c == name) {
+                            Some(column) if map[column] == usize::MAX => {
+                                map[column] = cell_index;
+                            }
+                            _ => malformed = true,
+                        }
+                    }
+                    if map.contains(&usize::MAX) {
+                        malformed = true;
+                    }
+                    columns = Some((!malformed).then_some(map));
+                    continue;
+                }
+            }
+        }
+        if is_delimiter(&cells) {
+            continue;
+        }
+        let map = match columns {
+            Some(Some(map)) => map,
+            Some(None) => continue,
+            None => [0, 1, 2, 3, 4, 5],
+        };
+        // A surplus or missing unescaped cell is malformed
+        // and states no row, fail-closed, never a dropped
+        // cell (ADR-274).
         if cells.len() != 6 {
             continue;
         }
-        let order: i64 = match cells[0].parse() {
+        let cell = |column: usize| cells[map[column]].as_str();
+        let order: i64 = match cell(0).parse() {
             Ok(n) => n,
             Err(_) => continue,
         };
         // Ticket ids are PREFIX-NNN (e.g. T-401, VA-RUST-001). Accept any
         // uppercase alphanumeric prefix ending in a numeric segment so new
         // waves can introduce their own namespaces without a parser change.
-        if !is_ticket_id(cells[1]) {
+        if !is_ticket_id(cell(1)) {
             continue;
         }
         rows.push(QueueRow {
             order,
-            id: cells[1].to_string(),
-            title: cells[2].to_string(),
-            status: cells[3].to_string(),
-            effort: cells[4].to_string(),
-            depends_on: cells[5].to_string(),
+            id: cell(1).to_string(),
+            title: cell(2).to_string(),
+            status: cell(3).to_string(),
+            effort: cell(4).to_string(),
+            depends_on: cell(5).to_string(),
         });
     }
     rows
