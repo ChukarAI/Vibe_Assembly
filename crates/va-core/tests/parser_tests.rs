@@ -1724,3 +1724,73 @@ fn inline_style_invisible_evidence_never_verifies_steps() {
     );
     assert_eq!(p.resume_step(), Some(1));
 }
+
+#[test]
+fn hidden_element_never_states_structure() {
+    // A hidden or invisibly styled element renders
+    // nothing (ADR-283), so contract structure inside it
+    // states nothing, however the Markdown there is
+    // dressed. Relay evidence already blanked such
+    // bodies (ADR-275, ADR-281) and closed details/dialog
+    // structure was masked (ADR-279, ADR-280), but a
+    // hidden element wrapping the pointer and Queue
+    // across blank lines still forged both.
+    for opener in [
+        "<div hidden>",
+        "<div style=\"display:none\">",
+        "<div style=\"opacity:0\">",
+        "<section style=\"visibility:hidden\">",
+        "<template>",
+        "<div hidden><div>",
+    ] {
+        let closer = if opener.ends_with("<div>") {
+            "</div>\n</div>"
+        } else if opener.starts_with("<section") {
+            "</section>"
+        } else if opener.starts_with("<template") {
+            "</template>"
+        } else {
+            "</div>"
+        };
+        let raw = format!(
+            "{opener}\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n{closer}\n"
+        );
+        let p = parse_active_task(&raw);
+        assert_eq!(p.active_id, None, "hidden pointer forged: {opener}");
+        assert!(p.queue.is_empty(), "hidden queue forged: {opener}");
+        assert!(validate_contract(&p).is_some());
+    }
+
+    // Unclosed hides to the end, fail-closed; a visible
+    // element inside a hidden one is still hidden, and
+    // closing only the inner element reopens nothing.
+    let raw = "<div hidden>\n\n## Active Ticket\n- **id:** T-500\n";
+    assert_eq!(parse_active_task(raw).active_id, None);
+    let raw = "<div hidden>\n<div>\n\n## Active Ticket\n- **id:** T-500\n\n</div>\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n</div>\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id, None);
+    assert!(p.queue.is_empty());
+
+    // The real contract after a closed hidden element
+    // still parses, a visible wrapper states what it
+    // shows, and a hidden element mentioned in prose or
+    // quoted in a code span opens no mask.
+    let raw = "<div hidden>\n\n## Active Ticket\n- **id:** T-999\n\n</div>\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+    let raw = "<div>\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n</div>\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+    let raw = "the `<div hidden>` element, mentioned only\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+    // `data-hidden` and `aria-hidden` hide nothing from
+    // a reader, so their structure still states.
+    let raw = "<div data-hidden aria-hidden=\"true\">\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n</div>\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+}

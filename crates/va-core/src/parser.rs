@@ -406,6 +406,273 @@ fn normalize(raw: &str) -> String {
         .replace('\r', "\n")
 }
 
+/// Shared by relay evidence and the structural mask
+/// (ADR-283): one reading of what renders nothing, so
+/// the two boundaries cannot drift apart.
+/// Does this opening tag hide its body (ADR-275)? A
+/// script/style/template/title body renders nothing,
+/// and so does any element carrying the boolean
+/// `hidden` attribute (present hides, whatever its
+/// value) or an inline style that renders nothing:
+/// `display:none`, `visibility:hidden`,
+/// `content-visibility:hidden`, zero `opacity` or
+/// `font-size`, or a transparent `color` (ADR-281). The word hidden inside another
+/// attribute's value, a `data-hidden` attribute, and
+/// `aria-hidden` (shown to a reader, hidden only from
+/// assistive tech) hide nothing. `attrs` is the text
+/// between the tag name and its `>`, already lowered.
+fn tag_hides_body(name: &str, attrs: &str) -> bool {
+    let attrs: Vec<char> = attrs.chars().collect();
+    let attrs = &attrs[..];
+    if matches!(name, "script" | "style" | "template" | "title") {
+        return true;
+    }
+    let mut i = 0;
+    while i < attrs.len() {
+        while i < attrs.len() && (attrs[i].is_whitespace() || attrs[i] == '/') {
+            i += 1;
+        }
+        let start = i;
+        while i < attrs.len()
+            && (attrs[i].is_ascii_alphanumeric() || matches!(attrs[i], '-' | '_' | ':' | '.'))
+        {
+            i += 1;
+        }
+        if start == i {
+            i += 1;
+            continue;
+        }
+        let attr: String = attrs[start..i].iter().collect();
+        while i < attrs.len() && attrs[i].is_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < attrs.len() && attrs[i] == '=' {
+            i += 1;
+            while i < attrs.len() && attrs[i].is_whitespace() {
+                i += 1;
+            }
+            if i < attrs.len() && (attrs[i] == '"' || attrs[i] == '\'') {
+                let quote = attrs[i];
+                i += 1;
+                let value_start = i;
+                while i < attrs.len() && attrs[i] != quote {
+                    i += 1;
+                }
+                value = attrs[value_start..i].iter().collect();
+                i = (i + 1).min(attrs.len());
+            } else {
+                let value_start = i;
+                while i < attrs.len() && !attrs[i].is_whitespace() {
+                    i += 1;
+                }
+                value = attrs[value_start..i].iter().collect();
+            }
+        }
+        if attr == "hidden" {
+            return true;
+        }
+        if attr == "style" {
+            // The browser decodes character references
+            // in an attribute value before CSS sees it,
+            // so `opacity&#58;0` hides exactly like
+            // `opacity:0`; decode numeric references
+            // and the punctuation names CSS needs.
+            fn decode_refs(value: &str) -> String {
+                let mut out = String::with_capacity(value.len());
+                let mut rest = value;
+                while let Some(at) = rest.find('&') {
+                    out.push_str(&rest[..at]);
+                    let tail = &rest[at..];
+                    let Some(end) = tail.find(';').filter(|end| *end <= 10) else {
+                        out.push('&');
+                        rest = &tail[1..];
+                        continue;
+                    };
+                    let body = &tail[1..end];
+                    let decoded = match body {
+                        "colon" => Some(':'),
+                        "semi" => Some(';'),
+                        "equals" => Some('='),
+                        "percnt" => Some('%'),
+                        "lpar" => Some('('),
+                        "rpar" => Some(')'),
+                        "sol" => Some('/'),
+                        "num" => Some('#'),
+                        "excl" => Some('!'),
+                        _ => body
+                            .strip_prefix("#x")
+                            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                            .or_else(|| {
+                                body.strip_prefix('#')
+                                    .and_then(|dec| dec.parse::<u32>().ok())
+                            })
+                            .and_then(char::from_u32),
+                    };
+                    match decoded {
+                        Some(ch) => out.push(ch),
+                        None => out.push_str(&tail[..=end]),
+                    }
+                    rest = &tail[end + 1..];
+                }
+                out.push_str(rest);
+                out
+            }
+            // CSS comments vanish before parsing, so
+            // `opacity/*x*/:/*x*/0` still hides; an
+            // unterminated comment eats the rest.
+            fn strip_css_comments(value: &str) -> String {
+                let mut out = String::with_capacity(value.len());
+                let mut rest = value;
+                while let Some(at) = rest.find("/*") {
+                    out.push_str(&rest[..at]);
+                    match rest[at + 2..].find("*/") {
+                        Some(end) => rest = &rest[at + 2 + end + 2..],
+                        None => return out,
+                    }
+                }
+                out.push_str(rest);
+                out
+            }
+            // A numeric setting, in any spelling: `0`,
+            // `0.0`, `0%`, `0px`, `calc(0px)` (ADR-281).
+            fn number(setting: &str) -> Option<f64> {
+                let setting = setting
+                    .strip_prefix("calc(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .unwrap_or(setting)
+                    .trim();
+                setting
+                    .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%')
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            }
+            // A non-zero value is faint or small text
+            // a reader still sees, never hidden. A
+            // negative opacity or alpha clamps to zero
+            // and hides; a negative font-size is an
+            // invalid declaration the browser drops.
+            fn is_zero(setting: &str) -> bool {
+                number(setting).is_some_and(|n| n == 0.0)
+            }
+            fn clamped_zero(setting: &str) -> bool {
+                number(setting).is_some_and(|n| n <= 0.0)
+            }
+            // A colour whose alpha is zero: the
+            // `transparent` keyword, a hex colour with
+            // a zero alpha digit/pair, or an rgb/hsl
+            // alpha component (comma or slash form).
+            fn transparent(setting: &str) -> bool {
+                if setting == "transparent" {
+                    return true;
+                }
+                if let Some(hex) = setting.strip_prefix('#') {
+                    let alpha = match hex.len() {
+                        4 => &hex[3..],
+                        8 => &hex[6..],
+                        _ => return false,
+                    };
+                    return hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        && alpha.bytes().all(|b| b == b'0');
+                }
+                let Some(inner) = ["rgba(", "hsla(", "rgb(", "hsl("]
+                    .iter()
+                    .find_map(|prefix| setting.strip_prefix(prefix))
+                    .and_then(|rest| rest.strip_suffix(')'))
+                else {
+                    return false;
+                };
+                let alpha = match inner.rsplit_once('/') {
+                    Some((_, alpha)) => Some(alpha),
+                    None if inner.matches(',').count() == 3 => {
+                        inner.rsplit_once(',').map(|(_, alpha)| alpha)
+                    }
+                    None => None,
+                };
+                alpha.is_some_and(|alpha| clamped_zero(alpha.trim()))
+            }
+            let value = strip_css_comments(&decode_refs(&value));
+            for declaration in value.split(';') {
+                let Some((property, setting)) = declaration.split_once(':') else {
+                    continue;
+                };
+                // `!important`, with any spacing.
+                let setting = setting.trim();
+                let setting = match setting.strip_suffix("important") {
+                    Some(head) => head.trim_end().strip_suffix('!').unwrap_or(setting),
+                    None => setting,
+                }
+                .trim();
+                let hides = match property.trim() {
+                    "display" => setting == "none",
+                    "visibility" => matches!(setting, "hidden" | "collapse"),
+                    "content-visibility" => setting == "hidden",
+                    "opacity" => clamped_zero(setting),
+                    "font-size" => is_zero(setting),
+                    "color" | "-webkit-text-fill-color" => transparent(setting),
+                    _ => false,
+                };
+                if hides {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Does this opening tag carry the boolean attribute
+/// `wanted`? Present counts whatever its value;
+/// `data-open` and the word inside another
+/// attribute's value do not (ADR-279, ADR-283).
+fn has_bool_attr(attrs: &str, wanted: &str) -> bool {
+    let attrs: Vec<char> = attrs.chars().collect();
+    let attrs = &attrs[..];
+    let mut i = 0;
+    while i < attrs.len() {
+        while i < attrs.len() && (attrs[i].is_whitespace() || attrs[i] == '/') {
+            i += 1;
+        }
+        let start = i;
+        while i < attrs.len()
+            && (attrs[i].is_ascii_alphanumeric() || matches!(attrs[i], '-' | '_' | ':' | '.'))
+        {
+            i += 1;
+        }
+        if start == i {
+            i += 1;
+            continue;
+        }
+        let attr: String = attrs[start..i].iter().collect();
+        while i < attrs.len() && attrs[i].is_whitespace() {
+            i += 1;
+        }
+        if i < attrs.len() && attrs[i] == '=' {
+            i += 1;
+            while i < attrs.len() && attrs[i].is_whitespace() {
+                i += 1;
+            }
+            if i < attrs.len() && (attrs[i] == '"' || attrs[i] == '\'') {
+                let quote = attrs[i];
+                i += 1;
+                while i < attrs.len() && attrs[i] != quote {
+                    i += 1;
+                }
+                i = (i + 1).min(attrs.len());
+            } else {
+                while i < attrs.len() && !attrs[i].is_whitespace() {
+                    i += 1;
+                }
+            }
+        }
+        if attr == wanted {
+            return true;
+        }
+    }
+    false
+}
+
 /// Blank every fenced code block, HTML comment, indented
 /// code example, and raw HTML block
 /// (delimiters included) to spaces, preserving byte length
@@ -620,20 +887,26 @@ fn mask_fenced(text: &str) -> String {
             HtmlEnd::CloseTag(close) => line.to_ascii_lowercase().contains(close.as_str()),
         }
     }
-    /// Track `<details>` and `<dialog>` elements on a
-    /// line (ADR-279, ADR-280): the stack holds whether
-    /// each open element is closed (no `open` attribute),
-    /// because a closed details shows only its summary
-    /// and a closed dialog shows nothing, so contract
-    /// structure inside either states nothing, however
-    /// the Markdown there is dressed. With
-    /// `leading_only`, a tag counts only where nothing
-    /// but tags and whitespace precede it on the line (at
-    /// most three spaces of indent), so an element
-    /// mentioned in prose or an indented example opens no
-    /// mask; while already masking, every tag on the
-    /// blanked line counts.
-    fn scan_details(line: &str, stack: &mut Vec<bool>, leading_only: bool) {
+    /// Track open elements on a line (ADR-279, ADR-280,
+    /// ADR-283): the stack holds each element's name and
+    /// whether it masks structure, because a closed
+    /// details shows only its summary, a closed dialog
+    /// and a hidden or invisibly styled element show
+    /// nothing, so contract structure inside any of them
+    /// states nothing, however the Markdown there is
+    /// dressed. With `leading_only`, a tag counts only
+    /// where nothing but tags and whitespace precede it
+    /// on the line (at most three spaces of indent), so
+    /// an element mentioned in prose or an indented
+    /// example opens no mask; while already masking,
+    /// every tag on the blanked line counts. A closing
+    /// tag pops through its matching open element; void
+    /// elements never open.
+    fn scan_elements(line: &str, stack: &mut Vec<(String, bool)>, leading_only: bool) {
+        const VOID: &[&str] = &[
+            "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
+            "track", "wbr",
+        ];
         let lower = line.to_ascii_lowercase();
         let bytes = lower.as_bytes();
         let mut i = 0;
@@ -675,14 +948,20 @@ fn mask_fenced(text: &str) -> String {
             let boundary = bytes
                 .get(name_at + name_len)
                 .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
-            if matches!(name, "details" | "dialog") && boundary && j < bytes.len() {
+            let named = name_len > 0 && bytes[name_at].is_ascii_alphabetic();
+            if named && boundary && j < bytes.len() {
                 let indent = line.len() - line.trim_start_matches(' ').len();
                 if (!leading_only || (leading && indent <= 3)) && !in_code_span(line, i) {
                     if closing {
-                        stack.pop();
-                    } else {
+                        if let Some(at) = stack.iter().rposition(|(open, _)| open == name) {
+                            stack.truncate(at);
+                        }
+                    } else if !VOID.contains(&name) {
                         let attrs = &lower[name_at + name_len..j];
-                        stack.push(!has_open_attribute(attrs));
+                        let masks = tag_hides_body(name, attrs)
+                            || (matches!(name, "details" | "dialog")
+                                && !has_bool_attr(attrs, "open"));
+                        stack.push((name.to_string(), masks));
                     }
                 }
             }
@@ -693,55 +972,6 @@ fn mask_fenced(text: &str) -> String {
     /// quoted `<details>` example opens no element.
     fn in_code_span(line: &str, i: usize) -> bool {
         line[..i].matches('`').count() % 2 == 1
-    }
-    /// Does this attribute text carry the boolean `open`
-    /// attribute (present opens, whatever its value)?
-    /// `data-open` and the word inside another value do not.
-    fn has_open_attribute(attrs: &str) -> bool {
-        let bytes = attrs.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-                i += 1;
-            }
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric()
-                    || matches!(bytes[i], b'-' | b'_' | b':' | b'.'))
-            {
-                i += 1;
-            }
-            if start == i {
-                i += 1;
-                continue;
-            }
-            let name = &attrs[start..i];
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b'=' {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                    let q = bytes[i];
-                    i += 1;
-                    while i < bytes.len() && bytes[i] != q {
-                        i += 1;
-                    }
-                    i = (i + 1).min(bytes.len());
-                } else {
-                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                }
-            }
-            if name == "open" {
-                return true;
-            }
-        }
-        false
     }
     fn blank(out: &mut String, span: &str) {
         for byte in span.bytes() {
@@ -756,9 +986,9 @@ fn mask_fenced(text: &str) -> String {
     // Whether the previous line was prose a tag would be
     // inline in (not blank, heading, list, or table line).
     let mut paragraph_open = false;
-    // Open `<details>`/`<dialog>` elements, closed or
-    // not (ADR-279, ADR-280).
-    let mut details: Vec<bool> = Vec::new();
+    // Open elements and whether each masks structure
+    // (ADR-279, ADR-280, ADR-283).
+    let mut elements: Vec<(String, bool)> = Vec::new();
     for line in text.split_inclusive('\n') {
         let body = line.strip_suffix('\n').unwrap_or(line);
         if let Some((marker, len)) = open {
@@ -772,14 +1002,15 @@ fn mask_fenced(text: &str) -> String {
             paragraph_open = false;
             continue;
         }
-        if details.iter().any(|closed| *closed) {
+        if elements.iter().any(|(_, masks)| *masks) {
             // Inside a closed details element only the
-            // summary shows, and inside a closed dialog
-            // nothing does; every line states no structure
-            // until the element closes (ADR-279, ADR-280).
+            // summary shows, and inside a closed dialog or
+            // a hidden element nothing does; every line
+            // states no structure until the element closes
+            // (ADR-279, ADR-280, ADR-283).
             // An unclosed element masks to the end,
             // fail-closed.
-            scan_details(body, &mut details, false);
+            scan_elements(body, &mut elements, false);
             if matches!(in_html, Some(HtmlEnd::BlankLine)) && body.trim().is_empty() {
                 in_html = None;
             }
@@ -797,7 +1028,7 @@ fn mask_fenced(text: &str) -> String {
                 continue;
             }
             let ends = html_block_ends(end, body);
-            scan_details(body, &mut details, true);
+            scan_elements(body, &mut elements, true);
             blank(&mut out, line);
             if ends {
                 in_html = None;
@@ -807,8 +1038,8 @@ fn mask_fenced(text: &str) -> String {
             continue;
         }
         if !in_comment {
-            scan_details(body, &mut details, true);
-            if details.iter().any(|closed| *closed) {
+            scan_elements(body, &mut elements, true);
+            if elements.iter().any(|(_, masks)| *masks) {
                 blank(&mut out, line);
                 prev_is_list = false;
                 paragraph_open = false;
@@ -1962,263 +2193,13 @@ fn strip_markup_internals(note: &str) -> String {
         }
         None
     }
-    /// Does this opening tag hide its body (ADR-275)? A
-    /// script/style/template/title body renders nothing,
-    /// and so does any element carrying the boolean
-    /// `hidden` attribute (present hides, whatever its
-    /// value) or an inline style that renders nothing:
-    /// `display:none`, `visibility:hidden`,
-    /// `content-visibility:hidden`, zero `opacity` or
-    /// `font-size`, or a transparent `color` (ADR-281). The word hidden inside another
-    /// attribute's value, a `data-hidden` attribute, and
-    /// `aria-hidden` (shown to a reader, hidden only from
-    /// assistive tech) hide nothing. `attrs` is the text
-    /// between the tag name and its `>`, already lowered.
     fn hides_body(name: &str, attrs: &[char]) -> bool {
-        if matches!(name, "script" | "style" | "template" | "title") {
-            return true;
-        }
-        let mut i = 0;
-        while i < attrs.len() {
-            while i < attrs.len() && (attrs[i].is_whitespace() || attrs[i] == '/') {
-                i += 1;
-            }
-            let start = i;
-            while i < attrs.len()
-                && (attrs[i].is_ascii_alphanumeric() || matches!(attrs[i], '-' | '_' | ':' | '.'))
-            {
-                i += 1;
-            }
-            if start == i {
-                i += 1;
-                continue;
-            }
-            let attr: String = attrs[start..i].iter().collect();
-            while i < attrs.len() && attrs[i].is_whitespace() {
-                i += 1;
-            }
-            let mut value = String::new();
-            if i < attrs.len() && attrs[i] == '=' {
-                i += 1;
-                while i < attrs.len() && attrs[i].is_whitespace() {
-                    i += 1;
-                }
-                if i < attrs.len() && (attrs[i] == '"' || attrs[i] == '\'') {
-                    let quote = attrs[i];
-                    i += 1;
-                    let value_start = i;
-                    while i < attrs.len() && attrs[i] != quote {
-                        i += 1;
-                    }
-                    value = attrs[value_start..i].iter().collect();
-                    i = (i + 1).min(attrs.len());
-                } else {
-                    let value_start = i;
-                    while i < attrs.len() && !attrs[i].is_whitespace() {
-                        i += 1;
-                    }
-                    value = attrs[value_start..i].iter().collect();
-                }
-            }
-            if attr == "hidden" {
-                return true;
-            }
-            if attr == "style" {
-                // The browser decodes character references
-                // in an attribute value before CSS sees it,
-                // so `opacity&#58;0` hides exactly like
-                // `opacity:0`; decode numeric references
-                // and the punctuation names CSS needs.
-                fn decode_refs(value: &str) -> String {
-                    let mut out = String::with_capacity(value.len());
-                    let mut rest = value;
-                    while let Some(at) = rest.find('&') {
-                        out.push_str(&rest[..at]);
-                        let tail = &rest[at..];
-                        let Some(end) = tail.find(';').filter(|end| *end <= 10) else {
-                            out.push('&');
-                            rest = &tail[1..];
-                            continue;
-                        };
-                        let body = &tail[1..end];
-                        let decoded = match body {
-                            "colon" => Some(':'),
-                            "semi" => Some(';'),
-                            "equals" => Some('='),
-                            "percnt" => Some('%'),
-                            "lpar" => Some('('),
-                            "rpar" => Some(')'),
-                            "sol" => Some('/'),
-                            "num" => Some('#'),
-                            "excl" => Some('!'),
-                            _ => body
-                                .strip_prefix("#x")
-                                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                                .or_else(|| {
-                                    body.strip_prefix('#')
-                                        .and_then(|dec| dec.parse::<u32>().ok())
-                                })
-                                .and_then(char::from_u32),
-                        };
-                        match decoded {
-                            Some(ch) => out.push(ch),
-                            None => out.push_str(&tail[..=end]),
-                        }
-                        rest = &tail[end + 1..];
-                    }
-                    out.push_str(rest);
-                    out
-                }
-                // CSS comments vanish before parsing, so
-                // `opacity/*x*/:/*x*/0` still hides; an
-                // unterminated comment eats the rest.
-                fn strip_css_comments(value: &str) -> String {
-                    let mut out = String::with_capacity(value.len());
-                    let mut rest = value;
-                    while let Some(at) = rest.find("/*") {
-                        out.push_str(&rest[..at]);
-                        match rest[at + 2..].find("*/") {
-                            Some(end) => rest = &rest[at + 2 + end + 2..],
-                            None => return out,
-                        }
-                    }
-                    out.push_str(rest);
-                    out
-                }
-                // A numeric setting, in any spelling: `0`,
-                // `0.0`, `0%`, `0px`, `calc(0px)` (ADR-281).
-                fn number(setting: &str) -> Option<f64> {
-                    let setting = setting
-                        .strip_prefix("calc(")
-                        .and_then(|rest| rest.strip_suffix(')'))
-                        .unwrap_or(setting)
-                        .trim();
-                    setting
-                        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%')
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                }
-                // A non-zero value is faint or small text
-                // a reader still sees, never hidden. A
-                // negative opacity or alpha clamps to zero
-                // and hides; a negative font-size is an
-                // invalid declaration the browser drops.
-                fn is_zero(setting: &str) -> bool {
-                    number(setting).is_some_and(|n| n == 0.0)
-                }
-                fn clamped_zero(setting: &str) -> bool {
-                    number(setting).is_some_and(|n| n <= 0.0)
-                }
-                // A colour whose alpha is zero: the
-                // `transparent` keyword, a hex colour with
-                // a zero alpha digit/pair, or an rgb/hsl
-                // alpha component (comma or slash form).
-                fn transparent(setting: &str) -> bool {
-                    if setting == "transparent" {
-                        return true;
-                    }
-                    if let Some(hex) = setting.strip_prefix('#') {
-                        let alpha = match hex.len() {
-                            4 => &hex[3..],
-                            8 => &hex[6..],
-                            _ => return false,
-                        };
-                        return hex.bytes().all(|b| b.is_ascii_hexdigit())
-                            && alpha.bytes().all(|b| b == b'0');
-                    }
-                    let Some(inner) = ["rgba(", "hsla(", "rgb(", "hsl("]
-                        .iter()
-                        .find_map(|prefix| setting.strip_prefix(prefix))
-                        .and_then(|rest| rest.strip_suffix(')'))
-                    else {
-                        return false;
-                    };
-                    let alpha = match inner.rsplit_once('/') {
-                        Some((_, alpha)) => Some(alpha),
-                        None if inner.matches(',').count() == 3 => {
-                            inner.rsplit_once(',').map(|(_, alpha)| alpha)
-                        }
-                        None => None,
-                    };
-                    alpha.is_some_and(|alpha| clamped_zero(alpha.trim()))
-                }
-                let value = strip_css_comments(&decode_refs(&value));
-                for declaration in value.split(';') {
-                    let Some((property, setting)) = declaration.split_once(':') else {
-                        continue;
-                    };
-                    // `!important`, with any spacing.
-                    let setting = setting.trim();
-                    let setting = match setting.strip_suffix("important") {
-                        Some(head) => head.trim_end().strip_suffix('!').unwrap_or(setting),
-                        None => setting,
-                    }
-                    .trim();
-                    let hides = match property.trim() {
-                        "display" => setting == "none",
-                        "visibility" => matches!(setting, "hidden" | "collapse"),
-                        "content-visibility" => setting == "hidden",
-                        "opacity" => clamped_zero(setting),
-                        "font-size" => is_zero(setting),
-                        "color" | "-webkit-text-fill-color" => transparent(setting),
-                        _ => false,
-                    };
-                    if hides {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        let attrs: String = attrs.iter().collect();
+        tag_hides_body(name, &attrs)
     }
-    /// Does this opening tag carry the boolean `open`
-    /// attribute (ADR-279)? Present opens a details
-    /// element whatever its value; `data-open` and the
-    /// word inside another attribute's value do not.
     fn has_open_attr(attrs: &[char]) -> bool {
-        let mut i = 0;
-        while i < attrs.len() {
-            while i < attrs.len() && (attrs[i].is_whitespace() || attrs[i] == '/') {
-                i += 1;
-            }
-            let start = i;
-            while i < attrs.len()
-                && (attrs[i].is_ascii_alphanumeric() || matches!(attrs[i], '-' | '_' | ':' | '.'))
-            {
-                i += 1;
-            }
-            if start == i {
-                i += 1;
-                continue;
-            }
-            let attr: String = attrs[start..i].iter().collect();
-            while i < attrs.len() && attrs[i].is_whitespace() {
-                i += 1;
-            }
-            if i < attrs.len() && attrs[i] == '=' {
-                i += 1;
-                while i < attrs.len() && attrs[i].is_whitespace() {
-                    i += 1;
-                }
-                if i < attrs.len() && (attrs[i] == '"' || attrs[i] == '\'') {
-                    let quote = attrs[i];
-                    i += 1;
-                    while i < attrs.len() && attrs[i] != quote {
-                        i += 1;
-                    }
-                    i = (i + 1).min(attrs.len());
-                } else {
-                    while i < attrs.len() && !attrs[i].is_whitespace() {
-                        i += 1;
-                    }
-                }
-            }
-            if attr == "open" {
-                return true;
-            }
-        }
-        false
+        let attrs: String = attrs.iter().collect();
+        has_bool_attr(&attrs, "open")
     }
     /// The rendered summary text inside a closed details
     /// body (ADR-279): the first `<summary>` that is not
