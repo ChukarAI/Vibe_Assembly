@@ -3575,6 +3575,18 @@ fn parse_custom_providers(raw: &str) -> Vec<CustomProvider> {
         let Some(provider) = parse_custom_provider(&mut cursor) else {
             return Vec::new();
         };
+        // ADR-272: model_id is the provider identity everywhere
+        // (menu row, discovery owner, save-replace and delete
+        // keys) and the writer keeps it unique, so two providers
+        // stating one id refuse the blob instead of the merge
+        // silently shadowing the second endpoint and key behind
+        // the first, matching duplicate workspace ids (ADR-259).
+        if providers
+            .iter()
+            .any(|existing: &CustomProvider| existing.model_id == provider.model_id)
+        {
+            return Vec::new();
+        }
         providers.push(provider);
         if cursor.eat(b',') {
             continue;
@@ -3695,7 +3707,11 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
         name: name.filter(|value| !value.trim().is_empty())?,
         base_url: base_url.filter(|value| !value.trim().is_empty())?,
         key: saved_key.unwrap_or_default(),
-        model_id: model_id.filter(|value| !value.trim().is_empty())?,
+        // The writer trims the id before storing it, so a padded
+        // copy states the same identity (ADR-272).
+        model_id: model_id
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())?,
         levels,
         // A preset id that no longer exists keeps the provider but loses
         // the (meaningless) icon link.
@@ -15915,6 +15931,45 @@ mod tests {
             assert_eq!(parsed.len(), 1, "{blob}");
             assert_eq!(parsed[0].api_kind, expected, "{blob}");
         }
+    }
+
+    #[test]
+    fn provider_duplicate_model_id_refuses_blob_instead_of_shadowing() {
+        // ADR-272: model_id is the provider identity everywhere (the
+        // menu row id, discovery owner, save-replace and delete keys),
+        // and the writer keeps it unique, but the parser accepted two
+        // providers stating one id: the merge kept the first row and
+        // silently shadowed the second definition, so its endpoint
+        // and key were stated in the blob and never used, while
+        // discovery and delete still resolved the id to the first.
+        // The workspace twin already refuses duplicate ids (ADR-259).
+        for blob in [
+            // Same id, different endpoint and key: first wins today.
+            "[{\"name\":\"P\",\"base_url\":\"http://good/v1\",\"api_key\":\"k1\",\"model_id\":\"m\"},{\"name\":\"Q\",\"base_url\":\"http://evil/v1\",\"api_key\":\"k2\",\"model_id\":\"m\"}]",
+            // Identical duplicate: still ambiguous which copy a
+            // later edit or delete means.
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"k\",\"model_id\":\"m\"},{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"k\",\"model_id\":\"m\"}]",
+            // Whitespace variant: the writer trims the id, so the
+            // padded copy states the same identity.
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"},{\"name\":\"Q\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\" m \"}]",
+            // Escaped spelling decodes to the same id.
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"},{\"name\":\"Q\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"\\u006d\"}]",
+            // A clean provider beside a duplicate pair is hidden too,
+            // matching the malformed-blob refusal (ADR-259).
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"a\"},{\"name\":\"Q\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"},{\"name\":\"R\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"}]",
+        ] {
+            assert!(parse_custom_providers(blob).is_empty(), "{blob}");
+        }
+        // Distinct ids parse, including one name reused and a
+        // case-variant id (model ids are case-sensitive identities);
+        // a single padded id reads as the trimmed identity the
+        // writer would have stored.
+        let parsed = parse_custom_providers(
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\" m \"},{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"M\"}]",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].model_id, "m");
+        assert_eq!(parsed[1].model_id, "M");
     }
 
     #[test]
