@@ -3103,14 +3103,79 @@ pub(crate) fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     Ok(decoded)
 }
 
-/// Pull a string field, tolerating several plausible spellings.
-fn pick<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
-    for k in keys {
-        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
-            return Some(s);
+/// ADR-296: alias spellings of one assignment fact
+/// (`roles`/`assignments`, `model`/`name`/`id`, the ticket-size
+/// and context pairs) kept a silent precedence, so a payload
+/// could state one model for a reader and assign another, the
+/// announcement alias shape ADR-261 refused. Copies present
+/// and disagreeing refuse the payload; copies agreeing (exact
+/// JSON, trimmed for strings) and each alias alone read as
+/// before. Shared with the legacy live parser so the two
+/// assignment boundaries cannot drift.
+pub(crate) fn aliased_value<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Result<Option<&'a serde_json::Value>, String> {
+    let mut stated: Option<&serde_json::Value> = None;
+    for key in keys {
+        if let Some(value) = obj.get(*key) {
+            match stated {
+                None => stated = Some(value),
+                Some(first) if first == value => {}
+                Some(_) => {
+                    return Err(format!(
+                        "assignment payload states {} with conflicting values; send each fact once",
+                        keys.join("/")
+                    ))
+                }
+            }
         }
     }
-    None
+    Ok(stated)
+}
+
+/// The string spelling of `aliased_value`: trimmed equality,
+/// the preferred copy returned as stated. A present
+/// non-string copy beside a string one disagrees with it; a
+/// lone non-string copy is no string statement, as before.
+pub(crate) fn aliased_string(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Result<Option<String>, String> {
+    let mut stated: Option<&str> = None;
+    let mut present = 0usize;
+    for key in keys {
+        if let Some(value) = obj.get(*key) {
+            present += 1;
+            if let Some(text) = value.as_str() {
+                match stated {
+                    None => stated = Some(text),
+                    Some(first) if first.trim() == text.trim() => {}
+                    Some(_) => {
+                        return Err(format!(
+                        "assignment payload states {} with conflicting values; send each fact once",
+                        keys.join("/")
+                    ))
+                    }
+                }
+            }
+        }
+    }
+    if present > 1 && stated.is_some() {
+        // A malformed copy beside a readable one is a second,
+        // disagreeing statement, not an absent field.
+        let readable = keys
+            .iter()
+            .filter(|key| obj.get(**key).is_some_and(|v| v.as_str().is_some()))
+            .count();
+        if readable != present {
+            return Err(format!(
+                "assignment payload states {} with conflicting values; send each fact once",
+                keys.join("/")
+            ));
+        }
+    }
+    Ok(stated.map(str::to_string))
 }
 
 /// Canonical planner-mode name. The docs mode was renamed from `hermes`
@@ -3145,29 +3210,33 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
         }
     }
 
-    let container = json
-        .get("roles")
-        .or_else(|| json.get("assignments"))
-        .unwrap_or(&json);
+    let root = json.as_object();
+    let container = match root {
+        Some(root) => aliased_value(root, &["roles", "assignments"])?.unwrap_or(&json),
+        None => &json,
+    };
 
     let map = container
         .as_object()
         .ok_or_else(|| "no role map in assignment payload".to_string())?;
 
     let mut sizes: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(obj) = json
-        .get("recommended_ticket_sizes")
-        .or_else(|| json.get("ticket_sizes"))
-        .and_then(|v| v.as_object())
-    {
+    let raw_sizes = match root {
+        Some(root) => aliased_value(root, &["recommended_ticket_sizes", "ticket_sizes"])?,
+        None => None,
+    };
+    if let Some(obj) = raw_sizes.and_then(|v| v.as_object()) {
         for (k, v) in obj {
             if let Some(s) = v.as_str() {
                 sizes.insert(canonical_mode(k), s.to_string());
             }
         }
-    } else if let Some(one) = pick(&json, &["ticket_size", "recommended_ticket_size"]) {
+    } else if let Some(one) = match root {
+        Some(root) => aliased_string(root, &["ticket_size", "recommended_ticket_size"])?,
+        None => None,
+    } {
         for m in ["boss", "code", "debug", "judge", "agent", "chat"] {
-            sizes.insert(m.to_string(), one.to_string());
+            sizes.insert(m.to_string(), one.clone());
         }
     }
 
@@ -3217,28 +3286,17 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
                 (None, None, None, None),
             ),
             serde_json::Value::Object(o) => {
-                let m = o
-                    .get("model")
-                    .or_else(|| o.get("name"))
-                    .or_else(|| o.get("id"))
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("role {norm_mode} has no model"))?
-                    .to_string();
+                let m = aliased_string(o, &["model", "name", "id"])?
+                    .ok_or_else(|| format!("role {norm_mode} has no model"))?;
                 let c = o.get("class").and_then(|v| v.as_str()).map(String::from);
                 // ADR-081 signals: only stated values are kept — a
                 // non-integer context or a non-string status is
                 // "not advertised", never coerced.
-                let context_window = o
-                    .get("context_window")
-                    .or_else(|| o.get("context_length"))
+                let context_window = aliased_value(o, &["context_window", "context_length"])?
                     .and_then(|v| v.as_u64())
                     .filter(|n| *n > 0);
                 let status = o.get("status").and_then(|v| v.as_str()).map(String::from);
-                let role_size = o
-                    .get("recommended_ticket_size")
-                    .or_else(|| o.get("ticket_size"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
+                let role_size = aliased_string(o, &["recommended_ticket_size", "ticket_size"])?;
                 let intelligence = parse_intelligence(&serde_json::Value::Object(o.clone()));
                 let latency_p50_ms = parse_latency_p50_ms(&serde_json::Value::Object(o.clone()));
                 // ADR-181: observed readiness, stated values
@@ -4963,6 +5021,36 @@ mod tests {
         assert!(parse_assignment("").is_err());
         // Roles present but none we recognise as a mode.
         assert!(parse_assignment(r#"{"roles":{"zzz":{"model":"x"}}}"#).is_err());
+    }
+
+    #[test]
+    fn assignment_alias_conflicts_fail_closed() {
+        // ADR-296: alias pairs stating one fact two ways kept a
+        // silent precedence, so a payload could state one model
+        // (or container, context, ticket size) for a reader and
+        // assign another. Disagreeing aliases refuse whole;
+        // agreeing aliases and each alias alone parse as before.
+        for body in [
+            r#"{"roles":{"code":"a"},"assignments":{"code":"b"}}"#,
+            r#"{"roles":{"code":{"model":"a","name":"b"}}}"#,
+            r#"{"roles":{"code":{"model":"a","id":"b"}}}"#,
+            r#"{"roles":{"code":{"name":"a","id":"b"}}}"#,
+            r#"{"roles":{"code":{"model":"a","context_window":100,"context_length":200}}}"#,
+            r#"{"roles":{"code":{"model":"a","recommended_ticket_size":"S","ticket_size":"L"}}}"#,
+            r#"{"roles":{"code":"a"},"recommended_ticket_sizes":{"code":"S"},"ticket_sizes":{"code":"L"}}"#,
+            r#"{"roles":{"code":"a"},"ticket_size":"S","recommended_ticket_size":"L"}"#,
+        ] {
+            assert!(parse_assignment(body).is_err(), "{body}");
+        }
+        let agreed = parse_assignment(
+            r#"{"roles":{"code":{"model":" a ","name":"a","id":"a","context_window":100,"context_length":100,"recommended_ticket_size":"S","ticket_size":"S"}},"assignments":{"code":{"model":" a ","name":"a","id":"a","context_window":100,"context_length":100,"recommended_ticket_size":"S","ticket_size":"S"}},"recommended_ticket_sizes":{"code":"S"},"ticket_sizes":{"code":"S"}}"#,
+        )
+        .expect("agreeing aliases parse");
+        assert_eq!(agreed.roles.len(), 1);
+        assert_eq!(agreed.roles[0].context_window, Some(100));
+        let alone = parse_assignment(r#"{"assignments":{"code":{"id":"only-id"}}}"#)
+            .expect("single alias parses");
+        assert_eq!(alone.roles[0].model, "only-id");
     }
 
     #[test]

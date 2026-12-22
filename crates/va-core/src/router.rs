@@ -135,15 +135,19 @@ fn parse_live_assignment(host: &str, port: u16, body: &str) -> Option<RouterAssi
         return None;
     }
 
-    let raw_roles = val.get("roles").or_else(|| val.get("assignments"))?;
+    // ADR-296: alias copies disagreeing refuse, as in
+    // parse_assignment; the shared helpers keep the two
+    // assignment boundaries from drifting.
+    let root = val.as_object()?;
+    let raw_roles = crate::router_client::aliased_value(root, &["roles", "assignments"]).ok()??;
     let raw_roles_obj = raw_roles.as_object()?;
     if raw_roles_obj.is_empty() {
         return None;
     }
 
-    let raw_sizes = val
-        .get("recommended_ticket_sizes")
-        .or_else(|| val.get("ticket_sizes"));
+    let raw_sizes =
+        crate::router_client::aliased_value(root, &["recommended_ticket_sizes", "ticket_sizes"])
+            .ok()?;
     let mut sizes: BTreeMap<String, String> = BTreeMap::new();
     let insert_size =
         |sizes: &mut BTreeMap<String, String>, mode: &str, size: &str| -> Option<()> {
@@ -188,24 +192,28 @@ fn parse_live_assignment(host: &str, port: u16, body: &str) -> Option<RouterAssi
             (s.trim().to_string(), "router".to_string(), None)
         } else {
             let obj = r_val.as_object()?;
-            let m = obj
-                .get("model")
-                .or_else(|| obj.get("name"))
-                .or_else(|| obj.get("id"))
-                .and_then(|v| v.as_str())?
+            let m = crate::router_client::aliased_string(obj, &["model", "name", "id"])
+                .ok()??
                 .trim()
                 .to_string();
             let c = match obj.get("class") {
                 None => "router".to_string(),
                 Some(v) => v.as_str()?.trim().to_string(),
             };
-            let size = match obj
-                .get("recommended_ticket_size")
-                .or_else(|| obj.get("ticket_size"))
+            // A stated non-string size refused the payload
+            // before; the alias helper reads it as no string
+            // statement, so presence without a string still
+            // refuses here.
+            let size = crate::router_client::aliased_string(
+                obj,
+                &["recommended_ticket_size", "ticket_size"],
+            )
+            .ok()?;
+            if size.is_none()
+                && (obj.contains_key("recommended_ticket_size") || obj.contains_key("ticket_size"))
             {
-                None => None,
-                Some(v) => Some(v.as_str()?.to_string()),
-            };
+                return None;
+            }
             (m, c, size)
         };
         if !usable_model_id(&model) || !usable_label(&class) {
@@ -1016,6 +1024,31 @@ mod tests {
         let agent = ok.roles.iter().find(|r| r.mode == "agent").unwrap();
         assert_eq!(agent.model, "docs-model");
         assert_eq!(agent.recommended_ticket_size, "M");
+    }
+
+    #[test]
+    fn live_assignment_alias_conflicts_fail_closed() {
+        // ADR-296: the legacy live parser kept the same silent
+        // alias precedence parse_assignment did; disagreeing
+        // copies refuse, agreeing copies parse.
+        for body in [
+            r#"{"roles":{"code":"a"},"assignments":{"code":"b"}}"#,
+            r#"{"roles":{"code":{"model":"a","id":"b"}}}"#,
+            r#"{"roles":{"code":{"model":"a","recommended_ticket_size":"S","ticket_size":"L"}}}"#,
+            r#"{"roles":{"code":"a"},"recommended_ticket_sizes":{"code":"S"},"ticket_sizes":{"code":"L"}}"#,
+        ] {
+            assert!(
+                parse_live_assignment("127.0.0.1", 20128, body).is_none(),
+                "{body}"
+            );
+        }
+        let agreed = parse_live_assignment(
+            "127.0.0.1",
+            20128,
+            r#"{"roles":{"code":{"model":"a","name":"a"}},"assignments":{"code":{"model":"a","name":"a"}}}"#,
+        )
+        .expect("agreeing aliases parse");
+        assert_eq!(agreed.roles[0].model, "a");
     }
 
     #[test]
