@@ -829,8 +829,16 @@ fn upsert_preference(raw: &str, key: &str, value: &str) -> String {
         }
         if let Some((k, _)) = trimmed.split_once('=') {
             if k.trim() == key {
-                out.push_str(&format!("{key}={value}\n"));
-                replaced = true;
+                // ADR-288: a duplicated key reads as no preference
+                // (ADR-208), so stating the key must heal it to one
+                // statement. Replacing every copy perpetuated the
+                // duplicate and the choice just made still read as
+                // ambiguous; later copies are dropped, and only
+                // for the key being written.
+                if !replaced {
+                    out.push_str(&format!("{key}={value}\n"));
+                    replaced = true;
+                }
                 continue;
             }
         }
@@ -15603,6 +15611,47 @@ mod tests {
         let noisy = upsert_preference(&raw, &thinking_key("claude-opus-4.6"), "ultra");
         assert_eq!(parse_thinking(&noisy, "claude-opus-4.6"), None);
         assert_eq!(parse_thinking("", "claude-opus-4.6"), None);
+    }
+
+    #[test]
+    fn preference_upsert_never_perpetuates_duplicate_keys() {
+        // ADR-208: a duplicated key reads as no preference. The
+        // write side must heal the key it states: replacing every
+        // copy left the file duplicated, so the choice just made
+        // still read as ambiguous and never stuck.
+        let raw = upsert_preference("theme=day\ntheme=night\n", "theme", "day");
+        assert_eq!(parse_theme(&raw), Some(true), "{raw}");
+        assert_eq!(raw.matches("theme=").count(), 1, "{raw}");
+
+        // Padded spellings state the same key to the reader, so
+        // they are the same duplicate to the writer.
+        let raw = upsert_preference("theme = night\ntheme=night\n", "theme", "day");
+        assert_eq!(parse_theme(&raw), Some(true), "{raw}");
+        assert_eq!(raw.matches("theme").count(), 1, "{raw}");
+
+        // A duplicated per-model thinking key heals the same way,
+        // and the theme beside it is untouched.
+        let key = thinking_key("claude-opus-4.6");
+        let raw = format!("theme=night\n{key}=low\n{key}=xhigh\n");
+        let raw = upsert_preference(&raw, &key, "medium");
+        assert_eq!(
+            parse_thinking(&raw, "claude-opus-4.6"),
+            Some(ThinkingLevel::Balanced),
+            "{raw}"
+        );
+        assert_eq!(parse_theme(&raw), Some(false), "{raw}");
+
+        // Healing states only the key being written: a duplicated
+        // key nobody restated stays ambiguous, never guessed.
+        let raw = upsert_preference("theme=day\ntheme=day\nsidebar=wide\n", "sidebar", "narrow");
+        assert_eq!(preference_value(&raw, "sidebar"), Some("narrow"), "{raw}");
+        assert_eq!(parse_theme(&raw), None, "{raw}");
+
+        // Single statements replace and absent keys append as before.
+        let raw = upsert_preference("theme=night\n", "theme", "day");
+        assert_eq!(raw, "theme=day\n");
+        let raw = upsert_preference("theme=day\n", "sidebar", "wide");
+        assert_eq!(raw, "theme=day\nsidebar=wide\n");
     }
 
     #[test]
