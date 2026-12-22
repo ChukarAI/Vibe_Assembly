@@ -623,7 +623,7 @@ fn audit_jsonl_round_trip_and_append() {
         },
         AuditEntry {
             timestamp_ms: 34,
-            action: "{\"type\":\"click\"}".to_string(),
+            action: "{\"type\":\"click\",\"button\":\"left\",\"x\":3.0,\"y\":4.0}".to_string(),
             target_app: "TestApp".to_string(),
             window_title: "Doc".to_string(),
             coordinates: Some((3, 4)),
@@ -784,4 +784,227 @@ fn audit_log_redacts_typed_text_and_keys() {
     assert!(log.contains("<redacted 2 keys>"), "{log}");
     // The driver still received the real actions.
     assert_eq!(driver.executed, actions);
+}
+
+#[test]
+fn audit_entry_decision_verification_and_redaction_incoherence_fail_closed() {
+    // ADR-302: the audit log is the receipt a human trusts after
+    // live input. Writers leave exactly one story per entry:
+    // verified only on an allowed screenshot/mutating action with
+    // its after-hash (plus the before-hash for mutating), every
+    // non-allowed decision unverified with no after-hash, typed
+    // text/keys redacted, and takeover_required carrying no
+    // approver, coordinates, or hashes. A crafted line stating
+    // otherwise must refuse on load and on append, not read as a
+    // verified, approved receipt nobody earned.
+    let base = AuditEntry {
+        timestamp_ms: 12,
+        action: "{\"type\":\"click\",\"button\":\"left\",\"x\":3.0,\"y\":4.0}".to_string(),
+        target_app: "TestApp".to_string(),
+        window_title: "Doc".to_string(),
+        coordinates: Some((3, 4)),
+        decision: "allowed".to_string(),
+        approver: Some("tester".to_string()),
+        verified: true,
+        before_hash: Some(1),
+        after_hash: Some(2),
+    };
+    assert_eq!(
+        from_jsonl(&to_jsonl(std::slice::from_ref(&base))).unwrap(),
+        vec![base.clone()]
+    );
+
+    let mut cases: Vec<(AuditEntry, &str)> = Vec::new();
+    let mut case = |entry: AuditEntry, needle: &'static str| cases.push((entry, needle));
+    // Verified without the hashes that prove it.
+    case(
+        AuditEntry {
+            after_hash: None,
+            ..base.clone()
+        },
+        "verified",
+    );
+    case(
+        AuditEntry {
+            before_hash: None,
+            ..base.clone()
+        },
+        "verified",
+    );
+    // A refused/skipped/failed entry claiming verification.
+    for decision in [
+        "takeover",
+        "skipped_takeover",
+        "driver_failed",
+        "verification_failed",
+        "duration_limit",
+    ] {
+        case(
+            AuditEntry {
+                decision: decision.to_string(),
+                ..base.clone()
+            },
+            "verified",
+        );
+    }
+    // Unknown decision vocabulary.
+    case(
+        AuditEntry {
+            decision: "approved".to_string(),
+            verified: false,
+            before_hash: None,
+            after_hash: None,
+            ..base.clone()
+        },
+        "decision",
+    );
+    // Unverified entry carrying an after-hash, and a wait/move
+    // claiming the verification only screenshots/mutating earn.
+    case(
+        AuditEntry {
+            verified: false,
+            ..base.clone()
+        },
+        "after_hash",
+    );
+    case(
+        AuditEntry {
+            action: "{\"type\":\"wait\",\"ms\":5}".to_string(),
+            coordinates: None,
+            verified: true,
+            before_hash: None,
+            after_hash: Some(2),
+            ..base.clone()
+        },
+        "verified",
+    );
+    // Coordinates disagreeing with the action shape.
+    case(
+        AuditEntry {
+            coordinates: None,
+            ..base.clone()
+        },
+        "coordinates",
+    );
+    case(
+        AuditEntry {
+            action: "{\"type\":\"screenshot\"}".to_string(),
+            coordinates: Some((3, 4)),
+            before_hash: None,
+            ..base.clone()
+        },
+        "coordinates",
+    );
+    // Unredacted typed text / keys in the durable record.
+    case(
+        AuditEntry {
+            action: "{\"type\":\"type\",\"text\":\"hunter2\"}".to_string(),
+            coordinates: None,
+            ..base.clone()
+        },
+        "redacted",
+    );
+    case(
+        AuditEntry {
+            action: "{\"type\":\"keypress\",\"keys\":[\"h\",\"u\"]}".to_string(),
+            coordinates: None,
+            ..base.clone()
+        },
+        "redacted",
+    );
+    // takeover_required with an approver/coords/hashes/verified.
+    case(
+        AuditEntry {
+            decision: "takeover_required".to_string(),
+            ..base.clone()
+        },
+        "takeover_required",
+    );
+    // Blank approver is nobody.
+    case(
+        AuditEntry {
+            approver: Some("  ".to_string()),
+            ..base.clone()
+        },
+        "approver",
+    );
+    // Decision/action mismatch: duration_limit is a wait shape.
+    case(
+        AuditEntry {
+            decision: "duration_limit".to_string(),
+            verified: false,
+            before_hash: None,
+            after_hash: None,
+            ..base.clone()
+        },
+        "duration_limit",
+    );
+
+    for (entry, needle) in &cases {
+        let err = from_jsonl(&to_jsonl(std::slice::from_ref(entry))).unwrap_err();
+        assert!(err.to_string().contains(needle), "case {entry:?}: {err}");
+    }
+    // Unknown fields refuse too (a stated field no reader resolves).
+    let line = to_jsonl(std::slice::from_ref(&base)).replace(
+        "\"timestamp_ms\":12",
+        "\"timestamp_ms\":12,\"note\":\"forged\"",
+    );
+    assert!(from_jsonl(&line).is_err(), "{line}");
+    // Append refuses the whole batch before writing anything.
+    let path = std::env::temp_dir().join(format!(
+        "va-computer-use-audit-incoherent-{}.jsonl",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let bad = AuditEntry {
+        after_hash: None,
+        ..base.clone()
+    };
+    assert!(append_audit_jsonl(&path, &[base.clone(), bad]).is_err());
+    assert!(!path.exists(), "incoherent batch must write nothing");
+    // Honest shapes still load: screenshot verified, wait allowed
+    // unverified, mutating driver_failed with its before-hash,
+    // takeover, and a legacy Debug-form takeover_required.
+    let honest = vec![
+        AuditEntry {
+            action: "{\"type\":\"screenshot\"}".to_string(),
+            coordinates: None,
+            before_hash: None,
+            ..base.clone()
+        },
+        AuditEntry {
+            action: "{\"type\":\"wait\",\"ms\":5}".to_string(),
+            coordinates: None,
+            verified: false,
+            before_hash: None,
+            after_hash: None,
+            ..base.clone()
+        },
+        AuditEntry {
+            decision: "driver_failed".to_string(),
+            verified: false,
+            after_hash: None,
+            ..base.clone()
+        },
+        AuditEntry {
+            action: "{\"type\":\"takeover\",\"reason\":\"password field\"}".to_string(),
+            coordinates: None,
+            decision: "takeover".to_string(),
+            verified: false,
+            before_hash: None,
+            after_hash: None,
+            ..base.clone()
+        },
+        AuditEntry {
+            action: "Screenshot".to_string(),
+            coordinates: None,
+            decision: "takeover_required".to_string(),
+            approver: None,
+            verified: false,
+            before_hash: None,
+            after_hash: None,
+            ..base.clone()
+        },
+    ];
+    assert_eq!(from_jsonl(&to_jsonl(&honest)).unwrap(), honest);
 }

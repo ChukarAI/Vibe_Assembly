@@ -1058,6 +1058,7 @@ impl DesktopDriver for DryRunDriver {
 
 /// One append-only audit record for an attempted action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditEntry {
     /// Milliseconds since the batch started.
     pub timestamp_ms: u64,
@@ -1081,6 +1082,211 @@ pub struct AuditEntry {
     pub before_hash: Option<u64>,
     /// Frame hash captured after the action, when verification ran.
     pub after_hash: Option<u64>,
+}
+
+/// The one audit-entry shape every writer leaves (ADR-302),
+/// checked on load and before append so the receipt a human
+/// trusts after live input states one story: the decision is
+/// from the writer vocabulary and agrees with the action,
+/// `verified` only on an allowed screenshot (after-hash, no
+/// before-hash) or allowed mutating action (both hashes),
+/// every other entry unverified with no after-hash, typed
+/// text/keys only as their redaction markers, coordinates
+/// exactly when the action carries a point (never on
+/// `takeover_required`, which also carries no approver or
+/// hashes), and a named approver is never blank. A crafted
+/// line stating otherwise is not a receipt anybody earned.
+/// The legacy live `takeover_required` Debug-form action
+/// still loads, except the `Type`/`Keypress` Debug forms,
+/// which carry the secret itself.
+pub fn validate_audit_entry(entry: &AuditEntry) -> Result<(), String> {
+    let refuse = |why: String| Err(format!("incoherent audit entry: {why}; refusing"));
+    const DECISIONS: [&str; 8] = [
+        "allowed",
+        "takeover",
+        "takeover_required",
+        "screenshot_skipped_takeover",
+        "skipped_takeover",
+        "driver_failed",
+        "verification_failed",
+        "duration_limit",
+    ];
+    if !DECISIONS.contains(&entry.decision.as_str()) {
+        return refuse(format!("unknown decision `{}`", entry.decision));
+    }
+    if let Some(approver) = &entry.approver {
+        if approver.trim().is_empty() {
+            return refuse("approver is blank; a blank approver is nobody".to_string());
+        }
+    }
+    // The action kind, when the record states it in the JSON
+    // shape the writers emit. Type/keypress must already be
+    // redacted; other kinds must parse as the strict action
+    // shape. A non-JSON action is only the legacy
+    // takeover_required Debug form.
+    let action_kind: Option<String> = match serde_json::from_str::<serde_json::Value>(&entry.action)
+    {
+        Ok(value) => {
+            let Some(object) = value.as_object() else {
+                return refuse("action is not a JSON action object".to_string());
+            };
+            let Some(kind) = object
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                return refuse("action carries no string `type`".to_string());
+            };
+            let redacted = |field: &str, unit: &str| {
+                object
+                    .get(field)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|text| {
+                        text.strip_prefix("<redacted ")
+                            .and_then(|rest| rest.strip_suffix(&format!(" {unit}>")))
+                            .is_some_and(|count| {
+                                !count.is_empty() && count.chars().all(|c| c.is_ascii_digit())
+                            })
+                    })
+            };
+            match kind.as_str() {
+                "type" if !redacted("text", "chars") => {
+                    return refuse(
+                        "type action text is not the `<redacted N chars>` marker;                          typed text never belongs in the audit log"
+                            .to_string(),
+                    );
+                }
+                "keypress" if !redacted("keys", "keys") => {
+                    return refuse(
+                        "keypress action keys are not the `<redacted N keys>` marker;                          pressed keys never belong in the audit log"
+                            .to_string(),
+                    );
+                }
+                "type" | "keypress" => {
+                    if object.len() != 2 {
+                        return refuse(format!("{kind} action carries extra fields"));
+                    }
+                }
+                "screenshot" | "move" | "click" | "double_click" | "drag" | "scroll" | "wait"
+                | "takeover" => {
+                    parse_actions_value(&serde_json::Value::Array(vec![value]))
+                        .map_err(|e| format!("incoherent audit entry: action {e}; refusing"))?;
+                }
+                other => return refuse(format!("unknown action type `{other}`")),
+            }
+            Some(kind)
+        }
+        Err(_) => {
+            if entry.decision != "takeover_required"
+                || entry.action.starts_with("Type {")
+                || entry.action.starts_with("Keypress {")
+            {
+                return refuse(
+                    "action is not the redacted JSON shape the writers emit".to_string(),
+                );
+            }
+            None
+        }
+    };
+    let kind = action_kind.as_deref();
+    let mutating = matches!(
+        kind,
+        Some("click" | "double_click" | "drag" | "scroll" | "keypress" | "type")
+    );
+    let pointed = matches!(
+        kind,
+        Some("move" | "click" | "double_click" | "drag" | "scroll")
+    );
+    if entry.decision == "takeover_required" {
+        if entry.verified
+            || entry.approver.is_some()
+            || entry.coordinates.is_some()
+            || entry.before_hash.is_some()
+            || entry.after_hash.is_some()
+        {
+            return refuse(
+                "takeover_required carries verified/approver/coordinates/hashes;                  nothing ran, so nothing was approved or verified"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+    if kind.is_some() && entry.coordinates.is_some() != pointed {
+        return refuse(format!(
+            "coordinates disagree with the {} action shape",
+            kind.unwrap_or("unknown")
+        ));
+    }
+    if entry.verified {
+        let hashes_ok = entry.decision == "allowed"
+            && entry.after_hash.is_some()
+            && ((kind == Some("screenshot") && entry.before_hash.is_none())
+                || (mutating && entry.before_hash.is_some()));
+        if !hashes_ok {
+            return refuse(
+                "verified is stated without the allowed decision and frame hashes                  that prove it"
+                    .to_string(),
+            );
+        }
+    } else {
+        if entry.after_hash.is_some() {
+            return refuse(
+                "unverified entry carries an after_hash; the after frame exists                  only on a verified entry"
+                    .to_string(),
+            );
+        }
+        if entry.before_hash.is_some()
+            && !(mutating
+                && matches!(
+                    entry.decision.as_str(),
+                    "driver_failed" | "verification_failed"
+                ))
+        {
+            return refuse(
+                "before_hash is stated where no mutating bracket captured one".to_string(),
+            );
+        }
+        // An allowed screenshot/mutating action is verified by
+        // construction; allowed-unverified is move/wait only.
+        if entry.decision == "allowed" && (kind == Some("screenshot") || mutating) {
+            return refuse(
+                "allowed screenshot/mutating entry is unverified; the runner                  verifies it or stops with driver_failed/verification_failed"
+                    .to_string(),
+            );
+        }
+    }
+    // Decision and action must be the pairing the runner writes.
+    let pairing_ok = match entry.decision.as_str() {
+        "allowed" => matches!(
+            kind,
+            Some(
+                "screenshot"
+                    | "move"
+                    | "wait"
+                    | "click"
+                    | "double_click"
+                    | "drag"
+                    | "scroll"
+                    | "keypress"
+                    | "type"
+            )
+        ),
+        "takeover" => kind == Some("takeover"),
+        "screenshot_skipped_takeover" => kind == Some("screenshot"),
+        "skipped_takeover" => !matches!(kind, Some("screenshot" | "takeover") | None),
+        "driver_failed" => !matches!(kind, Some("takeover") | None),
+        "verification_failed" => mutating,
+        "duration_limit" => kind == Some("wait"),
+        _ => false,
+    };
+    if !pairing_ok {
+        return refuse(format!(
+            "decision `{}` never governs a {} action",
+            entry.decision,
+            kind.unwrap_or("unknown")
+        ));
+    }
+    Ok(())
 }
 
 /// Serialize audit entries as JSONL (one JSON object per line).
@@ -1113,6 +1319,12 @@ pub fn from_jsonl(text: &str) -> Result<Vec<AuditEntry>, ComputerUseError> {
             ));
         }
         let entry: AuditEntry = serde_json::from_str(line).map_err(|e| {
+            ComputerUseError::InvalidAction(format!("invalid audit JSONL line: {e}"))
+        })?;
+        // ADR-302: a line that parses but states a decision,
+        // verification, approver, or redaction no writer
+        // leaves is a forged receipt, not a record.
+        validate_audit_entry(&entry).map_err(|e| {
             ComputerUseError::InvalidAction(format!("invalid audit JSONL line: {e}"))
         })?;
         entries.push(entry);
@@ -1154,6 +1366,12 @@ pub(crate) fn refuse_symlink_or_non_regular(
 }
 
 pub fn append_audit_jsonl(path: &Path, entries: &[AuditEntry]) -> Result<(), ComputerUseError> {
+    // ADR-302: the whole batch proves coherent before any
+    // byte lands, so an incoherent entry cannot ride in
+    // behind honest ones or persist an unredacted secret.
+    for entry in entries {
+        validate_audit_entry(entry).map_err(ComputerUseError::InvalidAction)?;
+    }
     refuse_symlink_or_non_regular(path, "audit log")?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1177,7 +1395,7 @@ pub fn append_audit_jsonl(path: &Path, entries: &[AuditEntry]) -> Result<(), Com
 /// shape except `type` text and `keypress` keys, which are replaced
 /// by a redaction marker carrying only the length. The driver still
 /// receives the real action; only the durable record is redacted.
-fn audit_action_json(action: &ComputerAction) -> String {
+pub(crate) fn audit_action_json(action: &ComputerAction) -> String {
     let redacted = match action {
         ComputerAction::Type { text } => Some(serde_json::json!({
             "type": "type",
@@ -1364,7 +1582,11 @@ impl ComputerUseRunner {
             verified_count: 0,
         };
         let mut virtual_elapsed_ms: u64 = 0;
-        let approver = if approved { approver } else { None };
+        let approver = if approved {
+            approver.filter(|name| !name.trim().is_empty())
+        } else {
+            None
+        };
 
         for (index, action) in actions.iter().enumerate() {
             if aborted.load(Ordering::SeqCst) {

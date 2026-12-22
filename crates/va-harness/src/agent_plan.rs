@@ -1756,7 +1756,7 @@ mod tests {
         std::fs::write(&path, &clean).unwrap();
         assert!(load_plan(&root, &plan.plan_id).is_ok());
 
-        let audit = "{\"timestamp_ms\":1,\"action\":\"click\",\"target_app\":\"a\",\"window_title\":\"t\",\"coordinates\":null,\"decision\":\"allowed\",\"approver\":null,\"verified\":true,\"before_hash\":null,\"after_hash\":null,\"note\":1,\"note\":2}\n";
+        let audit = "{\"timestamp_ms\":1,\"action\":\"{\\\"type\\\":\\\"screenshot\\\"}\",\"target_app\":\"a\",\"window_title\":\"t\",\"coordinates\":null,\"decision\":\"allowed\",\"approver\":null,\"verified\":true,\"before_hash\":null,\"after_hash\":7,\"note\":1,\"note\":2}\n";
         let err = crate::computer_use::from_jsonl(audit).unwrap_err();
         assert!(err.to_string().contains("duplicate"), "{err}");
         assert_eq!(

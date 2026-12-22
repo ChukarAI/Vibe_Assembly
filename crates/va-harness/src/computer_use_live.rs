@@ -47,9 +47,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::computer_use::{
-    append_audit_jsonl, is_sensitive_target, refuse_symlink_or_non_regular, AuditEntry,
-    BatchReport, ComputerAction, ComputerUseError, ComputerUseRunner, DesktopDriver, MouseButton,
-    PhysicalPoint, SafetyPolicy, ScreenRect, ScreenshotFrame, ScreenshotScale, TargetContext,
+    append_audit_jsonl, audit_action_json, is_sensitive_target, refuse_symlink_or_non_regular,
+    AuditEntry, BatchReport, ComputerAction, ComputerUseError, ComputerUseRunner, DesktopDriver,
+    MouseButton, PhysicalPoint, SafetyPolicy, ScreenRect, ScreenshotFrame, ScreenshotScale,
+    TargetContext,
 };
 
 /// Explicit per-session live enable. `enabled: false` (the default)
@@ -321,7 +322,11 @@ pub fn run_live_batch(
             .map(|first| {
                 vec![AuditEntry {
                     timestamp_ms: 0,
-                    action: format!("{first:?}"),
+                    // ADR-302: the redacted JSON shape, never
+                    // the Debug form - a Type/Keypress first
+                    // action would otherwise write the secret
+                    // itself into the audit log.
+                    action: audit_action_json(first),
                     target_app: actual.app_name.clone(),
                     window_title: actual.window_title.clone(),
                     coordinates: None,
