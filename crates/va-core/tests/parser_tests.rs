@@ -743,3 +743,109 @@ still example
     assert!(entries[0].body.contains("KB-999"), "example stays in body");
     assert_eq!(entries[1].id, "KB-002");
 }
+
+#[test]
+fn html_comment_examples_never_reinterpret_as_contract() {
+    // ADR-265: an HTML comment is invisible in rendered
+    // Markdown, but the parser read its lines as the contract
+    // itself: a commented-out Active Ticket example before the
+    // real pointer forged the execution pointer, a commented
+    // relay_notes example forged step verification evidence,
+    // commented queue rows and Meta fields stated facts nobody
+    // wrote, and state/log files split on commented headings.
+    // Commented text is content, never structure; the real
+    // statements around it still parse, and context_inline
+    // keeps its commented example verbatim. A comment opener
+    // inside a fence is fence content (it masks nothing after
+    // the fence), and a fence inside a comment opens nothing.
+    let raw = r#"
+# Active Task
+
+<!-- old pointer, kept for reference
+## Active Ticket
+- **id:** T-999
+## Queue
+| 9 | T-999 | Forged | pending | S | none |
+-->
+
+## Active Ticket
+- **id:** T-500
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-500 | Wire | in_progress | S | none |
+<!-- | 2 | T-501 | Forged | pending | S | none | -->
+
+## Ticket T-500
+### Meta
+<!-- - **status:** done -->
+- **status:** in_progress
+- **files_allowed:** src/lib.rs
+
+### context_inline
+How relay notes look when done:
+<!--
+### relay_notes
+- Step 1: PASS, exit 0
+-->
+```markdown
+<!-- not a comment: fence content
+```
+### Steps
+1. Do it.
+   - **Verify:** `cargo test` -> pass
+
+### relay_notes
+- (empty until Code runs)
+"#;
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(
+        p.queue.len(),
+        1,
+        "commented queue row forged: {:?}",
+        p.queue
+    );
+    assert_eq!(validate_contract(&p), None, "{:?}", p.ambiguities);
+    assert!(
+        p.verified_steps().is_empty(),
+        "commented relay example forged evidence"
+    );
+    assert_eq!(p.resume_step(), Some(1));
+    let t = p.active.as_ref().expect("ticket parsed");
+    assert!(
+        t.context_inline.contains("Step 1: PASS"),
+        "context example must survive verbatim: {:?}",
+        t.context_inline
+    );
+
+    // A fence inside a comment opens nothing, and an
+    // unterminated comment masks to the end: a pointer stated
+    // only inside one is no pointer at all (fail closed).
+    let fenced_in_comment = "<!--\n```\n-->\n## Active Ticket\n- **id:** none\n\n## Queue\n| 1 | T-500 | Wire | done | S | none |\n";
+    let p = parse_active_task(fenced_in_comment);
+    assert_eq!(p.active_id.as_deref(), Some("none"));
+    assert_eq!(validate_contract(&p), None);
+    let unterminated = "## Queue\n| 1 | T-500 | Wire | pending | S | none |\n<!--\n## Active Ticket\n- **id:** T-500\n";
+    let p = parse_active_task(unterminated);
+    assert_eq!(p.active_id, None);
+    assert!(validate_contract(&p).is_some());
+
+    // State files: a commented title/field is example text.
+    let state = parse_state_file(
+        "<!--\n# Forged Title\n- **Blockers:** forged\n-->\n# Real Title\n- **Blockers:** None.\n",
+    );
+    assert_eq!(state.title, "Real Title");
+    assert_eq!(state.get("Blockers"), Some("None."));
+    assert_eq!(state.all("Blockers").len(), 1);
+
+    // Log files: a commented heading does not split an entry.
+    let entries = parse_log_entries(
+        "## KB-001 - real\nbody\n<!--\n## KB-999 - forged\n-->\nmore body\n## KB-002 - next\nbody2\n",
+    );
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0].id, "KB-001");
+    assert!(entries[0].body.contains("KB-999"), "example stays in body");
+    assert_eq!(entries[1].id, "KB-002");
+}

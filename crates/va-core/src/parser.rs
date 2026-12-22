@@ -202,10 +202,12 @@ fn normalize(raw: &str) -> String {
         .replace('\r', "\n")
 }
 
-/// Blank every fenced code block (delimiters included) to
-/// spaces, preserving byte length and line structure
-/// (ADR-263): example text inside a fence is content, never
-/// contract structure, so a fenced `## Active Ticket` or
+/// Blank every fenced code block and HTML comment
+/// (delimiters included) to spaces, preserving byte length
+/// and line structure (ADR-263, ADR-265): example text
+/// inside a fence, and text a comment hides from the
+/// rendered page, is content, never contract structure, so
+/// a fenced or commented-out `## Active Ticket` or
 /// relay-notes example cannot forge the pointer or step
 /// evidence. Structural parsing reads the masked twin;
 /// prose that is content (`context_inline`, log bodies) is
@@ -213,8 +215,11 @@ fn normalize(raw: &str) -> String {
 /// a line whose first non-space run (at most three leading
 /// spaces) is 3+ backticks or tildes; it closes on a run of
 /// the same character at least as long with nothing after
-/// it but spaces. An unterminated fence masks to the end:
-/// everything after it is code, fail-closed.
+/// it but spaces. An unterminated fence or comment masks to
+/// the end: everything after it is not structure,
+/// fail-closed. The two states never reinterpret each
+/// other: a comment opener inside a fence is fence content,
+/// and a fence inside a comment opens nothing.
 fn mask_fenced(text: &str) -> String {
     fn fence_run(line: &str) -> Option<(u8, usize, &str)> {
         let indent = line.len() - line.trim_start_matches(' ').len();
@@ -232,37 +237,69 @@ fn mask_fenced(text: &str) -> String {
         }
         Some((marker, run, &rest[run..]))
     }
+    fn blank(out: &mut String, span: &str) {
+        for byte in span.bytes() {
+            out.push(if byte == b'\n' { '\n' } else { ' ' });
+        }
+    }
     let mut out = String::with_capacity(text.len());
     let mut open: Option<(u8, usize)> = None;
+    let mut in_comment = false;
     for line in text.split_inclusive('\n') {
         let body = line.strip_suffix('\n').unwrap_or(line);
-        let masked = match open {
-            Some((marker, len)) => {
-                if let Some((close_marker, close_len, tail)) = fence_run(body) {
-                    if close_marker == marker && close_len >= len && tail.trim().is_empty() {
-                        open = None;
-                    }
+        if let Some((marker, len)) = open {
+            if let Some((close_marker, close_len, tail)) = fence_run(body) {
+                if close_marker == marker && close_len >= len && tail.trim().is_empty() {
+                    open = None;
                 }
-                true
             }
-            None => match fence_run(body) {
+            blank(&mut out, line);
+            continue;
+        }
+        if !in_comment {
+            match fence_run(body) {
                 // A backtick fence's info string may not itself
                 // contain backticks (that line is prose with
                 // inline code, not a fence opening).
-                Some((b'`', _, info)) if info.contains('`') => false,
+                Some((b'`', _, info)) if info.contains('`') => {}
                 Some((marker, len, _)) => {
                     open = Some((marker, len));
-                    true
+                    blank(&mut out, line);
+                    continue;
                 }
-                None => false,
-            },
-        };
-        if masked {
-            for byte in line.bytes() {
-                out.push(if byte == b'\n' { '\n' } else { ' ' });
+                None => {}
             }
-        } else {
-            out.push_str(line);
+        }
+        // Outside a fence, mask each comment span on the line;
+        // a comment may open and close several times per line
+        // or span lines (unterminated masks to the end).
+        let mut rest = line;
+        loop {
+            if in_comment {
+                match rest.find("-->") {
+                    Some(end) => {
+                        blank(&mut out, &rest[..end + 3]);
+                        rest = &rest[end + 3..];
+                        in_comment = false;
+                    }
+                    None => {
+                        blank(&mut out, rest);
+                        break;
+                    }
+                }
+            } else {
+                match rest.find("<!--") {
+                    Some(start) => {
+                        out.push_str(&rest[..start]);
+                        rest = &rest[start..];
+                        in_comment = true;
+                    }
+                    None => {
+                        out.push_str(rest);
+                        break;
+                    }
+                }
+            }
         }
     }
     debug_assert_eq!(out.len(), text.len());
@@ -434,7 +471,7 @@ fn note_duplicate(ambiguities: &mut Vec<String>, label: &str, count: usize) {
 }
 
 pub fn parse_active_task(raw: &str) -> ActiveTask {
-    // ADR-263: structure is read from the fence-masked twin;
+    // ADR-263/265: structure is read from the masked twin;
     // `original` is kept only to slice content prose
     // (context_inline) verbatim at the same offsets.
     let original = normalize(raw);
@@ -697,7 +734,7 @@ impl StateFile {
 }
 
 pub fn parse_state_file(raw: &str) -> StateFile {
-    // ADR-263: a fenced title/field example is content.
+    // ADR-263/265: a fenced/commented title/field is content.
     let text = mask_fenced(&normalize(raw));
     let title = text
         .lines()
@@ -735,7 +772,7 @@ pub struct LogEntry {
 }
 
 pub fn parse_log_entries(raw: &str) -> Vec<LogEntry> {
-    // ADR-263: headings are detected on the fence-masked
+    // ADR-263/265: headings are detected on the masked
     // twin (a fenced example heading splits nothing); body
     // lines come from the original, example included.
     let original = normalize(raw);
