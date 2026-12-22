@@ -1251,6 +1251,33 @@ fn parse_manifest_payload(
             "{context} carries both content and a content-omitted reason"
         )));
     }
+    // ADR-297: the content state must match the header the
+    // way an honest export writes it. Contents claimed with
+    // neither content nor an omission reason imported
+    // nothing for the file while inspect still claimed
+    // contents; an omission reason under a manifest-only
+    // header, or an empty reason, stated an omission that
+    // never happened.
+    if let Some(reason) = &content_omitted {
+        if !includes_contents {
+            return Err(invalid(format!(
+                "{context} carries a content-omitted reason but the header says \
+                 includes_contents is false"
+            )));
+        }
+        if reason.trim().is_empty() {
+            return Err(invalid(format!(
+                "{context} content-omitted reason is empty; state why the \
+                 content was omitted"
+            )));
+        }
+    }
+    if includes_contents && content.is_none() && content_omitted.is_none() {
+        return Err(invalid(format!(
+            "{context} carries neither content nor a content-omitted reason \
+             but the header says includes_contents is true"
+        )));
+    }
     Ok(BundleManifestFile {
         path,
         size,
@@ -2295,6 +2322,86 @@ mod tests {
             "size": size,
             "sha256": sha256_hex(b"x"),
         })
+    }
+
+    #[test]
+    fn manifest_content_state_must_match_the_header() {
+        // ADR-297: an honest contents export puts exactly one
+        // of content / content-omitted on every manifest entry,
+        // and a manifest-only export puts neither. A crafted
+        // bundle stating includes_contents with neither silently
+        // imported nothing for that file while inspect still
+        // claimed contents; an omitted reason under a
+        // manifest-only header (or an empty reason) stated an
+        // omission that never happened.
+        let with = |extra: Value| {
+            let mut entry = manifest_entry("a.txt", 1);
+            entry
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            entry
+        };
+        let cases: Vec<(Vec<Value>, bool, &str)> = vec![
+            // Contents claimed, neither content nor reason.
+            (vec![manifest_entry("a.txt", 1)], true, "neither"),
+            // One honest entry beside one silent gap.
+            (
+                vec![
+                    with(serde_json::json!({"content_base64": base64_encode(b"x")})),
+                    manifest_entry("b.txt", 1),
+                ],
+                true,
+                "neither",
+            ),
+            // Omission reason but contents never claimed.
+            (
+                vec![with(serde_json::json!({"content_omitted": "over the cap"}))],
+                false,
+                "includes_contents is false",
+            ),
+            // Empty and blank omission reasons state nothing.
+            (
+                vec![with(serde_json::json!({"content_omitted": ""}))],
+                true,
+                "empty",
+            ),
+            (
+                vec![with(serde_json::json!({"content_omitted": "  "}))],
+                true,
+                "empty",
+            ),
+        ];
+        for (manifest, contents, needle) in cases {
+            let bundle = crafted_bundle(manifest, contents);
+            let error = parse_bundle(&bundle).unwrap_err();
+            assert!(
+                error.message.contains(needle),
+                "error `{}` must name {needle}",
+                error.message
+            );
+            assert!(inspect_bundle(&bundle).is_err());
+        }
+        // Survivors: manifest-only neither, contents carried,
+        // and contents omitted with a stated reason.
+        for (manifest, contents) in [
+            (vec![manifest_entry("a.txt", 1)], false),
+            (
+                vec![with(
+                    serde_json::json!({"content_base64": base64_encode(b"x")}),
+                )],
+                true,
+            ),
+            (
+                vec![with(
+                    serde_json::json!({"content_omitted": "file is over the cap"}),
+                )],
+                true,
+            ),
+        ] {
+            let bundle = crafted_bundle(manifest, contents);
+            assert!(parse_bundle(&bundle).is_ok(), "contents={contents}");
+        }
     }
 
     #[test]

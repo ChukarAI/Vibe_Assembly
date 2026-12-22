@@ -2872,3 +2872,9 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Honest limits:** aliases agreeing exactly (trimmed equality for strings) still parse, since both copies state the same fact; the /v1/models context_length/context_window pair and top-level role keys beside a roles container keep their existing reading, and a lone malformed optional field keeps its tolerant drop. Not live-model-proven: no Router completion was run for this wave.
 - **Tests:** 2 new tests (va-core router_client + router assignment alias matrices). Suite 1448 total, 1444 passing env-isolated; 2 known UDP-discovery and 2 desktop default-port assertions under the override, desktop pair rerun green without it. fmt and clippy clean.
 - **Boundary:** Pure Rust 2021, zero new dependencies, no sibling-repo edits, visual untouched, no version bump, no tag, not pushed.
+## [ADR-297] Sync-bundle manifest content state must match the header
+- **Date:** 2026-12-22
+- **Status:** Implemented (wave 212, unreleased)
+- **Context:** Export writes exactly one of `content_base64` / `content_omitted` per manifest entry when contents are included, and neither when they are not. The parser refused both together and content under a manifest-only header, but accepted contents claimed with neither (import silently wrote nothing while inspect claimed contents), an omission reason under a manifest-only header, and an empty reason.
+- **Decision:** `parse_manifest_payload` refuses any manifest entry whose content state disagrees with the header `includes_contents`, naming the mismatch; the whole bundle refuses before any write.
+- **Consequence:** A bundle states its contents exactly as an honest export wrote them; manifest-only, carried-content, and stated-omission entries parse unchanged.
