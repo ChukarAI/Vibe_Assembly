@@ -3249,12 +3249,52 @@ fn resolve_api_kind(current: WireFormat, touched: bool, base_url: &str, key: &st
     detect_api_kind(base_url, key).unwrap_or(current)
 }
 
+/// A character that states nothing a reader can trust in a
+/// provider name or model id (ADR-285): a control, a
+/// direction embedding/override/isolate that renders the
+/// text as another provider, or an invisible zero-width
+/// space/BOM. Direction marks and non-Latin letters are
+/// ordinary name text and stay.
+fn provider_text_spoof(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200b}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// The name is the menu row telling one endpoint from
+/// another (ADR-285): trimmed, non-empty, and carrying no
+/// spoofing character. Interior spaces state as written.
+fn usable_provider_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(provider_text_spoof)
+}
+
+/// The model_id is the provider identity sent in every
+/// request (ADR-272, ADR-285): trimmed, non-empty, and
+/// carrying no whitespace or spoofing character, which no
+/// request can state as written.
+fn usable_provider_model_id(model_id: &str) -> bool {
+    !model_id.is_empty()
+        && !model_id
+            .chars()
+            .any(|ch| ch.is_whitespace() || provider_text_spoof(ch))
+}
+
 /// Fail-closed form validation: a name, an http(s) base URL with a host,
 /// and a model id are all required; the API key stays optional.
 fn validate_provider_form(form: &ProviderForm) -> Result<CustomProvider, String> {
     let name = form.name.trim().to_string();
     if name.is_empty() {
         return Err("Provider name is required.".to_string());
+    }
+    // ADR-285: the name is the row telling one endpoint from
+    // another; a control or direction-override character
+    // renders it as a different provider.
+    if !usable_provider_name(&name) {
+        return Err(
+            "Provider name must not contain control or direction-override characters.".to_string(),
+        );
     }
     let base_url = form.base_url.trim().to_string();
     if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
@@ -3274,6 +3314,12 @@ fn validate_provider_form(form: &ProviderForm) -> Result<CustomProvider, String>
     let model_id = form.model_id.trim().to_string();
     if model_id.is_empty() {
         return Err("Model ID is required.".to_string());
+    }
+    // ADR-285: the model_id is sent verbatim in every
+    // request; whitespace or a spoofing character states an
+    // identity no request can carry as written.
+    if !usable_provider_model_id(&model_id) {
+        return Err("Model ID must not contain whitespace or control characters.".to_string());
     }
     // The key travels verbatim in the Authorization / x-api-key
     // header, and the request layer refuses a whitespace/control-
@@ -3725,7 +3771,14 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
             .unwrap_or(usize::MAX)
     });
     Some(CustomProvider {
-        name: name.filter(|value| !value.trim().is_empty())?,
+        // ADR-285: the blob boundary applies the form's name
+        // rule; a padded copy reads as the trimmed name the
+        // writer stored, and a control or direction-override
+        // character refuses the blob instead of rendering the
+        // row as another provider.
+        name: name
+            .map(|value| value.trim().to_string())
+            .filter(|value| usable_provider_name(value))?,
         // ADR-277: the blob boundary applies the same rule as the
         // form and the request layer (parse_provider_base_url,
         // ADR-204); a hand-edited malformed endpoint refuses the
@@ -3753,10 +3806,14 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
             }
         },
         // The writer trims the id before storing it, so a padded
-        // copy states the same identity (ADR-272).
+        // copy states the same identity (ADR-272); the blob
+        // boundary applies the form's model_id rule too
+        // (ADR-285), so a whitespace/control-bearing identity
+        // refuses the blob instead of saving a provider no
+        // request can state as written.
         model_id: model_id
             .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())?,
+            .filter(|value| usable_provider_model_id(value))?,
         levels,
         // A preset id that no longer exists keeps the provider but loses
         // the (meaningless) icon link.
@@ -16148,6 +16205,89 @@ mod tests {
         let parsed = parse_custom_providers(blob);
         assert_eq!(parsed.len(), 1, "{blob}");
         assert!(parsed[0].key.is_empty(), "{blob}");
+    }
+
+    #[test]
+    fn provider_malformed_name_and_model_id_refuse_blob_and_form() {
+        // The name is the menu row a user trusts to tell one
+        // endpoint from another and the model_id is the
+        // provider identity sent in every request (ADR-272),
+        // but both boundaries checked only non-emptiness: an
+        // escaped control or direction-override in the name
+        // saved a row that renders as another provider, a
+        // whitespace/control-bearing model_id saved an
+        // identity no request can state as written, and the
+        // blob parser did not even trim the name the writer
+        // trims. The endpoint and key twins are ADR-277/282.
+        for name in [
+            "Open\\u0000AI",
+            "Open\\nAI",
+            "Open\\tAI",
+            "Open\\u001fAI",
+            "Open\\u202eIA",
+            "Open\\u2066AI",
+            "Open\\u200bAI",
+        ] {
+            let blob = format!(
+                "[{{\"name\":\"{name}\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"}}]"
+            );
+            assert!(parse_custom_providers(&blob).is_empty(), "{blob}");
+            let mut form = ProviderForm::new();
+            form.name = name
+                .replace("\\u0000", "\u{0}")
+                .replace("\\n", "\n")
+                .replace("\\t", "\t")
+                .replace("\\u001f", "\u{1f}")
+                .replace("\\u202e", "\u{202e}")
+                .replace("\\u2066", "\u{2066}")
+                .replace("\\u200b", "\u{200b}");
+            form.base_url = "http://h/v1".to_string();
+            form.model_id = "m".to_string();
+            assert!(validate_provider_form(&form).is_err(), "{name}");
+        }
+        for model_id in [
+            "model one",
+            "model\\t1",
+            "model\\n1",
+            "model\\u00001",
+            "model\\u202e1",
+            "model\\u200b1",
+        ] {
+            let blob = format!(
+                "[{{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"{model_id}\"}}]"
+            );
+            assert!(parse_custom_providers(&blob).is_empty(), "{blob}");
+            let mut form = ProviderForm::new();
+            form.name = "P".to_string();
+            form.base_url = "http://h/v1".to_string();
+            form.model_id = model_id
+                .replace("\\t", "\t")
+                .replace("\\n", "\n")
+                .replace("\\u0000", "\u{0}")
+                .replace("\\u202e", "\u{202e}")
+                .replace("\\u200b", "\u{200b}");
+            assert!(validate_provider_form(&form).is_err(), "{model_id}");
+        }
+        // A clean provider beside a malformed name is hidden
+        // too, matching the malformed-blob refusal (ADR-259).
+        let blob = "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"a\"},{\"name\":\"Q\\u202e\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"}]";
+        assert!(parse_custom_providers(blob).is_empty(), "{blob}");
+        // Survivors: a padded name reads as the trimmed name
+        // the writer stored, spaces and non-Latin letters in
+        // a name state as written, and a model_id with the
+        // usual separators parses as stated.
+        let blob = "[{\"name\":\"  My Provider \\u00e9  \",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"org/model-1.5:latest_v2\"}]";
+        let parsed = parse_custom_providers(blob);
+        assert_eq!(parsed.len(), 1, "{blob}");
+        assert_eq!(parsed[0].name, "My Provider \u{e9}", "{blob}");
+        assert_eq!(parsed[0].model_id, "org/model-1.5:latest_v2", "{blob}");
+        let mut form = ProviderForm::new();
+        form.name = "  My Provider \u{e9}  ".to_string();
+        form.base_url = "http://h/v1".to_string();
+        form.model_id = "org/model-1.5:latest_v2".to_string();
+        let provider = validate_provider_form(&form).expect("clean provider validates");
+        assert_eq!(provider.name, "My Provider \u{e9}");
+        assert_eq!(provider.model_id, "org/model-1.5:latest_v2");
     }
 
     #[test]
