@@ -3623,11 +3623,19 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
                 "api_key" => saved_key = Some(cursor.string()?),
                 "model_id" => model_id = Some(cursor.string()?),
                 "api_kind" => {
-                    // Unknown values fall back to OpenAI rather than
-                    // dropping the provider.
-                    if cursor.string()?.as_str() == "anthropic" {
-                        api_kind = WireFormat::Anthropic;
-                    }
+                    // ADR-268: the kind picks the request path and
+                    // the auth shape, so an unknown stated value
+                    // refuses the blob instead of guessing OpenAI
+                    // and sending the stored key as Bearer to
+                    // /chat/completions. The writer emits only
+                    // "anthropic" or omits the field (legacy
+                    // OpenAI); an explicit "openai" states the
+                    // same fact and parses as stated.
+                    api_kind = match cursor.string()?.as_str() {
+                        "anthropic" => WireFormat::Anthropic,
+                        "openai" => WireFormat::OpenAi,
+                        _ => return None,
+                    };
                 }
                 "preset" => {
                     if cursor.peek() == Some(b'n') {
@@ -15858,6 +15866,55 @@ mod tests {
         );
         assert_eq!(parsed.len(), 1);
         assert_eq!(active.as_deref(), Some("ws-1"));
+    }
+
+    #[test]
+    fn provider_unknown_api_kind_refuses_blob_instead_of_guessing_openai() {
+        // ADR-268: api_kind picks the request path and the auth shape
+        // (Bearer to /chat/completions, x-api-key to /messages), but an
+        // unknown stated value fell back to OpenAI, so a typo'd or
+        // future kind sent the stored key in the wrong shape to the
+        // wrong path instead of refusing. The writer only ever emits
+        // "anthropic" or omits the field (legacy OpenAI).
+        for kind in [
+            "anthropicc",
+            "Anthropic",
+            " anthropic",
+            "anthropic ",
+            "",
+            "openai-compatible",
+            // Escaped spelling decodes to the same unknown value.
+            "anthropic\\u0063",
+        ] {
+            let blob = format!(
+                "[{{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"k\",\"model_id\":\"m\",\"api_kind\":\"{kind}\"}}]"
+            );
+            assert!(parse_custom_providers(&blob).is_empty(), "{blob}");
+        }
+        // A non-string kind already refused; it stays refused.
+        for blob in [
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"k\",\"model_id\":\"m\",\"api_kind\":null}]",
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"k\",\"model_id\":\"m\",\"api_kind\":1}]",
+            // One unknown kind hides a clean provider beside it,
+            // matching the malformed-blob refusal (ADR-259).
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"},{\"name\":\"Q\",\"base_url\":\"http://h/v1\",\"api_key\":\"k\",\"model_id\":\"n\",\"api_kind\":\"anthropicc\"}]",
+        ] {
+            assert!(parse_custom_providers(blob).is_empty(), "{blob}");
+        }
+        // Stated kinds parse as stated; an absent kind is the legacy
+        // OpenAI default.
+        for (field, expected) in [
+            (",\"api_kind\":\"anthropic\"", WireFormat::Anthropic),
+            (",\"api_kind\":\"openai\"", WireFormat::OpenAi),
+            ("", WireFormat::OpenAi),
+        ] {
+            let blob = format!(
+                "[{{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"k\",\"model_id\":\"m\"{field}}}]"
+            );
+            let parsed = parse_custom_providers(&blob);
+            assert_eq!(parsed.len(), 1, "{blob}");
+            assert_eq!(parsed[0].api_kind, expected, "{blob}");
+        }
     }
 
     #[test]
