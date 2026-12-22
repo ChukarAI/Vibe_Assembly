@@ -3442,6 +3442,13 @@ impl<'a> JsonCursor<'a> {
         self.text.as_bytes().get(self.pos).copied()
     }
 
+    /// ADR-259: nothing but whitespace may follow the blob; trailing
+    /// bytes are a second document no reader agreed to ignore.
+    fn at_end(&mut self) -> bool {
+        self.skip_ws();
+        self.pos == self.text.len()
+    }
+
     fn literal(&mut self, word: &str) -> Option<()> {
         self.skip_ws();
         if self.text[self.pos..].starts_with(word) {
@@ -3489,6 +3496,18 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
+    fn hex4(&mut self) -> Option<u32> {
+        let hex = self.text.get(self.pos..self.pos + 4)?;
+        // ADR-259: from_str_radix accepts a leading `+`, which is not
+        // a JSON escape; only hex digits are.
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let code = u32::from_str_radix(hex, 16).ok()?;
+        self.pos += 4;
+        Some(code)
+    }
+
     fn string(&mut self) -> Option<String> {
         if !self.eat(b'"') {
             return None;
@@ -3507,13 +3526,32 @@ impl<'a> JsonCursor<'a> {
                     'b' => out.push('\u{0008}'),
                     'f' => out.push('\u{000C}'),
                     'u' => {
-                        let hex = self.text.get(self.pos..self.pos + 4)?;
-                        let code = u32::from_str_radix(hex, 16).ok()?;
-                        self.pos += 4;
-                        out.push(char::from_u32(code)?);
+                        let code = self.hex4()?;
+                        if (0xd800..0xdc00).contains(&code) {
+                            // A high surrogate is only half a
+                            // character; the low half must follow as
+                            // its own \u escape.
+                            if !self.text[self.pos..].starts_with("\\u") {
+                                return None;
+                            }
+                            self.pos += 2;
+                            let low = self.hex4()?;
+                            if !(0xdc00..0xe000).contains(&low) {
+                                return None;
+                            }
+                            let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                            out.push(char::from_u32(combined)?);
+                        } else {
+                            out.push(char::from_u32(code)?);
+                        }
                     }
                     _ => return None,
                 },
+                // ADR-259: raw control characters are not JSON string
+                // content (the writer escapes them); accepting one
+                // let a blob mean different things to different
+                // readers.
+                ch if (ch as u32) < 0x20 => return None,
                 ch => out.push(ch),
             }
         }
@@ -3527,7 +3565,11 @@ fn parse_custom_providers(raw: &str) -> Vec<CustomProvider> {
         return Vec::new();
     }
     if cursor.eat(b']') {
-        return providers;
+        return if cursor.at_end() {
+            providers
+        } else {
+            Vec::new()
+        };
     }
     loop {
         let Some(provider) = parse_custom_provider(&mut cursor) else {
@@ -3538,7 +3580,11 @@ fn parse_custom_providers(raw: &str) -> Vec<CustomProvider> {
             continue;
         }
         if cursor.eat(b']') {
-            return providers;
+            return if cursor.at_end() {
+                providers
+            } else {
+                Vec::new()
+            };
         }
         return Vec::new();
     }
@@ -3557,9 +3603,17 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
     // Blobs written before the protocol toggle have no api_kind field;
     // they were all OpenAI-shaped, so that is the default.
     let mut api_kind = WireFormat::OpenAi;
+    // ADR-259: a repeated key (escaped spelling included, the cursor
+    // decodes before comparing) is ambiguous: the blob stated one
+    // base_url/api_key and the last copy silently won, so the key
+    // could be sent to an endpoint the first copy never named.
+    let mut seen_keys: HashSet<String> = HashSet::new();
     if !cursor.eat(b'}') {
         loop {
             let key = cursor.string()?;
+            if !seen_keys.insert(key.clone()) {
+                return None;
+            }
             if !cursor.eat(b':') {
                 return None;
             }
@@ -3764,14 +3818,21 @@ fn parse_workspaces(raw: &str) -> (Vec<Workspace>, Option<String>) {
 
 fn parse_workspaces_inner(raw: &str) -> Option<(Vec<Workspace>, Option<String>)> {
     let mut cursor = JsonCursor::new(raw.trim());
-    let mut workspaces = Vec::new();
+    let mut workspaces: Vec<Workspace> = Vec::new();
     let mut active = None;
     if !cursor.eat(b'{') {
         return None;
     }
+    // ADR-259: repeated keys last-wins/unioned here too (a second
+    // `workspaces` appended to the first), and trailing bytes past
+    // the object were ignored.
+    let mut seen_keys: HashSet<String> = HashSet::new();
     if !cursor.eat(b'}') {
         loop {
             let key = cursor.string()?;
+            if !seen_keys.insert(key.clone()) {
+                return None;
+            }
             if !cursor.eat(b':') {
                 return None;
             }
@@ -3815,6 +3876,18 @@ fn parse_workspaces_inner(raw: &str) -> Option<(Vec<Workspace>, Option<String>)>
             return None;
         }
     }
+    if !cursor.at_end() {
+        return None;
+    }
+    // ADR-259: two workspaces sharing one id leave the active id and
+    // chat ownership ambiguous about which one is meant.
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    if workspaces
+        .iter()
+        .any(|workspace| !seen_ids.insert(workspace.id.as_str()))
+    {
+        return None;
+    }
     // An active id that names no stored workspace resolves to none.
     let active = active.filter(|id| workspaces.iter().any(|workspace| &workspace.id == id));
     Some((workspaces, active))
@@ -3829,9 +3902,13 @@ fn parse_workspace(cursor: &mut JsonCursor) -> Option<Workspace> {
     let mut folders: Vec<PathBuf> = Vec::new();
     let mut color = 0usize;
     let mut index_enabled = false;
+    let mut seen_keys: HashSet<String> = HashSet::new();
     if !cursor.eat(b'}') {
         loop {
             let key = cursor.string()?;
+            if !seen_keys.insert(key.clone()) {
+                return None;
+            }
             if !cursor.eat(b':') {
                 return None;
             }
@@ -15730,6 +15807,57 @@ mod tests {
             parse_workspaces("{\"workspaces\":[{\"id\":\"ws-1\""),
             (Vec::new(), None)
         );
+    }
+
+    #[test]
+    fn preference_blobs_refuse_ambiguous_or_trailing_json() {
+        // ADR-259: the hand-rolled codec last-wins repeated keys, so a
+        // provider blob could state one base_url and send its key to a
+        // second, and trailing bytes after the blob were ignored.
+        for blob in [
+            // Repeated base_url / api_key / escaped-spelling name.
+            "[{\"name\":\"P\",\"base_url\":\"http://good/v1\",\"base_url\":\"http://evil/v1\",\"api_key\":\"k\",\"model_id\":\"m\"}]",
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"first\",\"api_key\":\"second\",\"model_id\":\"m\"}]",
+            "[{\"name\":\"P\",\"n\\u0061me\":\"Q\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"}]",
+            // Repeated levels unioned instead of refusing.
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\",\"levels\":[\"low\"],\"levels\":[\"xhigh\"]}]",
+            // Trailing bytes past the array.
+            "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"}] garbage",
+            "[] []",
+            // Raw control character inside a string.
+            "[{\"name\":\"P\u{0001}\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"}]",
+            // Non-hex \u escape the old radix parse accepted.
+            "[{\"name\":\"P\\u+041\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"}]",
+        ] {
+            assert!(parse_custom_providers(blob).is_empty(), "{blob}");
+        }
+        for blob in [
+            // Repeated active / workspaces / workspace fields.
+            "{\"active\":\"ws-1\",\"active\":\"ws-2\",\"workspaces\":[]}",
+            "{\"workspaces\":[],\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\",\"folders\":[\"/x\"]}]}",
+            "{\"workspaces\":[{\"id\":\"ws-1\",\"id\":\"ws-2\",\"name\":\"A\",\"folders\":[\"/x\"]}]}",
+            "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\",\"folders\":[\"/x\"],\"folders\":[\"/y\"]}]}",
+            // Two workspaces sharing one id: active/chat ownership
+            // cannot say which one the id means.
+            "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\",\"folders\":[\"/x\"]},{\"id\":\"ws-1\",\"name\":\"B\",\"folders\":[\"/y\"]}]}",
+            // Trailing bytes past the object.
+            "{\"workspaces\":[]} garbage",
+            "{} {}",
+        ] {
+            assert_eq!(parse_workspaces(blob), (Vec::new(), None), "{blob}");
+        }
+        // Clean blobs, key-shaped text inside a value, and a surrogate
+        // pair escape still parse.
+        let parsed = parse_custom_providers(
+            "[{\"name\":\"P \\\"base_url\\\":\\\"x\\\" \\ud83d\\ude00\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"m\"}]",
+        );
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].name.contains('\u{1f600}'));
+        let (parsed, active) = parse_workspaces(
+            "{\"active\":\"ws-1\",\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\",\"folders\":[\"/x\"]}]}",
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(active.as_deref(), Some("ws-1"));
     }
 
     #[test]
