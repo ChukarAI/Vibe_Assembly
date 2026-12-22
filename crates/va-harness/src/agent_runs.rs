@@ -1367,10 +1367,39 @@ pub fn save_record(root: &Path, record: &RunRecord) -> Result<(), String> {
     .map_err(|e| format!("cannot write run record: {e}"))
 }
 
+/// ADR-308: an event belongs to exactly one log. Every
+/// writer stamps the envelope `run_id` with the id whose
+/// log it appends to (engine/planner `with_run_id`, the
+/// receipt mint, plan `emit`), and the two inner identities
+/// an event can carry agree with that envelope: a
+/// `PlanStarted` names its own plan, and a `RunFinished`
+/// digest is the same run's. Anything else is a foreign
+/// event copied into this log; aggregating it would state
+/// this run's usage, cost, and outcome from another run's
+/// record. (A `PlanStepFinished` step-run id is a different
+/// run by design and is not bound here.)
+fn event_attribution_coherent(event: &AgentEvent, run_id: &str) -> bool {
+    if event.run_id != run_id {
+        return false;
+    }
+    match &event.kind {
+        AgentEventKind::PlanStarted { plan_id, .. } => plan_id == run_id,
+        AgentEventKind::RunFinished { summary, .. } => {
+            summary.as_ref().is_none_or(|s| s.run_id == run_id)
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     if !valid_run_id(run_id) {
+        return;
+    }
+    // ADR-308: never persist a foreign event the loader
+    // would skip as misattributed.
+    if !event_attribution_coherent(event, run_id) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -1460,8 +1489,12 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // ADR-305: an incoherent slice receipt is corrupt
             // like a duplicate-key line: skipped and counted,
             // never aggregated into a cost or gate claim.
+            // ADR-308: a foreign event (envelope or inner
+            // identity naming another run) is corrupt the
+            // same way, never aggregated into this run.
             Ok(event)
                 if !has_duplicate_keys(line)
+                    && event_attribution_coherent(&event, run_id)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -4792,6 +4825,137 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-receipt-forge").unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(skipped, forgeries.len() + 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn foreign_run_events_never_aggregate_into_this_run() {
+        // ADR-308: every writer stamps the envelope run_id
+        // with the id whose log it appends to (engine/planner
+        // with_run_id, receipt mint, plan emit), but the
+        // loader aggregated any line that parsed: a foreign
+        // run's ModelCall/Completion/terminal events copied
+        // into this log stated this run's usage, cost, and
+        // outcome, and an inner plan/summary identity could
+        // disagree with the envelope beside it.
+        let root = temp_root("event-attribution");
+        let record = RunRecord::new("run-attr", "do a thing", "code");
+        save_record(&root, &record).unwrap();
+        let mut foreign_summary = summarize_run(&root, "run-attr").unwrap();
+        foreign_summary.run_id = "run-other".to_string();
+        let model_call = |run_id: &str| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: "coder".to_string(),
+                    model: "coder".to_string(),
+                    system_bytes: 900_000,
+                    user_bytes: 0,
+                    completion_bytes: 0,
+                    latency_ms: 5,
+                    succeeded: true,
+                },
+            )
+            .to_json_line()
+        };
+        let finished = |run_id: &str, summary: Option<Box<RunSummary>>| {
+            AgentEvent::new(
+                run_id,
+                1,
+                20,
+                AgentEventKind::RunFinished {
+                    status: "ok".to_string(),
+                    steps: 1,
+                    patches: 1,
+                    verifications: 1,
+                    cost_micros: 0,
+                    duration_ms: 20,
+                    files_touched: vec!["src/lib.rs".to_string()],
+                    error: None,
+                    error_kind: None,
+                    stop_reason: StopReason::Complete,
+                    budget_kind: None,
+                    failure_category: None,
+                    next_action: NextAction::Inspect,
+                    next_action_detail: String::new(),
+                    summary,
+                },
+            )
+            .to_json_line()
+        };
+        let lines = [
+            // Another run's call and terminal event.
+            model_call("run-other"),
+            finished("run-other", None),
+            // No identity at all.
+            model_call(""),
+            // Envelope is this run; the plan identity inside
+            // names another plan.
+            AgentEvent::new(
+                "run-attr",
+                0,
+                0,
+                AgentEventKind::PlanStarted {
+                    plan_id: "plan-other".to_string(),
+                    steps: 2,
+                },
+            )
+            .to_json_line(),
+            // Envelope is this run; the embedded digest is
+            // another run's.
+            finished("run-attr", Some(Box::new(foreign_summary))),
+            // The one honest event.
+            model_call("run-attr"),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        std::fs::write(events_path(&root, "run-attr"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-attr").unwrap();
+        assert_eq!(events.len(), 1, "only the honest event loads");
+        assert_eq!(skipped, 5);
+        let summary = summarize_run(&root, "run-attr").unwrap();
+        let usage = summary.usage_by_role.expect("honest usage stated");
+        assert_eq!(usage["coder"].calls, 1);
+        assert_eq!(usage["coder"].system_bytes, 900_000);
+
+        // The append boundary persists no foreign event and
+        // no inner-identity mismatch, but an honest plan
+        // event (envelope and plan_id one identity) appends.
+        append_event(
+            &root,
+            "run-attr",
+            &AgentEvent::new("run-other", 2, 30, AgentEventKind::CancelRequested),
+        );
+        append_event(
+            &root,
+            "run-attr",
+            &AgentEvent::new(
+                "run-attr",
+                0,
+                0,
+                AgentEventKind::PlanStarted {
+                    plan_id: "plan-other".to_string(),
+                    steps: 2,
+                },
+            ),
+        );
+        append_event(
+            &root,
+            "run-attr",
+            &AgentEvent::new(
+                "run-attr",
+                0,
+                0,
+                AgentEventKind::PlanStarted {
+                    plan_id: "run-attr".to_string(),
+                    steps: 2,
+                },
+            ),
+        );
+        let (events, skipped) = read_events(&root, "run-attr").unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(skipped, 5);
         let _ = std::fs::remove_dir_all(&root);
     }
 
