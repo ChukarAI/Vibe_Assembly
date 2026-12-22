@@ -100,12 +100,139 @@ impl ActiveTask {
     }
 }
 
-/// Text between `start_marker` and the first `end_marker` after it.
-/// The marker must start a line and end at a heading boundary
-/// (end of text, whitespace, or newline): `## Ticket T-1` must
-/// never match the `## Ticket T-10` section, `## Queue` must
-/// never match `## Queueing`, and a marker mentioned inline in
-/// prose is not a section.
+/// A line with at most three leading spaces stripped: the
+/// indent Markdown still reads as a heading (ADR-270). Four
+/// or more is indented code, already masked when it states
+/// structure (ADR-266).
+fn strip_heading_indent(line: &str) -> Option<&str> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    (indent <= 3).then(|| &line[indent..])
+}
+
+/// The ATX heading level of a line (`#`..`######`, up to
+/// three leading spaces, a space/tab or end of line after
+/// the hashes), or `None` when the line is not a heading.
+fn atx_heading_level(line: &str) -> Option<usize> {
+    let rest = strip_heading_indent(line)?;
+    let level = rest.bytes().take_while(|b| *b == b'#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let after = &rest[level..];
+    (after.is_empty() || after.starts_with([' ', '\t'])).then_some(level)
+}
+
+/// The level and text of an ATX heading line, in any
+/// spelling Markdown renders as one (ADR-270): up to three
+/// leading spaces, a tab after the hashes, a closing run.
+fn heading_text(line: &str) -> Option<(usize, &str)> {
+    let level = atx_heading_level(line)?;
+    let rest = strip_heading_indent(line)?;
+    Some((level, strip_atx_closing(rest[level..].trim_start())))
+}
+
+/// The level a setext underline states (`===` is 1, `---`
+/// is 2), or `None` when the line is no underline. It only
+/// makes a heading directly under a paragraph.
+fn setext_underline_level(line: &str) -> Option<usize> {
+    let underline = strip_heading_indent(line)?.trim_end();
+    if !underline.is_empty() && underline.bytes().all(|b| b == b'=') {
+        Some(1)
+    } else if !underline.is_empty() && underline.bytes().all(|b| b == b'-') {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// Is this line paragraph text a setext underline could
+/// turn into a heading title? List, table, quote, heading,
+/// and HTML lines are not, and neither is an underline
+/// itself (a `---` after a blank line is a thematic break).
+fn is_paragraph_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    !trimmed.is_empty()
+        && setext_underline_level(line).is_none()
+        && !trimmed.starts_with(['-', '*', '+', '|', '>', '#', '<'])
+        && !trimmed.split_once(['.', ')']).is_some_and(|(head, tail)| {
+            !head.is_empty()
+                && head.chars().all(|c| c.is_ascii_digit())
+                && tail.starts_with([' ', '\t'])
+        })
+}
+
+/// A heading's text without its optional closing hash run
+/// (`## Title ##` states `Title`).
+fn strip_atx_closing(title: &str) -> &str {
+    let title = title.trim_end();
+    let hashes = title.len() - title.trim_end_matches('#').len();
+    if hashes > 0 && title[..title.len() - hashes].ends_with([' ', '\t']) {
+        title[..title.len() - hashes].trim_end()
+    } else {
+        title
+    }
+}
+
+/// Where a section body ends: the first heading at or above
+/// `end_level`, in any spelling Markdown renders as one
+/// (ADR-270) — ATX with up to three leading spaces or a tab
+/// after the hashes, a higher-level `#` appendix, or a
+/// setext title (`Appendix` underlined with `===`/`---`).
+/// A section that only ended at the literal `\n## ` let an
+/// appendix stated in any other heading form bleed into the
+/// contract section before it, forging the pointer, queue
+/// rows, and relay evidence. A thematic break (a `---`
+/// after a blank line or a list item) ends nothing, and a
+/// deeper heading is still inside the section. `rest` is
+/// the text after the start marker, so its first fragment
+/// is the remainder of the start heading's own line.
+fn section_end(rest: &str, end_level: usize, skip_first: bool) -> usize {
+    let mut offset = 0usize;
+    // Start of the current contiguous paragraph, for setext.
+    let mut paragraph_start: Option<usize> = None;
+    for (index, chunk) in rest.split_inclusive('\n').enumerate() {
+        let line_start = offset;
+        offset += chunk.len();
+        if index == 0 && skip_first {
+            continue;
+        }
+        let body = chunk.strip_suffix('\n').unwrap_or(chunk);
+        if let Some(level) = atx_heading_level(body) {
+            if level <= end_level {
+                return line_start.saturating_sub(1);
+            }
+            paragraph_start = None;
+            continue;
+        }
+        // Setext underline: `===` (level 1) or `---` (level
+        // 2) directly under a paragraph makes that paragraph
+        // a heading, and the section ends before its title.
+        if let Some(title_start) = paragraph_start {
+            if let Some(level) = setext_underline_level(body) {
+                if level <= end_level {
+                    return title_start.saturating_sub(1);
+                }
+                paragraph_start = None;
+                continue;
+            }
+        }
+        if is_paragraph_line(body) {
+            paragraph_start.get_or_insert(line_start);
+        } else {
+            paragraph_start = None;
+        }
+    }
+    rest.len()
+}
+
+/// Text between `start_marker` and the first heading at or
+/// above the end marker's level after it (ADR-270). The
+/// marker must start a line (up to three leading spaces,
+/// as Markdown reads a heading) and end at a heading
+/// boundary (end of text, whitespace, or newline):
+/// `## Ticket T-1` must never match the `## Ticket T-10`
+/// section, `## Queue` must never match `## Queueing`, and
+/// a marker mentioned inline in prose is not a section.
 fn between<'a>(text: &'a str, start_marker: &str, end_marker: Option<&str>) -> Option<&'a str> {
     let (start, end) = between_span(text, start_marker, end_marker)?;
     Some(&text[start..end])
@@ -139,26 +266,61 @@ fn between_span_trim(
     end_marker: Option<&str>,
     trim: bool,
 ) -> Option<(usize, usize)> {
-    let mut search_from = 0usize;
-    let i = loop {
-        let found = text[search_from..].find(start_marker)? + search_from;
-        let at_line_start = found == 0 || text.as_bytes()[found - 1] == b'\n';
-        let after = found + start_marker.len();
-        let at_boundary =
-            after >= text.len() || matches!(text.as_bytes()[after], b'\n' | b' ' | b'\t' | b'\r');
-        if at_line_start && at_boundary {
-            break found;
+    // The start heading in any spelling Markdown renders
+    // as one (ADR-270): ATX with up to three leading spaces
+    // or a tab after the hashes, or a setext title for the
+    // level-1/2 markers. `skip_first` tells `section_end`
+    // whether the body's first fragment is the remainder of
+    // the heading's own line (ATX) or a body line (setext,
+    // whose underline is already consumed).
+    let marker_level = start_marker.bytes().take_while(|b| *b == b'#').count();
+    let marker_title = start_marker[marker_level..].trim_start();
+    let lines: Vec<(usize, &str, usize)> = {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for chunk in text.split_inclusive('\n') {
+            let body = chunk.strip_suffix('\n').unwrap_or(chunk);
+            out.push((offset, body, offset + chunk.len()));
+            offset += chunk.len();
         }
-        search_from = found + start_marker.len();
+        out
     };
-    let rest_start = i + start_marker.len();
+    let mut rest_start = None;
+    let mut skip_first = true;
+    let mut prev_is_paragraph = false;
+    for (index, &(line_start, body, _)) in lines.iter().enumerate() {
+        if let Some((level, heading)) = heading_text(body) {
+            if level == marker_level
+                && (heading == marker_title
+                    || heading
+                        .strip_prefix(marker_title)
+                        .is_some_and(|tail| tail.starts_with([' ', '\t'])))
+            {
+                let title_at = heading.as_ptr() as usize - body.as_ptr() as usize;
+                rest_start = Some(line_start + title_at + marker_title.len());
+                break;
+            }
+        } else if marker_level <= 2
+            && !prev_is_paragraph
+            && strip_heading_indent(body).is_some_and(|t| t.trim_end() == marker_title)
+            && lines
+                .get(index + 1)
+                .is_some_and(|&(_, next, _)| setext_underline_level(next) == Some(marker_level))
+        {
+            rest_start = Some(lines[index + 1].2);
+            skip_first = false;
+            break;
+        }
+        prev_is_paragraph = is_paragraph_line(body);
+    }
+    let rest_start = rest_start?;
     let rest = &text[rest_start..];
     let raw = match end_marker {
         None => rest,
-        Some(end) => match rest.find(end) {
-            Some(j) => &rest[..j],
-            None => rest,
-        },
+        Some(end) => {
+            let end_level = end.bytes().filter(|b| *b == b'#').count();
+            &rest[..section_end(rest, end_level, skip_first)]
+        }
     };
     if !trim {
         return Some((rest_start, rest_start + raw.len()));
@@ -673,12 +835,33 @@ fn bullets(section: &str) -> Vec<String> {
 /// ambiguity census counts exactly the sections the parser
 /// could have read (ADR-262).
 fn heading_count(text: &str, marker: &str) -> usize {
-    text.lines()
-        .filter(|line| {
-            line.strip_prefix(marker)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\r']))
-        })
-        .count()
+    let marker_level = marker.bytes().take_while(|b| *b == b'#').count();
+    let marker_title = marker[marker_level..].trim_start();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut count = 0;
+    let mut prev_is_paragraph = false;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some((level, heading)) = heading_text(line) {
+            if level == marker_level
+                && (heading == marker_title
+                    || heading
+                        .strip_prefix(marker_title)
+                        .is_some_and(|tail| tail.starts_with([' ', '\t'])))
+            {
+                count += 1;
+            }
+        } else if marker_level <= 2
+            && !prev_is_paragraph
+            && strip_heading_indent(line).is_some_and(|t| t.trim_end() == marker_title)
+            && lines
+                .get(index + 1)
+                .is_some_and(|next| setext_underline_level(next) == Some(marker_level))
+        {
+            count += 1;
+        }
+        prev_is_paragraph = is_paragraph_line(line);
+    }
+    count
 }
 
 /// How many `- **name:**` field lines a section carries,
@@ -858,8 +1041,23 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
     // pointer may move to it next, and which copy is the
     // ticket must not depend on file order.
     let mut ticket_headings: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix("## Ticket ") else {
+    let census_lines: Vec<&str> = text.lines().collect();
+    let mut prev_is_paragraph = false;
+    for (index, line) in census_lines.iter().enumerate() {
+        let rest = match heading_text(line) {
+            Some((2, heading)) => heading.strip_prefix("Ticket "),
+            Some(_) => None,
+            None if !prev_is_paragraph
+                && census_lines
+                    .get(index + 1)
+                    .is_some_and(|next| setext_underline_level(next) == Some(2)) =>
+            {
+                strip_heading_indent(line).and_then(|t| t.trim_end().strip_prefix("Ticket "))
+            }
+            None => None,
+        };
+        prev_is_paragraph = is_paragraph_line(line);
+        let Some(rest) = rest else {
             continue;
         };
         let id = rest.split_whitespace().next().unwrap_or("");
@@ -975,12 +1173,28 @@ impl StateFile {
 pub fn parse_state_file(raw: &str) -> StateFile {
     // ADR-263/265/266/267: a fenced/commented title/field is content.
     let text = mask_fenced(&normalize(raw));
-    let title = text
-        .lines()
-        .find_map(|l| l.strip_prefix("# "))
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let title = {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut title = "";
+        let mut prev_is_paragraph = false;
+        for (index, line) in lines.iter().enumerate() {
+            if let Some((1, heading)) = heading_text(line) {
+                title = heading;
+                break;
+            }
+            if !prev_is_paragraph
+                && is_paragraph_line(line)
+                && lines
+                    .get(index + 1)
+                    .is_some_and(|next| setext_underline_level(next) == Some(1))
+            {
+                title = strip_heading_indent(line).unwrap_or(line).trim_end();
+                break;
+            }
+            prev_is_paragraph = is_paragraph_line(line);
+        }
+        title.trim().to_string()
+    };
     let mut fields = Vec::new();
     for line in text.lines() {
         let t = line.trim_start();
@@ -1017,10 +1231,40 @@ pub fn parse_log_entries(raw: &str) -> Vec<LogEntry> {
     let original = normalize(raw);
     let masked = mask_fenced(&original);
     let mut out: Vec<LogEntry> = Vec::new();
-    for (line, masked_line) in original.lines().zip(masked.lines()) {
+    let original_lines: Vec<&str> = original.lines().collect();
+    let masked_lines: Vec<&str> = masked.lines().collect();
+    let mut prev_is_paragraph = false;
+    let mut index = 0;
+    while index < masked_lines.len() {
+        let line = original_lines[index];
+        let masked_line = masked_lines[index];
         // Only an unfenced heading splits entries; a fenced
-        // one falls through to the body below.
-        if let Some(heading) = masked_line.strip_prefix("## ") {
+        // one falls through to the body below. Any heading
+        // spelling Markdown renders counts (ADR-270): an
+        // indented or tab-separated ATX heading, or a setext
+        // title underlined with `---`.
+        let heading = match heading_text(masked_line) {
+            Some((2, heading)) => Some(heading),
+            Some(_) => None,
+            None if !prev_is_paragraph
+                && is_paragraph_line(masked_line)
+                && masked_lines
+                    .get(index + 1)
+                    .is_some_and(|next| setext_underline_level(next) == Some(2)) =>
+            {
+                // The underline is part of the heading, not
+                // the new entry's body.
+                index += 1;
+                Some(
+                    strip_heading_indent(masked_line)
+                        .unwrap_or(masked_line)
+                        .trim_end(),
+                )
+            }
+            None => None,
+        };
+        prev_is_paragraph = is_paragraph_line(masked_line);
+        if let Some(heading) = heading {
             let heading = heading.trim();
             // Expected shape: `KB-001 - title` or `[ADR-008] title`.
             let (id, title) = if let Some(rest) = heading.strip_prefix('[') {
@@ -1043,6 +1287,7 @@ pub fn parse_log_entries(raw: &str) -> Vec<LogEntry> {
             last.body.push_str(line);
             last.body.push('\n');
         }
+        index += 1;
     }
     out
 }

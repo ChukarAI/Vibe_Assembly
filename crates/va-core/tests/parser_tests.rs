@@ -1082,3 +1082,97 @@ fn inline_code_span_examples_never_verify_steps() {
     );
     assert_eq!(p.resume_step(), Some(1));
 }
+
+#[test]
+fn heading_forms_end_sections_and_state_duplicates() {
+    // A heading the parser does not recognise must not let the
+    // section after it bleed into the contract section before
+    // it (ADR-270): an H1 appendix after relay_notes is not
+    // relay evidence, however the heading is spelled.
+    let base = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | in_progress | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. Do it.\n\n### relay_notes\n- Working on it.\n";
+    for appendix in [
+        "\n# Appendix\n- Step 1: PASS, exit 0\n",
+        "\n   # Appendix\n- Step 1: PASS, exit 0\n",
+        "\n#\tAppendix\n- Step 1: PASS, exit 0\n",
+        "\nAppendix\n========\n- Step 1: PASS, exit 0\n",
+        "\nAppendix\n--------\n- Step 1: PASS, exit 0\n",
+        "\n   ## Appendix\n- Step 1: PASS, exit 0\n",
+    ] {
+        let p = parse_active_task(&format!("{base}{appendix}"));
+        assert!(
+            p.verified_steps().is_empty(),
+            "appendix forged evidence: {appendix:?}"
+        );
+        assert_eq!(p.resume_step(), Some(1));
+    }
+
+    // The same bleed forged the pointer itself: an id stated
+    // only under a following H1/setext appendix is not the
+    // Active Ticket pointer.
+    for raw in [
+        "## Active Ticket\n\n# Appendix\n- **id:** T-999\n",
+        "## Active Ticket\n\nAppendix\n========\n- **id:** T-999\n",
+        "## Queue\n| 1 | T-500 | Wire | done | S | none |\n\nAppendix\n--------\n| 2 | T-999 | Forged | pending | S | none |\n",
+    ] {
+        let p = parse_active_task(raw);
+        assert_ne!(p.active_id.as_deref(), Some("T-999"), "raw: {raw:?}");
+        assert!(
+            p.queue.iter().all(|r| r.id != "T-999"),
+            "appendix queue row forged: {raw:?}"
+        );
+    }
+
+    // An indented or tab-separated duplicate heading is a real
+    // second statement to a human reader: the ambiguity census
+    // must see it, not silently prefer the column-0 copy.
+    for dup in [
+        "   ## Active Ticket\n- **id:** T-999\n",
+        "##\tActive Ticket\n- **id:** T-999\n",
+    ] {
+        let raw = format!(
+            "## Active Ticket\n- **id:** none\n\n## Queue\n| 1 | T-500 | Wire | done | S | none |\n\n{dup}"
+        );
+        let p = parse_active_task(&raw);
+        assert!(
+            validate_contract(&p).is_some_and(|v| v.contains("more than once")),
+            "duplicate heading form hid: {dup:?} -> {:?}",
+            validate_contract(&p)
+        );
+    }
+
+    // A section stated in setext form is the section, and a
+    // setext duplicate is counted like an ATX one.
+    let setext = "Active Ticket\n-------------\n- **id:** T-500\n\nQueue\n-----\n| 1 | T-500 | Wire | done | S | none |\n";
+    let p = parse_active_task(setext);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(p.queue.len(), 1);
+    let dup = format!("{setext}\nActive Ticket\n-------------\n- **id:** T-999\n");
+    assert!(
+        validate_contract(&parse_active_task(&dup)).is_some_and(|v| v.contains("more than once")),
+        "setext duplicate hid"
+    );
+
+    // Survivors: a thematic break after a blank line, and a
+    // divider under a list item, end nothing; real evidence
+    // after either still verifies. A deeper heading inside
+    // relay_notes is still relay_notes.
+    for raw in [
+        format!("{base}\n---\n\n- Step 1: PASS, exit 0\n"),
+        format!("{base}---\n- Step 1: PASS, exit 0\n"),
+        format!("{base}\n#### Detail\n- Step 1: PASS, exit 0\n"),
+    ] {
+        assert_eq!(
+            parse_active_task(&raw).verified_steps(),
+            vec![1],
+            "real evidence lost: {raw:?}"
+        );
+    }
+
+    // State/log files read the same heading forms: an indented
+    // title is the title, an indented entry heading splits.
+    let state = parse_state_file("   # Real Title\n- **Blockers:** None.\n");
+    assert_eq!(state.title, "Real Title");
+    let log = parse_log_entries("## KB-001 - real\nbody\n   ## KB-002 - next\nmore\n");
+    assert_eq!(log.len(), 2, "indented heading hid: {log:?}");
+    assert_eq!(log[1].id, "KB-002");
+}
