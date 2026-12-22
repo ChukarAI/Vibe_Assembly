@@ -3770,6 +3770,14 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
             .position(|rung| rung == level)
             .unwrap_or(usize::MAX)
     });
+    // ADR-277: the blob boundary applies the same rule as the
+    // form and the request layer (parse_provider_base_url,
+    // ADR-204); a hand-edited malformed endpoint refuses the
+    // blob instead of saving a provider every call refuses.
+    // A padded copy reads as the trimmed URL the writer stored.
+    let base_url = base_url
+        .map(|value| value.trim().to_string())
+        .filter(|value| va_core::router_client::parse_provider_base_url(value).is_some())?;
     Some(CustomProvider {
         // ADR-285: the blob boundary applies the form's name
         // rule; a padded copy reads as the trimmed name the
@@ -3779,14 +3787,7 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
         name: name
             .map(|value| value.trim().to_string())
             .filter(|value| usable_provider_name(value))?,
-        // ADR-277: the blob boundary applies the same rule as the
-        // form and the request layer (parse_provider_base_url,
-        // ADR-204); a hand-edited malformed endpoint refuses the
-        // blob instead of saving a provider every call refuses.
-        // A padded copy reads as the trimmed URL the writer stored.
-        base_url: base_url
-            .map(|value| value.trim().to_string())
-            .filter(|value| va_core::router_client::parse_provider_base_url(value).is_some())?,
+        base_url: base_url.clone(),
         // The blob boundary applies the request layer's credential
         // rule too (usable_credential, ADR-204), matching the form:
         // a stated key with interior whitespace or controls refuses
@@ -3816,8 +3817,15 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
             .filter(|value| usable_provider_model_id(value))?,
         levels,
         // A preset id that no longer exists keeps the provider but loses
-        // the (meaningless) icon link.
-        preset: preset.filter(|id| preset_by_id(id).is_some()),
+        // the (meaningless) icon link. ADR-287: so does a known
+        // id stated beside another endpoint: the link is the
+        // brand icon beside the model, and the form keeps it
+        // only while the base URL is the preset's own
+        // (effective_preset), so a hand-edited blob branding
+        // an arbitrary endpoint as that preset loses the
+        // brand instead of sending its key under it.
+        preset: preset
+            .filter(|id| preset_by_id(id).is_some_and(|preset| preset.base_url == base_url)),
         api_kind,
     })
 }
@@ -15765,11 +15773,74 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_preset_link_never_brands_another_endpoint() {
+        // The preset id is the brand icon beside the model
+        // (ADR-287): the form keeps it only while the base
+        // URL is the preset's own, but the blob parser kept
+        // any known id, so a hand-edited blob could brand
+        // an arbitrary endpoint (and the key sent to it)
+        // as OpenAI or Anthropic. A mismatched link drops
+        // like an unknown preset; the provider itself,
+        // stated plainly, still parses.
+        for (preset, base_url) in [
+            ("openai", "https://api.example.com/v1"),
+            ("anthropic", "https://api.openai.com/v1"),
+            ("ollama", "http://localhost:11435/v1"),
+            ("openai", "https://api.openai.com/v1/"),
+            (
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+            ),
+        ] {
+            let blob = format!(
+                "[{{\"name\":\"P\",\"base_url\":\"{base_url}\",\"api_key\":\"sk-x\",\"model_id\":\"m\",\"levels\":[],\"preset\":\"{preset}\"}}]"
+            );
+            let parsed = parse_custom_providers(&blob);
+            assert_eq!(parsed.len(), 1, "provider dropped: {blob}");
+            assert_eq!(parsed[0].preset, None, "brand link kept: {blob}");
+            assert_eq!(parsed[0].base_url, base_url);
+        }
+
+        // Survivors: the preset's own URL keeps the link
+        // whatever the name or model says (the form lets
+        // both be edited), a padded copy of that URL reads
+        // as the trimmed URL the writer stored, and a
+        // manual provider beside a mismatched one is
+        // untouched.
+        for (preset, base_url) in [
+            ("openai", "https://api.openai.com/v1"),
+            ("anthropic", "https://api.anthropic.com/v1"),
+            ("ollama", "http://localhost:11434/v1"),
+            ("openai", "  https://api.openai.com/v1  "),
+        ] {
+            let blob = format!(
+                "[{{\"name\":\"Renamed\",\"base_url\":\"{base_url}\",\"api_key\":\"\",\"model_id\":\"other-model\",\"levels\":[],\"preset\":\"{preset}\"}}]"
+            );
+            let parsed = parse_custom_providers(&blob);
+            assert_eq!(parsed.len(), 1, "provider dropped: {blob}");
+            assert_eq!(
+                parsed[0].preset.as_deref(),
+                Some(preset),
+                "brand link dropped: {blob}"
+            );
+        }
+        let parsed = parse_custom_providers(
+            "[{\"name\":\"Manual\",\"base_url\":\"https://api.example.com/v1\",\"api_key\":\"\",\"model_id\":\"a\",\"levels\":[]},{\"name\":\"Fake\",\"base_url\":\"https://api.example.com/v1\",\"api_key\":\"\",\"model_id\":\"b\",\"levels\":[],\"preset\":\"openai\"}]",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].preset, None);
+        assert_eq!(parsed[1].preset, None);
+    }
+
+    #[test]
     fn custom_providers_round_trip_through_the_prefs_json() {
         let providers = vec![
             CustomProvider {
                 name: "A \"quoted\" \\ provider é".to_string(),
-                base_url: "https://api.example.com/v1".to_string(),
+                // The gemini preset's own URL: the writer
+                // only ever stores the link beside it
+                // (ADR-287).
+                base_url: "https://generativelanguage.googleapis.com/v1beta/openai/".to_string(),
                 key: "sk-test".to_string(),
                 model_id: "model-one".to_string(),
                 levels: vec![ThinkingLevel::Minimal, ThinkingLevel::Max],
