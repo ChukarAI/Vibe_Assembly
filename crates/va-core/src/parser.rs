@@ -330,27 +330,69 @@ fn between_span_trim(
     Some((start, start + trimmed.len()))
 }
 
-/// Parse a `- **field:** value` line, case-insensitively.
+/// The content of a bullet item, under any marker Markdown
+/// renders as the same bullet (`-`, `*`, `+` — ADR-278).
+/// The marker must be followed by a space or tab, so
+/// emphasis (`*not a bullet*`) and a signed number state
+/// no item. `None` when the line is no bullet.
+pub(crate) fn bullet_rest(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let mut chars = line.char_indices();
+    let (_, marker) = chars.next()?;
+    if !matches!(marker, '-' | '*' | '+') {
+        return None;
+    }
+    let rest = &line[marker.len_utf8()..];
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    Some(rest.trim_start_matches([' ', '\t']))
+}
+
+/// A `- **name:** value` field line under any bullet
+/// marker (ADR-278): the field name and its trimmed value.
+/// Split at the first `:**` so field names may contain ':'.
+fn field_line(line: &str) -> Option<(&str, &str)> {
+    let rest = bullet_rest(line)?.strip_prefix("**")?;
+    let end = rest.find(":**")?;
+    Some((&rest[..end], rest[end + 3..].trim()))
+}
+
+/// An ordered item `N. text` or `N) text` (ADR-278): both
+/// delimiters render as the same list item, so a Steps
+/// list written with `)` states its steps instead of
+/// vanishing. A decimal (`1.5 is...`) states no item: the
+/// delimiter must be followed by a space or tab.
+fn ordered_item(line: &str) -> Option<(i64, &str)> {
+    let line = line.trim_start();
+    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = &line[digits..];
+    let rest = rest.strip_prefix(['.', ')'])?;
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let n: i64 = line[..digits].parse().ok()?;
+    Some((n, rest.trim_start_matches([' ', '\t'])))
+}
+
+/// Parse a `- **field:** value` line (any bullet marker,
+/// ADR-278), case-insensitively.
 fn field(text: &str, name: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim_start();
         // Prose and plain bullets before the field are skipped,
         // never an abort: one note line used to hide every field
         // in the section.
-        let Some(rest) = line.strip_prefix("- ") else {
+        let Some((field_name, value)) = field_line(line) else {
             continue;
         };
-        let Some(rest) = rest.strip_prefix("**") else {
-            continue;
-        };
-        // Split at the first `:**` so field names may contain ':'.
-        let Some(end) = rest.find(":**") else {
-            continue;
-        };
-        if !rest[..end].eq_ignore_ascii_case(name) {
+        if !field_name.eq_ignore_ascii_case(name) {
             continue;
         }
-        return Some(rest[end + 3..].trim().to_string());
+        return Some(value.to_string());
     }
     None
 }
@@ -433,27 +475,19 @@ fn mask_fenced(text: &str) -> String {
         if rest.starts_with('|') || rest.starts_with('#') {
             return true;
         }
-        if rest.starts_with("- **") {
-            return !(prev_is_list && rest.starts_with("- **Verify:**"));
+        if field_line(rest).is_some() {
+            let is_verify =
+                field_line(rest).is_some_and(|(name, _)| name.eq_ignore_ascii_case("verify"));
+            return !(prev_is_list && is_verify);
         }
-        if rest.starts_with("- ") || rest.starts_with("* ") {
+        if bullet_rest(rest).is_some() {
             return !prev_is_list;
         }
-        // A step line `N. text`.
-        match rest.split_once(". ") {
-            Some((head, _)) => {
-                !prev_is_list && !head.is_empty() && head.chars().all(|c| c.is_ascii_digit())
-            }
-            None => false,
-        }
+        // A step line `N. text` or `N) text` (ADR-278).
+        !prev_is_list && ordered_item(rest).is_some()
     }
     fn is_list_line(line: &str) -> bool {
-        let trimmed = line.trim_start();
-        trimmed.starts_with("- ")
-            || trimmed.starts_with("* ")
-            || trimmed.split_once(". ").is_some_and(|(head, _)| {
-                !head.is_empty() && head.chars().all(|c| c.is_ascii_digit())
-            })
+        bullet_rest(line).is_some() || ordered_item(line).is_some()
     }
     /// How a raw HTML block ends (ADR-267).
     enum HtmlEnd {
@@ -869,22 +903,20 @@ fn parse_steps(section: &str) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     for line in section.lines() {
         let trimmed = line.trim_start();
-        // A step is `N. text`.
-        if let Some(dot) = trimmed.find(". ") {
-            let (head, tail) = trimmed.split_at(dot);
-            if let Ok(n) = head.trim().parse::<i64>() {
-                if n > 0 && head.trim().chars().all(|c| c.is_ascii_digit()) {
-                    steps.push(Step {
-                        n,
-                        text: tail[2..].trim().to_string(),
-                        verify_command: None,
-                        verify_expected: None,
-                    });
-                    continue;
-                }
+        // A step is `N. text` or `N) text` (ADR-278).
+        if let Some((n, text)) = ordered_item(trimmed) {
+            if n > 0 {
+                steps.push(Step {
+                    n,
+                    text: text.trim().to_string(),
+                    verify_command: None,
+                    verify_expected: None,
+                });
+                continue;
             }
         }
-        // `  - **Verify:** \`cmd\` -> expected`
+        // `  - **Verify:** \`cmd\` -> expected` (any bullet
+        // marker, ADR-278)
         if let Some(cur) = steps.last_mut() {
             if let Some((cmd, expected)) = parse_verify(trimmed) {
                 cur.verify_command = Some(cmd);
@@ -896,7 +928,10 @@ fn parse_steps(section: &str) -> Vec<Step> {
 }
 
 fn parse_verify(line: &str) -> Option<(String, String)> {
-    let after = line.strip_prefix("- **Verify:**")?.trim_start();
+    let (name, after) = field_line(line)?;
+    if !name.eq_ignore_ascii_case("verify") {
+        return None;
+    }
     // The command is the text between the first pair of backticks.
     let inner = after.strip_prefix('`')?;
     let end = inner.find('`')?;
@@ -913,9 +948,8 @@ fn parse_verify(line: &str) -> Option<(String, String)> {
 fn bullets(section: &str) -> Vec<String> {
     section
         .lines()
+        .filter_map(bullet_rest)
         .map(str::trim)
-        .filter(|l| l.starts_with("- "))
-        .map(|l| l.trim_start_matches("- ").trim())
         .map(|l| {
             // The contract tells authors to leave an empty relay_notes marker.
             let lower = l.to_ascii_lowercase();
@@ -964,7 +998,8 @@ fn heading_count(text: &str, marker: &str) -> usize {
     count
 }
 
-/// How many `- **name:**` field lines a section carries,
+/// How many `- **name:**` field lines (any bullet marker,
+/// ADR-278) a section carries,
 /// case-insensitively — the same recognition `field` uses,
 /// plus the exact-spelling readers (`id`, `files_allowed`)
 /// whose case variants state the same field to a human.
@@ -972,13 +1007,7 @@ fn field_count(section: &str, name: &str) -> usize {
     section
         .lines()
         .filter(|line| {
-            let Some(rest) = line.trim_start().strip_prefix("- **") else {
-                return false;
-            };
-            let Some(end) = rest.find(":**") else {
-                return false;
-            };
-            rest[..end].eq_ignore_ascii_case(name)
+            field_line(line).is_some_and(|(field_name, _)| field_name.eq_ignore_ascii_case(name))
         })
         .count()
 }
@@ -1006,10 +1035,11 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
     // dropping it would turn a quiescent workspace into a false violation.
     let active_id = between(&text, "## Active Ticket", Some("\n## "))
         .and_then(|rest| {
-            rest.lines()
-                .map(str::trim)
-                .find_map(|l| l.strip_prefix("- **id:**"))
-                .map(|v| v.trim().to_string())
+            rest.lines().find_map(|l| {
+                field_line(l)
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("id"))
+                    .map(|(_, v)| v.to_string())
+            })
         })
         .filter(|v| !v.is_empty());
 
@@ -1037,7 +1067,9 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
                     for line in meta.lines() {
                         let t = line.trim();
                         // The key line itself opens the block, then continues.
-                        if let Some(value) = t.strip_prefix("- **files_allowed:**") {
+                        if let Some((_, value)) = field_line(t)
+                            .filter(|(name, _)| name.eq_ignore_ascii_case("files_allowed"))
+                        {
                             in_block = true;
                             // An inline value (`- **files_allowed:** src/lib.rs`)
                             // is an allowlist too; dropping it silently
@@ -1055,7 +1087,7 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
                             }
                             continue;
                         }
-                        if !t.starts_with("- ") {
+                        if bullet_rest(t).is_none() {
                             // Prose closes the block: a plain bullet
                             // after it belongs to whatever follows,
                             // never to the allowlist.
@@ -1065,12 +1097,12 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
                             continue;
                         }
                         // Any other `- **key:**` line closes it.
-                        if t.starts_with("- **") {
+                        if bullet_rest(t).is_some_and(|rest| rest.starts_with("**")) {
                             in_block = false;
                             continue;
                         }
                         if in_block {
-                            if let Some(v) = t.strip_prefix("- ") {
+                            if let Some(v) = bullet_rest(t) {
                                 let v = v.trim();
                                 if v != "none" && !v.starts_with('(') && !v.is_empty() {
                                     out.push(v.to_string());
@@ -1218,9 +1250,7 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
             let mut verify_for_current = 0usize;
             for line in steps_section.lines() {
                 let trimmed = line.trim_start();
-                let is_step = trimmed.split_once(". ").is_some_and(|(head, _)| {
-                    !head.is_empty() && head.chars().all(|c| c.is_ascii_digit())
-                });
+                let is_step = ordered_item(trimmed).is_some_and(|(n, _)| n > 0);
                 if is_step {
                     verify_for_current = 0;
                 } else if parse_verify(trimmed).is_some() {
@@ -1297,19 +1327,10 @@ pub fn parse_state_file(raw: &str) -> StateFile {
     };
     let mut fields = Vec::new();
     for line in text.lines() {
-        let t = line.trim_start();
-        let rest = match t.strip_prefix("- **") {
-            Some(r) => r,
-            None => continue,
+        let Some((name, value)) = field_line(line) else {
+            continue;
         };
-        let end = match rest.find(":**") {
-            Some(i) => i,
-            None => continue,
-        };
-        fields.push((
-            rest[..end].trim().to_string(),
-            rest[end + 3..].trim().to_string(),
-        ));
+        fields.push((name.trim().to_string(), value.to_string()));
     }
     StateFile { title, fields }
 }

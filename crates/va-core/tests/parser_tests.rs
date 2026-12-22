@@ -1436,3 +1436,66 @@ fn queue_header_order_never_reinterprets_cells() {
     assert_eq!(p.queue[1].depends_on, "T-499");
     assert_eq!(validate_contract(&p), None);
 }
+
+#[test]
+fn list_marker_forms_never_reinterpret_contract_items() {
+    // List markers are dressing, not meaning (ADR-278):
+    // Markdown renders `1)` as the same ordered item as
+    // `1.`, and `*`/`+` as the same bullet as `-`. Reading
+    // only the canonical spellings made a whole Steps list
+    // vanish (zero steps, no resume point, contract clean)
+    // and dropped relay evidence and stop conditions a
+    // human reads as stated.
+    let raw = "## Active Ticket\n+ **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | in_progress | S | none |\n\n## Ticket T-500\n### Meta\n* **status:** in_progress\n+ **files_allowed:**\n  * src/lib.rs\n  + src/main.rs\n\n### Steps\n1) First.\n  * **Verify:** `cargo test` -> exit 0\n2) Second.\n\n### done_when\n* Suite green\n\n### stop_when\n+ Router unreachable\n\n### relay_notes\n* Step 1: PASS, exit 0\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+    let ticket = p.active.as_ref().expect("ticket");
+    assert_eq!(ticket.status.as_deref(), Some("in_progress"));
+    assert_eq!(ticket.files_allowed, vec!["src/lib.rs", "src/main.rs"]);
+    assert_eq!(ticket.steps.len(), 2);
+    assert_eq!(
+        ticket.steps[0].verify_command.as_deref(),
+        Some("cargo test")
+    );
+    assert_eq!(ticket.done_when, vec!["Suite green"]);
+    assert_eq!(ticket.stop_when, vec!["Router unreachable"]);
+    assert_eq!(p.verified_steps(), vec![1]);
+    assert_eq!(p.resume_step(), Some(2));
+
+    // Mixed spellings state the same items, so duplicates
+    // across spellings are still duplicates: step `1.` and
+    // step `1)` collide, and a second Verify under another
+    // bullet marker is ambiguous, never last-wins.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. First.\n1) Again.\n";
+    let p = parse_active_task(raw);
+    assert!(
+        validate_contract(&p).is_some_and(|v| v.contains("step 1")),
+        "paren step hid the duplicate: {:?}",
+        validate_contract(&p)
+    );
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. First.\n  - **Verify:** `cargo test` -> exit 0\n  * **Verify:** `true` -> exit 0\n";
+    let p = parse_active_task(raw);
+    assert!(
+        validate_contract(&p).is_some_and(|v| v.contains("Verify")),
+        "star Verify hid the duplicate: {:?}",
+        validate_contract(&p)
+    );
+
+    // A state file states its fields under any bullet
+    // marker, as rendered.
+    let state = parse_state_file("# State\n* **Active Milestone:** launch\n+ **Owner:** ops\n");
+    assert_eq!(state.get("Active Milestone"), Some("launch"));
+    assert_eq!(state.get("Owner"), Some("ops"));
+
+    // Survivors: emphasis and arithmetic are not list
+    // items. `*not a bullet*` states no relay note, and a
+    // decimal or a signed number states no step.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | in_progress | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. First.\n1.5 is the ratio to keep.\n-5 degrees is too cold.\n\n### relay_notes\n*Step 1: PASS, exit 0*\n";
+    let p = parse_active_task(raw);
+    let ticket = p.active.as_ref().expect("ticket");
+    assert_eq!(ticket.steps.len(), 1);
+    assert!(ticket.relay_notes.is_empty());
+    assert!(p.verified_steps().is_empty());
+    assert_eq!(p.resume_step(), Some(1));
+}

@@ -92,9 +92,10 @@ impl Workspace {
         // and drop the section scaffolding.
         let progress_lines = progress_raw
             .lines()
+            .filter_map(crate::parser::bullet_rest)
             .map(str::trim)
-            .filter(|l| l.starts_with("- ") && !l.starts_with("- ("))
-            .map(|l| l.trim_start_matches("- ").trim().to_string())
+            .filter(|l| !l.starts_with('('))
+            .map(str::to_string)
             .rev()
             .collect();
 
