@@ -55,7 +55,7 @@ pub const SESSION_MAX_PARENTS: usize = 64;
 
 /// What kind of trajectory entry a node represents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NodeKind {
     /// A user or system instruction.
     Prompt { role: String, text: String },
@@ -96,6 +96,7 @@ impl NodeKind {
 
 /// An immutable trajectory node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Node {
     pub id: NodeId,
     /// Zero or more parents. More than one makes this a merge point.
@@ -172,7 +173,7 @@ impl std::fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 /// An append-only transactional session trajectory.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Session {
     nodes: BTreeMap<NodeId, Node>,
     /// Nodes staged but not yet visible. Mirrors the upstream's flush-before-
@@ -183,6 +184,15 @@ pub struct Session {
     /// Set when a `fork` or `rollback` moves the head backwards, so the next
     /// committed node starts a branch rather than extending the old one.
     detached: bool,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        // Not the derived default: that left next_id at 0, so a
+        // desktop session started from the load fallback minted
+        // an id-0 root the writer's id space never stated.
+        Self::new()
+    }
 }
 
 impl Session {
@@ -658,6 +668,102 @@ impl Session {
             } else {
                 (parse_legacy_node(object)?, false)
             };
+            // ADR-307: hashes bind content, not shape. The
+            // writer mints ids from 1 in ascending file order
+            // (to_jsonl walks the id map), exactly one root,
+            // fork markers as a single-parent child, compaction
+            // ranges over nodes already in the DAG, single-token
+            // prompt roles and tool names, a named patch path,
+            // and a judge hash only beside a verdict it does not
+            // contradict. A checkpoint stating otherwise is
+            // corrupt or hand-edited, however coherent its
+            // hashes: a second root silently orphaned the first
+            // trajectory on resume, and a judge hash on a failed
+            // verification read as verified in the desktop DAG.
+            let shape_refuse = |why: String| SessionError::JsonlParseError(why);
+            if node.id == 0 && !session.nodes.is_empty() {
+                // An id-0 root is the legacy desktop shape (the
+                // derived Default minted it before ADR-307) and
+                // stays loadable; id 0 anywhere else is outside
+                // the writer's id space.
+                return Err(shape_refuse(
+                    "session node id 0 outside the root is outside the writer's id space; refusing"
+                        .to_string(),
+                ));
+            }
+            if session.nodes.is_empty() {
+                if !node.parents.is_empty() {
+                    return Err(shape_refuse(format!(
+                        "first session node {} states parents {:?}; the trajectory root has none; refusing",
+                        node.id, node.parents
+                    )));
+                }
+            } else {
+                if node.parents.is_empty() {
+                    return Err(shape_refuse(format!(
+                        "session node {} is a second root; one trajectory has one root; refusing",
+                        node.id
+                    )));
+                }
+                if let Some(previous) = session.head {
+                    if node.id <= previous {
+                        return Err(shape_refuse(format!(
+                            "session node {} follows node {previous}; ids ascend in file order; refusing",
+                            node.id
+                        )));
+                    }
+                }
+            }
+            match &node.kind {
+                NodeKind::Fork { .. } if node.parents.len() != 1 => {
+                    return Err(shape_refuse(format!(
+                        "fork node {} states {} parents; a fork marker branches from one node; refusing",
+                        node.id,
+                        node.parents.len()
+                    )));
+                }
+                NodeKind::Prompt { role, .. }
+                    if role.trim().is_empty() || role.chars().any(char::is_whitespace) =>
+                {
+                    return Err(shape_refuse(format!(
+                        "prompt node {} states role `{role}`, not one token; refusing",
+                        node.id
+                    )));
+                }
+                NodeKind::ToolCall { name, .. }
+                    if name.trim().is_empty() || name.chars().any(char::is_whitespace) =>
+                {
+                    return Err(shape_refuse(format!(
+                        "tool-call node {} states name `{name}`, not one token; refusing",
+                        node.id
+                    )));
+                }
+                NodeKind::Patch { path, .. } if path.trim().is_empty() => {
+                    return Err(shape_refuse(format!(
+                        "patch node {} states no path; refusing",
+                        node.id
+                    )));
+                }
+                NodeKind::Compacted { start, end, .. }
+                    if start > end
+                        || !session.nodes.contains_key(start)
+                        || !session.nodes.contains_key(end) =>
+                {
+                    return Err(shape_refuse(format!(
+                        "compacted node {} states range {start}..{end} over nodes not already in the DAG; refusing",
+                        node.id
+                    )));
+                }
+                NodeKind::Verification { passed: false, .. }
+                    if node.judge_verified_hash.is_some() =>
+                {
+                    return Err(shape_refuse(format!(
+                        "verification node {} failed yet carries a judge-verified hash; refusing",
+                        node.id
+                    )));
+                }
+                _ => {}
+            }
             if node.parents.len() > SESSION_MAX_PARENTS {
                 return Err(SessionError::JsonlParseError(format!(
                     "node {} lists {} parents, over the {SESSION_MAX_PARENTS} cap; refusing",
@@ -1460,6 +1566,206 @@ mod auto_context_tests {
             plain.contains("[thought]: abort: No TASK specification"),
             "plain/chat render keeps the recorded history: {plain}"
         );
+    }
+
+    #[test]
+    fn incoherent_session_dag_shapes_refuse_on_load() {
+        // Measured first: hashes verify, so a hand-edited
+        // checkpoint stating a second root, out-of-order ids, a
+        // compaction over nodes that never existed, or a judge
+        // hash on a failed verification loaded clean and resume
+        // read it as the trajectory.
+        fn line(
+            id: u64,
+            parents: &[u64],
+            kind: NodeKind,
+            parent_states: &[u64],
+            judge: Option<u64>,
+        ) -> (String, u64) {
+            let mut node = Node {
+                id,
+                parents: parents.to_vec(),
+                kind,
+                content_hash: 0,
+                state_hash: 0,
+                cost_micros: None,
+                latency_ms: None,
+                judge_verified_hash: judge,
+            };
+            node.content_hash = Session::compute_content_hash(&node);
+            let mut acc = node.content_hash;
+            for state in parent_states {
+                acc = fnv1a64(&acc.to_le_bytes());
+                acc ^= state;
+                acc = acc.wrapping_mul(0x100_0000_01b3);
+            }
+            node.state_hash = acc;
+            (serde_json::to_string(&node).unwrap(), acc)
+        }
+        let thought = |text: &str| NodeKind::Thought { text: text.into() };
+        let (root, root_state) = line(1, &[], thought("root"), &[], None);
+        let (child, child_state) = line(2, &[1], thought("child"), &[root_state], None);
+        let join = |lines: &[String]| lines.join("\n") + "\n";
+
+        let (zero, _) = line(0, &[1], thought("zero"), &[root_state], None);
+        let (second_root, _) = line(2, &[], thought("other root"), &[], None);
+        let (fork_root, _) = line(
+            1,
+            &[],
+            NodeKind::Fork {
+                reason: "branch".into(),
+            },
+            &[],
+            None,
+        );
+        let (third, _) = line(3, &[1], thought("third"), &[root_state], None);
+        let compacted = |start: u64, end: u64| {
+            line(
+                3,
+                &[2],
+                NodeKind::Compacted {
+                    start,
+                    end,
+                    summary: "summary".into(),
+                },
+                &[child_state],
+                None,
+            )
+            .0
+        };
+        let (failed_judged, _) = line(
+            2,
+            &[1],
+            NodeKind::Verification {
+                passed: false,
+                detail: "gate failed".into(),
+            },
+            &[root_state],
+            Some(42),
+        );
+        let prompt = |role: &str| {
+            line(
+                1,
+                &[],
+                NodeKind::Prompt {
+                    role: role.into(),
+                    text: "task".into(),
+                },
+                &[],
+                None,
+            )
+            .0
+        };
+        let (blank_tool, _) = line(
+            1,
+            &[],
+            NodeKind::ToolCall {
+                name: " ".into(),
+                arguments: "{}".into(),
+            },
+            &[],
+            None,
+        );
+        let (blank_patch, _) = line(
+            1,
+            &[],
+            NodeKind::Patch {
+                path: " ".into(),
+                summary: "edited".into(),
+            },
+            &[],
+            None,
+        );
+        let mut unknown_node: serde_json::Value = serde_json::from_str(&root).unwrap();
+        unknown_node["verified"] = serde_json::json!(true);
+        let mut unknown_kind: serde_json::Value = serde_json::from_str(&root).unwrap();
+        unknown_kind["kind"]["passed"] = serde_json::json!(true);
+
+        let forgeries = [
+            join(&[root.clone(), zero]),
+            join(&[root.clone(), second_root]),
+            join(&[fork_root]),
+            join(&[root.clone(), third, child.clone()]),
+            join(&[root.clone(), child.clone(), compacted(90, 99)]),
+            join(&[root.clone(), child.clone(), compacted(2, 1)]),
+            join(&[root.clone(), child.clone(), compacted(1, 3)]),
+            join(&[root.clone(), failed_judged]),
+            join(&[prompt(" ")]),
+            join(&[prompt("user admin")]),
+            join(&[blank_tool]),
+            join(&[blank_patch]),
+            unknown_node.to_string() + "\n",
+            unknown_kind.to_string() + "\n",
+            "{\"id\":1,\"parents\":[],\"label\":\"thought\",\"content_hash\":11,\"state_hash\":22}\n{\"id\":0,\"parents\":[1],\"label\":\"thought\",\"content_hash\":33,\"state_hash\":44}\n"
+                .to_string(),
+            "{\"id\":1,\"parents\":[],\"label\":\"thought\",\"content_hash\":11,\"state_hash\":22}\n{\"id\":2,\"parents\":[],\"label\":\"thought\",\"content_hash\":33,\"state_hash\":44}\n"
+                .to_string(),
+        ];
+        let loaded: Vec<usize> = forgeries
+            .iter()
+            .enumerate()
+            .filter(|(_, forgery)| Session::from_jsonl(forgery).is_ok())
+            .map(|(index, _)| index)
+            .collect();
+        assert!(loaded.is_empty(), "forgeries loaded clean: {loaded:?}");
+
+        // Honest survivors: a merge, a fork marker, a real
+        // compaction range, a passed verification carrying its
+        // judge hash, a tool call carrying one (the recorded
+        // checkpoint shape), and a legacy root plus child.
+        let (merge, _) = line(
+            3,
+            &[1, 2],
+            thought("merge"),
+            &[root_state, child_state],
+            None,
+        );
+        assert!(Session::from_jsonl(&join(&[root.clone(), child.clone(), merge])).is_ok());
+        let (fork, _) = line(
+            2,
+            &[1],
+            NodeKind::Fork {
+                reason: "branch".into(),
+            },
+            &[root_state],
+            None,
+        );
+        assert!(Session::from_jsonl(&join(&[root.clone(), fork])).is_ok());
+        assert!(
+            Session::from_jsonl(&join(&[root.clone(), child.clone(), compacted(1, 2)])).is_ok()
+        );
+        let (passed_judged, _) = line(
+            2,
+            &[1],
+            NodeKind::Verification {
+                passed: true,
+                detail: "gate passed".into(),
+            },
+            &[root_state],
+            Some(42),
+        );
+        assert!(Session::from_jsonl(&join(&[root.clone(), passed_judged])).is_ok());
+        let (tool_judged, _) = line(
+            1,
+            &[],
+            NodeKind::ToolCall {
+                name: "vibe_router".into(),
+                arguments: "{}".into(),
+            },
+            &[],
+            Some(42),
+        );
+        assert!(Session::from_jsonl(&join(&[tool_judged])).is_ok());
+        assert!(Session::from_jsonl(
+            "{\"id\":1,\"parents\":[],\"label\":\"thought\",\"content_hash\":11,\"state_hash\":22}\n{\"id\":2,\"parents\":[1],\"label\":\"thought\",\"content_hash\":33,\"state_hash\":44}\n"
+        )
+        .is_ok());
+        // The legacy desktop id-0 root (derived Default before
+        // ADR-307) and its child still load.
+        let (zero_root, zero_state) = line(0, &[], thought("zero root"), &[], None);
+        let (zero_child, _) = line(1, &[0], thought("child"), &[zero_state], None);
+        assert!(Session::from_jsonl(&join(&[zero_root, zero_child])).is_ok());
+        assert_eq!(Session::default().push(thought("first")), 1);
     }
 
     #[test]
