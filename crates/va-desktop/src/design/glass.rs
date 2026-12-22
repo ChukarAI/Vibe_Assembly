@@ -3257,9 +3257,19 @@ fn validate_provider_form(form: &ProviderForm) -> Result<CustomProvider, String>
         return Err("Provider name is required.".to_string());
     }
     let base_url = form.base_url.trim().to_string();
-    let host = base_url.split("://").nth(1).unwrap_or("");
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) || host.is_empty() {
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
         return Err("Base URL must start with http:// or https://.".to_string());
+    }
+    // ADR-277: scheme plus a non-empty host used to save URLs the
+    // request layer refuses whole (userinfo, query, fragment,
+    // whitespace, bad port: parse_provider_base_url, ADR-204), so
+    // the provider row existed and every call failed malformed.
+    // The form applies the request layer's own rule at save time.
+    if va_core::router_client::parse_provider_base_url(&base_url).is_none() {
+        return Err(
+            "Base URL is not a valid provider endpoint (no userinfo, query, fragment, whitespace, or bad port)."
+                .to_string(),
+        );
     }
     let model_id = form.model_id.trim().to_string();
     if model_id.is_empty() {
@@ -3705,7 +3715,14 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
     });
     Some(CustomProvider {
         name: name.filter(|value| !value.trim().is_empty())?,
-        base_url: base_url.filter(|value| !value.trim().is_empty())?,
+        // ADR-277: the blob boundary applies the same rule as the
+        // form and the request layer (parse_provider_base_url,
+        // ADR-204); a hand-edited malformed endpoint refuses the
+        // blob instead of saving a provider every call refuses.
+        // A padded copy reads as the trimmed URL the writer stored.
+        base_url: base_url
+            .map(|value| value.trim().to_string())
+            .filter(|value| va_core::router_client::parse_provider_base_url(value).is_some())?,
         key: saved_key.unwrap_or_default(),
         // The writer trims the id before storing it, so a padded
         // copy states the same identity (ADR-272).
@@ -15970,6 +15987,72 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].model_id, "m");
         assert_eq!(parsed[1].model_id, "M");
+    }
+
+    #[test]
+    fn provider_malformed_base_url_refuses_blob_and_form() {
+        // ADR-277: base_url decides where the stored key is sent, and
+        // the request layer already refuses every shape
+        // parse_provider_base_url cannot read (ADR-204), but neither
+        // boundary that creates a provider applied that rule: the
+        // form checked only scheme plus non-empty host, and the blob
+        // parser only non-emptiness. A userinfo/query/fragment/
+        // whitespace/bad-port URL therefore saved (or hand-edited in)
+        // as a provider row that every discovery and chat call then
+        // refused as malformed, with nothing at save time naming why.
+        for base_url in [
+            "ftp://h/v1",
+            "api.example.com/v1",
+            "https://",
+            "https:///v1",
+            "https://user:pass@h/v1",
+            "https://h/v1?key=1",
+            "https://h/v1#frag",
+            "https://ho st/v1",
+            "https://h\\\\v1",
+            "https://h:notaport/v1",
+            "https://h:0/v1",
+            "https://h:65536/v1",
+            // Escaped newline decodes into the stored URL.
+            "https://h/v1\\n/chat",
+        ] {
+            let blob = format!(
+                "[{{\"name\":\"P\",\"base_url\":\"{base_url}\",\"api_key\":\"k\",\"model_id\":\"m\"}}]"
+            );
+            assert!(parse_custom_providers(&blob).is_empty(), "{blob}");
+            let mut form = ProviderForm::new();
+            form.name = "P".to_string();
+            form.base_url = base_url.replace("\\\\", "\\").replace("\\n", "\n");
+            form.model_id = "m".to_string();
+            assert!(validate_provider_form(&form).is_err(), "{base_url}");
+        }
+        // A clean provider beside a malformed one is hidden too,
+        // matching the malformed-blob refusal (ADR-259).
+        let blob = "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"a\"},{\"name\":\"Q\",\"base_url\":\"https://user@h/v1\",\"api_key\":\"k\",\"model_id\":\"m\"}]";
+        assert!(parse_custom_providers(blob).is_empty(), "{blob}");
+        // Every shape the request layer reads still parses: bare
+        // host, port, path prefix, trailing slash, bracketed IPv6,
+        // and a padded copy reads as the trimmed URL the writer
+        // would have stored.
+        for base_url in [
+            "http://h",
+            "http://h:11434/v1",
+            "https://api.example.com/v1beta/openai/",
+            "http://[::1]:20128/v1",
+            " https://api.example.com/v1 ",
+        ] {
+            let blob = format!(
+                "[{{\"name\":\"P\",\"base_url\":\"{base_url}\",\"api_key\":\"k\",\"model_id\":\"m\"}}]"
+            );
+            let parsed = parse_custom_providers(&blob);
+            assert_eq!(parsed.len(), 1, "{blob}");
+            assert_eq!(parsed[0].base_url, base_url.trim(), "{blob}");
+            let mut form = ProviderForm::new();
+            form.name = "P".to_string();
+            form.base_url = base_url.to_string();
+            form.model_id = "m".to_string();
+            assert!(validate_provider_form(&form).is_ok(), "{base_url}");
+        }
     }
 
     #[test]
