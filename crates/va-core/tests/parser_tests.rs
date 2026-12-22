@@ -1043,3 +1043,42 @@ fn html_block_examples_never_reinterpret_as_contract() {
     assert_eq!(log.len(), 1, "html heading split entries: {log:?}");
     assert!(log[0].body.contains("KB-999"));
 }
+
+#[test]
+fn inline_code_span_examples_never_verify_steps() {
+    // Evidence quoted as inline code is an example of what
+    // success would look like, not a statement that it
+    // happened (ADR-269): the step mention and the success
+    // evidence must both sit outside code spans.
+    let steps = vec![step(1), step(2), step(3), step(4)];
+    let notes = vec![
+        "Example entry: `Step 1: PASS, exit 0`".to_string(),
+        "Step 2 ran `cargo test`; PASS, exit 0".to_string(),
+        "Step 3 output looked like `PASS` in the docs".to_string(),
+        "``Step 4: PASS, exit 0``".to_string(),
+    ];
+    assert_eq!(verified_steps(&steps, &notes), vec![2]);
+
+    // A mention quoted as code with real evidence outside it
+    // still does not verify: fail closed, state it plainly.
+    let quoted_mention = vec!["`step 1` reran just now: PASS, exit 0".to_string()];
+    assert!(verified_steps(&steps, &quoted_mention).is_empty());
+
+    // An unmatched backtick is literal text in Markdown, and
+    // an escaped one opens no span: evidence after either is
+    // the author's plain statement and still verifies.
+    let literal = vec!["Step 1: PASS `unclosed, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &literal), vec![1]);
+    let escaped = vec![r"Step 1: \`PASS\` is not quoted here, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &escaped), vec![1]);
+
+    // End to end: a relay bullet quoting the example entry
+    // leaves the resume point on step 1.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | in_progress | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. Do it.\n\n### relay_notes\n- Write entries like `Step 1: PASS, exit 0` when done.\n";
+    let p = parse_active_task(raw);
+    assert!(
+        p.verified_steps().is_empty(),
+        "quoted example forged evidence"
+    );
+    assert_eq!(p.resume_step(), Some(1));
+}

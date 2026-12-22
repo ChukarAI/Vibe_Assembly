@@ -1183,7 +1183,13 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
 /// that exact step (word-boundary matched, so "step 12" never satisfies
 /// "step 1") and carries success evidence. Cross-note leakage is impossible.
 pub fn verified_steps(steps: &[Step], relay_notes: &[String]) -> Vec<i64> {
-    let lowered: Vec<String> = relay_notes.iter().map(|n| n.to_lowercase()).collect();
+    // ADR-269: mention and evidence must sit outside inline
+    // code spans - a quoted example entry states what success
+    // would look like, not that it happened.
+    let lowered: Vec<String> = relay_notes
+        .iter()
+        .map(|n| strip_code_spans(&n.to_lowercase()))
+        .collect();
     steps
         .iter()
         .filter(|s| {
@@ -1193,6 +1199,54 @@ pub fn verified_steps(steps: &[Step], relay_notes: &[String]) -> Vec<i64> {
         })
         .map(|s| s.n)
         .collect()
+}
+
+/// Blank inline code spans (delimiters included) to spaces
+/// (ADR-269). A span opens on a run of backticks and closes
+/// on the next run of the same length; an unmatched or
+/// backslash-escaped backtick is literal text, as rendered.
+fn strip_code_spans(note: &str) -> String {
+    let chars: Vec<char> = note.chars().collect();
+    let mut out: Vec<char> = chars.clone();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '`' {
+            i += 1;
+            continue;
+        }
+        // An odd run of backslashes before it escapes it.
+        let backslashes = chars[..i].iter().rev().take_while(|c| **c == '\\').count();
+        let run = chars[i..].iter().take_while(|c| **c == '`').count();
+        if backslashes % 2 == 1 {
+            i += run;
+            continue;
+        }
+        // Find the closing run of exactly this length.
+        let mut j = i + run;
+        let mut close = None;
+        while j < chars.len() {
+            if chars[j] == '`' {
+                let len = chars[j..].iter().take_while(|c| **c == '`').count();
+                if len == run {
+                    close = Some(j + len);
+                    break;
+                }
+                j += len;
+            } else {
+                j += 1;
+            }
+        }
+        match close {
+            Some(end) => {
+                for slot in &mut out[i..end] {
+                    *slot = ' ';
+                }
+                i = end;
+            }
+            None => i += run,
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn mentions_step(note: &str, n: i64) -> bool {
