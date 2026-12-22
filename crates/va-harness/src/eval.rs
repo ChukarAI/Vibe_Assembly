@@ -175,6 +175,15 @@ fn load_fixture(root: &Path, name: &str) -> Result<Fixture, String> {
     }
     let text = va_core::router::read_bounded_text(&file, 256 * 1024)
         .map_err(|e| format!("fixture `{name}`: cannot read {}: {e}", file.display()))?;
+    // ADR-256: name the ambiguity itself; deny_unknown_fields
+    // would otherwise report only the repeated unknown field.
+    if serde_json::from_str::<serde_json::Value>(&text).is_ok()
+        && crate::envelope::has_duplicate_keys(&text)
+    {
+        return Err(format!(
+            "fixture `{name}`: invalid fixture.json: duplicate object keys"
+        ));
+    }
     let parsed: FixtureFile = serde_json::from_str(&text)
         .map_err(|e| format!("fixture `{name}`: invalid fixture.json: {e}"))?;
     if parsed.kind.trim().is_empty() {

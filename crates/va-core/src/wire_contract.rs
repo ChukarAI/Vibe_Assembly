@@ -181,6 +181,13 @@ pub fn classify_probe_reply(
         ));
     }
     match serde_json::from_str::<serde_json::Value>(content) {
+        // ADR-256: `{"ok":false,"ok":true}` last-wins into the
+        // exact envelope; a repeated key is a shape mismatch,
+        // never a certified probe.
+        Ok(_) if crate::router_client::has_duplicate_keys(content) => Err(format!(
+            "shape mismatch: JSON reply carries duplicate object keys (got {}); expected exactly {PROBE_EXPECTED_JSON}",
+            bound(content)
+        )),
         Ok(value) => {
             if value.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                 Ok(ProbeShape {
@@ -323,5 +330,31 @@ mod tests {
         let err = classify_probe_reply(&contract, &completion("  ", false, serde_json::json!({})))
             .unwrap_err();
         assert!(err.contains("empty reply"), "{err}");
+    }
+
+    #[test]
+    fn probe_shape_refuses_duplicate_keys() {
+        // ADR-256: the probe reply parsed into a free-form
+        // value, so `{"ok":false,"ok":true}` classified as the
+        // exact envelope and certified a shape the candidate
+        // never unambiguously sent.
+        let contract = wire_contract_for("qwen/qwen4-35b-a3b");
+        for content in [
+            "{\"ok\":false,\"ok\":true}",
+            "{\"ok\":true,\"o\\u006b\":false}",
+            "{\"ok\":true,\"note\":1,\"note\":2}",
+        ] {
+            let err = classify_probe_reply(
+                &contract,
+                &completion(content, false, serde_json::json!({})),
+            )
+            .unwrap_err();
+            assert!(err.contains("duplicate"), "{content}: {err}");
+        }
+        assert!(classify_probe_reply(
+            &contract,
+            &completion("{\"ok\":true}", false, serde_json::json!({}))
+        )
+        .is_ok());
     }
 }

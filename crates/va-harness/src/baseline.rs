@@ -1052,6 +1052,12 @@ pub fn load_baseline_cache(
     };
     let mut cached: GateBaseline =
         serde_json::from_str(&text).map_err(|e| format!("cached baseline is unreadable ({e})"))?;
+    // ADR-256: the fingerprint map last-wins a repeated test
+    // name, swapping the fingerprint exclusion is judged
+    // against; an ambiguous cache is a recapture, not a reuse.
+    if crate::envelope::has_duplicate_keys(&text) {
+        return Err("cached baseline is unreadable (duplicate object keys)".to_string());
+    }
     if cached.fingerprint != fingerprint {
         return Err(
             "cached baseline fingerprint changed (dependency, gate-config, or test-file-list change)"
@@ -2385,6 +2391,47 @@ mod tests {
                 "cargo test --workspace"
             ]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_keys_in_baseline_and_graph_caches_fail_closed() {
+        // ADR-256: the baseline cache's fingerprint map
+        // last-wins a repeated test name, swapping the failure
+        // fingerprint exclusion is judged against; the graph
+        // cache dropped a repeated unknown field silently.
+        let root = std::env::temp_dir().join(format!(
+            "va-baseline-dup-{}-{}",
+            std::process::id(),
+            crate::agent_runs::now_ms()
+        ));
+        std::fs::create_dir_all(root.join(".ai").join("agent_runs")).unwrap();
+        let commands = vec!["cargo test".to_string()];
+        let cache = r#"{"source":"captured","commands":["cargo test"],"failing_tests":["t::a"],"failing_test_fingerprints":{"t::a":"fp-first","t::a":"fp-second"},"duration_ms":1,"fingerprint":"fp","detail":"x"}"#;
+        std::fs::write(baseline_cache_path(&root), cache).unwrap();
+        let err = load_baseline_cache(&root, "fp", &commands).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+        // Clean cache still loads.
+        let clean = cache.replace(r#""t::a":"fp-first","#, "");
+        std::fs::write(baseline_cache_path(&root), &clean).unwrap();
+        assert!(load_baseline_cache(&root, "fp", &commands).is_ok());
+        // Graph cache: repeated fingerprint / unknown key is a
+        // miss (recapture), never served edges.
+        let graph_path = crate::repomap::graph_cache_path(&root);
+        std::fs::write(
+            &graph_path,
+            r#"{"fingerprint":7,"fingerprint":7,"edges":[]}"#,
+        )
+        .unwrap();
+        assert!(crate::repomap::load_graph_cache(&root, 7).is_none());
+        std::fs::write(
+            &graph_path,
+            r#"{"fingerprint":7,"edges":[],"note":1,"note":2}"#,
+        )
+        .unwrap();
+        assert!(crate::repomap::load_graph_cache(&root, 7).is_none());
+        std::fs::write(&graph_path, r#"{"fingerprint":7,"edges":[]}"#).unwrap();
+        assert_eq!(crate::repomap::load_graph_cache(&root, 7).unwrap().len(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

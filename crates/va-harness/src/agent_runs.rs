@@ -1844,6 +1844,12 @@ pub fn touch_lock_file(path: &Path, run_id: &str) {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&contents) else {
         return;
     };
+    // ADR-256: this Value read bypasses parse_run_lock, so a
+    // lock naming a victim first and this run second read as
+    // ours and the rewrite collapsed it. Ambiguous is not ours.
+    if crate::envelope::has_duplicate_keys(&contents) {
+        return;
+    }
     let ours = value.get("run_id").and_then(|v| v.as_str()) == Some(run_id)
         && value.get("pid").and_then(|v| v.as_u64()) == Some(std::process::id() as u64);
     if !ours {
@@ -5138,6 +5144,39 @@ mod tests {
             "run_checkpoint_corrupt"
         );
         assert!(!has_usable_checkpoint(&root, "run-dup"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_heartbeat_refuses_duplicate_keys() {
+        // ADR-256: touch_lock_file read the lock as a free-form
+        // value, bypassing parse_run_lock, so a lock naming a
+        // victim run/pid first and this run/pid second read as
+        // ours and the heartbeat rewrite collapsed it into a
+        // lock this run then owned.
+        let root = temp_root("lock-dup-touch");
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let pid = std::process::id();
+        let payload = format!(
+            "{{\"pid\":1,\"pid\":{pid},\"run_id\":\"run-victim\",\"run_id\":\"run-ours\",\"holder\":\"x\",\"acquired_at_ms\":1,\"heartbeat_ms\":1}}"
+        );
+        std::fs::write(run_lock_path(&root), &payload).unwrap();
+        touch_lock_file(&run_lock_path(&root), "run-ours");
+        assert_eq!(
+            std::fs::read_to_string(run_lock_path(&root)).unwrap(),
+            payload,
+            "ambiguous lock must be left byte-identical"
+        );
+        // A clean lock naming this run still heartbeats.
+        let clean = format!(
+            "{{\"pid\":{pid},\"run_id\":\"run-ours\",\"holder\":\"x\",\"acquired_at_ms\":1,\"heartbeat_ms\":1}}"
+        );
+        std::fs::write(run_lock_path(&root), &clean).unwrap();
+        touch_lock_file(&run_lock_path(&root), "run-ours");
+        assert_ne!(
+            std::fs::read_to_string(run_lock_path(&root)).unwrap(),
+            clean
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

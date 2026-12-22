@@ -1103,6 +1103,15 @@ pub fn from_jsonl(text: &str) -> Result<Vec<AuditEntry>, ComputerUseError> {
         if line.is_empty() {
             continue;
         }
+        // ADR-256: a repeated unknown field is dropped
+        // silently; an ambiguous audit line is not a record.
+        if serde_json::from_str::<serde_json::Value>(line).is_ok()
+            && crate::envelope::has_duplicate_keys(line)
+        {
+            return Err(ComputerUseError::InvalidAction(
+                "invalid audit JSONL line: duplicate object keys".to_string(),
+            ));
+        }
         let entry: AuditEntry = serde_json::from_str(line).map_err(|e| {
             ComputerUseError::InvalidAction(format!("invalid audit JSONL line: {e}"))
         })?;

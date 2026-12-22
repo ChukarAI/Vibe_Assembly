@@ -4404,6 +4404,10 @@ pub fn load_graph_cache(root: &Path, fingerprint: u64) -> Option<Vec<RepoEdge>> 
     let text =
         crate::agent_runs::read_registry_file(root, &path, 16 * 1024 * 1024, "graph cache").ok()?;
     let cache: GraphCache = serde_json::from_str(&text).ok()?;
+    // ADR-256: an ambiguous cache is a miss, never served edges.
+    if crate::envelope::has_duplicate_keys(&text) {
+        return None;
+    }
     if cache.fingerprint == fingerprint && cache.edges.len() <= 200_000 {
         Some(cache.edges)
     } else {

@@ -367,6 +367,18 @@ pub fn load_plan(root: &Path, plan_id: &str) -> Result<PlanRecord, AgentError> {
             ))
         }
     };
+    // ADR-256: a repeated unknown field is dropped silently
+    // by the derive, so the record states a field no reader
+    // can resolve; refuse the ambiguity like a corrupt plan.
+    if serde_json::from_str::<serde_json::Value>(&text).is_ok()
+        && crate::envelope::has_duplicate_keys(&text)
+    {
+        return Err(AgentError::new(
+            "plan_unreadable",
+            format!("plan `{plan_id}` carries duplicate object keys"),
+            "the plan file was edited by hand — delete it and create a new plan",
+        ));
+    }
     let plan: PlanRecord = serde_json::from_str(&text).map_err(|e| {
         AgentError::new(
             "plan_unreadable",
@@ -1426,5 +1438,53 @@ mod tests {
         assert_eq!(result.status, PlanStatus::Done);
         assert_eq!(result.steps[0].status, PlanStepStatus::Done);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn duplicate_keys_in_plan_audit_and_eval_fixture_fail_closed() {
+        // ADR-256: plan record, audit line, and eval fixture
+        // are derive structs (a repeated known field already
+        // errors), but a repeated unknown field was dropped
+        // silently, so each file stated a field no reader
+        // could resolve while loading as clean.
+        let root = temp_root();
+        let steps = parse_plan_steps(vec![step("code", "one")]).unwrap();
+        let plan = create_plan(&root, steps).unwrap();
+        let path = plan_path(&root, &plan.plan_id);
+        let clean = std::fs::read_to_string(&path).unwrap();
+        let dup = clean.replacen('{', "{\"note\":1,\"note\":2,", 1);
+        std::fs::write(&path, &dup).unwrap();
+        let err = load_plan(&root, &plan.plan_id).unwrap_err();
+        assert!(err.message.contains("duplicate"), "{}", err.message);
+        std::fs::write(&path, &clean).unwrap();
+        assert!(load_plan(&root, &plan.plan_id).is_ok());
+
+        let audit = "{\"timestamp_ms\":1,\"action\":\"click\",\"target_app\":\"a\",\"window_title\":\"t\",\"coordinates\":null,\"decision\":\"allowed\",\"approver\":null,\"verified\":true,\"before_hash\":null,\"after_hash\":null,\"note\":1,\"note\":2}\n";
+        let err = crate::computer_use::from_jsonl(audit).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        assert_eq!(
+            crate::computer_use::from_jsonl(&audit.replace(",\"note\":1,\"note\":2", ""))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let fixtures = root.join("fixtures");
+        let fixture = fixtures.join("fx");
+        std::fs::create_dir_all(fixture.join("seed")).unwrap();
+        std::fs::write(
+            fixture.join("fixture.json"),
+            r#"{"kind":"k","task":"t","check":{"command":"true"},"note":1,"note":2}"#,
+        )
+        .unwrap();
+        let err = crate::eval::load_fixtures(&fixtures).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+        std::fs::write(
+            fixture.join("fixture.json"),
+            r#"{"kind":"k","task":"t","check":{"command":"true"}}"#,
+        )
+        .unwrap();
+        assert_eq!(crate::eval::load_fixtures(&fixtures).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
