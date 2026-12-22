@@ -849,3 +849,99 @@ How relay notes look when done:
     assert!(entries[0].body.contains("KB-999"), "example stays in body");
     assert_eq!(entries[1].id, "KB-002");
 }
+
+#[test]
+fn indented_code_examples_never_reinterpret_as_contract() {
+    // ADR-266: a four-space indented block is code in rendered
+    // Markdown, but the parser trimmed every line before
+    // reading it, so an indented example was read as the
+    // contract itself: an indented id example before the real
+    // pointer forged the execution pointer, an indented queue
+    // row stated work nobody queued, an indented Meta field
+    // shadowed the real status, and an indented relay bullet
+    // forged step verification evidence. Indented structure is
+    // content, never contract; the load-bearing list shapes
+    // still parse (files_allowed paths and a step Verify line
+    // indented under their parent), and context_inline keeps
+    // its indented example verbatim.
+    let raw = "
+# Active Task
+
+## Active Ticket
+Example pointer:
+
+    - **id:** T-999
+
+- **id:** T-500
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-500 | Wire | in_progress | S | none |
+
+    | 2 | T-501 | Forged | pending | S | none |
+
+## Ticket T-500
+### Meta
+Example status:
+
+    - **status:** done
+
+- **status:** in_progress
+- **files_allowed:**
+    - src/lib.rs
+    - src/main.rs
+
+### context_inline
+Indented example stays:
+
+    - Step 1: PASS, exit 0
+
+### Steps
+Example step:
+
+    9. Forged step.
+
+1. Do it.
+    - **Verify:** `cargo test` -> pass
+
+### relay_notes
+
+    - Step 1: PASS, exit 0
+
+- (empty until Code runs)
+";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(p.queue.len(), 1, "indented queue row forged: {:?}", p.queue);
+    assert_eq!(validate_contract(&p), None, "{:?}", p.ambiguities);
+    assert!(
+        p.verified_steps().is_empty(),
+        "indented relay example forged evidence"
+    );
+    assert_eq!(p.resume_step(), Some(1));
+    let t = p.active.as_ref().expect("ticket parsed");
+    assert_eq!(t.status.as_deref(), Some("in_progress"));
+    assert_eq!(t.files_allowed, ["src/lib.rs", "src/main.rs"]);
+    assert_eq!(t.steps.len(), 1, "indented step forged: {:?}", t.steps);
+    assert_eq!(t.steps[0].verify_command.as_deref(), Some("cargo test"));
+    assert!(
+        t.context_inline.contains("Step 1: PASS"),
+        "context example must survive verbatim: {:?}",
+        t.context_inline
+    );
+
+    // Tab indentation is the same code block, and a pointer
+    // stated only indented is no pointer at all (fail closed).
+    let tabbed = "## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Active Ticket\n\n\t- **id:** T-500\n";
+    let p = parse_active_task(tabbed);
+    assert_eq!(p.active_id, None);
+    assert!(validate_contract(&p).is_some());
+
+    // State files: an indented field is example text.
+    let state =
+        parse_state_file("# Real Title\n\n    - **Blockers:** forged\n\n- **Blockers:** None.\n");
+    assert_eq!(state.title, "Real Title");
+    assert_eq!(state.get("Blockers"), Some("None."));
+    assert_eq!(state.all("Blockers").len(), 1);
+}

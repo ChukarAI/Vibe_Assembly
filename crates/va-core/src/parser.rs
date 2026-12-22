@@ -202,12 +202,14 @@ fn normalize(raw: &str) -> String {
         .replace('\r', "\n")
 }
 
-/// Blank every fenced code block and HTML comment
+/// Blank every fenced code block, HTML comment, and
+/// indented code example
 /// (delimiters included) to spaces, preserving byte length
-/// and line structure (ADR-263, ADR-265): example text
-/// inside a fence, and text a comment hides from the
-/// rendered page, is content, never contract structure, so
-/// a fenced or commented-out `## Active Ticket` or
+/// and line structure (ADR-263, ADR-265, ADR-266):
+/// example text inside a fence, text a comment hides from
+/// the rendered page, and a four-space indented block are
+/// content, never contract structure, so a fenced,
+/// commented-out, or indented `## Active Ticket` or
 /// relay-notes example cannot forge the pointer or step
 /// evidence. Structural parsing reads the masked twin;
 /// prose that is content (`context_inline`, log bodies) is
@@ -237,6 +239,57 @@ fn mask_fenced(text: &str) -> String {
         }
         Some((marker, run, &rest[run..]))
     }
+    /// Is this line indented code stating contract structure
+    /// (ADR-266)? `prev_is_list` is whether the previous
+    /// non-blank line was a list or step line, under which a
+    /// plain bullet, a step, and a Verify line are the
+    /// contract's own nested shapes, not examples.
+    fn indented_structure(line: &str, prev_is_list: bool) -> bool {
+        let mut columns = 0usize;
+        let mut rest = line;
+        loop {
+            match rest.strip_prefix(' ') {
+                Some(tail) => {
+                    columns += 1;
+                    rest = tail;
+                }
+                None => match rest.strip_prefix('\t') {
+                    Some(tail) => {
+                        columns += 4 - columns % 4;
+                        rest = tail;
+                    }
+                    None => break,
+                },
+            }
+        }
+        if columns < 4 || rest.is_empty() {
+            return false;
+        }
+        if rest.starts_with('|') || rest.starts_with('#') {
+            return true;
+        }
+        if rest.starts_with("- **") {
+            return !(prev_is_list && rest.starts_with("- **Verify:**"));
+        }
+        if rest.starts_with("- ") || rest.starts_with("* ") {
+            return !prev_is_list;
+        }
+        // A step line `N. text`.
+        match rest.split_once(". ") {
+            Some((head, _)) => {
+                !prev_is_list && !head.is_empty() && head.chars().all(|c| c.is_ascii_digit())
+            }
+            None => false,
+        }
+    }
+    fn is_list_line(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("- ")
+            || trimmed.starts_with("* ")
+            || trimmed.split_once(". ").is_some_and(|(head, _)| {
+                !head.is_empty() && head.chars().all(|c| c.is_ascii_digit())
+            })
+    }
     fn blank(out: &mut String, span: &str) {
         for byte in span.bytes() {
             out.push(if byte == b'\n' { '\n' } else { ' ' });
@@ -245,6 +298,7 @@ fn mask_fenced(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut open: Option<(u8, usize)> = None;
     let mut in_comment = false;
+    let mut prev_is_list = false;
     for line in text.split_inclusive('\n') {
         let body = line.strip_suffix('\n').unwrap_or(line);
         if let Some((marker, len)) = open {
@@ -254,6 +308,7 @@ fn mask_fenced(text: &str) -> String {
                 }
             }
             blank(&mut out, line);
+            prev_is_list = false;
             continue;
         }
         if !in_comment {
@@ -265,9 +320,17 @@ fn mask_fenced(text: &str) -> String {
                 Some((marker, len, _)) => {
                     open = Some((marker, len));
                     blank(&mut out, line);
+                    prev_is_list = false;
                     continue;
                 }
                 None => {}
+            }
+            if indented_structure(body, prev_is_list) {
+                blank(&mut out, line);
+                // The block's own lines do not become the
+                // parent a following indented line nests under.
+                prev_is_list = false;
+                continue;
             }
         }
         // Outside a fence, mask each comment span on the line;
@@ -300,6 +363,9 @@ fn mask_fenced(text: &str) -> String {
                     }
                 }
             }
+        }
+        if !body.trim().is_empty() {
+            prev_is_list = is_list_line(body);
         }
     }
     debug_assert_eq!(out.len(), text.len());
@@ -471,7 +537,7 @@ fn note_duplicate(ambiguities: &mut Vec<String>, label: &str, count: usize) {
 }
 
 pub fn parse_active_task(raw: &str) -> ActiveTask {
-    // ADR-263/265: structure is read from the masked twin;
+    // ADR-263/265/266: structure is read from the masked twin;
     // `original` is kept only to slice content prose
     // (context_inline) verbatim at the same offsets.
     let original = normalize(raw);
@@ -734,7 +800,7 @@ impl StateFile {
 }
 
 pub fn parse_state_file(raw: &str) -> StateFile {
-    // ADR-263/265: a fenced/commented title/field is content.
+    // ADR-263/265/266: a fenced/commented title/field is content.
     let text = mask_fenced(&normalize(raw));
     let title = text
         .lines()
@@ -772,7 +838,7 @@ pub struct LogEntry {
 }
 
 pub fn parse_log_entries(raw: &str) -> Vec<LogEntry> {
-    // ADR-263/265: headings are detected on the masked
+    // ADR-263/265/266: headings are detected on the masked
     // twin (a fenced example heading splits nothing); body
     // lines come from the original, example included.
     let original = normalize(raw);
