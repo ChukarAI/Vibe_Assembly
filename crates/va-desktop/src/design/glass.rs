@@ -3258,7 +3258,8 @@ fn resolve_api_kind(current: WireFormat, touched: bool, base_url: &str, key: &st
 }
 
 /// A character that states nothing a reader can trust in a
-/// provider name or model id (ADR-285): a control, a
+/// provider or workspace name or identity (ADR-285,
+/// ADR-289): a control, a
 /// direction embedding/override/isolate that renders the
 /// text as another provider, or an invisible zero-width
 /// space/BOM. Direction marks and non-Latin letters are
@@ -3888,8 +3889,10 @@ fn new_workspace_id() -> String {
 }
 
 /// Fail-closed workspace validation, shared by the create form and the
-/// preferences parser: a trimmed non-empty name, at least one source
-/// folder, and a colour index clamped into the palette.
+/// preferences parser: a trimmed non-empty name carrying no
+/// spoofing character (ADR-289, the provider-name rule), at
+/// least one source folder, no empty or duplicated folder,
+/// and a colour index clamped into the palette.
 fn build_workspace(
     id: String,
     name: &str,
@@ -3901,8 +3904,24 @@ fn build_workspace(
     if name.is_empty() {
         return Err("Workspace name is required.".to_string());
     }
+    if name.chars().any(provider_text_spoof) {
+        return Err(
+            "Workspace name must not contain control or direction-override characters.".to_string(),
+        );
+    }
     if folders.is_empty() {
         return Err("Add at least one source folder.".to_string());
+    }
+    // ADR-289: an empty/blank folder is no source root (the
+    // root resolves to the empty path and every scan misses),
+    // and a duplicated folder states one root twice (the
+    // form's picker dedups, so the writer never does).
+    let mut seen_folders: HashSet<&PathBuf> = HashSet::new();
+    if folders
+        .iter()
+        .any(|folder| folder.to_string_lossy().trim().is_empty() || !seen_folders.insert(folder))
+    {
+        return Err("Workspace folders must be non-empty and distinct.".to_string());
     }
     Ok(Workspace {
         id,
@@ -4031,7 +4050,10 @@ fn parse_workspaces_inner(raw: &str) -> Option<(Vec<Workspace>, Option<String>)>
         return None;
     }
     // An active id that names no stored workspace resolves to none.
-    let active = active.filter(|id| workspaces.iter().any(|workspace| &workspace.id == id));
+    // A padded copy reads as the trimmed identity (ADR-289).
+    let active = active
+        .map(|id| id.trim().to_string())
+        .filter(|id| workspaces.iter().any(|workspace| &workspace.id == id));
     Some((workspaces, active))
 }
 
@@ -4089,7 +4111,17 @@ fn parse_workspace(cursor: &mut JsonCursor) -> Option<Workspace> {
             return None;
         }
     }
-    let id = id.filter(|value| !value.trim().is_empty())?;
+    // ADR-289: the id is the identity the active pointer
+    // and chat ownership key on (ADR-259); the writer
+    // stores it unpadded and whitespace-free, so a padded
+    // copy reads as the trimmed identity and a
+    // whitespace/control/spoof-bearing one refuses the
+    // blob, the provider model_id rule (ADR-285). Two ids
+    // trimming to one identity then meet the duplicate
+    // check above instead of stating two workspaces.
+    let id = id
+        .map(|value| value.trim().to_string())
+        .filter(|value| usable_provider_model_id(value))?;
     build_workspace(id, &name?, folders, color, index_enabled).ok()
 }
 
@@ -16434,6 +16466,68 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].color, 0);
         assert!(parsed[0].index_enabled);
+    }
+
+    #[test]
+    fn malformed_workspace_identity_name_and_folders_fail_closed() {
+        // ADR-289: the workspace blob is the provider blob's
+        // twin (ADR-285): the id is the identity the active
+        // pointer and chat ownership key on, the name is the
+        // row telling one project from another, and the
+        // folders are the source roots the agent runs in.
+        // A padded or whitespace/control-bearing id, a
+        // spoofing name, and an empty or duplicated folder
+        // refuse the blob whole instead of stating a
+        // workspace no surface can name as written.
+        for blob in [
+            // Whitespace/control/override inside the id.
+            "{\"workspaces\":[{\"id\":\"ws 1\",\"name\":\"A\",\"folders\":[\"/x\"]}]}",
+            "{\"workspaces\":[{\"id\":\"ws\\u0001\",\"name\":\"A\",\"folders\":[\"/x\"]}]}",
+            "{\"workspaces\":[{\"id\":\"ws\\u202e1\",\"name\":\"A\",\"folders\":[\"/x\"]}]}",
+            "{\"workspaces\":[{\"id\":\"ws\\u200b1\",\"name\":\"A\",\"folders\":[\"/x\"]}]}",
+            // Two ids that trim to one identity.
+            "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\",\"folders\":[\"/x\"]},{\"id\":\" ws-1 \",\"name\":\"B\",\"folders\":[\"/y\"]}]}",
+            // Control/override/zero-width in the name.
+            "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\\u202eB\",\"folders\":[\"/x\"]}]}",
+            "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\\nB\",\"folders\":[\"/x\"]}]}",
+            "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\\u200bB\",\"folders\":[\"/x\"]}]}",
+            // An empty/blank folder is no source root, and a
+            // duplicated folder states one root twice (the
+            // form's picker dedups, so the writer never does).
+            "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\",\"folders\":[\"\"]}]}",
+            "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\",\"folders\":[\"/x\",\"  \"]}]}",
+            "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\",\"folders\":[\"/x\",\"/x\"]}]}",
+            // A clean workspace beside a malformed one is
+            // hidden too, matching ADR-259.
+            "{\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"A\",\"folders\":[\"/x\"]},{\"id\":\"ws-2\",\"name\":\"B\\u2066\",\"folders\":[\"/y\"]}]}",
+        ] {
+            assert_eq!(parse_workspaces(blob), (Vec::new(), None), "{blob}");
+        }
+        // The form boundary refuses the same name/folder
+        // shapes at save time.
+        let folder = vec![PathBuf::from("/tmp/project")];
+        assert!(build_workspace("ws".into(), "A\u{202e}B", folder.clone(), 0, false).is_err());
+        assert!(build_workspace("ws".into(), "A", vec![PathBuf::from("")], 0, false).is_err());
+        assert!(build_workspace(
+            "ws".into(),
+            "A",
+            vec![PathBuf::from("/x"), PathBuf::from("/x")],
+            0,
+            false
+        )
+        .is_err());
+        // Survivors: a padded id/active pair reads as the
+        // trimmed identity the writer stored, spaces and
+        // non-Latin letters in a name state as written, and
+        // distinct folders parse as stated.
+        let (parsed, active) = parse_workspaces(
+            "{\"active\":\" ws-1 \",\"workspaces\":[{\"id\":\" ws-1 \",\"name\":\"My Project \\u00e9\",\"folders\":[\"/x\",\"/y\"]}]}",
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "ws-1");
+        assert_eq!(parsed[0].name, "My Project \u{e9}");
+        assert_eq!(parsed[0].folders.len(), 2);
+        assert_eq!(active.as_deref(), Some("ws-1"));
     }
 
     #[test]
