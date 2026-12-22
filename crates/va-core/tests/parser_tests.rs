@@ -1224,3 +1224,55 @@ fn struck_through_evidence_never_verifies_steps() {
     );
     assert_eq!(p.resume_step(), Some(1));
 }
+
+#[test]
+fn markup_internals_never_verify_steps() {
+    // Markup internals are not stated text (ADR-273): a link
+    // destination/title, a reference label, an HTML attribute,
+    // or a comment is invisible on the rendered page, so
+    // evidence hiding there must not move the resume point.
+    let steps = vec![step(1), step(2), step(3), step(4), step(5), step(6)];
+    let notes = vec![
+        "[Step 1](https://example.com/pass)".to_string(),
+        "[Step 2](/run \"PASS, exit 0\")".to_string(),
+        "[Step 3][pass]".to_string(),
+        "![Step 4](pass.png)".to_string(),
+        "<span title=\"PASS, exit 0\">Step 5</span>".to_string(),
+        "Step 6 ran the suite; PASS, exit 0".to_string(),
+    ];
+    assert_eq!(verified_steps(&steps, &notes), vec![6]);
+
+    // The mention can hide in markup too, with real evidence
+    // outside it; a comment and a reference definition state
+    // nothing at all.
+    let hidden_mention = vec!["[ran](/x \"Step 1\") PASS, exit 0".to_string()];
+    assert!(verified_steps(&steps, &hidden_mention).is_empty());
+    let comment = vec!["<!-- Step 1: PASS, exit 0 -->".to_string()];
+    assert!(verified_steps(&steps, &comment).is_empty());
+    let ref_def = vec!["[Step 1]: /pass \"exit 0\"".to_string()];
+    assert!(verified_steps(&steps, &ref_def).is_empty());
+    let href = vec!["<a href=\"/pass\">Step 1</a>".to_string()];
+    assert!(verified_steps(&steps, &href).is_empty());
+
+    // Survivors: link text and HTML inner text are the
+    // rendered statement, an autolink shows its URL, and an
+    // escaped bracket is literal text as rendered.
+    let link_text = vec!["[Step 1: PASS, exit 0](/run)".to_string()];
+    assert_eq!(verified_steps(&steps, &link_text), vec![1]);
+    let inner = vec!["<b>Step 1: PASS</b>, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &inner), vec![1]);
+    let autolink = vec!["Step 1 see <https://example.com/pass>".to_string()];
+    assert_eq!(verified_steps(&steps, &autolink), vec![1]);
+    let escaped = vec![r"\[Step 1: PASS, exit 0\]".to_string()];
+    assert_eq!(verified_steps(&steps, &escaped), vec![1]);
+
+    // End to end: a relay bullet whose only evidence is a
+    // link destination leaves the resume point on step 1.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | in_progress | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. Do it.\n\n### relay_notes\n- [Step 1](/run \"PASS, exit 0\")\n";
+    let p = parse_active_task(raw);
+    assert!(
+        p.verified_steps().is_empty(),
+        "link-title evidence forged verification"
+    );
+    assert_eq!(p.resume_step(), Some(1));
+}

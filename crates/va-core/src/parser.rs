@@ -1428,15 +1428,18 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
 /// that exact step (word-boundary matched, so "step 12" never satisfies
 /// "step 1") and carries success evidence. Cross-note leakage is impossible.
 pub fn verified_steps(steps: &[Step], relay_notes: &[String]) -> Vec<i64> {
-    // ADR-269/271: mention and evidence must sit outside
-    // inline code spans and struck-through text - a quoted
-    // example entry states what success would look like, and
-    // a crossed-out claim is retracted; neither states that
-    // it happened. Code spans blank first, so a tilde or tag
-    // quoted as code strikes nothing outside it.
+    // ADR-269/271/272: mention and evidence must sit outside
+    // inline code spans, struck-through text, and markup
+    // internals - a quoted example entry states what success
+    // would look like, a crossed-out claim is retracted, and
+    // a link destination or HTML attribute is never rendered;
+    // none of them states that it happened. Code spans blank
+    // first, so a tilde or tag quoted as code strikes nothing
+    // outside it, and struck text blanks before markup so a
+    // deletion tag is read as retraction, not as a bare tag.
     let lowered: Vec<String> = relay_notes
         .iter()
-        .map(|n| strip_struck(&strip_code_spans(&n.to_lowercase())))
+        .map(|n| strip_markup_internals(&strip_struck(&strip_code_spans(&n.to_lowercase()))))
         .collect();
     steps
         .iter()
@@ -1610,6 +1613,178 @@ fn strip_struck(note: &str) -> String {
                 }
             }
             i += run;
+            continue;
+        }
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+/// Blank markup internals (ADR-273): link destinations and
+/// titles, reference labels and definitions, HTML tags with
+/// their attributes, and HTML comments. None of that text is
+/// rendered, so evidence hiding in `[Step 1](/pass)`, a link
+/// title, or `<span title="PASS">` states nothing; the link
+/// text and HTML inner text stay, as rendered. An autolink
+/// (`<https://...>`) shows its URL and stays, and an escaped
+/// bracket is literal text.
+fn strip_markup_internals(note: &str) -> String {
+    fn escaped(chars: &[char], i: usize) -> bool {
+        chars[..i].iter().rev().take_while(|c| **c == '\\').count() % 2 == 1
+    }
+    fn blank(out: &mut [char], from: usize, to: usize) {
+        for slot in &mut out[from..to] {
+            *slot = ' ';
+        }
+    }
+    /// Index just past the `]` matching the `[` at `open`,
+    /// honouring nesting and escapes, or `None`.
+    fn bracket_end(chars: &[char], open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut i = open;
+        while i < chars.len() {
+            match chars[i] {
+                '[' if !escaped(chars, i) => depth += 1,
+                ']' if !escaped(chars, i) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+    let chars: Vec<char> = note.chars().collect();
+    let mut out: Vec<char> = chars.clone();
+    // A link reference definition states nothing on the page:
+    // `[label]: destination "title"` renders as nothing, so a
+    // note in that shape is blanked whole, fail-closed.
+    let first = chars.iter().position(|c| !c.is_whitespace()).unwrap_or(0);
+    if chars.get(first) == Some(&'[') && chars.get(first + 1) != Some(&'^') {
+        if let Some(end) = bracket_end(&chars, first) {
+            if chars.get(end) == Some(&':') {
+                blank(&mut out, 0, chars.len());
+                return out.into_iter().collect();
+            }
+        }
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<' && !escaped(&chars, i) {
+            // HTML comment: invisible, unclosed blanks to the
+            // end of the note, fail-closed.
+            if chars[i..].starts_with(&['<', '!', '-', '-']) {
+                let close = (i + 4..chars.len().saturating_sub(2))
+                    .find(|&j| chars[j..].starts_with(&['-', '-', '>']));
+                let end = close.map_or(chars.len(), |j| j + 3);
+                blank(&mut out, i, end);
+                i = end;
+                continue;
+            }
+            // A complete HTML tag: blank it with its attributes,
+            // keep the inner text. An autolink is no tag (the
+            // name runs into `:`/`@`), and an incomplete tag is
+            // literal text as rendered.
+            let mut j = i + 1;
+            if chars.get(j) == Some(&'/') {
+                j += 1;
+            }
+            let name_start = j;
+            while chars
+                .get(j)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '-')
+            {
+                j += 1;
+            }
+            let is_tag = j > name_start
+                && chars[name_start].is_ascii_alphabetic()
+                && chars
+                    .get(j)
+                    .is_some_and(|c| c.is_whitespace() || *c == '>' || *c == '/');
+            if is_tag {
+                let mut quote: Option<char> = None;
+                let mut k = j;
+                while k < chars.len() {
+                    match quote {
+                        Some(q) if chars[k] == q && !escaped(&chars, k) => quote = None,
+                        Some(_) => {}
+                        None if chars[k] == '"' || chars[k] == '\'' => quote = Some(chars[k]),
+                        None if chars[k] == '>' => break,
+                        None => {}
+                    }
+                    k += 1;
+                }
+                if k < chars.len() {
+                    blank(&mut out, i, k + 1);
+                    i = k + 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if chars[i] == '[' && !escaped(&chars, i) {
+            if let Some(text_end) = bracket_end(&chars, i) {
+                match chars.get(text_end) {
+                    // Inline link/image: blank the brackets and
+                    // the `(destination "title")` tail, keep the
+                    // rendered text (scanned on, so a nested
+                    // image destination blanks too).
+                    Some('(') => {
+                        let mut depth = 0usize;
+                        let mut quote: Option<char> = None;
+                        let mut k = text_end;
+                        let mut close = None;
+                        while k < chars.len() {
+                            let c = chars[k];
+                            match quote {
+                                Some(q) if c == q && !escaped(&chars, k) => quote = None,
+                                Some(_) => {}
+                                None if (c == '"' || c == '\'') && chars[k - 1].is_whitespace() => {
+                                    quote = Some(c)
+                                }
+                                None if c == '<'
+                                    && (chars[k - 1] == '(' || chars[k - 1].is_whitespace()) =>
+                                {
+                                    while k < chars.len() && chars[k] != '>' {
+                                        k += 1;
+                                    }
+                                }
+                                None if c == '(' && !escaped(&chars, k) => depth += 1,
+                                None if c == ')' && !escaped(&chars, k) => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        close = Some(k + 1);
+                                        break;
+                                    }
+                                }
+                                None => {}
+                            }
+                            k += 1;
+                        }
+                        if let Some(end) = close {
+                            out[i] = ' ';
+                            blank(&mut out, text_end - 1, end);
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    // Reference link: the label is not rendered.
+                    Some('[') => {
+                        if let Some(label_end) = bracket_end(&chars, text_end) {
+                            out[i] = ' ';
+                            blank(&mut out, text_end - 1, label_end);
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
             continue;
         }
         i += 1;
