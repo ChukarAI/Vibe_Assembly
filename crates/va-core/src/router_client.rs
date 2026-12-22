@@ -472,7 +472,10 @@ impl RequestContext {
 /// with no whitespace or control characters (ADR-204). Anything
 /// else would inject header lines into the raw request head, so
 /// producers refuse it whole instead of sending a mangled form.
-fn usable_credential(value: &str) -> bool {
+/// Public so the desktop provider form and preference-blob parser
+/// apply the request layer's own rule at creation time, the same
+/// boundary ADR-277 set for `parse_provider_base_url`.
+pub fn usable_credential(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 

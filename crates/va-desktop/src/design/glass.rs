@@ -3275,10 +3275,21 @@ fn validate_provider_form(form: &ProviderForm) -> Result<CustomProvider, String>
     if model_id.is_empty() {
         return Err("Model ID is required.".to_string());
     }
+    // The key travels verbatim in the Authorization / x-api-key
+    // header, and the request layer refuses a whitespace/control-
+    // bearing credential whole (usable_credential, ADR-204); the
+    // form used to trim the ends and check nothing else, so a
+    // pasted key with an interior space or newline saved as a
+    // provider every call then refused. The key stays optional:
+    // empty is no key, stated malformed refuses at save time.
+    let key = form.field(PROVIDER_FIELD_KEY).trim().to_string();
+    if !key.is_empty() && !va_core::router_client::usable_credential(&key) {
+        return Err("API key must not contain whitespace or control characters.".to_string());
+    }
     Ok(CustomProvider {
         name,
         base_url,
-        key: form.field(PROVIDER_FIELD_KEY).trim().to_string(),
+        key,
         model_id,
         levels: form.declared_levels(),
         preset: form.effective_preset().map(|preset| preset.id.to_string()),
@@ -3723,7 +3734,24 @@ fn parse_custom_provider(cursor: &mut JsonCursor) -> Option<CustomProvider> {
         base_url: base_url
             .map(|value| value.trim().to_string())
             .filter(|value| va_core::router_client::parse_provider_base_url(value).is_some())?,
-        key: saved_key.unwrap_or_default(),
+        // The blob boundary applies the request layer's credential
+        // rule too (usable_credential, ADR-204), matching the form:
+        // a stated key with interior whitespace or controls refuses
+        // the blob instead of storing a credential every call
+        // refuses or sends mangled. A padded copy reads as the
+        // trimmed key the writer stored; absent or empty stays the
+        // optional-key default.
+        key: match saved_key {
+            None => String::new(),
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() || va_core::router_client::usable_credential(&trimmed) {
+                    trimmed
+                } else {
+                    return None;
+                }
+            }
+        },
         // The writer trims the id before storing it, so a padded
         // copy states the same identity (ADR-272).
         model_id: model_id
@@ -16053,6 +16081,73 @@ mod tests {
             form.model_id = "m".to_string();
             assert!(validate_provider_form(&form).is_ok(), "{base_url}");
         }
+    }
+
+    #[test]
+    fn provider_malformed_api_key_refuses_blob_and_form() {
+        // The stored key travels verbatim in the Authorization /
+        // x-api-key header, and the request layer refuses a
+        // whitespace/control-bearing credential whole (ADR-204),
+        // but neither boundary that creates a provider applied
+        // that rule: the form trimmed the ends and checked
+        // nothing else, and the blob parser stored the stated
+        // key verbatim. A pasted key carrying an interior space
+        // or newline therefore saved as a provider row whose
+        // discovery and chat calls then failed malformed (or
+        // sent a mangled credential), with nothing at save time
+        // naming why.
+        for api_key in [
+            "sk- abc",
+            "sk-\\tabc",
+            "sk-\\nabc",
+            "sk-\\rabc",
+            "sk-\\u0000abc",
+            "sk-\\u001fabc",
+        ] {
+            let blob = format!(
+                "[{{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"{api_key}\",\"model_id\":\"m\"}}]"
+            );
+            assert!(parse_custom_providers(&blob).is_empty(), "{blob}");
+            let mut form = ProviderForm::new();
+            form.name = "P".to_string();
+            form.base_url = "http://h/v1".to_string();
+            form.model_id = "m".to_string();
+            form.key = api_key
+                .replace("\\t", "\t")
+                .replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\u0000", "\u{0}")
+                .replace("\\u001f", "\u{1f}");
+            assert!(validate_provider_form(&form).is_err(), "{api_key}");
+        }
+        // A clean provider beside a malformed key is hidden too,
+        // matching the malformed-blob refusal (ADR-259).
+        let blob = "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"\",\"model_id\":\"a\"},{\"name\":\"Q\",\"base_url\":\"http://h/v1\",\"api_key\":\"sk- abc\",\"model_id\":\"m\"}]";
+        assert!(parse_custom_providers(blob).is_empty(), "{blob}");
+        // Survivors: the key stays optional, a padded copy reads
+        // as the trimmed key the writer would have stored, and a
+        // stated clean key parses as stated.
+        for (api_key, stored) in [("", ""), ("  sk-abc  ", "sk-abc"), ("sk-abc", "sk-abc")] {
+            let blob = format!(
+                "[{{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"api_key\":\"{api_key}\",\"model_id\":\"m\"}}]"
+            );
+            let parsed = parse_custom_providers(&blob);
+            assert_eq!(parsed.len(), 1, "{blob}");
+            assert_eq!(parsed[0].key, stored, "{blob}");
+            let mut form = ProviderForm::new();
+            form.name = "P".to_string();
+            form.base_url = "http://h/v1".to_string();
+            form.model_id = "m".to_string();
+            form.key = api_key.to_string();
+            let provider = validate_provider_form(&form).expect("clean key validates");
+            assert_eq!(provider.key, stored, "{api_key}");
+        }
+        // A provider stating no api_key at all keeps the
+        // optional-key default.
+        let blob = "[{\"name\":\"P\",\"base_url\":\"http://h/v1\",\"model_id\":\"m\"}]";
+        let parsed = parse_custom_providers(blob);
+        assert_eq!(parsed.len(), 1, "{blob}");
+        assert!(parsed[0].key.is_empty(), "{blob}");
     }
 
     #[test]
