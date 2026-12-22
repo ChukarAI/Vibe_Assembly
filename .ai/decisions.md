@@ -2956,3 +2956,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** Recipe and rule parsers refused control characters, but bidi overrides/isolates, zero-width space, and an interior BOM rode into the Boss catalog and coder slices, so reviewed guidance could display in a different order than the prompt carries; spoofing file names stated the rendered source label.
 - **Decision:** One `prompt_text_spoof` predicate (the desktop identity set: U+200B, U+FEFF, U+202A-U+202E, U+2066-U+2069) refuses recipe description/body, rule glob/body, and spoofing recipe/rule file names at discovery, while ZWNJ/ZWJ stay legal for Persian and Indic guidance.
 - **Consequence:** Honest Unicode guidance parses unchanged; homoglyphs and plainly hostile guidance still load, since this binds readability, not intent.
+
+## [ADR-310] MCP requests must state one coherent envelope
+- **Date:** 2026-12-22
+- **Status:** Implemented (wave 225, unreleased)
+- **Context:** Duplicate keys refused (ADR-245), but the envelope around them read as stated: another `jsonrpc` version executed and answered as 2.0, a null-id tool call executed unobservably, response fields beside a method were ignored, a notification method with an id earned silence, and a typo'd tools/call params key ran the tool with no arguments.
+- **Decision:** `handle_mcp_request` refuses incoherent envelopes as an invalid request (-32600) naming the disagreement before anything executes: stated version exactly "2.0", only request fields beside a non-empty method, a string-or-integer id, and no id on a notification method; tools/call params state only `name`/`arguments`/`_meta` with a non-empty name (-32602), and `ping` answers as the standard MCP request.
+- **Consequence:** Honest string/integer ids, `_meta`, and bare notifications behave unchanged; a request method without an id stays a silent no-execute notification, and initialize/tools-list params stay tolerant. Not live-model-proven: no Router completion was run for this wave.

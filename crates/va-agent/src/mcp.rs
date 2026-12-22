@@ -56,6 +56,14 @@
 //! the client stood); discovery tools (judge, auto-combo, Router
 //! models, recommend, computer-use dry-run, doctor, roles
 //! get/validate) work anywhere.
+//!
+//! ADR-310: the request envelope states one coherent JSON-RPC
+//! 2.0 / MCP request or refuses as an invalid request before
+//! anything executes: the stated version, only request fields
+//! beside the method, a string-or-integer id, and no id on a
+//! notification method. `tools/call` params likewise state the
+//! tool (`name`, `arguments`, `_meta` only), and the standard
+//! `ping` request answers instead of reading as unknown.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -1486,41 +1494,104 @@ fn slim_tool_catalog() -> Value {
 /// Process a single JSON-RPC string, returning the serialized response (if not a notification).
 /// `start` is the launch directory the workspace is discovered from.
 pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
-    let req: JsonRpcRequest = match serde_json::from_str(raw) {
-        // Duplicate keys fail closed, never last-wins: serde's
-        // derive already rejects a repeated top-level field, but
-        // `params` is a free-form value, so a repeated tool
-        // `name` or argument silently swapped what the caller
-        // asked for (the ADR-242 envelope census, MCP side).
-        Ok(_) if has_duplicate_keys(raw) => {
-            let err_resp = json!({
+    let frame_error = |id: Value, code: i64, message: String| {
+        Some(
+            json!({
                 "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {
-                    "code": -32700,
-                    "message": "Parse error: duplicate object key in request; send each field once"
-                }
-            });
-            return Some(err_resp.to_string());
+                "id": id,
+                "error": { "code": code, "message": message }
+            })
+            .to_string(),
+        )
+    };
+    let value: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => return frame_error(Value::Null, -32700, format!("Parse error: {e}")),
+    };
+    // Duplicate keys fail closed, never last-wins: `params` is
+    // a free-form value, so a repeated tool `name` or argument
+    // silently swapped what the caller asked for (the ADR-242
+    // envelope census, MCP side).
+    if has_duplicate_keys(raw) {
+        return frame_error(
+            Value::Null,
+            -32700,
+            "Parse error: duplicate object key in request; send each field once".to_string(),
+        );
+    }
+    // ADR-310: the envelope must state one coherent JSON-RPC
+    // 2.0 / MCP request before anything executes. Valid JSON
+    // that is not a request object, another stated version,
+    // response or unknown fields beside the method, an id no
+    // response can be routed by (null, boolean, fractional,
+    // array, object), or a notification method carrying an id
+    // refuse as an invalid request naming the disagreement —
+    // the old reader executed a `jsonrpc: "1.0"` frame and a
+    // null-id tool call (unobservable by construction), and
+    // answered a request-shaped notification with silence the
+    // caller hung on. A refusal echoes the id when it is
+    // routable (string or integer), else null.
+    let Some(obj) = value.as_object() else {
+        return frame_error(
+            Value::Null,
+            -32600,
+            "Invalid request: frame must be one JSON-RPC request object (MCP has no batching)"
+                .to_string(),
+        );
+    };
+    let routable_id = obj
+        .get("id")
+        .filter(|id| id.is_string() || id.as_i64().is_some() || id.as_u64().is_some());
+    let refuse = |message: String| {
+        frame_error(
+            routable_id.cloned().unwrap_or(Value::Null),
+            -32600,
+            format!("Invalid request: {message}"),
+        )
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "jsonrpc" | "id" | "method" | "params") {
+            return refuse(format!(
+                "unknown field `{key}` beside the method; a request states only jsonrpc, id, method, and params"
+            ));
         }
-        Ok(r) => r,
-        Err(e) => {
-            let err_resp = json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {
-                    "code": -32700,
-                    "message": format!("Parse error: {e}")
-                }
-            });
-            return Some(err_resp.to_string());
-        }
+    }
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return refuse(
+            "`jsonrpc` must be the string \"2.0\"; this server speaks JSON-RPC 2.0 (MCP)"
+                .to_string(),
+        );
+    }
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    else {
+        return refuse("`method` must be a non-empty string naming the request".to_string());
+    };
+    if obj.contains_key("id") && routable_id.is_none() {
+        return refuse(
+            "`id` must be a string or an integer a response can be routed by; null, boolean, fractional, array, and object ids execute nothing"
+                .to_string(),
+        );
+    }
+    if method.starts_with("notifications/") && obj.contains_key("id") {
+        return refuse(format!(
+            "`{method}` is a notification and carries no id; drop the id, or send a request method"
+        ));
+    }
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: obj.get("id").cloned(),
+        method: method.to_string(),
+        params: obj.get("params").cloned(),
     };
 
     let id = match req.id {
         Some(i) => i,
         None => {
-            // Notification: no response required
+            // Notification: no response required, and nothing
+            // executes on a one-way frame.
             return None;
         }
     };
@@ -1537,14 +1608,14 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
             },
             "instructions": "tools/list is a slim catalog (name, one-line summary, schema shape with machine-readable minimum/maximum/default where an argument has them): before the first use of a tool, or whenever a summary leaves any doubt about arguments, ranges, defaults, or side effects, call vibe_assembly_tool_detail with its name for the full description instead of guessing. Tools whose summary ends in [workspace] (plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Unmarked tools work anywhere. A top-level argument given as null counts as omitted; a nested null (inside an object, map, or array argument) refuses with its exact path unless the schema states nullable, so omit nested fields instead of nulling them. On any error, switch on data.next_action when present instead of parsing prose."
         })),
-        "notifications/initialized" => return None,
+        // The standard MCP liveness request; refusing it as an
+        // unknown method told clients the server was broken.
+        "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": slim_tool_catalog() })),
-        "tools/call" => {
-            let params = req.params.unwrap_or(Value::Null);
-            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            execute_tool(tool_name, &args, start)
-        }
+        "tools/call" => match tools_call_params(req.params.as_ref()) {
+            Ok((tool_name, args)) => execute_tool(&tool_name, &args, start),
+            Err(error) => Err(error),
+        },
         other => Err(json!({
             "code": -32601,
             "message": format!("Method not found: {other}")
@@ -1567,6 +1638,45 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
     };
 
     serde_json::to_string(&resp).ok()
+}
+
+/// ADR-310: `tools/call` params must state the tool they call.
+/// A missing or mistyped `name` used to dispatch the empty
+/// tool and earn an unknown-tool error naming nothing, and a
+/// typo'd params key (`argument` for `arguments`) ran the tool
+/// with no arguments at all. `_meta` rides as the MCP
+/// extension point; `arguments` absent or null counts as
+/// omitted (ADR-198), and a non-object `arguments` still
+/// refuses in `validate_tool_args` naming the tool.
+fn tools_call_params(params: Option<&Value>) -> Result<(String, Value), Value> {
+    let refuse = |message: String| json!({ "code": -32602, "message": message });
+    let Some(params) = params.and_then(Value::as_object) else {
+        return Err(refuse(
+            "tools/call params must be an object stating `name` and `arguments`".to_string(),
+        ));
+    };
+    for key in params.keys() {
+        if !matches!(key.as_str(), "name" | "arguments" | "_meta") {
+            return Err(refuse(format!(
+                "unknown tools/call params field `{key}`; state only `name`, `arguments`, and `_meta`"
+            )));
+        }
+    }
+    let Some(name) = params
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+    else {
+        return Err(refuse(
+            "tools/call params `name` must be the non-empty tool name string from tools/list"
+                .to_string(),
+        ));
+    };
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(args) => args.clone(),
+    };
+    Ok((name.to_string(), args))
 }
 
 /// A structured `AgentError` as a JSON-RPC error object: the short
@@ -4468,6 +4578,102 @@ mod tests {
         let resp: Value = serde_json::from_str(&handle_mcp_request(raw, &bare).unwrap()).unwrap();
         assert_eq!(resp["id"], 7);
         assert_ne!(resp["error"]["code"], -32700, "{resp}");
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// ADR-310: the request envelope must state one coherent
+    /// JSON-RPC 2.0 / MCP request. A frame stating another
+    /// version, an id no response can be routed by, response
+    /// fields beside a method, or a notification method with
+    /// an id used to execute anyway (or hang the caller in
+    /// silence), and a typo'd `argument` params key ran the
+    /// tool with no arguments at all.
+    #[test]
+    fn mcp_request_envelope_incoherence_fails_closed() {
+        let bare = mcp_bare_root("envelope");
+        let invalid = [
+            // Another protocol version, stated plainly.
+            r#"{"jsonrpc":"1.0","id":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"","id":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":2,"id":1,"method":"tools/list"}"#,
+            // Missing envelope fields are an invalid request,
+            // not a parse error: the JSON parsed fine.
+            r#"{"id":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":42}"#,
+            // Valid JSON that is not a request object (batch
+            // arrays included: MCP has no batching).
+            r#"[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]"#,
+            r#""tools/list""#,
+            r#"42"#,
+            // Response fields / unknown fields beside a method.
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","error":{"code":1}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","foo":1}"#,
+            // An id no response can be routed by; the null-id
+            // tool call must not execute unobservably.
+            r#"{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"vibe_assembly_tool_detail","arguments":{"tool":"vibe_assembly_tool_detail"}}}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":1.5,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":[1],"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":{"x":1},"method":"tools/list"}"#,
+            // A notification method carrying an id: answer the
+            // refusal instead of hanging the caller in silence.
+            r#"{"jsonrpc":"2.0","id":9,"method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"notifications/cancelled","params":{"requestId":1}}"#,
+        ];
+        for raw in invalid {
+            let resp_str = handle_mcp_request(raw, &bare)
+                .unwrap_or_else(|| panic!("incoherent envelope must answer: {raw}"));
+            let resp: Value = serde_json::from_str(&resp_str).unwrap();
+            assert_eq!(resp["error"]["code"], -32600, "case {raw}: {resp_str}");
+            assert!(resp.get("result").is_none(), "case {raw}: {resp_str}");
+        }
+        // tools/call params must state the tool: a missing or
+        // mistyped name, non-object params, or a typo'd params
+        // key refuses naming the field, never runs with
+        // defaulted emptiness.
+        let bad_params = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":42,"arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vibe_assembly_tool_detail","argument":{"tool":"vibe_assembly_tool_detail"}}}"#,
+        ];
+        for raw in bad_params {
+            let resp_str = handle_mcp_request(raw, &bare)
+                .unwrap_or_else(|| panic!("bad params must answer: {raw}"));
+            let resp: Value = serde_json::from_str(&resp_str).unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "case {raw}: {resp_str}");
+            assert_eq!(resp["id"], 1, "case {raw}: {resp_str}");
+        }
+        // Survivors: string and integer ids (zero and negative
+        // included) route and echo; _meta rides params as the
+        // MCP extension point; a bare notification stays
+        // silent; ping answers as the standard MCP request.
+        for raw in [
+            r#"{"jsonrpc":"2.0","id":"abc-1","method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":0,"method":"tools/list","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":-3,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":{"progressToken":7},"name":"vibe_assembly_tool_detail","arguments":{"tool":"vibe_assembly_tool_detail"}}}"#,
+        ] {
+            let resp_str = handle_mcp_request(raw, &bare)
+                .unwrap_or_else(|| panic!("honest envelope must answer: {raw}"));
+            let resp: Value = serde_json::from_str(&resp_str).unwrap();
+            assert!(resp.get("result").is_some(), "case {raw}: {resp_str}");
+        }
+        assert!(handle_mcp_request(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            &bare
+        )
+        .is_none());
+        assert!(handle_mcp_request(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"done"}}"#,
+            &bare
+        )
+        .is_none());
         let _ = std::fs::remove_dir_all(&bare);
     }
 
