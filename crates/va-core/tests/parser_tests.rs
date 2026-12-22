@@ -1176,3 +1176,51 @@ fn heading_forms_end_sections_and_state_duplicates() {
     assert_eq!(log.len(), 2, "indented heading hid: {log:?}");
     assert_eq!(log[1].id, "KB-002");
 }
+
+#[test]
+fn struck_through_evidence_never_verifies_steps() {
+    // Struck-through text is retracted, not stated (ADR-271):
+    // a relay note crossing out its own pass claim must not
+    // move the resume point past the step.
+    let steps = vec![step(1), step(2), step(3), step(4), step(5), step(6)];
+    let notes = vec![
+        "~~Step 1: PASS, exit 0~~".to_string(),
+        "Step 2: ~~PASS, exit 0~~".to_string(),
+        "~Step 3: PASS, exit 0~".to_string(),
+        "<del>Step 4: PASS, exit 0</del>".to_string(),
+        "<s>Step 5: PASS</s>, exit 0 was the old claim".to_string(),
+        "Step 6 ran the suite; PASS, exit 0".to_string(),
+    ];
+    assert_eq!(verified_steps(&steps, &notes), vec![6]);
+
+    // An unclosed deletion strikes to the end of the note,
+    // fail-closed; a struck mention with real evidence
+    // outside it does not verify until stated plainly.
+    let unclosed = vec!["<del>Step 1: PASS, exit 0".to_string()];
+    assert!(verified_steps(&steps, &unclosed).is_empty());
+    let struck_mention = vec!["~~Step 1~~ reran just now: PASS, exit 0".to_string()];
+    assert!(verified_steps(&steps, &struck_mention).is_empty());
+
+    // Survivors: an unmatched or escaped tilde is literal
+    // text as rendered, spaces inside the delimiters make
+    // no strikethrough, and a struck command with plain
+    // evidence outside still verifies.
+    let literal = vec!["Step 1 took ~5s: PASS, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &literal), vec![1]);
+    let escaped = vec![r"Step 1: \~~PASS\~~ is not struck here, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &escaped), vec![1]);
+    let spaced = vec!["Step 1: ~~ PASS ~~ exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &spaced), vec![1]);
+    let struck_command = vec!["Step 1 ran ~~cargo test~~ the suite; PASS, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &struck_command), vec![1]);
+
+    // End to end: a relay bullet retracting its pass claim
+    // leaves the resume point on step 1.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | in_progress | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. Do it.\n\n### relay_notes\n- ~~Step 1: PASS, exit 0~~ (that was the old run)\n";
+    let p = parse_active_task(raw);
+    assert!(
+        p.verified_steps().is_empty(),
+        "retracted evidence forged verification"
+    );
+    assert_eq!(p.resume_step(), Some(1));
+}

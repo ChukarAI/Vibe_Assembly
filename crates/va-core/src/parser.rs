@@ -1428,12 +1428,15 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
 /// that exact step (word-boundary matched, so "step 12" never satisfies
 /// "step 1") and carries success evidence. Cross-note leakage is impossible.
 pub fn verified_steps(steps: &[Step], relay_notes: &[String]) -> Vec<i64> {
-    // ADR-269: mention and evidence must sit outside inline
-    // code spans - a quoted example entry states what success
-    // would look like, not that it happened.
+    // ADR-269/271: mention and evidence must sit outside
+    // inline code spans and struck-through text - a quoted
+    // example entry states what success would look like, and
+    // a crossed-out claim is retracted; neither states that
+    // it happened. Code spans blank first, so a tilde or tag
+    // quoted as code strikes nothing outside it.
     let lowered: Vec<String> = relay_notes
         .iter()
-        .map(|n| strip_code_spans(&n.to_lowercase()))
+        .map(|n| strip_struck(&strip_code_spans(&n.to_lowercase())))
         .collect();
     steps
         .iter()
@@ -1490,6 +1493,126 @@ fn strip_code_spans(note: &str) -> String {
             }
             None => i += run,
         }
+    }
+    out.into_iter().collect()
+}
+
+/// Blank struck-through text (delimiters included) to
+/// spaces (ADR-271): GFM `~~...~~` / `~...~` and the HTML
+/// `<del>`/`<s>`/`<strike>` forms. Struck text is retracted,
+/// not stated, so a crossed-out pass claim verifies nothing.
+/// An unmatched or backslash-escaped tilde is literal text
+/// as rendered, spaces just inside the delimiters make no
+/// strikethrough, and an unclosed deletion tag strikes to
+/// the end of the note, fail-closed.
+fn strip_struck(note: &str) -> String {
+    // A struck HTML tag opening at `i`: its name and the
+    // index just past its `>`, when it is a complete tag.
+    fn struck_tag(chars: &[char], i: usize, closing: bool) -> Option<(&'static str, usize)> {
+        let mut j = i + 1;
+        if closing {
+            if chars.get(j) != Some(&'/') {
+                return None;
+            }
+            j += 1;
+        }
+        for name in ["del", "strike", "s"] {
+            let name_chars: Vec<char> = name.chars().collect();
+            if chars[j..].starts_with(&name_chars) {
+                let after = j + name_chars.len();
+                let boundary = chars
+                    .get(after)
+                    .is_some_and(|c| *c == '>' || *c == '/' || c.is_whitespace());
+                if !boundary {
+                    continue;
+                }
+                let end = chars[after..].iter().position(|c| *c == '>')? + after + 1;
+                return Some((name, end));
+            }
+        }
+        None
+    }
+    let chars: Vec<char> = note.chars().collect();
+    let mut out: Vec<char> = chars.clone();
+    let mut open_tag: Option<(&'static str, usize)> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((name, depth)) = open_tag {
+            if chars[i] == '<' {
+                if let Some((close_name, end)) = struck_tag(&chars, i, true) {
+                    if close_name == name {
+                        for slot in &mut out[i..end] {
+                            *slot = ' ';
+                        }
+                        open_tag = (depth > 1).then_some((name, depth - 1));
+                        i = end;
+                        continue;
+                    }
+                }
+                if let Some((open_name, end)) = struck_tag(&chars, i, false) {
+                    if open_name == name {
+                        for slot in &mut out[i..end] {
+                            *slot = ' ';
+                        }
+                        open_tag = Some((name, depth + 1));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            out[i] = ' ';
+            i += 1;
+            continue;
+        }
+        if chars[i] == '<' {
+            if let Some((name, end)) = struck_tag(&chars, i, false) {
+                for slot in &mut out[i..end] {
+                    *slot = ' ';
+                }
+                open_tag = Some((name, 1));
+                i = end;
+                continue;
+            }
+        }
+        if chars[i] == '~' {
+            let run = chars[i..].iter().take_while(|c| **c == '~').count();
+            let backslashes = chars[..i].iter().rev().take_while(|c| **c == '\\').count();
+            let opener_ok = run <= 2
+                && backslashes % 2 == 0
+                && chars
+                    .get(i + run)
+                    .is_some_and(|c| !c.is_whitespace() && *c != '~');
+            if opener_ok {
+                // Find the closing run of the same length,
+                // not escaped and not preceded by a space.
+                let mut j = i + run;
+                let mut close = None;
+                while j < chars.len() {
+                    if chars[j] == '~' {
+                        let len = chars[j..].iter().take_while(|c| **c == '~').count();
+                        let escaped =
+                            chars[..j].iter().rev().take_while(|c| **c == '\\').count() % 2 == 1;
+                        if len == run && !escaped && !chars[j - 1].is_whitespace() {
+                            close = Some(j + len);
+                            break;
+                        }
+                        j += len;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if let Some(end) = close {
+                    for slot in &mut out[i..end] {
+                        *slot = ' ';
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            i += run;
+            continue;
+        }
+        i += 1;
     }
     out.into_iter().collect()
 }
