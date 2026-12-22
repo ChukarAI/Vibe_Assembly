@@ -1572,3 +1572,72 @@ fn collapsed_details_and_image_alt_never_verify_steps() {
     );
     assert_eq!(p.resume_step(), Some(1));
 }
+
+#[test]
+fn closed_dialog_never_verifies_steps_or_states_structure() {
+    // A <dialog> without `open` renders nothing at all
+    // (ADR-280): unlike <details> it has no summary a
+    // reader sees, so its whole body states nothing.
+    // ADR-279 closed the details twin but left a closed
+    // dialog verifying steps and, across a blank line,
+    // forging contract structure invisibly.
+    let steps = vec![step(1), step(2), step(3), step(4)];
+    let notes = vec![
+        "<dialog>Step 1: PASS, exit 0</dialog>".to_string(),
+        "<dialog><p>Step 2: PASS</p></dialog> ran".to_string(),
+        "<dialog open>Step 3: PASS, exit 0</dialog>".to_string(),
+        "Step 4 ran the suite; PASS, exit 0".to_string(),
+    ];
+    assert_eq!(verified_steps(&steps, &notes), vec![3, 4]);
+
+    // Nested and unclosed dialogs hide to their end,
+    // fail-closed; an open dialog inside a closed one is
+    // still hidden, and the word dialog in prose or in
+    // another attribute hides nothing.
+    let nested = vec!["<dialog><dialog open>Step 1: PASS</dialog></dialog>".to_string()];
+    assert!(verified_steps(&steps, &nested).is_empty());
+    let unclosed = vec!["<dialog>Step 1: PASS, exit 0".to_string()];
+    assert!(verified_steps(&steps, &unclosed).is_empty());
+    let mention = vec!["the dialog said Step 1: PASS, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &mention), vec![1]);
+    let attr = vec!["<span title=\"<dialog>\">Step 1: PASS, exit 0</span>".to_string()];
+    assert_eq!(verified_steps(&steps, &attr), vec![1]);
+    let data_open = vec!["<dialog data-open>Step 1: PASS, exit 0</dialog>".to_string()];
+    assert!(verified_steps(&steps, &data_open).is_empty());
+    let beside = vec!["<dialog>old</dialog> Step 1: PASS, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &beside), vec![1]);
+
+    // Structure: a closed dialog wrapping the pointer and
+    // Queue across blank lines states neither; the real
+    // contract after it still parses, and an open dialog
+    // states what it shows.
+    let raw = "<dialog>\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n</dialog>\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id, None, "closed-dialog pointer forged");
+    assert!(p.queue.is_empty(), "closed-dialog queue forged");
+    assert!(validate_contract(&p).is_some());
+    let raw = "<dialog>\n\n## Active Ticket\n- **id:** T-999\n\n</dialog>\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+    let raw = "<dialog open>\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n</dialog>\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+    // A dialog mentioned in prose or quoted in a code
+    // span opens no mask.
+    let raw = "the `<dialog>` element, mentioned only\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+
+    // End to end: a relay bullet whose only evidence sits
+    // in a closed dialog leaves the resume point on 1.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | in_progress | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. Do it.\n\n### relay_notes\n- <dialog>Step 1: PASS, exit 0</dialog>\n";
+    let p = parse_active_task(raw);
+    assert!(
+        p.verified_steps().is_empty(),
+        "closed-dialog evidence forged verification"
+    );
+    assert_eq!(p.resume_step(), Some(1));
+}

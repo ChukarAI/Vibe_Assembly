@@ -620,17 +620,19 @@ fn mask_fenced(text: &str) -> String {
             HtmlEnd::CloseTag(close) => line.to_ascii_lowercase().contains(close.as_str()),
         }
     }
-    /// Track `<details>` elements on a line (ADR-279): the
-    /// stack holds whether each open element is closed
-    /// (no `open` attribute), because a closed element
-    /// shows only its summary and contract structure inside
-    /// it states nothing, however the Markdown there is
-    /// dressed. With `leading_only`, a tag counts only
-    /// where nothing but tags and whitespace precede it on
-    /// the line (at most three spaces of indent), so a
-    /// details element mentioned in prose or an indented
-    /// example opens no mask; while already masking, every
-    /// tag on the blanked line counts.
+    /// Track `<details>` and `<dialog>` elements on a
+    /// line (ADR-279, ADR-280): the stack holds whether
+    /// each open element is closed (no `open` attribute),
+    /// because a closed details shows only its summary
+    /// and a closed dialog shows nothing, so contract
+    /// structure inside either states nothing, however
+    /// the Markdown there is dressed. With
+    /// `leading_only`, a tag counts only where nothing
+    /// but tags and whitespace precede it on the line (at
+    /// most three spaces of indent), so an element
+    /// mentioned in prose or an indented example opens no
+    /// mask; while already masking, every tag on the
+    /// blanked line counts.
     fn scan_details(line: &str, stack: &mut Vec<bool>, leading_only: bool) {
         let lower = line.to_ascii_lowercase();
         let bytes = lower.as_bytes();
@@ -673,7 +675,7 @@ fn mask_fenced(text: &str) -> String {
             let boundary = bytes
                 .get(name_at + name_len)
                 .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
-            if name == "details" && boundary && j < bytes.len() {
+            if matches!(name, "details" | "dialog") && boundary && j < bytes.len() {
                 let indent = line.len() - line.trim_start_matches(' ').len();
                 if (!leading_only || (leading && indent <= 3)) && !in_code_span(line, i) {
                     if closing {
@@ -754,7 +756,8 @@ fn mask_fenced(text: &str) -> String {
     // Whether the previous line was prose a tag would be
     // inline in (not blank, heading, list, or table line).
     let mut paragraph_open = false;
-    // Open `<details>` elements, closed or not (ADR-279).
+    // Open `<details>`/`<dialog>` elements, closed or
+    // not (ADR-279, ADR-280).
     let mut details: Vec<bool> = Vec::new();
     for line in text.split_inclusive('\n') {
         let body = line.strip_suffix('\n').unwrap_or(line);
@@ -771,9 +774,11 @@ fn mask_fenced(text: &str) -> String {
         }
         if details.iter().any(|closed| *closed) {
             // Inside a closed details element only the
-            // summary shows; every line states no structure
-            // until the element closes (ADR-279). An
-            // unclosed element masks to the end, fail-closed.
+            // summary shows, and inside a closed dialog
+            // nothing does; every line states no structure
+            // until the element closes (ADR-279, ADR-280).
+            // An unclosed element masks to the end,
+            // fail-closed.
             scan_details(body, &mut details, false);
             if matches!(in_html, Some(HtmlEnd::BlankLine)) && body.trim().is_empty() {
                 in_html = None;
@@ -1894,7 +1899,8 @@ fn strip_struck(note: &str) -> String {
 /// nothing (a `hidden` attribute, `display:none` /
 /// `visibility:hidden` styling, or a script/style/
 /// template/title body), a closed details element's
-/// body beyond its summary, and an image's alt text.
+/// body beyond its summary, a closed dialog element's
+/// whole body, and an image's alt text.
 /// None of that text is rendered,
 /// so evidence hiding in `[Step 1](/pass)`, a link title,
 /// `<span title="PASS">`, or `<span hidden>Step 1: PASS`
@@ -2235,6 +2241,18 @@ fn strip_markup_internals(note: &str) -> String {
                             | "track"
                             | "wbr"
                     );
+                    if !closing && name == "dialog" && !has_open_attr(&chars[j..end - 1]) {
+                        // A closed dialog renders nothing at
+                        // all (ADR-280): no summary shows,
+                        // so the whole element blanks. An
+                        // unclosed element hides to the end,
+                        // fail-closed; an open dialog's body
+                        // is rendered text and stays below.
+                        let body_end = hidden_body_end(&chars, &name, end);
+                        blank(&mut out, i, body_end);
+                        i = body_end;
+                        continue;
+                    }
                     if !closing
                         && name == "details"
                         && !hides_body(&name, &chars[j..end - 1])
