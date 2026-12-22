@@ -30,7 +30,7 @@ use va_core::agent_errors::AgentError;
 use va_core::agent_roles::AgentLimits;
 
 use crate::agent_events::{AgentEvent, AgentEventKind};
-use crate::baseline::GateBaseline;
+use crate::baseline::{validate_gate_baseline_shape, BaselineSource, GateBaseline};
 use crate::engine::{BudgetKind, NextAction, StopReason};
 use crate::envelope::has_duplicate_keys;
 use crate::failure::FailureCategory;
@@ -687,6 +687,21 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
         }
     }
     if let Some(baseline) = &record.gate_baseline {
+        // ADR-303: only a captured/cache baseline is ever
+        // recorded (the event guard persists nothing else), and
+        // its exclusions must state the capture shape; a resume
+        // segment inherits this grant verbatim, so an
+        // off/config/skipped or incoherent baseline refuses.
+        if !matches!(
+            baseline.source,
+            BaselineSource::Captured | BaselineSource::Cache
+        ) {
+            return Err(format!(
+                "run record gate baseline source is `{}`, not captured/cache; refusing",
+                baseline.source.as_str()
+            ));
+        }
+        validate_gate_baseline_shape(baseline).map_err(|e| format!("run record {e}"))?;
         if baseline.failing_tests.len() > RUN_RECORD_MAX_FILES_TOUCHED
             || baseline.failing_test_fingerprints.len() > RUN_RECORD_MAX_FILES_TOUCHED
             || baseline.commands.len() > RUN_RECORD_MAX_MAP_ENTRIES

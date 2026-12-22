@@ -93,6 +93,7 @@ impl BaselineSource {
 /// One resolved gate baseline: what was already failing before
 /// the run touched anything, and what it cost to learn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GateBaseline {
     pub source: BaselineSource,
     /// The canonical gate commands, check first, test second
@@ -155,6 +156,150 @@ impl GateBaseline {
             || self.check_signature.is_some()
             || self.test_signature.is_some()
     }
+}
+
+/// The one baseline shape every writer leaves (ADR-303),
+/// checked wherever a baseline is persisted or loaded as an
+/// exclusion grant: the cache file and the run record. A
+/// baseline excludes gate failures, so its source must agree
+/// with what it excludes: off/skipped exclude nothing and
+/// carry no fingerprint or capture cost, config carries only
+/// declared names, and captured/cache/resumed carry the
+/// workspace fingerprint that binds them (cache/resumed at
+/// zero capture cost, the reuse shape), sorted deduplicated
+/// failing names, failure fingerprints only for listed tests
+/// in the sha256 shape capture writes, and signatures only
+/// where capture could have produced them (a test signature
+/// only beside no named failures, named failures only from
+/// the second, test, command). Anything else is a grant
+/// nobody proved, and refuses naming the disagreement.
+pub fn validate_gate_baseline_shape(baseline: &GateBaseline) -> Result<(), String> {
+    let refuse = |why: String| Err(format!("incoherent gate baseline: {why}; refusing"));
+    let sha256_hex_shape = |value: &str| {
+        value.len() == 64
+            && value
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    };
+    if baseline.commands.is_empty()
+        || baseline.commands.len() > 2
+        || baseline.commands.iter().any(|c| c.trim().is_empty())
+        || (baseline.commands.len() == 2 && baseline.commands[0] == baseline.commands[1])
+    {
+        return refuse(format!(
+            "commands {:?} are not the canonical check[/test] pair",
+            baseline.commands
+        ));
+    }
+    if baseline.detail.trim().is_empty() {
+        return refuse("detail is blank; a baseline always states its story".to_string());
+    }
+    for name in &baseline.failing_tests {
+        if name.trim().is_empty() || name.trim() != name {
+            return refuse(format!("failing test name `{name}` is blank or padded"));
+        }
+    }
+    let mut deduped = baseline.failing_tests.clone();
+    deduped.dedup();
+    if deduped.len() != baseline.failing_tests.len() {
+        return refuse("failing tests are not sorted and deduplicated".to_string());
+    }
+    match baseline.source {
+        BaselineSource::Off | BaselineSource::Skipped => {
+            if baseline.excludes_anything() || !baseline.failing_test_fingerprints.is_empty() {
+                return refuse(format!(
+                    "source `{}` excludes failures it never captured",
+                    baseline.source.as_str()
+                ));
+            }
+            if !baseline.fingerprint.is_empty() || baseline.duration_ms != 0 {
+                return refuse(format!(
+                    "source `{}` carries a fingerprint/duration_ms from a capture that never ran",
+                    baseline.source.as_str()
+                ));
+            }
+        }
+        BaselineSource::Config => {
+            if !baseline.failing_test_fingerprints.is_empty()
+                || baseline.check_signature.is_some()
+                || baseline.test_signature.is_some()
+            {
+                return refuse(
+                    "config baseline carries capture fingerprints/signatures; \
+                     declared names are its only exclusion"
+                        .to_string(),
+                );
+            }
+            if !baseline.fingerprint.is_empty() || baseline.duration_ms != 0 {
+                return refuse(
+                    "config baseline carries a fingerprint/duration_ms from a capture that never ran"
+                        .to_string(),
+                );
+            }
+        }
+        BaselineSource::Captured | BaselineSource::Cache | BaselineSource::Resumed => {
+            if !sha256_hex_shape(&baseline.fingerprint) {
+                return refuse(
+                    "captured/cache/resumed baseline fingerprint is not the \
+                     sha256 workspace fingerprint capture binds it to"
+                        .to_string(),
+                );
+            }
+            if baseline.source != BaselineSource::Captured && baseline.duration_ms != 0 {
+                return refuse(format!(
+                    "source `{}` states duration_ms {}; reuse costs no gate run",
+                    baseline.source.as_str(),
+                    baseline.duration_ms
+                ));
+            }
+            let mut sorted = baseline.failing_tests.clone();
+            sorted.sort();
+            if sorted != baseline.failing_tests {
+                return refuse("failing tests are not sorted and deduplicated".to_string());
+            }
+            if baseline.commands.len() < 2
+                && (!baseline.failing_tests.is_empty()
+                    || !baseline.failing_test_fingerprints.is_empty()
+                    || baseline.test_signature.is_some())
+            {
+                return refuse(
+                    "commands carry no test command, yet the baseline excludes \
+                     named tests or a test signature only that command produces"
+                        .to_string(),
+                );
+            }
+            if baseline.test_signature.is_some() && !baseline.failing_tests.is_empty() {
+                return refuse(
+                    "test_signature stands beside named failing tests; capture \
+                     records it only when no failing names parsed"
+                        .to_string(),
+                );
+            }
+            for (name, fingerprint) in &baseline.failing_test_fingerprints {
+                if !baseline.failing_tests.contains(name) {
+                    return refuse(format!(
+                        "failure fingerprint for `{name}`, which is not a listed failing test"
+                    ));
+                }
+                if !sha256_hex_shape(fingerprint) {
+                    return refuse(format!(
+                        "failure fingerprint for `{name}` is not the sha256 shape capture writes"
+                    ));
+                }
+            }
+        }
+    }
+    for (field, signature) in [
+        ("check_signature", &baseline.check_signature),
+        ("test_signature", &baseline.test_signature),
+    ] {
+        if let Some(signature) = signature {
+            if signature.trim().is_empty() || signature.trim() != signature {
+                return refuse(format!("{field} is blank or padded"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How the engine should obtain the gate baseline for one run
@@ -1067,6 +1212,17 @@ pub fn load_baseline_cache(
     if cached.commands != commands {
         return Err("cached baseline was captured for different gate commands".to_string());
     }
+    // ADR-303: the cache file holds only a captured baseline;
+    // any other source (or an incoherent exclusion shape) is a
+    // recapture reason, never a reuse grant.
+    if cached.source != BaselineSource::Captured {
+        return Err(format!(
+            "cached baseline source is `{}`, not `captured`; recapturing",
+            cached.source.as_str()
+        ));
+    }
+    validate_gate_baseline_shape(&cached)
+        .map_err(|e| format!("cached baseline is unreadable ({e})"))?;
     let capture_ms = cached.duration_ms;
     cached.source = BaselineSource::Cache;
     cached.duration_ms = 0;
@@ -1086,6 +1242,14 @@ pub fn load_baseline_cache(
 /// like the graph cache: a failed write costs a recapture
 /// next run, never correctness.
 pub fn store_baseline_cache(root: &Path, baseline: &GateBaseline) {
+    // ADR-303: only a coherent captured baseline is ever
+    // persisted; anything else costs a recapture, never a
+    // stored exclusion grant.
+    if baseline.source != BaselineSource::Captured
+        || validate_gate_baseline_shape(baseline).is_err()
+    {
+        return;
+    }
     // ADR-211: never write through a symlinked registry or a
     // symlinked cache file (the old plain write truncated the
     // symlink target outside the workspace). Best-effort as
@@ -1661,7 +1825,7 @@ mod tests {
             check_signature: None,
             test_signature: None,
             duration_ms: 10,
-            fingerprint: "fp".to_string(),
+            fingerprint: "a".repeat(64),
             detail: "test".to_string(),
         }
     }
@@ -2192,14 +2356,14 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let commands = vec!["cargo check --all-targets".into(), "cargo test".into()];
 
-        let miss = load_baseline_cache(&root, "fp", &commands).unwrap_err();
+        let miss = load_baseline_cache(&root, &"a".repeat(64), &commands).unwrap_err();
         assert!(miss.contains("no cached baseline"), "{miss}");
 
         let mut captured = baseline_with(&["m::tests::pre_existing"]);
-        captured.fingerprint = "fp".to_string();
+        captured.fingerprint = "a".repeat(64);
         captured.duration_ms = 1234;
         store_baseline_cache(&root, &captured);
-        let reused = load_baseline_cache(&root, "fp", &commands).unwrap();
+        let reused = load_baseline_cache(&root, &"a".repeat(64), &commands).unwrap();
         assert_eq!(reused.source, BaselineSource::Cache);
         assert_eq!(reused.failing_tests, captured.failing_tests);
         assert_eq!(reused.duration_ms, 0, "reuse costs no gate run");
@@ -2406,15 +2570,18 @@ mod tests {
             crate::agent_runs::now_ms()
         ));
         std::fs::create_dir_all(root.join(".ai").join("agent_runs")).unwrap();
-        let commands = vec!["cargo test".to_string()];
-        let cache = r#"{"source":"captured","commands":["cargo test"],"failing_tests":["t::a"],"failing_test_fingerprints":{"t::a":"fp-first","t::a":"fp-second"},"duration_ms":1,"fingerprint":"fp","detail":"x"}"#;
-        std::fs::write(baseline_cache_path(&root), cache).unwrap();
-        let err = load_baseline_cache(&root, "fp", &commands).unwrap_err();
+        let commands = vec!["cargo check".to_string(), "cargo test".to_string()];
+        let sha = "a".repeat(64);
+        let cache = format!(
+            r#"{{"source":"captured","commands":["cargo check","cargo test"],"failing_tests":["t::a"],"failing_test_fingerprints":{{"t::a":"{sha}","t::a":"{sha}"}},"duration_ms":1,"fingerprint":"{sha}","detail":"x"}}"#
+        );
+        std::fs::write(baseline_cache_path(&root), &cache).unwrap();
+        let err = load_baseline_cache(&root, &sha, &commands).unwrap_err();
         assert!(err.contains("duplicate"), "{err}");
         // Clean cache still loads.
-        let clean = cache.replace(r#""t::a":"fp-first","#, "");
+        let clean = cache.replace(&format!(r#""t::a":"{sha}","#), "");
         std::fs::write(baseline_cache_path(&root), &clean).unwrap();
-        assert!(load_baseline_cache(&root, "fp", &commands).is_ok());
+        assert!(load_baseline_cache(&root, &sha, &commands).is_ok());
         // Graph cache: repeated fingerprint / unknown key is a
         // miss (recapture), never served edges.
         let graph_path = crate::repomap::graph_cache_path(&root);
@@ -2432,6 +2599,197 @@ mod tests {
         assert!(crate::repomap::load_graph_cache(&root, 7).is_none());
         std::fs::write(&graph_path, r#"{"fingerprint":7,"edges":[]}"#).unwrap();
         assert_eq!(crate::repomap::load_graph_cache(&root, 7).unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn gate_baseline_source_and_exclusion_incoherence_fail_closed() {
+        // ADR-303: a baseline is an exclusion grant. Writers
+        // leave one story: the cache file holds only a captured
+        // baseline, a run record only captured/cache, off and
+        // skipped exclude nothing, config carries only declared
+        // names, and captured/cache/resumed carry sorted names,
+        // subset fingerprints, and signatures only where the
+        // capture could have produced them. A crafted cache or
+        // record stating otherwise must recapture/refuse, never
+        // exclude a failure nobody proved pre-existing.
+        let sha = "a".repeat(64);
+        let honest = GateBaseline {
+            fingerprint: sha.clone(),
+            ..baseline_with(&["m::tests::pre_existing"])
+        };
+        assert!(validate_gate_baseline_shape(&honest).is_ok());
+
+        let mut cases: Vec<(GateBaseline, &str)> = Vec::new();
+        let mut case = |b: GateBaseline, needle: &'static str| cases.push((b, needle));
+        // Off/skipped/config carrying capture-only exclusions.
+        for source in [BaselineSource::Off, BaselineSource::Skipped] {
+            case(
+                GateBaseline {
+                    source,
+                    ..honest.clone()
+                },
+                "excludes",
+            );
+        }
+        case(
+            GateBaseline {
+                source: BaselineSource::Config,
+                check_signature: Some("error core".to_string()),
+                fingerprint: String::new(),
+                duration_ms: 0,
+                ..honest.clone()
+            },
+            "config",
+        );
+        // Cache/resumed stating a capture cost; captured/cache
+        // without the workspace fingerprint that binds them.
+        case(
+            GateBaseline {
+                source: BaselineSource::Cache,
+                ..honest.clone()
+            },
+            "duration_ms",
+        );
+        case(
+            GateBaseline {
+                fingerprint: String::new(),
+                ..honest.clone()
+            },
+            "fingerprint",
+        );
+        case(
+            GateBaseline {
+                fingerprint: "fp".to_string(),
+                ..honest.clone()
+            },
+            "fingerprint",
+        );
+        // Unsorted/duplicate/blank failing names.
+        case(baseline_with(&["z::t", "a::t"]), "sorted");
+        case(
+            GateBaseline {
+                fingerprint: sha.clone(),
+                ..baseline_with(&["a::t", "a::t"])
+            },
+            "sorted",
+        );
+        case(
+            GateBaseline {
+                fingerprint: sha.clone(),
+                ..baseline_with(&["  "])
+            },
+            "failing test",
+        );
+        // Fingerprint for a test not in the failing list, and a
+        // fingerprint value no capture produced.
+        let mut orphan = honest.clone();
+        orphan
+            .failing_test_fingerprints
+            .insert("m::tests::other".to_string(), sha.clone());
+        case(orphan, "fingerprint");
+        let mut forged = honest.clone();
+        forged.failing_test_fingerprints.insert(
+            "m::tests::pre_existing".to_string(),
+            "not-a-sha".to_string(),
+        );
+        case(forged, "fingerprint");
+        // Test signature beside named failures (capture records
+        // it only when no names parsed), blank signatures, and
+        // exclusions a single check command cannot produce.
+        case(
+            GateBaseline {
+                test_signature: Some("error core".to_string()),
+                ..honest.clone()
+            },
+            "test_signature",
+        );
+        case(
+            GateBaseline {
+                check_signature: Some("  ".to_string()),
+                ..honest.clone()
+            },
+            "check_signature",
+        );
+        case(
+            GateBaseline {
+                commands: vec!["cargo test".to_string()],
+                ..honest.clone()
+            },
+            "commands",
+        );
+        case(
+            GateBaseline {
+                commands: vec![
+                    "cargo check".to_string(),
+                    "cargo test".to_string(),
+                    "cargo clippy".to_string(),
+                ],
+                ..honest.clone()
+            },
+            "commands",
+        );
+        case(
+            GateBaseline {
+                detail: " ".to_string(),
+                ..honest.clone()
+            },
+            "detail",
+        );
+        for (baseline, needle) in &cases {
+            let error = validate_gate_baseline_shape(baseline)
+                .expect_err(&format!("case {baseline:?} must refuse"));
+            assert!(error.contains(needle), "case {baseline:?}: {error}");
+        }
+
+        // Cache boundary: only a captured baseline loads, and
+        // store refuses to persist anything else.
+        let root = std::env::temp_dir().join(format!(
+            "va-baseline-incoherent-{}-{}",
+            std::process::id(),
+            crate::agent_runs::now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let commands = honest.commands.clone();
+        let off = GateBaseline {
+            source: BaselineSource::Off,
+            fingerprint: sha.clone(),
+            duration_ms: 0,
+            ..honest.clone()
+        };
+        store_baseline_cache(&root, &off);
+        assert!(
+            !baseline_cache_path(&root).exists(),
+            "store must not persist a non-captured baseline"
+        );
+        std::fs::create_dir_all(baseline_cache_path(&root).parent().unwrap()).unwrap();
+        std::fs::write(
+            baseline_cache_path(&root),
+            serde_json::to_string(&off).unwrap(),
+        )
+        .unwrap();
+        let error = load_baseline_cache(&root, &sha, &commands).unwrap_err();
+        assert!(error.contains("captured"), "{error}");
+        // Unknown fields refuse as a recapture reason too.
+        let mut value = serde_json::to_value(&honest).unwrap();
+        value["note"] = serde_json::json!("forged");
+        std::fs::write(baseline_cache_path(&root), value.to_string()).unwrap();
+        assert!(load_baseline_cache(&root, &sha, &commands).is_err());
+        // Honest captured cache still round-trips.
+        store_baseline_cache(&root, &honest);
+        assert_eq!(
+            load_baseline_cache(&root, &sha, &commands).unwrap().source,
+            BaselineSource::Cache
+        );
+
+        // Record boundary: only captured/cache persist, so a
+        // resumed segment can never inherit an off/config
+        // exclusion grant.
+        let mut record = crate::agent_runs::RunRecord::new("run-baseline", "task", "code");
+        record.gate_baseline = Some(off);
+        let error = crate::agent_runs::validate_record_shape(&record).unwrap_err();
+        assert!(error.contains("baseline"), "{error}");
+        record.gate_baseline = Some(honest);
+        assert!(crate::agent_runs::validate_record_shape(&record).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
