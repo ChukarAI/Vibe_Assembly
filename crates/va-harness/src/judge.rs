@@ -111,7 +111,11 @@ impl std::fmt::Display for Finding {
 pub struct JudgeConfig {
     /// Maximum added+removed lines before the diff is called churn.
     pub max_changed_lines: usize,
-    /// Allow `unwrap()` etc. in these paths (tests, benches, examples).
+    /// Allow `unwrap()` etc. in these locations (tests,
+    /// benches, examples). Each entry binds a whole path
+    /// segment or a test-shaped file stem, never a substring
+    /// (ADR-315): `src/latest.rs` is production, `tests/`,
+    /// `src/foo_test.rs`, and `Tests/` are not.
     pub unsafe_allowed_in: Vec<String>,
     /// Allow boilerplate-looking comments inside doc comments (`///`).
     pub allow_doc_comments: bool,
@@ -214,10 +218,53 @@ impl Judge {
     }
 
     fn is_unsafe_allowed(&self, path: &str) -> bool {
-        self.config
-            .unsafe_allowed_in
-            .iter()
-            .any(|p| path.contains(p.as_str()))
+        // ADR-315: the allowance was a raw substring scan, so a
+        // production `src/latest.rs` (or `contest`,
+        // `benchmark`, `examples_loader`) contained an allowed
+        // word and the unwrap/panic/placeholder/guardrail
+        // checks never ran there; a blank entry allowed
+        // everywhere (`contains("")`), while an honest `Tests/`
+        // directory was refused on case. An entry now binds a
+        // whole directory segment (`tests/`, `__tests__/`) or a
+        // test-shaped file stem (`tests.rs`, `foo_test.rs`,
+        // `foo.test.ts`, `test_foo.py`), case- and
+        // separator-blind, the segment shape `is_test_path`
+        // (ADR-142) already enforces. The `test_` prefix binds
+        // only test entries: `examples_loader.rs` and
+        // `bench_press.rs` stay production.
+        let normalized = path.replace('\\', "/").to_lowercase();
+        let segments: Vec<&str> = normalized
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        let Some((file, dirs)) = segments.split_last() else {
+            return false;
+        };
+        let stem = file.rsplit_once('.').map_or(*file, |(stem, _)| stem);
+        self.config.unsafe_allowed_in.iter().any(|entry| {
+            let entry = entry.replace('\\', "/").to_lowercase();
+            let entry = entry.trim_matches('/');
+            if entry.is_empty() {
+                return false;
+            }
+            if entry.contains('/') {
+                // A multi-segment entry binds that exact
+                // segment sequence, never a substring of one.
+                let wanted: Vec<&str> = entry.split('/').filter(|s| !s.is_empty()).collect();
+                return !wanted.is_empty()
+                    && segments
+                        .windows(wanted.len())
+                        .any(|window| window == wanted.as_slice());
+            }
+            dirs.iter().any(|dir| dir.trim_matches('_') == entry)
+                || stem == entry
+                || stem.ends_with(&format!("_{entry}"))
+                || stem.ends_with(&format!(".{entry}"))
+                || stem.ends_with(&format!("-{entry}"))
+                || ((entry == "test" || entry == "tests")
+                    && (stem.starts_with(&format!("{entry}_"))
+                        || stem.starts_with(&format!("{entry}-"))))
+        })
     }
 
     /// Inspect a diff and return a verdict.
@@ -928,6 +975,67 @@ mod tests {
 
         let test = vec![added("tests/it.rs", "    let v = x.unwrap();")];
         assert_eq!(Judge::with_defaults().review(&test, &[5]), Verdict::Pass);
+    }
+
+    #[test]
+    fn unsafe_allowance_binds_path_segments_not_substrings() {
+        // ADR-315: the allowance was a raw substring scan, so a
+        // production `src/latest.rs` (or `contest`, `benchmark`,
+        // `examples_loader`) contained an allowed word and the
+        // unwrap/panic/placeholder/guardrail checks never ran
+        // there, while an honest `Tests/` directory was refused
+        // on case. The allowance binds whole path segments and
+        // test-shaped file stems, case- and separator-blind.
+        for path in [
+            "src/latest.rs",
+            "src/contest.rs",
+            "src/attestation.rs",
+            "src/benchmark.rs",
+            "src/examples_loader.rs",
+            "src/testdata_loader.rs",
+        ] {
+            let diff = vec![added(path, "    let v = x.unwrap();")];
+            assert!(
+                matches!(
+                    Judge::with_defaults().review(&diff, &[5]),
+                    Verdict::Reject(_)
+                ),
+                "{path} is production and must be judged"
+            );
+        }
+        let stub = vec![added("src/latest.rs", "    todo!()")];
+        assert!(matches!(
+            Judge::with_defaults().review(&stub, &[5]),
+            Verdict::Reject(_)
+        ));
+        // A blank allowance entry allows nothing: the substring
+        // scan read `contains("")` as allow-everywhere.
+        let blank = Judge::new(JudgeConfig {
+            unsafe_allowed_in: vec![String::new()],
+            ..JudgeConfig::default()
+        });
+        let prod = vec![added("src/service.rs", "    let v = x.unwrap();")];
+        assert!(matches!(blank.review(&prod, &[5]), Verdict::Reject(_)));
+        for path in [
+            "tests/it.rs",
+            "Tests/It.rs",
+            "tests\\it.rs",
+            "src/tests.rs",
+            "src/foo_test.rs",
+            "src/foo_tests.rs",
+            "src/test_foo.py",
+            "src/foo.test.ts",
+            "src/__tests__/it.rs",
+            "benches/throughput.rs",
+            "examples/demo.rs",
+        ] {
+            let diff = vec![added(path, "    let v = x.unwrap();")];
+            assert_eq!(
+                Judge::with_defaults().review(&diff, &[5]),
+                Verdict::Pass,
+                "{path} is test/bench/example code"
+            );
+        }
     }
 
     #[test]
