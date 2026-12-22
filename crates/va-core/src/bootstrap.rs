@@ -346,7 +346,21 @@ pub fn load_template_catalog(templates_dir: &Path) -> Vec<TemplateInfo> {
             templates: Vec<TemplateInfo>,
         }
         if let Ok(cat) = serde_json::from_str::<Cat>(&c) {
-            return cat.templates;
+            // ADR-257: a repeated object key (an unknown field
+            // the typed shape drops, escaped spelling likewise)
+            // or one template name stated twice (case variants
+            // collide on case-insensitive filesystems) makes
+            // the catalog ambiguous about which entry a name
+            // means; an ambiguous catalog is no catalog, the
+            // same refusal a malformed one already got.
+            let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let duplicate_name = cat
+                .templates
+                .iter()
+                .any(|template| !names.insert(template.name.to_ascii_lowercase()));
+            if !duplicate_name && !crate::router_client::has_duplicate_keys(&c) {
+                return cat.templates;
+            }
         }
     }
     Vec::new()
@@ -744,6 +758,58 @@ mod tests {
         assert!(is_current_dir_init("."));
         assert!(is_current_dir_init("./"));
         assert!(!is_current_dir_init(".."));
+    }
+
+    #[test]
+    fn duplicate_keys_or_names_in_template_catalog_yield_no_catalog() {
+        // ADR-257: the template catalog parsed into a typed
+        // shape, so a repeated unknown field was dropped
+        // silently and two entries naming one template both
+        // listed: a reader resolving the name to the first entry
+        // and a reader resolving it to the last disagreed on
+        // which description/entry the name meant, while the
+        // catalog loaded as clean. An ambiguous catalog is no
+        // catalog, the same refusal a malformed one already got.
+        let dir = std::env::temp_dir().join(format!(
+            "va-bootstrap-duplicate-catalog-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let load = |catalog: &str| {
+            fs::write(dir.join("catalog.json"), catalog).unwrap();
+            load_template_catalog(&dir)
+        };
+        // Clean catalogs load as before, unknown single fields
+        // (the shipped `$comment`) included.
+        let clean = load(
+            r#"{"$comment":"starters","templates":[{"name":"todo","description":"d","entry":"app/index.html"}]}"#,
+        );
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0].name, "todo");
+        for catalog in [
+            // Repeated unknown field, top level and per entry.
+            r#"{"$comment":"a","$comment":"b","templates":[{"name":"todo","description":"d","entry":"app/index.html"}]}"#,
+            r#"{"templates":[{"name":"todo","description":"d","entry":"app/index.html","note":"a","note":"b"}]}"#,
+            // Escaped spelling of a repeated field.
+            r#"{"templates":[{"name":"todo","description":"d","entry":"app/index.html","note":"a","n\u006fte":"b"}]}"#,
+            // One template name, two entries disagreeing on it.
+            r#"{"templates":[{"name":"todo","description":"first","entry":"app/index.html"},{"name":"todo","description":"second","entry":"other.html"}]}"#,
+            // Case variants collide on case-insensitive
+            // filesystems, where both names are one directory.
+            r#"{"templates":[{"name":"Todo","description":"first","entry":"app/index.html"},{"name":"todo","description":"second","entry":"other.html"}]}"#,
+        ] {
+            assert!(
+                load(catalog).is_empty(),
+                "ambiguous catalog loaded: {catalog}"
+            );
+        }
+        // Key-shaped text inside a description stays content.
+        let survivor = load(
+            r#"{"templates":[{"name":"todo","description":"\"note\":\"a\",\"note\":\"b\"","entry":"app/index.html"}]}"#,
+        );
+        assert_eq!(survivor.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

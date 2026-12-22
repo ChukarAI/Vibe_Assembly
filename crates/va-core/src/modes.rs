@@ -454,6 +454,10 @@ impl LanguageLens {
     /// - TypeScript: `npm test` only when `package.json` has a
     ///   `test` script — without one `npm test` exits 1, so
     ///   emitting it would block `ok` on projects with no tests.
+    ///   A repeated `scripts`/`test` key resolves toward the
+    ///   gate (ADR-257): any copy declaring a non-empty test
+    ///   script keeps `npm test`, so ambiguity never silently
+    ///   drops tests a reader of the raw manifest can see.
     /// - C: none — no universal test runner exists.
     pub fn test_command(self, root: &Path) -> Option<String> {
         match self.resolve(root) {
@@ -473,14 +477,10 @@ impl LanguageLens {
                     1024 * 1024,
                 )
                 .ok()?;
-                let value: serde_json::Value = serde_json::from_str(&manifest).ok()?;
-                match value
-                    .get("scripts")
-                    .and_then(|s| s.get("test"))
-                    .and_then(|t| t.as_str())
-                {
-                    Some(script) if !script.trim().is_empty() => Some("npm test".to_string()),
-                    _ => None,
+                if Self::package_json_declares_test_script(&manifest) {
+                    Some("npm test".to_string())
+                } else {
+                    None
                 }
             }
             LanguageLens::C => None,
@@ -508,6 +508,118 @@ impl LanguageLens {
         }
         false
     }
+
+    /// Whether any `scripts.test` copy in this manifest is a
+    /// non-empty string (ADR-257). A free-form value parse
+    /// last-wins a repeated `scripts`/`test`, so
+    /// `{"scripts":{"test":"jest"},"scripts":{}}` dropped the
+    /// test gate silently. These visitors see every copy
+    /// (keys decoded, so an escaped spelling counts) and OR
+    /// them: ambiguity resolves toward running `npm test`,
+    /// which then runs or refuses the manifest in the open,
+    /// never toward skipping tests. A malformed manifest, a
+    /// non-object manifest/`scripts`, and a non-string `test`
+    /// declare nothing, exactly as before.
+    fn package_json_declares_test_script(manifest: &str) -> bool {
+        use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+
+        /// One `scripts` value: a non-object declares nothing
+        /// but must not poison a sibling copy that does.
+        struct ScriptsProbe(bool);
+        impl<'de> Deserialize<'de> for ScriptsProbe {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: de::Deserializer<'de>,
+            {
+                struct ScriptsVisitor;
+                impl<'de> Visitor<'de> for ScriptsVisitor {
+                    type Value = ScriptsProbe;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("a scripts object")
+                    }
+                    fn visit_map<A>(self, mut map: A) -> Result<ScriptsProbe, A::Error>
+                    where
+                        A: MapAccess<'de>,
+                    {
+                        let mut declares = false;
+                        while let Some(key) = map.next_key::<String>()? {
+                            if key == "test" {
+                                let script = map.next_value::<serde_json::Value>()?;
+                                declares |= script
+                                    .as_str()
+                                    .is_some_and(|script| !script.trim().is_empty());
+                            } else {
+                                map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                        Ok(ScriptsProbe(declares))
+                    }
+                    fn visit_bool<E>(self, _value: bool) -> Result<ScriptsProbe, E> {
+                        Ok(ScriptsProbe(false))
+                    }
+                    fn visit_i64<E>(self, _value: i64) -> Result<ScriptsProbe, E> {
+                        Ok(ScriptsProbe(false))
+                    }
+                    fn visit_u64<E>(self, _value: u64) -> Result<ScriptsProbe, E> {
+                        Ok(ScriptsProbe(false))
+                    }
+                    fn visit_f64<E>(self, _value: f64) -> Result<ScriptsProbe, E> {
+                        Ok(ScriptsProbe(false))
+                    }
+                    fn visit_str<E>(self, _value: &str) -> Result<ScriptsProbe, E> {
+                        Ok(ScriptsProbe(false))
+                    }
+                    fn visit_unit<E>(self) -> Result<ScriptsProbe, E> {
+                        Ok(ScriptsProbe(false))
+                    }
+                    fn visit_seq<A>(self, mut seq: A) -> Result<ScriptsProbe, A::Error>
+                    where
+                        A: de::SeqAccess<'de>,
+                    {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(ScriptsProbe(false))
+                    }
+                }
+                deserializer.deserialize_any(ScriptsVisitor)
+            }
+        }
+
+        struct ManifestProbe(bool);
+        impl<'de> Deserialize<'de> for ManifestProbe {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: de::Deserializer<'de>,
+            {
+                struct ManifestVisitor;
+                impl<'de> Visitor<'de> for ManifestVisitor {
+                    type Value = ManifestProbe;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("a package.json object")
+                    }
+                    fn visit_map<A>(self, mut map: A) -> Result<ManifestProbe, A::Error>
+                    where
+                        A: MapAccess<'de>,
+                    {
+                        let mut declares = false;
+                        while let Some(key) = map.next_key::<String>()? {
+                            if key == "scripts" {
+                                declares |= map.next_value::<ScriptsProbe>()?.0;
+                            } else {
+                                map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                        Ok(ManifestProbe(declares))
+                    }
+                }
+                deserializer.deserialize_map(ManifestVisitor)
+            }
+        }
+
+        serde_json::from_str::<ManifestProbe>(manifest)
+            .map(|probe| probe.0)
+            .unwrap_or(false)
+    }
+
     pub fn guardrails(self) -> Vec<(&'static str, &'static str)> {
         match self {
             LanguageLens::Rust => vec![
@@ -1037,6 +1149,61 @@ mod tests {
         let _ = std::fs::remove_file(dir.join("pyproject.toml"));
         std::fs::write(dir.join("Makefile"), "all:\n").unwrap();
         assert_eq!(LanguageLens::Auto.test_command(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_package_json_keys_never_drop_the_test_gate() {
+        // ADR-257: the package.json probe parsed into a free-form
+        // value, so a repeated `scripts`/`test` last-wins dropped
+        // the test gate silently: a manifest declaring `jest`
+        // first and an empty (or absent) test script second gated
+        // on check alone, a silent pass over tests a reader of
+        // the raw manifest can see. Ambiguity must resolve toward
+        // running the gate (npm then runs or refuses the manifest
+        // in the open), never toward skipping it.
+        let dir = std::env::temp_dir().join(format!(
+            "va_lens_duplicate_package_json_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let probe = |manifest: &str| {
+            std::fs::write(dir.join("package.json"), manifest).unwrap();
+            LanguageLens::TypeScript.test_command(&dir)
+        };
+        // Any copy declaring a non-empty test script keeps the
+        // gate, whichever copy a last-wins reader would keep.
+        for manifest in [
+            r#"{"scripts":{"test":"jest","test":""}}"#,
+            r#"{"scripts":{"test":"","test":"jest"}}"#,
+            r#"{"scripts":{"test":"jest"},"scripts":{}}"#,
+            r#"{"scripts":{},"scripts":{"test":"jest"}}"#,
+            r#"{"scripts":{"test":"jest"},"scripts":"not-an-object"}"#,
+            // Escaped spellings decode to the same key.
+            r#"{"scr\u0069pts":{"test":"jest"},"scripts":{}}"#,
+            r#"{"scripts":{"te\u0073t":"jest","test":""}}"#,
+            // A duplicate unrelated field does not drop a clean
+            // test script either.
+            r#"{"name":"a","name":"b","scripts":{"test":"jest"}}"#,
+        ] {
+            assert_eq!(
+                probe(manifest),
+                Some("npm test".to_string()),
+                "gate dropped for {manifest}"
+            );
+        }
+        // No copy declares a test script: still no gate, exactly
+        // as a clean manifest without one.
+        for manifest in [
+            r#"{"scripts":{"build":"tsc","build":"tsc -b"}}"#,
+            r#"{"scripts":{"test":""},"scripts":{}}"#,
+            r#"{"name":"a","name":"b"}"#,
+            // Key-shaped text inside a string is content.
+            r#"{"description":"\"scripts\":{\"test\":\"jest\"}"}"#,
+        ] {
+            assert_eq!(probe(manifest), None, "gate invented for {manifest}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
