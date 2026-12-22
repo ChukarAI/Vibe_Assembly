@@ -271,12 +271,23 @@ impl DiagnosticPinpointer {
     pub fn parse_output(output: &str) -> Vec<RawDiagnostic> {
         let mut results = Vec::new();
         let mut is_json = false;
+        // ADR-258: a JSON line repeating an object key is
+        // ambiguous at every level (reason, level, span
+        // target), so it pins nothing; blanking it in the
+        // fallback input (line count preserved) also stops
+        // the text parser reinterpreting its rendered text
+        // beside a following arrow line.
+        let mut fallback_lines: Vec<&str> = Vec::new();
 
         for line in output.lines() {
             let trimmed = line.trim();
+            let mut ambiguous = false;
             if trimmed.starts_with('{') && trimmed.ends_with('}') {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    if val.get("reason").and_then(|r| r.as_str()) == Some("compiler-message") {
+                    if crate::envelope::has_duplicate_keys(trimmed) {
+                        ambiguous = true;
+                    } else if val.get("reason").and_then(|r| r.as_str()) == Some("compiler-message")
+                    {
                         if let Some(msg) = val.get("message") {
                             is_json = true;
                             if let Some(diag) = parse_json_compiler_message(msg) {
@@ -286,6 +297,7 @@ impl DiagnosticPinpointer {
                     }
                 }
             }
+            fallback_lines.push(if ambiguous { "" } else { line });
         }
 
         if is_json && !results.is_empty() {
@@ -293,7 +305,7 @@ impl DiagnosticPinpointer {
         }
 
         // Fallback: parse standard text diagnostics
-        parse_text_diagnostics(output)
+        parse_text_diagnostics(&fallback_lines.join("\n"))
     }
 
     /// Correlate raw diagnostics with file blocks on disk.
@@ -381,16 +393,12 @@ impl DiagnosticPinpointer {
 }
 
 fn parse_json_compiler_message(msg: &serde_json::Value) -> Option<RawDiagnostic> {
-    let level = msg
-        .get("level")
-        .and_then(|v| v.as_str())
-        .unwrap_or("error")
-        .to_string();
-    let message = msg
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    // ADR-258: mistyped or missing fields are never guessed
+    // (a non-string level used to become `error`, a string
+    // line_start line 1); a diagnostic the compiler did not
+    // unambiguously state pins nothing.
+    let level = msg.get("level").and_then(|v| v.as_str())?.to_string();
+    let message = msg.get("message").and_then(|v| v.as_str())?.to_string();
     let error_code = msg
         .get("code")
         .and_then(|c| c.get("code"))
@@ -398,14 +406,17 @@ fn parse_json_compiler_message(msg: &serde_json::Value) -> Option<RawDiagnostic>
         .map(String::from);
 
     let spans = msg.get("spans").and_then(|v| v.as_array())?;
-    let primary_span = spans
-        .iter()
-        .find(|s| {
-            s.get("is_primary")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        })
-        .or_else(|| spans.first())?;
+    let mut primary_spans = spans.iter().filter(|s| {
+        s.get("is_primary")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    });
+    let primary_span = match (primary_spans.next(), primary_spans.next()) {
+        // Two primary spans name no single block.
+        (Some(_), Some(_)) => return None,
+        (Some(span), None) => span,
+        (None, _) => spans.first()?,
+    };
 
     let file_name = primary_span.get("file_name").and_then(|v| v.as_str())?;
     // Saturating, never truncating: on a 32-bit build a crafted
@@ -415,13 +426,16 @@ fn parse_json_compiler_message(msg: &serde_json::Value) -> Option<RawDiagnostic>
     let line_start = primary_span
         .get("line_start")
         .and_then(|v| v.as_u64())
-        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
-        .unwrap_or(1);
+        .filter(|n| *n >= 1)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))?;
     let line_end = primary_span
         .get("line_end")
         .and_then(|v| v.as_u64())
-        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
-        .unwrap_or(line_start);
+        .filter(|n| *n >= 1)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))?;
+    if line_end < line_start {
+        return None;
+    }
 
     Some(RawDiagnostic {
         file_path: PathBuf::from(file_name),
@@ -753,5 +767,118 @@ mod tests {
             raw.line_start
         );
         assert!(raw.line_end >= raw.line_start);
+    }
+
+    #[test]
+    fn duplicate_keys_in_compiler_diagnostic_lines_never_pin() {
+        // ADR-258: compiler-diagnostic JSON lines parsed into a
+        // free-form value, so serde last-wins applied at every
+        // level of tool output a workspace can seed: `reason`
+        // repeated dropped or fabricated a diagnostic, `level`
+        // repeated downgraded an error to a warning, and a
+        // repeated span `file_name`/`line_start` pinned the
+        // feedback (and the coder's next patch) on a block the
+        // compiler never named. Mistyped fields were guessed
+        // too (a non-string level became `error`, a string
+        // line_start became line 1). An ambiguous or mistyped
+        // line pins nothing, and never falls through to the
+        // text parser to be reinterpreted there.
+        let span = r#"{"file_name":"src/lib.rs","is_primary":true,"line_start":10,"line_end":10}"#;
+        let clean = format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"error","message":"boom","spans":[{span}]}}}}"#
+        );
+        let parsed = DiagnosticPinpointer::parse_output(&clean);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].file_path, PathBuf::from("src/lib.rs"));
+        assert_eq!(parsed[0].level, "error");
+
+        let ambiguous = [
+            // reason repeated either way: dropped or fabricated.
+            format!(
+                r#"{{"reason":"compiler-message","reason":"compiler-artifact","message":{{"level":"error","message":"boom","spans":[{span}]}}}}"#
+            ),
+            format!(
+                r#"{{"reason":"compiler-artifact","reason":"compiler-message","message":{{"level":"error","message":"boom","spans":[{span}]}}}}"#
+            ),
+            // level downgrade, escaped spelling included.
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","level":"warning","message":"boom","spans":[{span}]}}}}"#
+            ),
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","lev\u0065l":"warning","message":"boom","spans":[{span}]}}}}"#
+            ),
+            // message and unknown-field repeats.
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","message":"real","message":"swapped","spans":[{span}]}}}}"#
+            ),
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","message":"boom","note":"a","note":"b","spans":[{span}]}}}}"#
+            ),
+            // span target repeats: file and line swapped.
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"boom","spans":[{"file_name":"src/lib.rs","file_name":"src/victim.rs","is_primary":true,"line_start":10,"line_end":10}]}}"#
+                .to_string(),
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"boom","spans":[{"file_name":"src/lib.rs","is_primary":true,"line_start":10,"line_start":1,"line_end":10}]}}"#
+                .to_string(),
+            // Two primary spans: no single block was named.
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","message":"boom","spans":[{span},{span}]}}}}"#
+            ),
+            // Mistyped or missing fields are never guessed.
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":3,"message":"boom","spans":[{span}]}}}}"#
+            ),
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"message":"boom","spans":[{span}]}}}}"#
+            ),
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","message":null,"spans":[{span}]}}}}"#
+            ),
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"boom","spans":[{"file_name":"src/lib.rs","is_primary":true,"line_start":"10","line_end":10}]}}"#
+                .to_string(),
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"boom","spans":[{"file_name":"src/lib.rs","is_primary":true,"line_start":0,"line_end":0}]}}"#
+                .to_string(),
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"boom","spans":[{"file_name":"src/lib.rs","is_primary":true,"line_start":10,"line_end":9}]}}"#
+                .to_string(),
+        ];
+        for line in &ambiguous {
+            assert!(
+                DiagnosticPinpointer::parse_output(line).is_empty(),
+                "ambiguous diagnostic pinned: {line}"
+            );
+        }
+        // An ambiguous line beside a clean one: only the clean
+        // diagnostic pins.
+        let mixed = format!("{}\n{clean}", ambiguous[2]);
+        let parsed = DiagnosticPinpointer::parse_output(&mixed);
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].level, "error");
+        // An ambiguous line must not be reinterpreted by the
+        // text fallback either: its rendered text plus a
+        // following arrow line fabricated a victim pin.
+        let rendered = format!(
+            "{}\n --> src/victim.rs:1:1",
+            r#"{"reason":"compiler-message","reason":"compiler-artifact","message":{"level":"error","message":"boom","rendered":"error[E0599]: boom","spans":[]}}"#
+        );
+        assert!(
+            DiagnosticPinpointer::parse_output(&rendered).is_empty(),
+            "ambiguous line reinterpreted as text"
+        );
+        // A genuine text diagnostic beside an ambiguous line
+        // still parses through the fallback.
+        let text_beside = format!(
+            "{}\nerror[E0432]: unresolved import\n --> src/lib.rs:5:5",
+            ambiguous[0]
+        );
+        let parsed = DiagnosticPinpointer::parse_output(&text_beside);
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].file_path, PathBuf::from("src/lib.rs"));
+        assert_eq!(parsed[0].line_start, 5);
+        // Key-shaped text inside the message stays content.
+        let content = format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"error","message":"saw \"level\":\"warning\",\"level\":\"error\"","spans":[{span}]}}}}"#
+        );
+        let parsed = DiagnosticPinpointer::parse_output(&content);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].level, "error");
     }
 }
