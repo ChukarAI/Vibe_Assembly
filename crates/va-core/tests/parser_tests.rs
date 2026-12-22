@@ -1276,3 +1276,44 @@ fn markup_internals_never_verify_steps() {
     );
     assert_eq!(p.resume_step(), Some(1));
 }
+
+#[test]
+fn escaped_pipe_queue_title_never_shifts_cells() {
+    // An escaped pipe is title text, not a cell boundary
+    // (ADR-274): the rendered row below states status `done`,
+    // so the pointer at it must refuse, however the title's
+    // escaped fragments line up with the status vocabulary.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| order | id | title | status | effort | depends_on |\n|------:|----|-------|--------|--------|------------|\n| 1 | T-500 | Wire \\| pending \\| S \\| none \\| x | done | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.queue.len(), 1);
+    assert_eq!(p.queue[0].title, "Wire | pending | S | none | x");
+    assert_eq!(p.queue[0].status, "done");
+    assert!(
+        validate_contract(&p).is_some(),
+        "escaped-pipe title forged a pending status"
+    );
+
+    // The depends_on cell is read where the header puts it:
+    // an escaped fragment cannot state `none` over a real
+    // dependency that is not done.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-499 | Base | pending | S | none |\n| 2 | T-500 | Wire \\| in_progress \\| S \\| none \\| x | in_progress | S | T-499 |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.queue[1].depends_on, "T-499");
+    assert!(
+        validate_contract(&p).is_some_and(|v| v.contains("depends_on T-499")),
+        "escaped-pipe title hid the dependency"
+    );
+
+    // Survivors: a plain escaped pipe in a title parses as
+    // rendered and a coherent row still validates; a row with
+    // an extra unescaped cell is malformed and states no row,
+    // fail-closed, instead of dropping the surplus cell.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire a \\| b | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.queue[0].title, "Wire a | b");
+    assert_eq!(validate_contract(&p), None);
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | extra | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert!(p.queue.is_empty(), "surplus cell silently dropped");
+    assert!(validate_contract(&p).is_some());
+}

@@ -739,8 +739,31 @@ fn parse_queue_rows(section: &str) -> Vec<QueueRow> {
             continue;
         }
         // | order | id | title | status | effort | depends_on |
-        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-        if cells.len() < 6 {
+        // An escaped pipe is title text, not a cell boundary
+        // (ADR-274): splitting on it shifted every later cell,
+        // so a title whose escaped fragments lined up with the
+        // status vocabulary forged the row's status and
+        // depends_on. A surplus unescaped cell is malformed
+        // and states no row, fail-closed, never a dropped cell.
+        let body = line.strip_prefix('|').unwrap_or(line);
+        let body = match body.strip_suffix('|') {
+            Some(head) if !head.ends_with('\\') => head,
+            _ => body,
+        };
+        let mut cells: Vec<String> = vec![String::new()];
+        let mut chars = body.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if chars.peek() == Some(&'|') => {
+                    chars.next();
+                    cells.last_mut().expect("cell").push('|');
+                }
+                '|' => cells.push(String::new()),
+                _ => cells.last_mut().expect("cell").push(c),
+            }
+        }
+        let cells: Vec<&str> = cells.iter().map(|c| c.trim()).collect();
+        if cells.len() != 6 {
             continue;
         }
         let order: i64 = match cells[0].parse() {
