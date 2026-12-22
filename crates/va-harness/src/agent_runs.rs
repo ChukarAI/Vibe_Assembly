@@ -1373,6 +1373,13 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     if !valid_run_id(run_id) {
         return;
     }
+    // ADR-305: never persist a receipt the loader would skip
+    // as incoherent; best-effort silence as every refusal here.
+    if let AgentEventKind::SliceReceipt { receipt } = &event.kind {
+        if crate::receipt::validate_receipt_shape(receipt).is_err() {
+            return;
+        }
+    }
     use std::io::Write;
     // ADR-211: never append through a symlinked registry or
     // event file, and never grow the log past the read cap —
@@ -1450,7 +1457,19 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // maps (a repeated model role swapped the
             // recorded model); it is malformed, skipped and
             // counted like any other corrupt line.
-            Ok(event) if !has_duplicate_keys(line) => events.push(event),
+            // ADR-305: an incoherent slice receipt is corrupt
+            // like a duplicate-key line: skipped and counted,
+            // never aggregated into a cost or gate claim.
+            Ok(event)
+                if !has_duplicate_keys(line)
+                    && !matches!(
+                        &event.kind,
+                        AgentEventKind::SliceReceipt { receipt }
+                            if crate::receipt::validate_receipt_shape(receipt).is_err()
+                    ) =>
+            {
+                events.push(event)
+            }
             _ => skipped += 1,
         }
     }
@@ -4593,6 +4612,186 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("unknown (1 call(s) unpriced — not $0)")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incoherent_slice_receipts_are_skipped_never_aggregated() {
+        // ADR-305: a hand-edited receipt must not state two
+        // stories at once. The sharpest forgery claimed
+        // measured $0 for ten unpriced calls; with no ModelCall
+        // events beside it the summary aggregated that as a
+        // measured zero. Incoherent receipt lines are skipped
+        // and counted like any other corrupt log line, and the
+        // append boundary never persists one.
+        let root = temp_root("receipt-incoherence");
+        let mut record = RunRecord::new("run-receipt-forge", "do a thing", "code");
+        record.status = RunStatus::Ok;
+        save_record(&root, &record).unwrap();
+        let honest = SliceReceipt {
+            step: 1,
+            action: "patch a.rs".to_string(),
+            outcome: "applied".to_string(),
+            models: vec!["coder".to_string()],
+            calls: 1,
+            failed_calls: 0,
+            prompt_bytes: 1_000,
+            completion_bytes: 50,
+            // Legacy pre-split shape: every split field absent.
+            boss_calls: 0,
+            boss_prompt_bytes: 0,
+            boss_completion_bytes: 0,
+            coder_calls: 0,
+            coder_prompt_bytes: 0,
+            coder_completion_bytes: 0,
+            latency_ms_total: 900,
+            latency_ms_max: 900,
+            patches: 1,
+            gate_command: None,
+            gate_passed: None,
+            gate_tree: None,
+            cost_state: CostState::Unknown,
+            measured_cost_micros: None,
+            priced_calls: 0,
+            unknown_cost_calls: 1,
+            quota_signals: Vec::new(),
+            detail: String::new(),
+        };
+        let mut forgeries: Vec<SliceReceipt> = Vec::new();
+        // Measured $0 beside ten calls nobody priced.
+        let mut r = honest.clone();
+        r.calls = 10;
+        r.cost_state = CostState::Measured;
+        r.measured_cost_micros = Some(0);
+        r.priced_calls = 0;
+        r.unknown_cost_calls = 0;
+        forgeries.push(r);
+        // Priced + unpriced does not make the call count.
+        let mut r = honest.clone();
+        r.priced_calls = 1;
+        r.unknown_cost_calls = 1;
+        r.cost_state = CostState::Partial;
+        r.measured_cost_micros = Some(5);
+        forgeries.push(r);
+        // Unknown state carrying a measured sum.
+        let mut r = honest.clone();
+        r.measured_cost_micros = Some(5);
+        forgeries.push(r);
+        // More failures than calls.
+        let mut r = honest.clone();
+        r.failed_calls = 2;
+        forgeries.push(r);
+        // Split that accounts for neither seat honestly.
+        let mut r = honest.clone();
+        r.boss_calls = 1;
+        r.boss_prompt_bytes = 10;
+        forgeries.push(r);
+        // Latency max above the total.
+        let mut r = honest.clone();
+        r.latency_ms_max = 901;
+        forgeries.push(r);
+        // Applied with no patch landed; write_failed with one.
+        let mut r = honest.clone();
+        r.patches = 0;
+        forgeries.push(r);
+        let mut r = honest.clone();
+        r.outcome = "write_failed".to_string();
+        forgeries.push(r);
+        // Gate tree certifying a failed outcome.
+        let mut r = honest.clone();
+        r.outcome = "gate_failed".to_string();
+        r.gate_tree = Some("treeabc".to_string());
+        forgeries.push(r);
+        // Gate verdict with no gate command.
+        let mut r = honest.clone();
+        r.gate_passed = Some(true);
+        forgeries.push(r);
+        // Unknown outcome vocabulary.
+        let mut r = honest.clone();
+        r.outcome = "verified-ish".to_string();
+        forgeries.push(r);
+        // Duplicate model, blank action, detail on a step receipt.
+        let mut r = honest.clone();
+        r.models = vec!["coder".to_string(), "coder".to_string()];
+        forgeries.push(r);
+        let mut r = honest.clone();
+        r.action = "  ".to_string();
+        forgeries.push(r);
+        let mut r = honest.clone();
+        r.detail = "boom".to_string();
+        forgeries.push(r);
+        // Quota signal outside the stated vocabulary, duplicated.
+        let mut r = honest.clone();
+        r.quota_signals = vec![crate::receipt::QuotaSignal {
+            model: "coder".to_string(),
+            kind: "slow".to_string(),
+            detail: "HTTP 502".to_string(),
+        }];
+        forgeries.push(r);
+        let mut r = honest.clone();
+        let signal = crate::receipt::QuotaSignal {
+            model: "coder".to_string(),
+            kind: "rate_limited".to_string(),
+            detail: "HTTP 429".to_string(),
+        };
+        r.quota_signals = vec![signal.clone(), signal];
+        forgeries.push(r);
+        // No calls, yet bytes and a model.
+        let mut r = honest.clone();
+        r.calls = 0;
+        r.unknown_cost_calls = 0;
+        r.cost_state = CostState::Measured;
+        r.measured_cost_micros = Some(0);
+        forgeries.push(r);
+
+        let line = |receipt: &SliceReceipt| {
+            AgentEvent::new(
+                "run-receipt-forge",
+                receipt.step,
+                10,
+                AgentEventKind::SliceReceipt {
+                    receipt: receipt.clone(),
+                },
+            )
+            .to_json_line()
+        };
+        let mut lines: Vec<String> = forgeries.iter().map(&line).collect();
+        // An unknown receipt field refuses the line too.
+        let mut unknown: serde_json::Value = serde_json::from_str(&line(&honest)).unwrap();
+        unknown["receipt"]["surprise"] = serde_json::json!(1);
+        lines.push(unknown.to_string());
+        lines.push(line(&honest));
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        std::fs::write(
+            events_path(&root, "run-receipt-forge"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-receipt-forge").unwrap();
+        assert_eq!(events.len(), 1, "only the honest receipt loads");
+        assert_eq!(skipped, forgeries.len() + 1);
+        let summary = summarize_run(&root, "run-receipt-forge").unwrap();
+        assert_eq!(summary.slice_receipts.len(), 1);
+        assert_eq!(summary.cost_state, CostState::Unknown);
+        assert_eq!(summary.measured_cost_micros, None);
+        assert_eq!(summary.unknown_cost_calls, Some(1));
+
+        // The append boundary persists no incoherent receipt.
+        append_event(
+            &root,
+            "run-receipt-forge",
+            &AgentEvent::new(
+                "run-receipt-forge",
+                9,
+                99,
+                AgentEventKind::SliceReceipt {
+                    receipt: forgeries[0].clone(),
+                },
+            ),
+        );
+        let (events, skipped) = read_events(&root, "run-receipt-forge").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(skipped, forgeries.len() + 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

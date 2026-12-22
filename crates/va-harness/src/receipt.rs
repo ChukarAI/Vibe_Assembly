@@ -70,6 +70,7 @@ impl std::fmt::Display for CostState {
 /// the upstream's own words, truncated — the classification never
 /// replaces the evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuotaSignal {
     pub model: String,
     pub kind: String,
@@ -120,6 +121,7 @@ pub fn classify_quota_signal(text: &str) -> Option<&'static str> {
 /// One slice's structured receipt (ADR-143). Serialized inside
 /// the `slice_receipt` event and aggregated into the run summary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SliceReceipt {
     /// Logical engine step within the run (resume segments keep
     /// counting, so receipts never collide across segments).
@@ -195,6 +197,187 @@ pub struct SliceReceipt {
     /// error, truncated); empty on an ordinary step receipt.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+}
+
+/// Shape bounds every slice receipt must satisfy, wherever it
+/// came from (ADR-305): the accumulator mints one coherent
+/// story, so a receipt stating two is corrupt or hand-edited.
+/// The sharpest forgery claimed measured $0 for calls nobody
+/// priced; with no ModelCall events beside it the summary
+/// aggregated that as a measured zero, breaking the ADR-143
+/// honesty rule. The legacy pre-split shape (every Boss/coder
+/// split field absent, ADR-193) and a `done_verified` whose
+/// tree hash could not be taken stay loadable.
+pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
+    let refuse = |why: &str| -> String {
+        format!("slice receipt for step {} {why}; refusing", receipt.step)
+    };
+    if receipt.action.trim().is_empty() {
+        return Err(refuse("states no action"));
+    }
+    const OUTCOMES: &[&str] = &[
+        "done_verified",
+        "verified",
+        "applied",
+        "unverified",
+        "judge_rejected",
+        "gate_failed",
+        "write_failed",
+        "aborted",
+        "completed",
+        "failed",
+        "cancelled",
+    ];
+    if !OUTCOMES.contains(&receipt.outcome.as_str()) {
+        return Err(refuse(&format!(
+            "states outcome `{}`, outside the receipt vocabulary",
+            receipt.outcome
+        )));
+    }
+    if receipt.models.iter().any(|m| m.trim().is_empty())
+        || receipt
+            .models
+            .iter()
+            .enumerate()
+            .any(|(i, m)| receipt.models[..i].contains(m))
+    {
+        return Err(refuse("lists a blank or duplicate model"));
+    }
+    if receipt.failed_calls > receipt.calls {
+        return Err(refuse("states more failed calls than calls"));
+    }
+    if receipt.priced_calls.checked_add(receipt.unknown_cost_calls) != Some(receipt.calls) {
+        return Err(refuse(
+            "states priced plus unpriced calls that do not make its call count",
+        ));
+    }
+    // Cost state is derived, never chosen (ADR-143): the
+    // accumulator's own derivation is the only honest shape.
+    let coherent_cost = match receipt.cost_state {
+        CostState::Measured => {
+            receipt.unknown_cost_calls == 0 && receipt.measured_cost_micros.is_some()
+        }
+        CostState::Partial => {
+            receipt.priced_calls > 0
+                && receipt.unknown_cost_calls > 0
+                && receipt.measured_cost_micros.is_some()
+        }
+        CostState::Unknown => {
+            receipt.priced_calls == 0
+                && receipt.unknown_cost_calls > 0
+                && receipt.measured_cost_micros.is_none()
+        }
+    };
+    if !coherent_cost {
+        return Err(refuse(&format!(
+            "states cost_state `{}` beside {} priced and {} unpriced call(s)              and measured_cost_micros {:?}",
+            receipt.cost_state, receipt.priced_calls, receipt.unknown_cost_calls,
+            receipt.measured_cost_micros
+        )));
+    }
+    if receipt.calls == 0
+        && (!receipt.models.is_empty()
+            || receipt.prompt_bytes > 0
+            || receipt.completion_bytes > 0
+            || receipt.latency_ms_total > 0
+            || receipt.latency_ms_max > 0)
+    {
+        return Err(refuse(
+            "states no wire calls beside models, bytes, or latency",
+        ));
+    }
+    if receipt.calls > 0 && receipt.models.is_empty() {
+        return Err(refuse("states wire calls but no model called"));
+    }
+    // Boss/coder split (ADR-193): either the legacy all-absent
+    // shape or an exact partition of calls and bytes; a seat
+    // with no calls spent no bytes.
+    let split = [
+        receipt.boss_calls,
+        receipt.boss_prompt_bytes,
+        receipt.boss_completion_bytes,
+        receipt.coder_calls,
+        receipt.coder_prompt_bytes,
+        receipt.coder_completion_bytes,
+    ];
+    let exact_split = receipt.boss_calls.checked_add(receipt.coder_calls) == Some(receipt.calls)
+        && receipt
+            .boss_prompt_bytes
+            .checked_add(receipt.coder_prompt_bytes)
+            == Some(receipt.prompt_bytes)
+        && receipt
+            .boss_completion_bytes
+            .checked_add(receipt.coder_completion_bytes)
+            == Some(receipt.completion_bytes)
+        && (receipt.boss_calls > 0
+            || (receipt.boss_prompt_bytes == 0 && receipt.boss_completion_bytes == 0))
+        && (receipt.coder_calls > 0
+            || (receipt.coder_prompt_bytes == 0 && receipt.coder_completion_bytes == 0));
+    if !split.iter().all(|n| *n == 0) && !exact_split {
+        return Err(refuse(
+            "states a boss/coder split that does not partition its calls and bytes",
+        ));
+    }
+    if receipt.latency_ms_max > receipt.latency_ms_total {
+        return Err(refuse("states a latency max above its latency total"));
+    }
+    // Outcome and landed patches agree by construction
+    // (`outcome_for_step`): applied landed one, write_failed
+    // landed none.
+    if receipt.outcome == "applied" && receipt.patches == 0 {
+        return Err(refuse("states `applied` with no patch landed"));
+    }
+    if receipt.outcome == "write_failed" && receipt.patches > 0 {
+        return Err(refuse("states `write_failed` beside a landed patch"));
+    }
+    if receipt
+        .gate_command
+        .as_deref()
+        .is_some_and(|c| c.trim().is_empty())
+    {
+        return Err(refuse("states a blank gate command"));
+    }
+    if receipt.gate_passed.is_some() && receipt.gate_command.is_none() {
+        return Err(refuse("states a gate verdict with no gate command"));
+    }
+    if let Some(tree) = &receipt.gate_tree {
+        // A tree certifies a terminal gate pass or an accepted
+        // Done (ADR-142); no other outcome ends on one.
+        if tree.trim().is_empty()
+            || !matches!(receipt.outcome.as_str(), "done_verified" | "verified")
+        {
+            return Err(refuse(&format!(
+                "states a gate tree beside outcome `{}`",
+                receipt.outcome
+            )));
+        }
+    }
+    // Terminal detail rides only a failed slice; step receipts
+    // and completed/cancelled flushes state none, truncated
+    // to 300 chars at minting.
+    if receipt.detail.chars().count() > 300
+        || (!receipt.detail.is_empty() && receipt.outcome != "failed")
+    {
+        return Err(refuse(&format!(
+            "states terminal detail beside outcome `{}`",
+            receipt.outcome
+        )));
+    }
+    for (i, signal) in receipt.quota_signals.iter().enumerate() {
+        if signal.model.trim().is_empty()
+            || !matches!(signal.kind.as_str(), "rate_limited" | "quota_exhausted")
+            || signal.detail.trim().is_empty()
+            || signal.detail.chars().count() > 200
+            || receipt.quota_signals[..i]
+                .iter()
+                .any(|s| s.model == signal.model && s.kind == signal.kind)
+        {
+            return Err(refuse(
+                "states a quota signal outside the rate_limited/quota_exhausted                  vocabulary, blank, overlong, or duplicated per model and kind",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
