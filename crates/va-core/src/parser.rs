@@ -420,7 +420,13 @@ fn normalize(raw: &str) -> String {
 /// value) or an inline style that renders nothing:
 /// `display:none`, `visibility:hidden`,
 /// `content-visibility:hidden`, zero `opacity` or
-/// `font-size`, or a transparent `color` (ADR-281). The word hidden inside another
+/// `font-size`, or a transparent `color` (ADR-281), and
+/// the spellings ADR-281 left reading as stated
+/// (ADR-286): off-screen positioning or text-indent, a
+/// zero `transform: scale(...)` / `scale` / `filter:
+/// opacity(...)`, a `clip-path`/`clip` that clips the
+/// whole box, or a zero-size box with hidden/clipped
+/// overflow. The word hidden inside another
 /// attribute's value, a `data-hidden` attribute, and
 /// `aria-hidden` (shown to a reader, hidden only from
 /// assistive tech) hide nothing. `attrs` is the text
@@ -608,7 +614,111 @@ fn tag_hides_body(name: &str, attrs: &str) -> bool {
                 };
                 alpha.is_some_and(|alpha| clamped_zero(alpha.trim()))
             }
+            // The argument lists of every `wanted(...)` call
+            // in a setting, so `translateX(4px) scale(0)`
+            // and `blur(2px) opacity(0)` read as written
+            // (ADR-286). A longer function name ending in
+            // the wanted word is a different function.
+            fn call_args<'a>(setting: &'a str, wanted: &str) -> Vec<&'a str> {
+                let mut found = Vec::new();
+                let mut rest = setting;
+                while let Some(at) = rest.find(wanted) {
+                    let tail = &rest[at + wanted.len()..];
+                    let before_ok = rest[..at]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-');
+                    if before_ok {
+                        if let Some(inner) = tail
+                            .trim_start()
+                            .strip_prefix('(')
+                            .and_then(|args| args.split_once(')'))
+                            .map(|(args, _)| args)
+                        {
+                            found.push(inner);
+                        }
+                    }
+                    rest = tail;
+                }
+                found
+            }
+            fn tokens(setting: &str) -> Vec<&str> {
+                setting
+                    .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
+                    .filter(|token| !token.is_empty())
+                    .collect()
+            }
+            // A zero scale factor in any spelling; percent
+            // zero is zero (`number` strips the unit).
+            fn zero_factor(setting: &str, count: usize) -> bool {
+                tokens(setting)
+                    .iter()
+                    .take(count)
+                    .any(|token| is_zero(token))
+            }
+            // A clip that leaves no box: `inset` percents
+            // meeting from opposite sides, a zero-radius
+            // circle/ellipse, or the legacy all-zero rect.
+            fn clips_all(property: &str, setting: &str) -> bool {
+                if property == "clip" {
+                    return call_args(setting, "rect").iter().any(|args| {
+                        let args = tokens(args);
+                        args.len() == 4 && args.iter().all(|token| is_zero(token))
+                    });
+                }
+                if call_args(setting, "circle")
+                    .iter()
+                    .any(|args| zero_factor(args, 1))
+                    || call_args(setting, "ellipse")
+                        .iter()
+                        .any(|args| zero_factor(args, 2))
+                {
+                    return true;
+                }
+                call_args(setting, "inset").iter().any(|args| {
+                    // A `round <radius>` tail clips corners,
+                    // never the box the insets leave.
+                    let args = tokens(args.split("round").next().unwrap_or(args));
+                    let percent = |token: &str| {
+                        // A bare zero is zero in every unit.
+                        if is_zero(token) {
+                            return Some(0.0);
+                        }
+                        token
+                            .strip_suffix('%')
+                            .and_then(|value| value.parse::<f64>().ok())
+                    };
+                    let sides: Vec<Option<f64>> =
+                        args.iter().map(|token| percent(token)).collect();
+                    let (top, right, bottom, left) = match sides.len() {
+                        1 => (sides[0], sides[0], sides[0], sides[0]),
+                        2 => (sides[0], sides[1], sides[0], sides[1]),
+                        3 => (sides[0], sides[1], sides[2], sides[1]),
+                        4 => (sides[0], sides[1], sides[2], sides[3]),
+                        _ => return false,
+                    };
+                    let meets = |a: Option<f64>, b: Option<f64>| {
+                        matches!((a, b), (Some(a), Some(b)) if a + b >= 100.0)
+                    };
+                    meets(top, bottom) || meets(left, right)
+                })
+            }
+            // Pushed wholly off the page: the -9999px
+            // idiom (any unit), or a full containing-block
+            // width past the edge in percent. A small
+            // negative offset still shows most of the box.
+            fn offscreen(setting: &str) -> bool {
+                let setting = setting.trim();
+                match setting.strip_suffix('%') {
+                    Some(value) => value
+                        .trim()
+                        .parse::<f64>()
+                        .is_ok_and(|value| value <= -100.0),
+                    None => number(setting).is_some_and(|value| value <= -999.0),
+                }
+            }
             let value = strip_css_comments(&decode_refs(&value));
+            let mut declarations: Vec<(&str, &str)> = Vec::new();
             for declaration in value.split(';') {
                 let Some((property, setting)) = declaration.split_once(':') else {
                     continue;
@@ -620,13 +730,65 @@ fn tag_hides_body(name: &str, attrs: &str) -> bool {
                     None => setting,
                 }
                 .trim();
-                let hides = match property.trim() {
+                declarations.push((property.trim(), setting));
+            }
+            // Combinations no single declaration states
+            // (ADR-286): a zero-size box hides only with
+            // clipped overflow (visible overflow spills
+            // the text out where a reader sees it), and an
+            // off-screen offset hides only on a positioned
+            // box (a static box ignores the offset).
+            let zero_size = declarations.iter().any(|(property, setting)| {
+                matches!(*property, "width" | "height" | "max-width" | "max-height")
+                    && is_zero(setting)
+            });
+            let clipped_overflow = declarations.iter().any(|(property, setting)| {
+                matches!(*property, "overflow" | "overflow-x" | "overflow-y")
+                    && tokens(setting)
+                        .iter()
+                        .any(|token| matches!(*token, "hidden" | "clip"))
+            });
+            if zero_size && clipped_overflow {
+                return true;
+            }
+            let positioned = declarations.iter().any(|(property, setting)| {
+                *property == "position" && matches!(*setting, "absolute" | "fixed" | "relative")
+            });
+            if positioned
+                && declarations.iter().any(|(property, setting)| {
+                    matches!(*property, "left" | "right" | "top" | "bottom") && offscreen(setting)
+                })
+            {
+                return true;
+            }
+            for (property, setting) in declarations {
+                let hides = match property {
                     "display" => setting == "none",
                     "visibility" => matches!(setting, "hidden" | "collapse"),
                     "content-visibility" => setting == "hidden",
                     "opacity" => clamped_zero(setting),
                     "font-size" => is_zero(setting),
                     "color" | "-webkit-text-fill-color" => transparent(setting),
+                    "text-indent" => offscreen(setting),
+                    "scale" => zero_factor(setting, 2),
+                    "transform" => {
+                        call_args(setting, "scalex")
+                            .iter()
+                            .chain(call_args(setting, "scaley").iter())
+                            .any(|args| zero_factor(args, 1))
+                            || call_args(setting, "scale")
+                                .iter()
+                                .chain(call_args(setting, "scale3d").iter())
+                                .any(|args| zero_factor(args, 2))
+                            || call_args(setting, "matrix").iter().any(|args| {
+                                let args = tokens(args);
+                                args.len() >= 4 && args[..4].iter().all(|token| is_zero(token))
+                            })
+                    }
+                    "filter" => call_args(setting, "opacity")
+                        .iter()
+                        .any(|args| clamped_zero(args.trim())),
+                    "clip-path" | "clip" => clips_all(property, setting),
                     _ => false,
                 };
                 if hides {
