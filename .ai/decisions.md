@@ -2892,3 +2892,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** Every writer attaches the measured `ChatCall` to an assistant reply or a system failure notice, never to a user turn; its role and model are single non-blank tokens, and a failed attempt records zero completion bytes. `validate_message_shape` checked only caps, so a crafted conversation could attribute a user turn to a model call (read as model-produced by the CLI, silently dropped by the desktop rail), name a blank/spaced role or model, or claim completion bytes on a failed call.
 - **Decision:** `validate_message_shape` refuses call records that disagree with the message role or the writer's token/completion shape, naming the disagreement, so load, append, and sync-bundle import share one boundary.
 - **Consequence:** Assistant-plus-succeeded, system-notice-plus-failed, and call-free offline/legacy turns validate unchanged.
+
+## [ADR-300] Plan-record status, steps, and terminal fields must agree
+- **Date:** 2026-12-22
+- **Status:** Implemented (wave 215, unreleased)
+- **Context:** Sequential plan writers leave one history: a done prefix, at most one failed/needs-caller step, then the untouched tail; terminal plans carry `finished_at_ms`, live plans carry neither it nor an error, and `total_cost_micros` is the step sum. `load_plan` checked only the step cap (ADR-211) and file identity, so a crafted record could state done beside pending steps, awaiting_caller with nobody to submit, out-of-order or duplicate steps, an unknown role/mode the runner reinterpreted, or an invented total.
+- **Decision:** One `validate_plan_shape` boundary for load and save refuses status/step/terminal-field disagreement naming it; create refuses non-pending steps and preview validates step records. Writers clear stale fields at retry, needs-caller, caller-done, and model re-run transitions.
+- **Consequence:** Honest shapes validate unchanged, including pending-all-done after the last caller submission, a running retry beside its failed step, and a cancelled crashed retry keeping its failed step.

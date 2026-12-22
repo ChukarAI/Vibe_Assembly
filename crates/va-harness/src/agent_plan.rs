@@ -275,11 +275,275 @@ impl PlanRunResult {
     }
 }
 
+/// Step identity/vocabulary every plan surface shares
+/// (ADR-300): the create-time parser's invariants, restated
+/// for records that arrive from disk or a direct caller, so
+/// an unknown role or mode is refused instead of silently
+/// reinterpreted by the runner's defaults.
+fn validate_step_records(steps: &[PlanStepRecord]) -> Result<(), String> {
+    if steps.is_empty() {
+        return Err("plan carries no steps; a plan needs at least one step".to_string());
+    }
+    if steps.len() > MAX_PLAN_STEPS {
+        return Err(format!(
+            "plan carries {} steps, over the {MAX_PLAN_STEPS}-step cap; refusing",
+            steps.len()
+        ));
+    }
+    for (index, step) in steps.iter().enumerate() {
+        if step.id.trim().is_empty() || step.id.trim() != step.id {
+            return Err(format!("step {} has a blank or padded id", index + 1));
+        }
+        if steps[..index].iter().any(|other| other.id == step.id) {
+            return Err(format!("step id `{}` appears twice", step.id));
+        }
+        if !matches!(
+            step.role.as_str(),
+            "boss" | "code" | "debug" | "judge" | "agent" | "chat"
+        ) {
+            return Err(format!(
+                "step `{}` has unknown role `{}` (expected boss|code|debug|judge|agent|chat)",
+                step.id, step.role
+            ));
+        }
+        if step.task.trim().is_empty() {
+            return Err(format!("step `{}` has an empty task", step.id));
+        }
+        if let Some(mode) = &step.mode {
+            match ExecutionMode::from_str(mode) {
+                Ok(parsed) if parsed.as_str() == mode => {}
+                _ => {
+                    return Err(format!(
+                        "step `{}` has unknown mode `{mode}` (expected code|web|chat|debug)",
+                        step.id
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Plan-record coherence (ADR-300): the status, the step
+/// states in sequence order, and the terminal fields must
+/// state one history an honest writer could have left.
+/// `load_plan` used to check only the step cap and the file
+/// identity, so a crafted record read as done beside
+/// pending steps (terminal to run/cancel, unfinished to a
+/// reader), awaiting a caller no step needed, finished
+/// while live, or priced at a total no step sum makes; an
+/// unknown role/mode was silently reinterpreted by the
+/// runner. One validator for load and save, so a writer
+/// transition that would leave an incoherent record fails
+/// at the save instead of persisting it.
+fn validate_plan_shape(plan: &PlanRecord) -> Result<(), String> {
+    validate_step_records(&plan.steps)?;
+    let total: u64 = plan
+        .steps
+        .iter()
+        .fold(0u64, |acc, step| acc.saturating_add(step.cost_micros));
+    if plan.total_cost_micros != total {
+        return Err(format!(
+            "plan total_cost_micros is {} but its steps sum to {total}",
+            plan.total_cost_micros
+        ));
+    }
+    for (index, file) in plan.files_touched.iter().enumerate() {
+        if plan.files_touched[..index].contains(file) {
+            return Err(format!("plan files_touched lists `{file}` twice"));
+        }
+    }
+    let status_name = match plan.status {
+        PlanStatus::Pending => "pending",
+        PlanStatus::Running => "running",
+        PlanStatus::AwaitingCaller => "awaiting_caller",
+        PlanStatus::Done => "done",
+        PlanStatus::Failed => "failed",
+        PlanStatus::Cancelled => "cancelled",
+    };
+    let terminal = matches!(
+        plan.status,
+        PlanStatus::Done | PlanStatus::Failed | PlanStatus::Cancelled
+    );
+    match (terminal, plan.finished_at_ms) {
+        (true, None) => {
+            return Err(format!(
+                "terminal plan status {status_name} has no finished_at_ms"
+            ));
+        }
+        (true, Some(finished)) if finished < plan.created_at_ms => {
+            return Err(format!(
+                "plan finished_at_ms {finished} is before created_at_ms {}",
+                plan.created_at_ms
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(format!(
+                "live plan status {status_name} carries a finished_at_ms"
+            ));
+        }
+        _ => {}
+    }
+    if plan.status != PlanStatus::Failed && (plan.error.is_some() || plan.error_kind.is_some()) {
+        return Err(format!(
+            "plan status {status_name} carries an error; only a failed plan states one"
+        ));
+    }
+    for step in &plan.steps {
+        if step.status != PlanStepStatus::Failed
+            && (step.error.is_some() || step.error_kind.is_some())
+        {
+            return Err(format!(
+                "step `{}` is {:?} but carries an error; only a failed step states one",
+                step.id, step.status
+            ));
+        }
+        if step.outcome_summary.is_some()
+            && !matches!(step.status, PlanStepStatus::Done | PlanStepStatus::Failed)
+        {
+            return Err(format!(
+                "step `{}` is {:?} but carries an outcome_summary; only a caller-submitted done/failed step states one",
+                step.id, step.status
+            ));
+        }
+        if step.status == PlanStepStatus::Pending
+            && (step.run_id.is_some() || step.cost_micros > 0 || !step.files_touched.is_empty())
+        {
+            return Err(format!(
+                "pending step `{}` carries a run_id, cost, or touched files; a pending step has not run",
+                step.id
+            ));
+        }
+    }
+    let count = |wanted: PlanStepStatus| {
+        plan.steps
+            .iter()
+            .filter(|step| step.status == wanted)
+            .count()
+    };
+    match plan.status {
+        PlanStatus::Done => {
+            if let Some(step) = plan
+                .steps
+                .iter()
+                .find(|step| step.status != PlanStepStatus::Done)
+            {
+                return Err(format!(
+                    "plan status is done but step `{}` is {:?}",
+                    step.id, step.status
+                ));
+            }
+        }
+        PlanStatus::Failed | PlanStatus::AwaitingCaller => {
+            let (wanted, label) = if plan.status == PlanStatus::Failed {
+                (PlanStepStatus::Failed, "failed")
+            } else {
+                (PlanStepStatus::NeedsCaller, "needs_caller")
+            };
+            let found = count(wanted);
+            if found != 1 {
+                return Err(format!(
+                    "plan status is {status_name} but {found} step(s) are {label}; exactly one step is {label}"
+                ));
+            }
+            let at = plan
+                .steps
+                .iter()
+                .position(|step| step.status == wanted)
+                .expect("counted above");
+            if plan.steps[..at]
+                .iter()
+                .any(|step| step.status != PlanStepStatus::Done)
+                || plan.steps[at + 1..]
+                    .iter()
+                    .any(|step| step.status != PlanStepStatus::Pending)
+            {
+                return Err(format!(
+                    "plan steps are out of order around the {label} step `{}`; steps finish in order",
+                    plan.steps[at].id
+                ));
+            }
+        }
+        PlanStatus::Pending | PlanStatus::Running | PlanStatus::Cancelled => {
+            // Sequential history: done prefix, then at most
+            // one failed step (the retry a running plan is
+            // re-running, or the failure a cancelled crashed
+            // retry kept), then the untouched tail.
+            let mut tail_started = false;
+            let mut failed_seen = false;
+            for step in &plan.steps {
+                match step.status {
+                    PlanStepStatus::Done => {
+                        if tail_started {
+                            return Err(format!(
+                                "step `{}` is done after an unfinished step; steps finish in order",
+                                step.id
+                            ));
+                        }
+                    }
+                    PlanStepStatus::Failed => {
+                        if plan.status == PlanStatus::Pending {
+                            return Err(format!(
+                                "step `{}` is failed but plan status is pending; a failed step fails the plan",
+                                step.id
+                            ));
+                        }
+                        if failed_seen {
+                            return Err(format!(
+                                "step `{}` is a second failed step; steps finish in order",
+                                step.id
+                            ));
+                        }
+                        failed_seen = true;
+                        tail_started = true;
+                    }
+                    PlanStepStatus::NeedsCaller => {
+                        return Err(format!(
+                            "step `{}` is needs_caller but plan status is {status_name}",
+                            step.id
+                        ));
+                    }
+                    PlanStepStatus::Pending => {
+                        if plan.status == PlanStatus::Cancelled {
+                            return Err(format!(
+                                "plan status is cancelled but step `{}` is pending; remaining steps are skipped",
+                                step.id
+                            ));
+                        }
+                        tail_started = true;
+                    }
+                    PlanStepStatus::Skipped => {
+                        if plan.status != PlanStatus::Cancelled {
+                            return Err(format!(
+                                "step `{}` is skipped but plan status is {status_name}; skipped steps belong to a cancelled plan",
+                                step.id
+                            ));
+                        }
+                        tail_started = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn plan_path(root: &Path, plan_id: &str) -> PathBuf {
     runs_dir(root).join(format!("{plan_id}.plan.json"))
 }
 
 fn save_plan(root: &Path, plan: &PlanRecord) -> Result<(), AgentError> {
+    // ADR-300: never persist a record load would refuse.
+    validate_plan_shape(plan).map_err(|reason| {
+        AgentError::new(
+            "plan_unwritable",
+            format!(
+                "refusing to save incoherent plan {}: {reason}",
+                plan.plan_id
+            ),
+            "this is an Assembly bug, not a plan problem — report it with the plan file",
+        )
+    })?;
     // The plan id is a file stem (ADR-179/182): never let a
     // record write outside the registry, even from inside.
     if !crate::agent_runs::valid_run_id(&plan.plan_id) {
@@ -389,19 +653,17 @@ pub fn load_plan(root: &Path, plan_id: &str) -> Result<PlanRecord, AgentError> {
     // Identity, like run records (ADR-182): a plan file
     // naming another plan must not execute or overwrite
     // that other plan under this id's lock.
-    // A persisted plan over the create-time step cap was
-    // crafted, not created (ADR-211): executing it would run
-    // steps no caller was ever allowed to submit.
-    if plan.steps.len() > MAX_PLAN_STEPS {
-        return Err(AgentError::new(
+    // ADR-300 (subsuming the ADR-211 step cap): a persisted
+    // plan no honest writer could have left is crafted, not
+    // created; executing or reporting it would state a
+    // history that never happened.
+    validate_plan_shape(&plan).map_err(|reason| {
+        AgentError::new(
             "plan_unreadable",
-            format!(
-                "plan `{plan_id}` carries {} steps, over the {MAX_PLAN_STEPS}-step cap; refusing",
-                plan.steps.len()
-            ),
+            format!("plan `{plan_id}` is incoherent: {reason}"),
             "the plan file was edited by hand — delete it and create a new plan",
-        ));
-    }
+        )
+    })?;
     if plan.plan_id != plan_id {
         return Err(AgentError::new(
             "plan_unreadable",
@@ -552,6 +814,19 @@ pub fn parse_plan_file(value: &serde_json::Value) -> Result<Vec<PlanStepRecord>,
 /// Create and persist a plan from validated steps. The plan starts
 /// `Pending`; nothing executes until `run_plan`.
 pub fn create_plan(root: &Path, steps: Vec<PlanStepRecord>) -> Result<PlanRecord, AgentError> {
+    // ADR-300: creation is a fresh pending plan; a caller
+    // handing in already-finished steps would mint a
+    // history no execution produced.
+    if steps
+        .iter()
+        .any(|step| step.status != PlanStepStatus::Pending)
+    {
+        return Err(AgentError::new(
+            "invalid_plan",
+            "a new plan's steps must all be pending",
+            "create the plan from parse_plan_steps, then run it",
+        ));
+    }
     let plan = PlanRecord {
         plan_id: new_plan_id(root),
         status: PlanStatus::Pending,
@@ -691,6 +966,9 @@ pub fn run_plan(
     plan.status = PlanStatus::Running;
     plan.error = None;
     plan.error_kind = None;
+    // ADR-300: a retry is live again; the failed attempt's
+    // finished time must not ride beside the running status.
+    plan.finished_at_ms = None;
     save_plan(root, &plan)?;
     if started_fresh {
         let event = AgentEvent::new(
@@ -730,6 +1008,12 @@ pub fn run_plan(
         if role_is_external(&roles, &base.role_overrides, &step_role) {
             // The caller performs this step: pause, do not fail.
             plan.steps[idx].status = PlanStepStatus::NeedsCaller;
+            // ADR-300: pausing for the caller is not a
+            // failure; a retried step whose role became
+            // external must not keep its old error/outcome.
+            plan.steps[idx].error = None;
+            plan.steps[idx].error_kind = None;
+            plan.steps[idx].outcome_summary = None;
             plan.status = PlanStatus::AwaitingCaller;
             save_plan(root, &plan)?;
             let event = AgentEvent::new(
@@ -769,6 +1053,9 @@ pub fn run_plan(
             step.run_id = Some(result.run_id.clone());
             step.cost_micros = result.cost_micros;
             step.files_touched = result.files_touched.clone();
+            // ADR-300: a model re-run supersedes any caller
+            // outcome an earlier attempt recorded.
+            step.outcome_summary = None;
         }
         // ADR-187: caller-reported step costs are u64s from
         // outside; saturate instead of overflow-panicking.
@@ -950,6 +1237,9 @@ pub fn submit_plan_step_outcome(
         plan.error_kind = Some("caller_step_failed".to_string());
     } else {
         step.status = PlanStepStatus::Done;
+        // ADR-300: a done step states no error.
+        step.error = None;
+        step.error_kind = None;
         plan.status = PlanStatus::Pending;
     }
     // ADR-187: caller-reported step costs are u64s from
@@ -1043,6 +1333,13 @@ pub fn preview_plan_steps(
     steps: &[PlanStepRecord],
     base: &AgentRunRequest,
 ) -> Result<Vec<PlanStepPreview>, AgentError> {
+    validate_step_records(steps).map_err(|reason| {
+        AgentError::new(
+            "invalid_plan",
+            reason,
+            "preview steps from parse_plan_steps or a loaded plan",
+        )
+    })?;
     let roles = merge_roles(root, base)?;
     let mut out: Vec<PlanStepPreview> = Vec::with_capacity(steps.len());
     for step in steps {
@@ -1485,6 +1782,261 @@ mod tests {
         )
         .unwrap();
         assert_eq!(crate::eval::load_fixtures(&fixtures).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incoherent_plan_record_fails_closed() {
+        // ADR-300: load_plan checked only the step cap and
+        // the file identity, so a crafted plan could state
+        // done beside pending steps, awaiting_caller with
+        // no needs-caller step, a finished time on a live
+        // plan, an error on a done plan, duplicate step
+        // ids, an unknown role/mode the runner silently
+        // reinterpreted, or a total cost no step sum makes.
+        let root = temp_root();
+        let base = serde_json::json!({
+            "plan_id": "plan-coherence",
+            "status": "pending",
+            "steps": [
+                {"id": "step-1", "role": "code", "task": "one", "status": "pending"},
+                {"id": "step-2", "role": "code", "task": "two", "status": "pending"}
+            ],
+            "created_at_ms": 1000,
+            "total_cost_micros": 0
+        });
+        let write = |value: &serde_json::Value| {
+            let path = plan_path(&root, "plan-coherence");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, value.to_string()).unwrap();
+        };
+        let mut cases: Vec<(serde_json::Value, &str)> = Vec::new();
+        let mut case = |mutate: &dyn Fn(&mut serde_json::Value), needle: &'static str| {
+            let mut value = base.clone();
+            mutate(&mut value);
+            cases.push((value, needle));
+        };
+        // Terminal status beside unfinished steps / no finish.
+        case(
+            &|v| {
+                v["status"] = "done".into();
+                v["finished_at_ms"] = 2000.into();
+            },
+            "done",
+        );
+        case(
+            &|v| {
+                v["status"] = "done".into();
+                v["steps"][0]["status"] = "done".into();
+                v["steps"][1]["status"] = "done".into();
+            },
+            "finished",
+        );
+        case(
+            &|v| {
+                v["status"] = "failed".into();
+                v["finished_at_ms"] = 2000.into();
+            },
+            "failed",
+        );
+        case(
+            &|v| {
+                v["status"] = "cancelled".into();
+                v["finished_at_ms"] = 2000.into();
+            },
+            "cancelled",
+        );
+        // Live status beside terminal fields.
+        case(
+            &|v| {
+                v["finished_at_ms"] = 2000.into();
+            },
+            "finished",
+        );
+        case(
+            &|v| {
+                v["error"] = "boom".into();
+            },
+            "error",
+        );
+        case(
+            &|v| {
+                v["status"] = "running".into();
+                v["finished_at_ms"] = 500.into();
+            },
+            "finished",
+        );
+        // Awaiting with nobody to submit, and two waiters.
+        case(
+            &|v| {
+                v["status"] = "awaiting_caller".into();
+            },
+            "needs_caller",
+        );
+        case(
+            &|v| {
+                v["status"] = "awaiting_caller".into();
+                v["steps"][0]["status"] = "needs_caller".into();
+                v["steps"][1]["status"] = "needs_caller".into();
+            },
+            "needs_caller",
+        );
+        // Step order no sequential writer leaves.
+        case(
+            &|v| {
+                v["steps"][1]["status"] = "done".into();
+            },
+            "order",
+        );
+        case(
+            &|v| {
+                v["steps"][0]["status"] = "skipped".into();
+            },
+            "skipped",
+        );
+        case(
+            &|v| {
+                v["steps"][0]["status"] = "failed".into();
+            },
+            "failed",
+        );
+        // Step fields disagreeing with the step status.
+        case(
+            &|v| {
+                v["steps"][0]["status"] = "done".into();
+                v["steps"][0]["error"] = "boom".into();
+            },
+            "error",
+        );
+        case(
+            &|v| {
+                v["steps"][0]["run_id"] = "run-1".into();
+            },
+            "pending",
+        );
+        case(
+            &|v| {
+                v["steps"][0]["cost_micros"] = 5.into();
+                v["total_cost_micros"] = 5.into();
+            },
+            "pending",
+        );
+        case(
+            &|v| {
+                v["steps"][0]["outcome_summary"] = "did it".into();
+            },
+            "outcome",
+        );
+        // Identity / vocabulary / arithmetic.
+        case(
+            &|v| {
+                v["steps"][1]["id"] = "step-1".into();
+            },
+            "twice",
+        );
+        case(
+            &|v| {
+                v["steps"][0]["role"] = "wizard".into();
+            },
+            "role",
+        );
+        case(
+            &|v| {
+                v["steps"][0]["mode"] = "yolo".into();
+            },
+            "mode",
+        );
+        case(
+            &|v| {
+                v["steps"][0]["task"] = "   ".into();
+            },
+            "task",
+        );
+        case(
+            &|v| {
+                v["steps"] = serde_json::json!([]);
+            },
+            "step",
+        );
+        case(
+            &|v| {
+                v["total_cost_micros"] = 99.into();
+            },
+            "total_cost_micros",
+        );
+        case(
+            &|v| {
+                v["files_touched"] = serde_json::json!(["a.rs", "a.rs"]);
+            },
+            "files_touched",
+        );
+        for (value, needle) in &cases {
+            write(value);
+            let err = load_plan(&root, "plan-coherence").unwrap_err();
+            assert!(
+                err.message.contains(needle),
+                "case {value}: {} (want {needle})",
+                err.message
+            );
+        }
+        // Survivors: every shape an honest writer leaves.
+        let mut survivors: Vec<serde_json::Value> = vec![base.clone()];
+        let mut survivor = |mutate: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = base.clone();
+            mutate(&mut value);
+            survivors.push(value);
+        };
+        // Caller submitted the last step: pending, all done.
+        survivor(&|v| {
+            v["steps"][0]["status"] = "done".into();
+            v["steps"][1]["status"] = "done".into();
+            v["steps"][1]["outcome_summary"] = "did it".into();
+        });
+        survivor(&|v| {
+            v["status"] = "awaiting_caller".into();
+            v["steps"][0]["status"] = "needs_caller".into();
+        });
+        survivor(&|v| {
+            v["status"] = "failed".into();
+            v["finished_at_ms"] = 2000.into();
+            v["error"] = "boom".into();
+            v["error_kind"] = "caller_step_failed".into();
+            v["steps"][0]["status"] = "failed".into();
+            v["steps"][0]["error"] = "boom".into();
+        });
+        survivor(&|v| {
+            v["status"] = "done".into();
+            v["finished_at_ms"] = 2000.into();
+            v["steps"][0]["status"] = "done".into();
+            v["steps"][1]["status"] = "done".into();
+        });
+        survivor(&|v| {
+            v["status"] = "cancelled".into();
+            v["finished_at_ms"] = 2000.into();
+            v["steps"][0]["status"] = "done".into();
+            v["steps"][1]["status"] = "skipped".into();
+        });
+        // Retry of a failed plan, mid-run: running beside
+        // the failed step it is re-running.
+        survivor(&|v| {
+            v["status"] = "running".into();
+            v["steps"][0]["status"] = "failed".into();
+            v["steps"][0]["error"] = "boom".into();
+        });
+        // Cancelling that crashed retry: failed stays,
+        // the rest skip.
+        survivor(&|v| {
+            v["status"] = "cancelled".into();
+            v["finished_at_ms"] = 2000.into();
+            v["steps"][0]["status"] = "failed".into();
+            v["steps"][0]["error"] = "boom".into();
+            v["steps"][1]["status"] = "skipped".into();
+        });
+        for value in &survivors {
+            write(value);
+            load_plan(&root, "plan-coherence")
+                .unwrap_or_else(|e| panic!("survivor {value}: {}", e.message));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
