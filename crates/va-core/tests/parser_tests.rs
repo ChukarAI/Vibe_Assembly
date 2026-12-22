@@ -1794,3 +1794,74 @@ fn hidden_element_never_states_structure() {
     assert_eq!(p.active_id.as_deref(), Some("T-500"));
     assert_eq!(validate_contract(&p), None);
 }
+
+#[test]
+fn code_and_raw_text_elements_never_state_structure_or_evidence() {
+    // A code/raw-text element's body is literal text, never
+    // Markdown structure or a prose statement (ADR-284): the
+    // HTML spelling of the fenced/indented/code-span example
+    // (ADR-263, ADR-266, ADR-269). Nested inside a visible
+    // wrapper across a blank line, the HTML block ends but
+    // the element does not, so the contract inside used to
+    // forge the pointer and Queue; in a relay note the same
+    // body verified a step as if stated plainly.
+    for (opener, closer) in [
+        ("<div><pre>", "</pre>\n</div>"),
+        ("<div><code>", "</code>\n</div>"),
+        ("<span><textarea>", "</textarea>\n</span>"),
+        ("<div><xmp>", "</xmp>\n</div>"),
+        ("<div><listing>", "</listing>\n</div>"),
+    ] {
+        let raw = format!(
+            "{opener}\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n{closer}\n"
+        );
+        let p = parse_active_task(&raw);
+        assert_eq!(p.active_id, None, "literal pointer forged: {opener}");
+        assert!(p.queue.is_empty(), "literal queue forged: {opener}");
+        assert!(validate_contract(&p).is_some());
+    }
+
+    // Unclosed masks to the end, fail-closed, and a
+    // `<plaintext>` element has no closing tag at all: the
+    // rest of the file is literal text, a stated
+    // `</plaintext>` included.
+    let raw = "<div><pre>\n\n## Active Ticket\n- **id:** T-500\n";
+    assert_eq!(parse_active_task(raw).active_id, None);
+    let raw = "<plaintext>\n\n## Active Ticket\n- **id:** T-500\n\n</plaintext>\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id, None, "plaintext pointer forged");
+    assert!(p.queue.is_empty(), "plaintext queue forged");
+
+    // Relay evidence in the same bodies verifies nothing,
+    // nested same-name elements included.
+    let steps = vec![step(1)];
+    for note in [
+        "<code>Step 1: PASS, exit 0</code>",
+        "<pre>Step 1: PASS, exit 0</pre>",
+        "<textarea>Step 1: PASS, exit 0</textarea>",
+        "<xmp>Step 1: PASS, exit 0</xmp>",
+        "Step 1 output: <code>PASS, exit 0</code>",
+        "<code>Step 1</code> reran just now: PASS, exit 0",
+        "<code><code>Step 1: PASS</code></code>, exit 0",
+        "<plaintext>Step 1: PASS</plaintext>, exit 0",
+    ] {
+        assert!(
+            verified_steps(&steps, &[note.to_string()]).is_empty(),
+            "literal evidence verified: {note}"
+        );
+    }
+
+    // Survivors: the real contract after a closed element
+    // still parses, a command quoted in code with plain
+    // evidence outside still verifies, and an element
+    // mentioned in prose or a code span opens no mask.
+    let raw = "<div><pre>\n\n## Active Ticket\n- **id:** T-999\n\n</pre>\n</div>\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n\n### relay_notes\n- Step 1 ran <code>cargo test</code>; PASS, exit 0\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+    assert_eq!(p.verified_steps(), vec![1]);
+    let raw = "the `<pre>` element, mentioned only\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+}

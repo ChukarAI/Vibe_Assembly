@@ -410,7 +410,11 @@ fn normalize(raw: &str) -> String {
 /// (ADR-283): one reading of what renders nothing, so
 /// the two boundaries cannot drift apart.
 /// Does this opening tag hide its body (ADR-275)? A
-/// script/style/template/title body renders nothing,
+/// script/style/template/title body renders nothing, a
+/// code/pre/textarea/xmp/listing/plaintext body is
+/// literal text stating no structure and no prose
+/// evidence (ADR-284, the HTML spelling of the fenced
+/// and code-span example),
 /// and so does any element carrying the boolean
 /// `hidden` attribute (present hides, whatever its
 /// value) or an inline style that renders nothing:
@@ -424,7 +428,19 @@ fn normalize(raw: &str) -> String {
 fn tag_hides_body(name: &str, attrs: &str) -> bool {
     let attrs: Vec<char> = attrs.chars().collect();
     let attrs = &attrs[..];
-    if matches!(name, "script" | "style" | "template" | "title") {
+    if matches!(
+        name,
+        "script"
+            | "style"
+            | "template"
+            | "title"
+            | "code"
+            | "pre"
+            | "textarea"
+            | "xmp"
+            | "listing"
+            | "plaintext"
+    ) {
         return true;
     }
     let mut i = 0;
@@ -953,8 +969,13 @@ fn mask_fenced(text: &str) -> String {
                 let indent = line.len() - line.trim_start_matches(' ').len();
                 if (!leading_only || (leading && indent <= 3)) && !in_code_span(line, i) {
                     if closing {
-                        if let Some(at) = stack.iter().rposition(|(open, _)| open == name) {
-                            stack.truncate(at);
+                        // `<plaintext>` has no closing tag
+                        // (ADR-284): a stated one is literal
+                        // text and pops nothing.
+                        if name != "plaintext" {
+                            if let Some(at) = stack.iter().rposition(|(open, _)| open == name) {
+                                stack.truncate(at);
+                            }
                         }
                     } else if !VOID.contains(&name) {
                         let attrs = &lower[name_at + name_len..j];
@@ -2130,7 +2151,9 @@ fn strip_struck(note: &str) -> String {
 /// nothing (a `hidden` attribute, invisibility styling
 /// such as `display:none` or zero `opacity`, or a
 /// script/style/
-/// template/title body), a closed details element's
+/// template/title body, or a code/pre/textarea/xmp/
+/// listing/plaintext literal body, ADR-284), a closed
+/// details element's
 /// body beyond its summary, a closed dialog element's
 /// whole body, and an image's alt text.
 /// None of that text is rendered,
@@ -2256,6 +2279,10 @@ fn strip_markup_internals(note: &str) -> String {
     /// nested elements of the same name. An unclosed hidden
     /// element hides to the end of the note, fail-closed.
     fn hidden_body_end(chars: &[char], name: &str, from: usize) -> usize {
+        // `<plaintext>` has no closing tag (ADR-284).
+        if name == "plaintext" {
+            return chars.len();
+        }
         let name_chars: Vec<char> = name.chars().collect();
         let mut depth = 1usize;
         let mut i = from;
