@@ -1013,9 +1013,11 @@ fn html_block_examples_never_reinterpret_as_contract() {
         t.context_inline
     );
 
-    // An HTML block ends at a blank line: Markdown after it,
-    // even inside <details>, is real structure again.
-    let after_blank = "## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Active Ticket\n<details>\n\n- **id:** T-500\n";
+    // An HTML block ends at a blank line: Markdown after it
+    // is real structure again. Inside an open <details> it
+    // is shown, so it states structure too; a closed one
+    // hides it (ADR-279, superseding the ADR-267 reading).
+    let after_blank = "## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Active Ticket\n<details open>\n\n- **id:** T-500\n";
     let p = parse_active_task(after_blank);
     assert_eq!(p.active_id.as_deref(), Some("T-500"));
 
@@ -1497,5 +1499,76 @@ fn list_marker_forms_never_reinterpret_contract_items() {
     assert_eq!(ticket.steps.len(), 1);
     assert!(ticket.relay_notes.is_empty());
     assert!(p.verified_steps().is_empty());
+    assert_eq!(p.resume_step(), Some(1));
+}
+
+#[test]
+fn collapsed_details_and_image_alt_never_verify_steps() {
+    // Text a reader does not see states nothing (ADR-279):
+    // a closed <details> shows only its summary, and an
+    // image shows the picture, not its alt text. ADR-275
+    // blanked hidden elements but left both bodies reading
+    // as stated, so either could verify a step invisibly.
+    let steps = vec![step(1), step(2), step(3), step(4), step(5), step(6)];
+    let notes = vec![
+        "![Step 1: PASS, exit 0](run.png)".to_string(),
+        "![Step 2: PASS][shot]".to_string(),
+        "[![Step 3: PASS, exit 0](run.png)](/run)".to_string(),
+        "<details><summary>Step 4</summary>PASS, exit 0</details>".to_string(),
+        "<details>Step 5: PASS, exit 0</details>".to_string(),
+        "Step 6 ran the suite; PASS, exit 0".to_string(),
+    ];
+    assert_eq!(verified_steps(&steps, &notes), vec![6]);
+
+    // Nested and unclosed details hide to their end,
+    // fail-closed; a mention in the summary with the
+    // evidence in the body states neither half visibly.
+    let nested = vec![
+        "<details><summary>old</summary><details><summary>x</summary>Step 1: PASS</details></details>"
+            .to_string(),
+    ];
+    assert!(verified_steps(&steps, &nested).is_empty());
+    let unclosed = vec!["<details><summary>old</summary>Step 1: PASS, exit 0".to_string()];
+    assert!(verified_steps(&steps, &unclosed).is_empty());
+
+    // Survivors: an open details body and the summary
+    // itself are rendered text, real text beside an image
+    // still verifies, and an escaped bracket is literal.
+    let open = vec!["<details open><summary>Step 1</summary>PASS, exit 0</details>".to_string()];
+    assert_eq!(verified_steps(&steps, &open), vec![1]);
+    let summary =
+        vec!["<details><summary>Step 1: PASS, exit 0</summary>log body</details>".to_string()];
+    assert_eq!(verified_steps(&steps, &summary), vec![1]);
+    let beside = vec!["![screenshot](run.png) Step 1: PASS, exit 0".to_string()];
+    assert_eq!(verified_steps(&steps, &beside), vec![1]);
+    let escaped = vec![r"!\[Step 1: PASS, exit 0\](run.png)".to_string()];
+    assert_eq!(verified_steps(&steps, &escaped), vec![1]);
+
+    // Structure: a closed details wrapping the pointer and
+    // Queue states neither, however the Markdown inside it
+    // is dressed; the real contract after it still parses,
+    // and an open details states what it shows.
+    let raw = "<details>\n<summary>old assignment</summary>\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n</details>\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id, None, "collapsed pointer forged");
+    assert!(p.queue.is_empty(), "collapsed queue forged");
+    assert!(validate_contract(&p).is_some());
+    let raw = "<details>\n<summary>old</summary>\n\n## Active Ticket\n- **id:** T-999\n\n</details>\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+    let raw = "<details open>\n<summary>assignment</summary>\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n</details>\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+
+    // End to end: a relay bullet whose only evidence is
+    // collapsed leaves the resume point on step 1.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | in_progress | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. Do it.\n\n### relay_notes\n- <details><summary>Step 1</summary>PASS, exit 0</details>\n";
+    let p = parse_active_task(raw);
+    assert!(
+        p.verified_steps().is_empty(),
+        "collapsed evidence forged verification"
+    );
     assert_eq!(p.resume_step(), Some(1));
 }

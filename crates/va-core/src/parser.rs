@@ -620,6 +620,127 @@ fn mask_fenced(text: &str) -> String {
             HtmlEnd::CloseTag(close) => line.to_ascii_lowercase().contains(close.as_str()),
         }
     }
+    /// Track `<details>` elements on a line (ADR-279): the
+    /// stack holds whether each open element is closed
+    /// (no `open` attribute), because a closed element
+    /// shows only its summary and contract structure inside
+    /// it states nothing, however the Markdown there is
+    /// dressed. With `leading_only`, a tag counts only
+    /// where nothing but tags and whitespace precede it on
+    /// the line (at most three spaces of indent), so a
+    /// details element mentioned in prose or an indented
+    /// example opens no mask; while already masking, every
+    /// tag on the blanked line counts.
+    fn scan_details(line: &str, stack: &mut Vec<bool>, leading_only: bool) {
+        let lower = line.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut i = 0;
+        let mut leading = true;
+        while i < bytes.len() {
+            if bytes[i] != b'<' {
+                if !bytes[i].is_ascii_whitespace() {
+                    leading = false;
+                }
+                i += 1;
+                continue;
+            }
+            // A comment opener hides the rest of the line's
+            // tags from the rendered page.
+            if lower[i..].starts_with("<!--") {
+                return;
+            }
+            let closing = bytes.get(i + 1) == Some(&b'/');
+            let name_at = i + 1 + usize::from(closing);
+            let name_len = bytes[name_at..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
+                .count();
+            let name = &lower[name_at..name_at + name_len];
+            // The tag ends at the first unquoted `>`.
+            let mut quote: Option<u8> = None;
+            let mut j = name_at + name_len;
+            while j < bytes.len() {
+                match quote {
+                    Some(q) if bytes[j] == q => quote = None,
+                    Some(_) => {}
+                    None if bytes[j] == b'"' || bytes[j] == b'\'' => quote = Some(bytes[j]),
+                    None if bytes[j] == b'>' => break,
+                    None => {}
+                }
+                j += 1;
+            }
+            let tag_end = (j + 1).min(bytes.len());
+            let boundary = bytes
+                .get(name_at + name_len)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
+            if name == "details" && boundary && j < bytes.len() {
+                let indent = line.len() - line.trim_start_matches(' ').len();
+                if (!leading_only || (leading && indent <= 3)) && !in_code_span(line, i) {
+                    if closing {
+                        stack.pop();
+                    } else {
+                        let attrs = &lower[name_at + name_len..j];
+                        stack.push(!has_open_attribute(attrs));
+                    }
+                }
+            }
+            i = tag_end.max(i + 1);
+        }
+    }
+    /// Is `i` inside an inline code span on this line? A
+    /// quoted `<details>` example opens no element.
+    fn in_code_span(line: &str, i: usize) -> bool {
+        line[..i].matches('`').count() % 2 == 1
+    }
+    /// Does this attribute text carry the boolean `open`
+    /// attribute (present opens, whatever its value)?
+    /// `data-open` and the word inside another value do not.
+    fn has_open_attribute(attrs: &str) -> bool {
+        let bytes = attrs.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(bytes[i], b'-' | b'_' | b':' | b'.'))
+            {
+                i += 1;
+            }
+            if start == i {
+                i += 1;
+                continue;
+            }
+            let name = &attrs[start..i];
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != q {
+                        i += 1;
+                    }
+                    i = (i + 1).min(bytes.len());
+                } else {
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                }
+            }
+            if name == "open" {
+                return true;
+            }
+        }
+        false
+    }
     fn blank(out: &mut String, span: &str) {
         for byte in span.bytes() {
             out.push(if byte == b'\n' { '\n' } else { ' ' });
@@ -633,6 +754,8 @@ fn mask_fenced(text: &str) -> String {
     // Whether the previous line was prose a tag would be
     // inline in (not blank, heading, list, or table line).
     let mut paragraph_open = false;
+    // Open `<details>` elements, closed or not (ADR-279).
+    let mut details: Vec<bool> = Vec::new();
     for line in text.split_inclusive('\n') {
         let body = line.strip_suffix('\n').unwrap_or(line);
         if let Some((marker, len)) = open {
@@ -640,6 +763,20 @@ fn mask_fenced(text: &str) -> String {
                 if close_marker == marker && close_len >= len && tail.trim().is_empty() {
                     open = None;
                 }
+            }
+            blank(&mut out, line);
+            prev_is_list = false;
+            paragraph_open = false;
+            continue;
+        }
+        if details.iter().any(|closed| *closed) {
+            // Inside a closed details element only the
+            // summary shows; every line states no structure
+            // until the element closes (ADR-279). An
+            // unclosed element masks to the end, fail-closed.
+            scan_details(body, &mut details, false);
+            if matches!(in_html, Some(HtmlEnd::BlankLine)) && body.trim().is_empty() {
+                in_html = None;
             }
             blank(&mut out, line);
             prev_is_list = false;
@@ -655,6 +792,7 @@ fn mask_fenced(text: &str) -> String {
                 continue;
             }
             let ends = html_block_ends(end, body);
+            scan_details(body, &mut details, true);
             blank(&mut out, line);
             if ends {
                 in_html = None;
@@ -664,6 +802,13 @@ fn mask_fenced(text: &str) -> String {
             continue;
         }
         if !in_comment {
+            scan_details(body, &mut details, true);
+            if details.iter().any(|closed| *closed) {
+                blank(&mut out, line);
+                prev_is_list = false;
+                paragraph_open = false;
+                continue;
+            }
             if let Some(end) = html_block_start(body, paragraph_open) {
                 let ends = html_block_ends(&end, body);
                 blank(&mut out, line);
@@ -1742,13 +1887,15 @@ fn strip_struck(note: &str) -> String {
     out.into_iter().collect()
 }
 
-/// Blank markup internals (ADR-273, ADR-275): link
+/// Blank markup internals (ADR-273, ADR-275, ADR-279): link
 /// destinations and titles, reference labels and
 /// definitions, HTML tags with their attributes, HTML
 /// comments, and the body of an element that renders
 /// nothing (a `hidden` attribute, `display:none` /
 /// `visibility:hidden` styling, or a script/style/
-/// template/title body). None of that text is rendered,
+/// template/title body), a closed details element's
+/// body beyond its summary, and an image's alt text.
+/// None of that text is rendered,
 /// so evidence hiding in `[Step 1](/pass)`, a link title,
 /// `<span title="PASS">`, or `<span hidden>Step 1: PASS`
 /// states nothing; the link text and visible HTML inner
@@ -1758,6 +1905,11 @@ fn strip_struck(note: &str) -> String {
 fn strip_markup_internals(note: &str) -> String {
     fn escaped(chars: &[char], i: usize) -> bool {
         chars[..i].iter().rev().take_while(|c| **c == '\\').count() % 2 == 1
+    }
+    /// Is the `[` at `i` an image's alt-text bracket: an
+    /// unescaped `!` directly before it (ADR-279)?
+    fn is_image(chars: &[char], i: usize) -> bool {
+        i > 0 && chars[i - 1] == '!' && !escaped(chars, i - 1)
     }
     fn blank(out: &mut [char], from: usize, to: usize) {
         for slot in &mut out[from..to] {
@@ -1879,6 +2031,104 @@ fn strip_markup_internals(note: &str) -> String {
         }
         false
     }
+    /// Does this opening tag carry the boolean `open`
+    /// attribute (ADR-279)? Present opens a details
+    /// element whatever its value; `data-open` and the
+    /// word inside another attribute's value do not.
+    fn has_open_attr(attrs: &[char]) -> bool {
+        let mut i = 0;
+        while i < attrs.len() {
+            while i < attrs.len() && (attrs[i].is_whitespace() || attrs[i] == '/') {
+                i += 1;
+            }
+            let start = i;
+            while i < attrs.len()
+                && (attrs[i].is_ascii_alphanumeric() || matches!(attrs[i], '-' | '_' | ':' | '.'))
+            {
+                i += 1;
+            }
+            if start == i {
+                i += 1;
+                continue;
+            }
+            let attr: String = attrs[start..i].iter().collect();
+            while i < attrs.len() && attrs[i].is_whitespace() {
+                i += 1;
+            }
+            if i < attrs.len() && attrs[i] == '=' {
+                i += 1;
+                while i < attrs.len() && attrs[i].is_whitespace() {
+                    i += 1;
+                }
+                if i < attrs.len() && (attrs[i] == '"' || attrs[i] == '\'') {
+                    let quote = attrs[i];
+                    i += 1;
+                    while i < attrs.len() && attrs[i] != quote {
+                        i += 1;
+                    }
+                    i = (i + 1).min(attrs.len());
+                } else {
+                    while i < attrs.len() && !attrs[i].is_whitespace() {
+                        i += 1;
+                    }
+                }
+            }
+            if attr == "open" {
+                return true;
+            }
+        }
+        false
+    }
+    /// The rendered summary text inside a closed details
+    /// body (ADR-279): the first `<summary>` that is not
+    /// itself hidden and does not belong to a nested
+    /// element, with its own markup internals blanked.
+    /// `None` when the element shows only the default
+    /// label. Returns the char range and its stripped text.
+    fn summary_text(chars: &[char], from: usize, to: usize) -> Option<(usize, usize, String)> {
+        let mut i = from;
+        while i < to {
+            if chars[i] == '<' && !escaped(chars, i) {
+                let closing = chars.get(i + 1) == Some(&'/');
+                let name_at = i + 1 + usize::from(closing);
+                let mut j = name_at;
+                while chars
+                    .get(j)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '-')
+                {
+                    j += 1;
+                }
+                let name: String = chars[name_at..j].iter().collect();
+                let boundary = chars
+                    .get(j)
+                    .is_some_and(|c| c.is_whitespace() || *c == '>' || *c == '/');
+                if boundary && name == "details" && !closing {
+                    return None;
+                }
+                if boundary && name == "summary" && !closing {
+                    let end = tag_end(chars, i)?;
+                    if hides_body(&name, &chars[j..end - 1]) {
+                        return None;
+                    }
+                    let mut k = end;
+                    while k < to {
+                        if chars[k..].starts_with(&['<', '/', 's', 'u', 'm', 'm', 'a', 'r', 'y'])
+                            && chars
+                                .get(k + 9)
+                                .is_some_and(|c| c.is_whitespace() || *c == '>' || *c == '/')
+                        {
+                            let inner: String = chars[end..k].iter().collect();
+                            return Some((end, k, strip_markup_internals(&inner)));
+                        }
+                        k += 1;
+                    }
+                    return None;
+                }
+            }
+            i += 1;
+        }
+        None
+    }
     /// Index just past the close tag matching the hidden
     /// element `name` whose body starts at `from`, counting
     /// nested elements of the same name. An unclosed hidden
@@ -1985,6 +2235,27 @@ fn strip_markup_internals(note: &str) -> String {
                             | "track"
                             | "wbr"
                     );
+                    if !closing
+                        && name == "details"
+                        && !hides_body(&name, &chars[j..end - 1])
+                        && !has_open_attr(&chars[j..end - 1])
+                    {
+                        // A closed details element shows only
+                        // its summary (ADR-279): blank the
+                        // whole element, then restore the
+                        // rendered summary text. An unclosed
+                        // element hides to the end, fail-closed.
+                        let body_end = hidden_body_end(&chars, &name, end);
+                        let summary = summary_text(&chars, end, body_end);
+                        blank(&mut out, i, body_end);
+                        if let Some((start, stop, text)) = summary {
+                            for (slot, c) in out[start..stop].iter_mut().zip(text.chars()) {
+                                *slot = c;
+                            }
+                        }
+                        i = body_end;
+                        continue;
+                    }
                     let end = if !closing
                         && !void
                         && chars[end - 2] != '/'
@@ -2042,18 +2313,30 @@ fn strip_markup_internals(note: &str) -> String {
                             k += 1;
                         }
                         if let Some(end) = close {
-                            out[i] = ' ';
-                            blank(&mut out, text_end - 1, end);
-                            i += 1;
+                            if is_image(&chars, i) {
+                                // An image shows the picture,
+                                // not its alt text (ADR-279).
+                                blank(&mut out, i - 1, end);
+                                i = end;
+                            } else {
+                                out[i] = ' ';
+                                blank(&mut out, text_end - 1, end);
+                                i += 1;
+                            }
                             continue;
                         }
                     }
                     // Reference link: the label is not rendered.
                     Some('[') => {
                         if let Some(label_end) = bracket_end(&chars, text_end) {
-                            out[i] = ' ';
-                            blank(&mut out, text_end - 1, label_end);
-                            i += 1;
+                            if is_image(&chars, i) {
+                                blank(&mut out, i - 1, label_end);
+                                i = label_end;
+                            } else {
+                                out[i] = ' ';
+                                blank(&mut out, text_end - 1, label_end);
+                                i += 1;
+                            }
                             continue;
                         }
                     }
