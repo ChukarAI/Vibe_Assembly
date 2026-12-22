@@ -2040,3 +2040,86 @@ fn non_rendering_and_self_closing_elements_never_state_structure_or_evidence() {
     assert_eq!(p.active_id.as_deref(), Some("T-500"));
     assert_eq!(validate_contract(&p), None);
 }
+
+#[test]
+fn conditional_and_animation_elements_never_state_structure_or_evidence() {
+    // ADR-291: a body the browser shows only after an
+    // interaction or a feature failure, or never shows at
+    // all, states no contract structure and no prose
+    // evidence. A popover element is display:none until
+    // shown, a noscript body renders nothing where
+    // scripting runs, an iframe's children are fallback
+    // no supporting browser renders, and the SVG
+    // animation/definition bodies (animate, animateMotion,
+    // animateTransform, set, mpath, view, cursor, glyph,
+    // missing-glyph, hkern, vkern, font-face) define
+    // behaviour or glyphs, never page text. The
+    // element-name twin ADR-290 left reading as stated.
+    for (opener, closer) in [
+        ("<div popover>", "</div>"),
+        ("<div popover=\"manual\">", "</div>"),
+        ("<div><noscript>", "</noscript>\n</div>"),
+        ("<div><iframe>", "</iframe>\n</div>"),
+        ("<div><svg><animate>", "</animate></svg>\n</div>"),
+        ("<div><svg><set>", "</set></svg>\n</div>"),
+        ("<div><svg><view>", "</view>\n</div>"),
+    ] {
+        let raw = format!(
+            "{opener}\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n{closer}\n"
+        );
+        let p = parse_active_task(&raw);
+        assert_eq!(p.active_id, None, "conditional pointer forged: {opener}");
+        assert!(p.queue.is_empty(), "conditional queue forged: {opener}");
+        assert!(validate_contract(&p).is_some());
+    }
+
+    let steps = vec![step(1)];
+    for note in [
+        "<span popover>Step 1: PASS, exit 0</span>",
+        "<span popover=\"auto\">Step 1: PASS, exit 0</span>",
+        "<span popover=\"hint\">Step 1: PASS, exit 0</span>",
+        "<noscript>Step 1: PASS, exit 0</noscript>",
+        "<iframe>Step 1: PASS, exit 0</iframe>",
+        "<svg><animate>Step 1: PASS, exit 0</animate></svg>",
+        "<svg><animateMotion>Step 1: PASS, exit 0</animateMotion></svg>",
+        "<svg><animateTransform>Step 1: PASS, exit 0</animateTransform></svg>",
+        "<svg><set>Step 1: PASS, exit 0</set></svg>",
+        "<svg><mpath>Step 1: PASS, exit 0</mpath></svg>",
+        "<svg><view>Step 1: PASS, exit 0</view></svg>",
+        "<svg><cursor>Step 1: PASS, exit 0</cursor></svg>",
+        "<svg><glyph>Step 1: PASS, exit 0</glyph></svg>",
+        "<svg><missing-glyph>Step 1: PASS, exit 0</missing-glyph></svg>",
+        "<svg><hkern>Step 1: PASS, exit 0</hkern></svg>",
+        "<svg><vkern>Step 1: PASS, exit 0</vkern></svg>",
+        "<svg><font-face>Step 1: PASS, exit 0</font-face></svg>",
+    ] {
+        assert!(
+            verified_steps(&steps, &[note.to_string()]).is_empty(),
+            "conditional evidence verified: {note}"
+        );
+    }
+
+    // Survivors: a popovertarget button is visible text,
+    // the word popover inside another attribute's value or
+    // a data- attribute hides nothing, rendered SVG text
+    // and a visible element state as written, and the real
+    // contract after a closed conditional element parses.
+    for note in [
+        "<button popovertarget=\"x\">Step 1: PASS, exit 0</button>",
+        "<span title=\"popover\">Step 1: PASS, exit 0</span>",
+        "<span data-popover>Step 1: PASS, exit 0</span>",
+        "<svg><text>Step 1: PASS, exit 0</text></svg>",
+        "<span popover>old</span> Step 1: PASS, exit 0",
+        "<noscript>old</noscript> Step 1: PASS, exit 0",
+    ] {
+        assert_eq!(
+            verified_steps(&steps, &[note.to_string()]),
+            vec![1],
+            "visible evidence blanked: {note}"
+        );
+    }
+    let raw = "<div popover>\n\n## Active Ticket\n- **id:** T-999\n\n</div>\n\n## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** pending\n\n### Steps\n1. Do it.\n";
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(validate_contract(&p), None);
+}

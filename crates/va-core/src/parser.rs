@@ -417,10 +417,18 @@ fn normalize(raw: &str) -> String {
 /// code/pre/textarea/xmp/listing/plaintext body is
 /// literal text stating no structure and no prose
 /// evidence (ADR-284, the HTML spelling of the fenced
-/// and code-span example),
+/// and code-span example), a noscript body renders
+/// nothing where scripting runs, an iframe's children
+/// are fallback no supporting browser renders, and the
+/// SVG animation/definition bodies (animate, set,
+/// mpath, view, cursor, glyph, kerning, font-face,
+/// altGlyphDef, color-profile) define behaviour or
+/// glyphs, never page text (ADR-291),
 /// and so does any element carrying the boolean
 /// `hidden` attribute (present hides, whatever its
-/// value) or an inline style that renders nothing:
+/// value), a `popover` attribute (the UA stylesheet
+/// keeps a popover display:none until it is shown,
+/// ADR-291), or an inline style that renders nothing:
 /// `display:none`, `visibility:hidden`,
 /// `content-visibility:hidden`, zero `opacity` or
 /// `font-size`, or a transparent `color` (ADR-281), and
@@ -471,6 +479,35 @@ fn tag_hides_body(name: &str, attrs: &str) -> bool {
             | "filter"
             | "lineargradient"
             | "radialgradient"
+            // ADR-291: bodies shown only after an
+            // interaction or a feature failure, or never:
+            // noscript where scripting runs, iframe
+            // fallback children, and the SVG
+            // animation/definition bodies (names arrive
+            // lowered, so animateMotion and
+            // animateTransform state in their lowered
+            // spelling).
+            | "noscript"
+            | "iframe"
+            | "animate"
+            | "animatemotion"
+            | "animatetransform"
+            | "set"
+            | "mpath"
+            | "view"
+            | "cursor"
+            | "glyph"
+            | "missing-glyph"
+            | "hkern"
+            | "vkern"
+            | "font-face"
+            | "font-face-src"
+            | "font-face-uri"
+            | "font-face-format"
+            | "font-face-name"
+            | "altglyphdef"
+            | "altglyphitem"
+            | "color-profile"
     ) {
         return true;
     }
@@ -516,7 +553,7 @@ fn tag_hides_body(name: &str, attrs: &str) -> bool {
                 value = attrs[value_start..i].iter().collect();
             }
         }
-        if attr == "hidden" {
+        if attr == "hidden" || attr == "popover" {
             return true;
         }
         if attr == "style" {
