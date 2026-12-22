@@ -407,7 +407,15 @@ pub fn parse_worker_announcement(
         return None;
     }
     if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(raw) {
+        // ADR-260: fields are read case-insensitively, so a
+        // case-variant repeat (`Port` beside `port`) collapsed
+        // last-wins past the exact-key scanner; an ambiguous
+        // announcement is no announcement.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (key, value) in obj {
+            if !seen.insert(key.to_ascii_lowercase()) {
+                return None;
+            }
             match key.as_str() {
                 "models" => match value {
                     serde_json::Value::Array(list) => {
@@ -432,11 +440,19 @@ pub fn parse_worker_announcement(
             }
         }
     } else {
+        // ADR-260: the key=value reading last-wins a repeated
+        // field, so a victim host/port stated first and the
+        // probe target second aimed discovery at the second
+        // address (the ADR-250 shape in the other reading).
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for pair in raw.split(['\n', ';', '&']) {
             let Some((key, value)) = pair.split_once('=') else {
                 continue;
             };
             let key = key.trim().to_ascii_lowercase();
+            if !key.is_empty() && !seen.insert(key.clone()) {
+                return None;
+            }
             let value = value.trim().to_string();
             if key == "models" {
                 models.extend(value.split(',').map(|m| m.trim().to_string()));
@@ -1007,6 +1023,33 @@ mod tests {
         assert!(parse_worker_announcement("host=1.2.3.4;port=abc", None).is_none());
         assert!(parse_worker_announcement("", None).is_none());
         assert!(parse_worker_announcement("not an announcement", None).is_none());
+    }
+
+    #[test]
+    fn duplicate_announcement_fields_fail_closed() {
+        // ADR-260: the key=value reading last-wins a repeated
+        // field, so an unauthenticated announcement stating a
+        // victim host/port first and the probe target second
+        // aimed discovery at the second address; case variants
+        // collapsed the same way in both readings.
+        for payload in [
+            "host=10.0.0.1;host=10.0.0.2;port=20129",
+            "host=10.0.0.1;port=1111;port=20129",
+            "host=10.0.0.1;port=1111;PORT=20129",
+            "host=10.0.0.1;port=20129;models=a;models=b",
+            "host=10.0.0.1;port=20129;backend=cpu;backend=cuda",
+            r#"{"host":"10.0.0.1","Host":"10.0.0.2","port":20129}"#,
+            r#"{"host":"10.0.0.1","port":1111,"Port":20129}"#,
+            r#"{"host":"10.0.0.1","port":20129,"models":["a"],"Models":"b"}"#,
+        ] {
+            assert!(
+                parse_worker_announcement(payload, None).is_none(),
+                "{payload} must refuse"
+            );
+        }
+        // Single statements still parse in both readings.
+        assert!(parse_worker_announcement("host=10.0.0.1;port=20129", None).is_some());
+        assert!(parse_worker_announcement(r#"{"host":"10.0.0.1","port":20129}"#, None).is_some());
     }
 
     #[test]

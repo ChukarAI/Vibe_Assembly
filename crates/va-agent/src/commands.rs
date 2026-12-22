@@ -235,7 +235,18 @@ fn parse_role_models(
         if model_id.trim().is_empty() {
             return Err(format!("empty model in --role-model `{item}`"));
         }
-        overrides.insert(role.as_str().to_string(), RoleModel::new(model_id.trim()));
+        // ADR-260: a repeated role last-wins, silently
+        // dropping the first model stated (case and
+        // legacy-alias spellings canonicalise to one role).
+        if overrides
+            .insert(role.as_str().to_string(), RoleModel::new(model_id.trim()))
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate --role-model for role `{}`; send each role once",
+                role.as_str()
+            ));
+        }
     }
     Ok(overrides)
 }
@@ -3889,6 +3900,25 @@ mod tests {
     use va_harness::session::Session;
 
     use crate::TEST_RUN_GUARD as RUN_GUARD;
+
+    #[test]
+    fn duplicate_role_model_flags_fail_closed() {
+        // ADR-260: a repeated --role-model for one role
+        // last-wins, silently dropping the first model stated
+        // (case and legacy-alias spellings included).
+        for flags in [
+            vec!["boss=model-a".to_string(), "boss=model-b".to_string()],
+            vec!["boss=model-a".to_string(), "BOSS=model-b".to_string()],
+            vec!["agent=model-a".to_string(), "hermes=model-b".to_string()],
+        ] {
+            let error = parse_role_models(&flags).unwrap_err();
+            assert!(error.contains("duplicate"), "{flags:?}: {error}");
+        }
+        let ok =
+            parse_role_models(&["boss=model-a".to_string(), "code=model-b".to_string()]).unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok["boss"].model, "model-a");
+    }
 
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("va-auto-resume-test-{tag}"));
