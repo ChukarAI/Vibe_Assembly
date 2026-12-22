@@ -107,6 +107,38 @@ impl ActiveTask {
 /// never match `## Queueing`, and a marker mentioned inline in
 /// prose is not a section.
 fn between<'a>(text: &'a str, start_marker: &str, end_marker: Option<&str>) -> Option<&'a str> {
+    let (start, end) = between_span(text, start_marker, end_marker)?;
+    Some(&text[start..end])
+}
+
+/// Byte range `between` returns, so a caller holding a
+/// same-length masked twin (ADR-263) can slice the original
+/// text at the structurally-read span.
+fn between_span(
+    text: &str,
+    start_marker: &str,
+    end_marker: Option<&str>,
+) -> Option<(usize, usize)> {
+    between_span_trim(text, start_marker, end_marker, true)
+}
+
+/// Untrimmed span: a masked fence at either edge of the
+/// section is spaces in the twin, so trimming there would
+/// cut the original's fenced content (ADR-263).
+fn between_span_untrimmed(
+    text: &str,
+    start_marker: &str,
+    end_marker: Option<&str>,
+) -> Option<(usize, usize)> {
+    between_span_trim(text, start_marker, end_marker, false)
+}
+
+fn between_span_trim(
+    text: &str,
+    start_marker: &str,
+    end_marker: Option<&str>,
+    trim: bool,
+) -> Option<(usize, usize)> {
     let mut search_from = 0usize;
     let i = loop {
         let found = text[search_from..].find(start_marker)? + search_from;
@@ -119,14 +151,21 @@ fn between<'a>(text: &'a str, start_marker: &str, end_marker: Option<&str>) -> O
         }
         search_from = found + start_marker.len();
     };
-    let rest = &text[i + start_marker.len()..];
-    match end_marker {
-        None => Some(rest.trim()),
+    let rest_start = i + start_marker.len();
+    let rest = &text[rest_start..];
+    let raw = match end_marker {
+        None => rest,
         Some(end) => match rest.find(end) {
-            Some(j) => Some(rest[..j].trim()),
-            None => Some(rest.trim()),
+            Some(j) => &rest[..j],
+            None => rest,
         },
+    };
+    if !trim {
+        return Some((rest_start, rest_start + raw.len()));
     }
+    let trimmed = raw.trim();
+    let start = rest_start + (raw.len() - raw.trim_start().len());
+    Some((start, start + trimmed.len()))
 }
 
 /// Parse a `- **field:** value` line, case-insensitively.
@@ -161,6 +200,73 @@ fn normalize(raw: &str) -> String {
     raw.trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n")
+}
+
+/// Blank every fenced code block (delimiters included) to
+/// spaces, preserving byte length and line structure
+/// (ADR-263): example text inside a fence is content, never
+/// contract structure, so a fenced `## Active Ticket` or
+/// relay-notes example cannot forge the pointer or step
+/// evidence. Structural parsing reads the masked twin;
+/// prose that is content (`context_inline`, log bodies) is
+/// sliced from the original at the same offsets. A fence is
+/// a line whose first non-space run (at most three leading
+/// spaces) is 3+ backticks or tildes; it closes on a run of
+/// the same character at least as long with nothing after
+/// it but spaces. An unterminated fence masks to the end:
+/// everything after it is code, fail-closed.
+fn mask_fenced(text: &str) -> String {
+    fn fence_run(line: &str) -> Option<(u8, usize, &str)> {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent > 3 {
+            return None;
+        }
+        let rest = &line[indent..];
+        let marker = *rest.as_bytes().first()?;
+        if marker != b'`' && marker != b'~' {
+            return None;
+        }
+        let run = rest.bytes().take_while(|b| *b == marker).count();
+        if run < 3 {
+            return None;
+        }
+        Some((marker, run, &rest[run..]))
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut open: Option<(u8, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let masked = match open {
+            Some((marker, len)) => {
+                if let Some((close_marker, close_len, tail)) = fence_run(body) {
+                    if close_marker == marker && close_len >= len && tail.trim().is_empty() {
+                        open = None;
+                    }
+                }
+                true
+            }
+            None => match fence_run(body) {
+                // A backtick fence's info string may not itself
+                // contain backticks (that line is prose with
+                // inline code, not a fence opening).
+                Some((b'`', _, info)) if info.contains('`') => false,
+                Some((marker, len, _)) => {
+                    open = Some((marker, len));
+                    true
+                }
+                None => false,
+            },
+        };
+        if masked {
+            for byte in line.bytes() {
+                out.push(if byte == b'\n' { '\n' } else { ' ' });
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    debug_assert_eq!(out.len(), text.len());
+    out
 }
 
 /// A ticket id is `PREFIX-NNN` - an uppercase alphanumeric/hyphen prefix ending
@@ -328,7 +434,11 @@ fn note_duplicate(ambiguities: &mut Vec<String>, label: &str, count: usize) {
 }
 
 pub fn parse_active_task(raw: &str) -> ActiveTask {
-    let text = normalize(raw);
+    // ADR-263: structure is read from the fence-masked twin;
+    // `original` is kept only to slice content prose
+    // (context_inline) verbatim at the same offsets.
+    let original = normalize(raw);
+    let text = mask_fenced(&original);
     let queue_section = between(&text, "## Queue", Some("\n## ")).unwrap_or("");
     let queue = parse_queue_rows(queue_section);
 
@@ -347,7 +457,11 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
     let mut active = None;
     if let Some(id) = active_id.as_deref() {
         if id != "none" {
-            if let Some(sec) = between(&text, &format!("## Ticket {id}"), Some("\n## ")) {
+            if let Some((sec_start, sec_end)) =
+                between_span(&text, &format!("## Ticket {id}"), Some("\n## "))
+            {
+                let sec = &text[sec_start..sec_end];
+                let sec_original = &original[sec_start..sec_end];
                 let meta = between(sec, "### Meta", Some("\n### ")).unwrap_or("");
                 let title = queue
                     .iter()
@@ -418,9 +532,16 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
                     status: field(meta, "status"),
                     effort: field(meta, "effort"),
                     files_allowed,
-                    context_inline: between(sec, "### context_inline", Some("\n### "))
-                        .unwrap_or("")
-                        .to_string(),
+                    // Content, not structure: sliced from the
+                    // original so a fenced example inside the
+                    // context survives verbatim (ADR-263).
+                    context_inline: between_span_untrimmed(
+                        sec,
+                        "### context_inline",
+                        Some("\n### "),
+                    )
+                    .map(|(start, end)| sec_original[start..end].trim().to_string())
+                    .unwrap_or_default(),
                     steps: parse_steps(between(sec, "### Steps", Some("\n### ")).unwrap_or("")),
                     done_when: bullets(between(sec, "### done_when", Some("\n### ")).unwrap_or("")),
                     stop_when: bullets(between(sec, "### stop_when", Some("\n### ")).unwrap_or("")),
@@ -576,7 +697,8 @@ impl StateFile {
 }
 
 pub fn parse_state_file(raw: &str) -> StateFile {
-    let text = normalize(raw);
+    // ADR-263: a fenced title/field example is content.
+    let text = mask_fenced(&normalize(raw));
     let title = text
         .lines()
         .find_map(|l| l.strip_prefix("# "))
@@ -613,10 +735,16 @@ pub struct LogEntry {
 }
 
 pub fn parse_log_entries(raw: &str) -> Vec<LogEntry> {
-    let text = normalize(raw);
+    // ADR-263: headings are detected on the fence-masked
+    // twin (a fenced example heading splits nothing); body
+    // lines come from the original, example included.
+    let original = normalize(raw);
+    let masked = mask_fenced(&original);
     let mut out: Vec<LogEntry> = Vec::new();
-    for line in text.lines() {
-        if let Some(heading) = line.strip_prefix("## ") {
+    for (line, masked_line) in original.lines().zip(masked.lines()) {
+        // Only an unfenced heading splits entries; a fenced
+        // one falls through to the body below.
+        if let Some(heading) = masked_line.strip_prefix("## ") {
             let heading = heading.trim();
             // Expected shape: `KB-001 - title` or `[ADR-008] title`.
             let (id, title) = if let Some(rest) = heading.strip_prefix('[') {
