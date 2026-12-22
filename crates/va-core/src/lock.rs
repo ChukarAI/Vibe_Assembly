@@ -926,7 +926,7 @@ mod tests {
         .is_ok());
         fs::write(
             &knowledge,
-            r#"{"classes":{"fast":"f"},"mode_requirements":{"chat":{"primary_class":"fast","fallback_classes":[]}},"models":[]}"#,
+            r#"{"classes":{"fast":"f","reasoner":"r","coder":"c","flagship":"g","workhorse":"w"},"mode_requirements":{"chat":{"primary_class":"fast","fallback_classes":[]}},"models":[]}"#,
         )
         .unwrap();
         assert!(crate::allocator::load_knowledge(&knowledge).is_ok());

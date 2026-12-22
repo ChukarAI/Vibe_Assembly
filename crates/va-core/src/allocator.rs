@@ -127,6 +127,14 @@ pub fn load_knowledge(root: &Path) -> Result<ModelKnowledge, String> {
 }
 
 fn validate_knowledge(k: &mut ModelKnowledge) -> Result<(), String> {
+    // ADR-314: a version this allocator does not state is a
+    // table it cannot claim to have read.
+    if !matches!(k.version, None | Some(1)) {
+        return Err(format!(
+            "model knowledge version {:?} is not supported (expected 1)",
+            k.version
+        ));
+    }
     if k.classes.is_empty() {
         return Err("classes must not be empty".to_string());
     }
@@ -187,6 +195,13 @@ fn validate_knowledge(k: &mut ModelKnowledge) -> Result<(), String> {
         ));
     }
     let mut seen_names: Vec<String> = Vec::new();
+    // ADR-314: an alias claiming another entry's name ties the
+    // longest match and lets table order decide the class.
+    let name_owners: Vec<(String, String)> = k
+        .models
+        .iter()
+        .map(|m| (normalize_name(&m.name), m.name.clone()))
+        .collect();
     let mut seen_keys: Vec<(String, String)> = Vec::new();
     for model in &k.models {
         if model.name.trim().is_empty() || has_control(&model.name) {
@@ -242,6 +257,14 @@ fn validate_knowledge(k: &mut ModelKnowledge) -> Result<(), String> {
                     model.name
                 ));
             }
+            if let Some((_, owner)) = name_owners.iter().find(|(n, _)| *n == key) {
+                if owner != &model.name {
+                    return Err(format!(
+                        "alias {alias:?} is claimed by both {owner:?} (its name) and {:?}",
+                        model.name
+                    ));
+                }
+            }
             // The same alias claimed by two entries is ambiguous:
             // longest-match would silently pick the first.
             if let Some((_, owner)) = seen_keys.iter().find(|(k, _)| *k == key) {
@@ -254,6 +277,17 @@ fn validate_knowledge(k: &mut ModelKnowledge) -> Result<(), String> {
             } else {
                 seen_keys.push((key, model.name.clone()));
             }
+        }
+    }
+    // ADR-314: classify_model's heuristic fallback states one
+    // of these classes for every unknown model; a table that
+    // does not declare them would publish assignments in a
+    // class it never defined.
+    for class in ["reasoner", "coder", "fast", "flagship", "workhorse"] {
+        if !k.classes.contains_key(class) {
+            return Err(format!(
+                "classes does not declare heuristic class {class:?}; unknown models would be assigned to an undeclared class"
+            ));
         }
     }
     Ok(())
@@ -383,6 +417,16 @@ pub fn allocate(
         })
         .map(|m| classify_model(m.trim(), knowledge))
         .collect();
+    // ADR-314: `agent` and its legacy `hermes` spelling are
+    // one mode; locking both to different models states two
+    // answers, so the canonical lock wins named, never silently.
+    if let (Some(agent), Some(hermes)) = (locked.get("agent"), locked.get("hermes")) {
+        if agent != hermes {
+            warnings.push(format!(
+                "locks for agent and hermes (the same mode) disagree: agent lock \"{agent}\" wins, hermes lock \"{hermes}\" ignored."
+            ));
+        }
+    }
     for mode in locked.keys() {
         let canonical = if mode == "hermes" {
             "agent"
@@ -426,6 +470,14 @@ pub fn allocate(
             .or_else(|| (mode == "agent").then(|| locked.get("hermes")).flatten());
         if let Some(lock_target) = lock_target {
             if let Some(found) = classified.iter().find(|c| &c.raw == lock_target) {
+                // ADR-314: sharing is judged against the locks
+                // already placed, never against this lock itself.
+                if assignments.values().any(|a| a.model == found.raw) {
+                    warnings.push(format!(
+                        "lock for {mode} shares \"{}\" with another locked mode.",
+                        found.raw
+                    ));
+                }
                 assignments.insert(
                     mode.clone(),
                     ModeAssignment {
@@ -435,12 +487,6 @@ pub fn allocate(
                         locked: true,
                     },
                 );
-                if assignments.values().any(|a| a.model == found.raw) {
-                    warnings.push(format!(
-                        "lock for {mode} shares \"{}\" with another locked mode.",
-                        found.raw
-                    ));
-                }
                 used.insert(found.raw.clone());
             } else {
                 warnings.push(format!(
@@ -772,7 +818,7 @@ mod tests {
 
     #[test]
     fn load_knowledge_validates_the_table() {
-        let good = r#"{"classes":{"fast":"f"},"mode_requirements":{"chat":{"primary_class":"fast","fallback_classes":[]}},"models":[{"name":"M","aliases":["m1"],"class":"fast","context_tokens":128000}]}"#;
+        let good = r#"{"classes":{"fast":"f","reasoner":"r","coder":"c","flagship":"g","workhorse":"w"},"mode_requirements":{"chat":{"primary_class":"fast","fallback_classes":[]}},"models":[{"name":"M","aliases":["m1"],"class":"fast","context_tokens":128000}]}"#;
         let dir = write_knowledge("good", good);
         assert!(load_knowledge(&dir).is_ok());
         let _ = fs::remove_dir_all(&dir);
@@ -836,5 +882,74 @@ mod tests {
         assert_eq!(classify_model("gemini-2.5-flash", &kb).class, "fast");
         assert_eq!(classify_model("deepseek-r2", &kb).class, "reasoner");
         assert_eq!(classify_model("gpt-5-mini", &kb).class, "fast");
+    }
+
+    #[test]
+    fn allocator_lock_and_alias_incoherence_fails_closed() {
+        let kb = sample_knowledge();
+        // One lock shares with nobody: the share warning must
+        // not fire on the lock's own assignment.
+        let combo = vec!["custom-code-model".to_string(), "other".to_string()];
+        let mut locked = BTreeMap::new();
+        locked.insert("code".to_string(), "custom-code-model".to_string());
+        let r = allocate(&combo, &kb, &locked);
+        assert!(
+            !r.warnings.iter().any(|w| w.contains("shares")),
+            "{:?}",
+            r.warnings
+        );
+        // Two modes locking one model share exactly once.
+        locked.insert("debug".to_string(), "custom-code-model".to_string());
+        let r = allocate(&combo, &kb, &locked);
+        assert_eq!(
+            r.warnings.iter().filter(|w| w.contains("shares")).count(),
+            1,
+            "{:?}",
+            r.warnings
+        );
+        // `agent` and its legacy `hermes` spelling locking
+        // different models is ambiguous, never silent precedence.
+        let mut locked = BTreeMap::new();
+        locked.insert("agent".to_string(), "custom-code-model".to_string());
+        locked.insert("hermes".to_string(), "other".to_string());
+        let r = allocate(&combo, &kb, &locked);
+        assert_eq!(r.assignments["agent"].model, "custom-code-model");
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("hermes") && w.contains("agent")),
+            "{:?}",
+            r.warnings
+        );
+        // An alias claiming another entry's name makes the
+        // longest-match tie order-dependent; validation refuses.
+        let mut kb = sample_knowledge();
+        kb.models[1].aliases.push("DeepSeek R-series".to_string());
+        assert!(validate_knowledge(&mut kb)
+            .unwrap_err()
+            .contains("claimed by both"));
+        // An unknown knowledge version and a class table missing
+        // a heuristic class refuse instead of allocating on a
+        // misread table (unknown models would state a class the
+        // table never declared).
+        let mut kb = sample_knowledge();
+        kb.version = Some(999);
+        assert!(validate_knowledge(&mut kb).unwrap_err().contains("version"));
+        let mut kb = sample_knowledge();
+        kb.classes.remove("fast");
+        kb.mode_requirements.get_mut("chat").unwrap().primary_class = "workhorse".to_string();
+        for req in kb.mode_requirements.values_mut() {
+            req.fallback_classes
+                .retain(|c| c != "fast" && c != &req.primary_class);
+        }
+        kb.models.retain(|m| m.class != "fast");
+        assert!(validate_knowledge(&mut kb)
+            .unwrap_err()
+            .contains("heuristic"));
+        // Survivors: the honest table validates, an alias
+        // restating its own entry's name is unambiguous.
+        let mut kb = sample_knowledge();
+        kb.models[0].aliases.push("DeepSeek R-series".to_string());
+        assert!(validate_knowledge(&mut kb).is_ok());
     }
 }
