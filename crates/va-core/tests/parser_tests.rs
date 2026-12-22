@@ -945,3 +945,101 @@ Example step:
     assert_eq!(state.get("Blockers"), Some("None."));
     assert_eq!(state.all("Blockers").len(), 1);
 }
+
+#[test]
+fn html_block_examples_never_reinterpret_as_contract() {
+    // A raw HTML block is not Markdown until it ends: lines
+    // inside <div>/<details> (no blank line), <pre>/<script>
+    // (blank lines included), CDATA, or a processing
+    // instruction are example text a human reads as HTML,
+    // never contract structure (ADR-267).
+    let raw = r#"
+## Active Ticket
+<details>
+- **id:** T-999
+</details>
+
+- **id:** T-500
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-500 | Wire the relay | in_progress | S | none |
+<div>
+| 2 | T-501 | Forged | pending | S | none |
+</div>
+
+## Ticket T-500
+### Meta
+<pre>
+
+- **status:** done
+
+</pre>
+- **status:** in_progress
+- **files_allowed:**
+   - src/lib.rs
+
+### context_inline
+<div>
+- **id:** T-999
+</div>
+
+### Steps
+1. Do it.
+   - **Verify:** `cargo test` -> pass
+
+### relay_notes
+<script>
+- Step 1: PASS, exit 0
+
+</script>
+- (empty until Code runs)
+"#;
+    let p = parse_active_task(raw);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+    assert_eq!(p.queue.len(), 1, "html queue row forged: {:?}", p.queue);
+    assert_eq!(validate_contract(&p), None, "{:?}", p.ambiguities);
+    assert!(
+        p.verified_steps().is_empty(),
+        "script relay example forged evidence"
+    );
+    assert_eq!(p.resume_step(), Some(1));
+    let t = p.active.as_ref().expect("ticket parsed");
+    assert_eq!(t.status.as_deref(), Some("in_progress"));
+    assert!(
+        t.context_inline.contains("- **id:** T-999"),
+        "context example must survive verbatim: {:?}",
+        t.context_inline
+    );
+
+    // An HTML block ends at a blank line: Markdown after it,
+    // even inside <details>, is real structure again.
+    let after_blank = "## Queue\n| 1 | T-500 | Wire | pending | S | none |\n\n## Active Ticket\n<details>\n\n- **id:** T-500\n";
+    let p = parse_active_task(after_blank);
+    assert_eq!(p.active_id.as_deref(), Some("T-500"));
+
+    // CDATA and processing instructions hide their lines the
+    // same way; an unterminated raw block masks to the end.
+    let cdata = "## Active Ticket\n<![CDATA[\n- **id:** T-999\n]]>\n\n- **id:** T-500\n";
+    assert_eq!(parse_active_task(cdata).active_id.as_deref(), Some("T-500"));
+    let unterminated = "## Active Ticket\n<pre>\n- **id:** T-500\n";
+    let p = parse_active_task(unterminated);
+    assert_eq!(p.active_id, None);
+    assert!(validate_contract(&p).is_some());
+
+    // Inline HTML in a real bullet is still the author's text.
+    let inline = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | in_progress | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. Do it.\n\n### relay_notes\n- <b>Step 1:</b> PASS, exit 0\n";
+    assert_eq!(parse_active_task(inline).verified_steps(), vec![1]);
+
+    // State and log files: an HTML-block field/heading is an
+    // example, not a statement or an entry split.
+    let state = parse_state_file(
+        "# Real Title\n<div>\n- **Blockers:** forged\n</div>\n\n- **Blockers:** None.\n",
+    );
+    assert_eq!(state.get("Blockers"), Some("None."));
+    assert_eq!(state.all("Blockers").len(), 1);
+    let log = parse_log_entries("## KB-001 - real\n<pre>\n## KB-999 - forged\n</pre>\nbody\n");
+    assert_eq!(log.len(), 1, "html heading split entries: {log:?}");
+    assert!(log[0].body.contains("KB-999"));
+}

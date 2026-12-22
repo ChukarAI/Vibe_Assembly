@@ -202,14 +202,17 @@ fn normalize(raw: &str) -> String {
         .replace('\r', "\n")
 }
 
-/// Blank every fenced code block, HTML comment, and
-/// indented code example
+/// Blank every fenced code block, HTML comment, indented
+/// code example, and raw HTML block
 /// (delimiters included) to spaces, preserving byte length
-/// and line structure (ADR-263, ADR-265, ADR-266):
+/// and line structure (ADR-263, ADR-265, ADR-266, ADR-267):
 /// example text inside a fence, text a comment hides from
-/// the rendered page, and a four-space indented block are
+/// the rendered page, a four-space indented block, and
+/// lines inside a raw HTML block (Markdown resumes only
+/// where the block ends) are
 /// content, never contract structure, so a fenced,
-/// commented-out, or indented `## Active Ticket` or
+/// commented-out, indented, or HTML-wrapped
+/// `## Active Ticket` or
 /// relay-notes example cannot forge the pointer or step
 /// evidence. Structural parsing reads the masked twin;
 /// prose that is content (`context_inline`, log bodies) is
@@ -290,6 +293,137 @@ fn mask_fenced(text: &str) -> String {
                 !head.is_empty() && head.chars().all(|c| c.is_ascii_digit())
             })
     }
+    /// How a raw HTML block ends (ADR-267).
+    enum HtmlEnd {
+        BlankLine,
+        Marker(&'static str),
+        CloseTag(String),
+    }
+    const HTML_BLOCK_TAGS: &[&str] = &[
+        "address",
+        "article",
+        "aside",
+        "base",
+        "basefont",
+        "blockquote",
+        "body",
+        "caption",
+        "center",
+        "col",
+        "colgroup",
+        "dd",
+        "details",
+        "dialog",
+        "dir",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "frame",
+        "frameset",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "header",
+        "hr",
+        "html",
+        "iframe",
+        "legend",
+        "li",
+        "link",
+        "main",
+        "menu",
+        "menuitem",
+        "nav",
+        "noframes",
+        "ol",
+        "optgroup",
+        "option",
+        "p",
+        "param",
+        "search",
+        "section",
+        "summary",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "title",
+        "tr",
+        "track",
+        "ul",
+    ];
+    /// Is this line the start of a raw HTML block, and how
+    /// does it end? `paragraph_open` is whether the previous
+    /// line was prose a non-block tag would be inline in.
+    fn html_block_start(line: &str, paragraph_open: bool) -> Option<HtmlEnd> {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent > 3 {
+            return None;
+        }
+        let rest = line[indent..].strip_prefix('<')?;
+        if let Some(tail) = rest.strip_prefix('?') {
+            let _ = tail;
+            return Some(HtmlEnd::Marker("?>"));
+        }
+        if rest.starts_with("![CDATA[") {
+            return Some(HtmlEnd::Marker("]]>"));
+        }
+        if let Some(tail) = rest.strip_prefix('!') {
+            // A declaration; `<!--` is the comment state, not this.
+            if tail.starts_with(|c: char| c.is_ascii_uppercase()) {
+                return Some(HtmlEnd::Marker(">"));
+            }
+            return None;
+        }
+        let (closing, rest) = match rest.strip_prefix('/') {
+            Some(tail) => (true, tail),
+            None => (false, rest),
+        };
+        let name_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .count();
+        if name_len == 0 || !rest.as_bytes()[0].is_ascii_alphabetic() {
+            return None;
+        }
+        let name = rest[..name_len].to_ascii_lowercase();
+        let after = &rest[name_len..];
+        // The tag name must end at whitespace, `>`, `/>`, or
+        // end of line; `<div:x>` and kin are not tags here.
+        if !(after.is_empty() || after.starts_with([' ', '\t', '>']) || after.starts_with("/>")) {
+            return None;
+        }
+        if !closing && matches!(name.as_str(), "script" | "pre" | "style" | "textarea") {
+            return Some(HtmlEnd::CloseTag(format!("</{name}")));
+        }
+        if HTML_BLOCK_TAGS.contains(&name.as_str()) {
+            return Some(HtmlEnd::BlankLine);
+        }
+        // Any other tag starts a block only where no paragraph
+        // is open, and only as a complete tag on the line.
+        if !paragraph_open && after.contains('>') {
+            return Some(HtmlEnd::BlankLine);
+        }
+        None
+    }
+    fn html_block_ends(end: &HtmlEnd, line: &str) -> bool {
+        match end {
+            HtmlEnd::BlankLine => line.trim().is_empty(),
+            HtmlEnd::Marker(marker) => line.contains(marker),
+            HtmlEnd::CloseTag(close) => line.to_ascii_lowercase().contains(close.as_str()),
+        }
+    }
     fn blank(out: &mut String, span: &str) {
         for byte in span.bytes() {
             out.push(if byte == b'\n' { '\n' } else { ' ' });
@@ -298,7 +432,11 @@ fn mask_fenced(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut open: Option<(u8, usize)> = None;
     let mut in_comment = false;
+    let mut in_html: Option<HtmlEnd> = None;
     let mut prev_is_list = false;
+    // Whether the previous line was prose a tag would be
+    // inline in (not blank, heading, list, or table line).
+    let mut paragraph_open = false;
     for line in text.split_inclusive('\n') {
         let body = line.strip_suffix('\n').unwrap_or(line);
         if let Some((marker, len)) = open {
@@ -309,9 +447,37 @@ fn mask_fenced(text: &str) -> String {
             }
             blank(&mut out, line);
             prev_is_list = false;
+            paragraph_open = false;
+            continue;
+        }
+        if let Some(end) = &in_html {
+            if matches!(end, HtmlEnd::BlankLine) && body.trim().is_empty() {
+                in_html = None;
+                out.push_str(line);
+                prev_is_list = false;
+                paragraph_open = false;
+                continue;
+            }
+            let ends = html_block_ends(end, body);
+            blank(&mut out, line);
+            if ends {
+                in_html = None;
+            }
+            prev_is_list = false;
+            paragraph_open = false;
             continue;
         }
         if !in_comment {
+            if let Some(end) = html_block_start(body, paragraph_open) {
+                let ends = html_block_ends(&end, body);
+                blank(&mut out, line);
+                if !ends {
+                    in_html = Some(end);
+                }
+                prev_is_list = false;
+                paragraph_open = false;
+                continue;
+            }
             match fence_run(body) {
                 // A backtick fence's info string may not itself
                 // contain backticks (that line is prose with
@@ -321,6 +487,7 @@ fn mask_fenced(text: &str) -> String {
                     open = Some((marker, len));
                     blank(&mut out, line);
                     prev_is_list = false;
+                    paragraph_open = false;
                     continue;
                 }
                 None => {}
@@ -330,6 +497,7 @@ fn mask_fenced(text: &str) -> String {
                 // The block's own lines do not become the
                 // parent a following indented line nests under.
                 prev_is_list = false;
+                paragraph_open = false;
                 continue;
             }
         }
@@ -364,8 +532,13 @@ fn mask_fenced(text: &str) -> String {
                 }
             }
         }
-        if !body.trim().is_empty() {
+        if body.trim().is_empty() {
+            paragraph_open = false;
+        } else {
             prev_is_list = is_list_line(body);
+            let trimmed = body.trim_start();
+            paragraph_open =
+                !prev_is_list && !trimmed.starts_with('#') && !trimmed.starts_with('|');
         }
     }
     debug_assert_eq!(out.len(), text.len());
@@ -537,7 +710,7 @@ fn note_duplicate(ambiguities: &mut Vec<String>, label: &str, count: usize) {
 }
 
 pub fn parse_active_task(raw: &str) -> ActiveTask {
-    // ADR-263/265/266: structure is read from the masked twin;
+    // ADR-263/265/266/267: structure is read from the masked twin;
     // `original` is kept only to slice content prose
     // (context_inline) verbatim at the same offsets.
     let original = normalize(raw);
@@ -800,7 +973,7 @@ impl StateFile {
 }
 
 pub fn parse_state_file(raw: &str) -> StateFile {
-    // ADR-263/265/266: a fenced/commented title/field is content.
+    // ADR-263/265/266/267: a fenced/commented title/field is content.
     let text = mask_fenced(&normalize(raw));
     let title = text
         .lines()
@@ -838,7 +1011,7 @@ pub struct LogEntry {
 }
 
 pub fn parse_log_entries(raw: &str) -> Vec<LogEntry> {
-    // ADR-263/265/266: headings are detected on the masked
+    // ADR-263/265/266/267: headings are detected on the masked
     // twin (a fenced example heading splits nothing); body
     // lines come from the original, example included.
     let original = normalize(raw);
