@@ -2190,3 +2190,48 @@ fn future_or_conditional_evidence_never_verifies_a_step() {
         );
     }
 }
+
+#[test]
+fn cross_step_evidence_attribution_fails_closed() {
+    // ADR-294 (wave 209): a note verified every step it
+    // mentioned whenever success evidence appeared anywhere
+    // in it, so another step's pass (or an unrelated pass in
+    // the next sentence) verified a step stated as pending
+    // and moved the resume point past work nobody ran.
+    let steps = vec![step(1), step(2), step(12)];
+    for (note, expected) in [
+        ("Step 1 still pending; step 2: PASS, exit 0", vec![2]),
+        ("Step 1 blocked. Step 2: PASS, exit 0", vec![2]),
+        ("Step 1 pending. The smoke test: PASS", vec![]),
+        ("Step 1 pending, PASS for step 2", vec![2]),
+        ("Step 1 pending, exit 0 for step 2", vec![2]),
+        ("PASS, exit 0. Step 1 still pending", vec![]),
+        ("Step 12: PASS; step 1 pending", vec![12]),
+        ("Step 1: PASS, exit 0; step 2 pending", vec![1]),
+    ] {
+        assert_eq!(
+            verified_steps(&steps, &[note.to_string()]),
+            expected,
+            "cross-step evidence misattributed: {note}"
+        );
+    }
+
+    // Survivors: evidence stated for its own step still
+    // verifies, including the semicolon rerun shape, an
+    // explicit "for step N", a next-step mention after the
+    // evidence, and two steps each stating their own pass.
+    for (note, expected) in [
+        ("Step 1: PASS, exit 0", vec![1]),
+        ("Step 1 ran the suite; PASS, exit 0", vec![1]),
+        ("PASS, exit 0 for step 1", vec![1]),
+        ("Step 1: PASS, exit 0, next step 2", vec![1]),
+        ("Step 1: PASS. Step 2: PASS, exit 0", vec![1, 2]),
+        ("Step 1 edited parser.rs, PASS, exit 0", vec![1]),
+    ] {
+        assert_eq!(
+            verified_steps(&steps, &[note.to_string()]),
+            expected,
+            "stated evidence blanked: {note}"
+        );
+    }
+}

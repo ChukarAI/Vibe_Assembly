@@ -2171,9 +2171,15 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
     None
 }
 
-/// A step counts as verified ONLY when a SINGLE relay note both references
-/// that exact step (word-boundary matched, so "step 12" never satisfies
-/// "step 1") and carries success evidence. Cross-note leakage is impossible.
+/// A step counts as verified ONLY when a SINGLE relay note
+/// states success evidence FOR that exact step (ADR-294):
+/// evidence is attributed to the nearest preceding step
+/// mention in its sentence (word-boundary matched, so
+/// "step 12" never satisfies "step 1"), or to an explicit
+/// "for/on step N" after it in its clause. Another step's
+/// pass, or an unrelated pass in the next sentence, states
+/// nothing about a step mentioned as pending. Cross-note
+/// leakage is impossible.
 pub fn verified_steps(steps: &[Step], relay_notes: &[String]) -> Vec<i64> {
     // ADR-269/271/273/275: mention and evidence must sit
     // outside inline code spans, struck-through text, markup
@@ -2189,13 +2195,13 @@ pub fn verified_steps(steps: &[Step], relay_notes: &[String]) -> Vec<i64> {
         .iter()
         .map(|n| strip_markup_internals(&strip_struck(&strip_code_spans(&n.to_lowercase()))))
         .collect();
+    let attributed: Vec<i64> = lowered
+        .iter()
+        .flat_map(|note| attributed_evidence_steps(note))
+        .collect();
     steps
         .iter()
-        .filter(|s| {
-            lowered
-                .iter()
-                .any(|note| mentions_step(note, s.n) && has_success_evidence(note))
-        })
+        .filter(|s| attributed.contains(&s.n))
         .map(|s| s.n)
         .collect()
 }
@@ -2740,27 +2746,95 @@ fn strip_markup_internals(note: &str) -> String {
     out.into_iter().collect()
 }
 
-fn mentions_step(note: &str, n: i64) -> bool {
-    let needle = format!("step {n}");
-    let hay: Vec<char> = note.chars().collect();
-    let nd: Vec<char> = needle.chars().collect();
-    if nd.is_empty() || hay.len() < nd.len() {
-        return false;
-    }
-    for start in 0..=(hay.len() - nd.len()) {
-        if hay[start..start + nd.len()] != nd[..] {
-            continue;
+/// Every "step N" mention in a masked note as
+/// (start, end, n) char spans (ADR-294). The recognition
+/// is the one mentions_step always used: a non-word char
+/// before, exactly one space, then the number, so the
+/// prefix trap ("step 1" inside "step 12") cannot fire.
+fn step_mentions(chars: &[char]) -> Vec<(usize, usize, i64)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 5 < chars.len() {
+        if chars[i..i + 5] == ['s', 't', 'e', 'p', ' ']
+            && (i == 0 || !is_word_char(chars[i - 1]))
+            && chars[i + 5].is_ascii_digit()
+        {
+            let mut j = i + 5;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            let digits: String = chars[i + 5..j].iter().collect();
+            if let Ok(n) = digits.parse::<i64>() {
+                out.push((i, j, n));
+            }
+            i = j;
+        } else {
+            i += 1;
         }
-        // \b - a non-word char before, and a non-digit after, so the prefix
-        // trap ("step 1" matching inside "step 12") cannot fire.
-        let before_ok = start == 0 || !is_word_char(hay[start - 1]);
-        let after_idx = start + nd.len();
-        let after_ok = after_idx >= hay.len() || !hay[after_idx].is_ascii_digit();
-        if before_ok && after_ok {
-            return true;
+    }
+    out
+}
+
+/// Does a sentence end between two char offsets? A
+/// newline, or `.`/`!`/`?` followed by whitespace or the
+/// end, ends the sentence a mention can claim evidence
+/// in; a dot inside a file name ("parser.rs, PASS") and
+/// a semicolon (the rerun shape, "ran the suite; PASS")
+/// do not (ADR-294).
+fn sentence_break_between(chars: &[char], from: usize, to: usize) -> bool {
+    (from..to).any(|i| {
+        chars[i] == '\n'
+            || (matches!(chars[i], '.' | '!' | '?')
+                && chars.get(i + 1).is_none_or(|c| c.is_whitespace()))
+    })
+}
+
+/// The steps one masked note states success evidence
+/// for (ADR-294). Each evidence span is attributed to an
+/// explicit "for/on step N" following it in its clause,
+/// else to the nearest preceding step mention with no
+/// sentence break between mention and evidence, else to
+/// no step at all: "step 1 pending; step 2: PASS"
+/// verifies step 2 only, and "step 1 pending. Smoke:
+/// PASS" verifies nothing, while "step 1: PASS, next
+/// step 2" still verifies step 1 because a bare following
+/// mention claims no evidence.
+fn attributed_evidence_steps(note: &str) -> Vec<i64> {
+    let chars: Vec<char> = note.chars().collect();
+    let mentions = step_mentions(&chars);
+    let mut out = Vec::new();
+    for (start, end) in success_evidence_spans(&chars) {
+        let explicit = mentions
+            .iter()
+            .filter(|(m_start, _, _)| *m_start >= end)
+            .take_while(|(m_start, _, _)| {
+                !chars[end..*m_start]
+                    .iter()
+                    .any(|c| matches!(c, ';' | '.' | '!' | '?' | '\n'))
+            })
+            .find(|(m_start, _, _)| {
+                let before: String = chars[..*m_start].iter().collect();
+                matches!(
+                    before
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+                        .rfind(|w| !w.is_empty()),
+                    Some("for" | "on")
+                )
+            });
+        let owner = explicit.map(|(_, _, n)| *n).or_else(|| {
+            mentions
+                .iter()
+                .rev()
+                .find(|(_, m_end, _)| {
+                    *m_end <= start && !sentence_break_between(&chars, *m_end, start)
+                })
+                .map(|(_, _, n)| *n)
+        });
+        if let Some(n) = owner {
+            out.push(n);
         }
     }
-    false
+    out
 }
 
 fn is_word_char(c: char) -> bool {
@@ -2887,17 +2961,19 @@ fn evidence_is_future(chars: &[char], start: usize, end: usize) -> bool {
     )
 }
 
-fn has_success_evidence(note: &str) -> bool {
-    let chars: Vec<char> = note.chars().collect();
-    // \bpass\b, unnegated, not future/conditional
-    // (ADR-292), and not immediately failed.
-    for start in word_occurrence_starts(&chars, "pass") {
-        if evidence_negated(&chars, start) || evidence_is_future(&chars, start, start + 4) {
+/// Every stated success-evidence span in a masked note
+/// (ADR-294): \bpass\b and \bexit(\s*code)?\s*[:=]?\s*0\b,
+/// each unnegated and not future/conditional (ADR-292).
+/// Spans, not a boolean, so attribution can tell which
+/// step each pass was stated for.
+fn success_evidence_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for start in word_occurrence_starts(chars, "pass") {
+        if evidence_negated(chars, start) || evidence_is_future(chars, start, start + 4) {
             continue;
         }
-        return true;
+        out.push((start, start + 4));
     }
-    // \bexit(\s*code)?\s*[:=]?\s*0\b, unnegated/unexpected.
     for i in 0..chars.len() {
         if !chars[i..].starts_with(&['e', 'x', 'i', 't']) {
             continue;
@@ -2905,7 +2981,7 @@ fn has_success_evidence(note: &str) -> bool {
         if i > 0 && is_word_char(chars[i - 1]) {
             continue;
         }
-        if evidence_negated(&chars, i) {
+        if evidence_negated(chars, i) {
             continue;
         }
         let mut j = i + 4;
@@ -2928,12 +3004,13 @@ fn has_success_evidence(note: &str) -> bool {
         }
         if j < chars.len() && chars[j] == '0' {
             let after_ok = j + 1 >= chars.len() || !is_word_char(chars[j + 1]);
-            if after_ok && !evidence_is_future(&chars, i, j + 1) {
-                return true;
+            if after_ok && !evidence_is_future(chars, i, j + 1) {
+                out.push((i, j + 1));
             }
         }
     }
-    false
+    out.sort_unstable();
+    out
 }
 
 fn word_occurrence_starts(chars: &[char], needle: &str) -> Vec<usize> {
