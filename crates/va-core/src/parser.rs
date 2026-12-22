@@ -59,6 +59,14 @@ pub struct ActiveTask {
     pub active_id: Option<String>,
     pub queue: Vec<QueueRow>,
     pub active: Option<Ticket>,
+    /// Singleton sections/fields stated more than once
+    /// (ADR-262): the parsed values above keep the first
+    /// statement so callers can still render, but
+    /// `validate_contract` refuses on the first ambiguity —
+    /// a second pointer/status/allowlist a human reads must
+    /// never be silently dropped or unioned.
+    #[serde(default)]
+    pub ambiguities: Vec<String>,
 }
 
 impl ActiveTask {
@@ -278,6 +286,47 @@ fn bullets(section: &str) -> Vec<String> {
         .collect()
 }
 
+/// How many times a heading marker starts a line at a heading
+/// boundary — the same recognition `between` uses, so the
+/// ambiguity census counts exactly the sections the parser
+/// could have read (ADR-262).
+fn heading_count(text: &str, marker: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            line.strip_prefix(marker)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\r']))
+        })
+        .count()
+}
+
+/// How many `- **name:**` field lines a section carries,
+/// case-insensitively — the same recognition `field` uses,
+/// plus the exact-spelling readers (`id`, `files_allowed`)
+/// whose case variants state the same field to a human.
+fn field_count(section: &str, name: &str) -> usize {
+    section
+        .lines()
+        .filter(|line| {
+            let Some(rest) = line.trim_start().strip_prefix("- **") else {
+                return false;
+            };
+            let Some(end) = rest.find(":**") else {
+                return false;
+            };
+            rest[..end].eq_ignore_ascii_case(name)
+        })
+        .count()
+}
+
+fn note_duplicate(ambiguities: &mut Vec<String>, label: &str, count: usize) {
+    if count > 1 {
+        ambiguities.push(format!(
+            "{label} is stated more than once ({count} times) - state it once; \
+             the first statement is not silently preferred"
+        ));
+    }
+}
+
 pub fn parse_active_task(raw: &str) -> ActiveTask {
     let text = normalize(raw);
     let queue_section = between(&text, "## Queue", Some("\n## ")).unwrap_or("");
@@ -387,10 +436,109 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
         completed_tickets: field(snap_section, "completed_tickets"),
         remaining_tickets: field(snap_section, "remaining_tickets"),
     };
-    let wave_name = field(
-        between(&text, "## Wave", Some("\n## ")).unwrap_or(""),
-        "name",
+    let wave_section = between(&text, "## Wave", Some("\n## ")).unwrap_or("");
+    let wave_name = field(wave_section, "name");
+
+    // ADR-262 ambiguity census: every singleton the parser
+    // reads first-wins (or unions, for files_allowed) is
+    // counted with the parser's own recognition rules; a
+    // repeat is recorded for validate_contract to refuse,
+    // never silently preferred or merged.
+    let mut ambiguities = Vec::new();
+    for marker in [
+        "## Wave",
+        "## Status Snapshot",
+        "## Active Ticket",
+        "## Queue",
+    ] {
+        note_duplicate(
+            &mut ambiguities,
+            &format!("`{marker}` section"),
+            heading_count(&text, marker),
+        );
+    }
+    // Any ticket section stated twice, pointed at or not: the
+    // pointer may move to it next, and which copy is the
+    // ticket must not depend on file order.
+    let mut ticket_headings: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("## Ticket ") else {
+            continue;
+        };
+        let id = rest.split_whitespace().next().unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        if ticket_headings.contains(&id) {
+            note_duplicate(&mut ambiguities, &format!("`## Ticket {id}` section"), 2);
+        } else {
+            ticket_headings.push(id);
+        }
+    }
+    let pointer_section = between(&text, "## Active Ticket", Some("\n## ")).unwrap_or("");
+    note_duplicate(
+        &mut ambiguities,
+        "Active Ticket `id`",
+        field_count(pointer_section, "id"),
     );
+    for name in ["current_ticket", "completed_tickets", "remaining_tickets"] {
+        note_duplicate(
+            &mut ambiguities,
+            &format!("Status Snapshot `{name}`"),
+            field_count(snap_section, name),
+        );
+    }
+    note_duplicate(
+        &mut ambiguities,
+        "Wave `name`",
+        field_count(wave_section, "name"),
+    );
+    if let Some(id) = active_id.as_deref().filter(|id| *id != "none") {
+        if let Some(sec) = between(&text, &format!("## Ticket {id}"), Some("\n## ")) {
+            for marker in [
+                "### Meta",
+                "### context_inline",
+                "### Steps",
+                "### done_when",
+                "### stop_when",
+                "### relay_notes",
+            ] {
+                note_duplicate(
+                    &mut ambiguities,
+                    &format!("Ticket {id} `{marker}` subsection"),
+                    heading_count(sec, marker),
+                );
+            }
+            let meta = between(sec, "### Meta", Some("\n### ")).unwrap_or("");
+            for name in ["status", "effort", "depends_on", "files_allowed"] {
+                note_duplicate(
+                    &mut ambiguities,
+                    &format!("Ticket {id} Meta `{name}`"),
+                    field_count(meta, name),
+                );
+            }
+            // A second Verify line for one step last-wins in
+            // parse_steps, swapping the command that proves it.
+            let steps_section = between(sec, "### Steps", Some("\n### ")).unwrap_or("");
+            let mut verify_for_current = 0usize;
+            for line in steps_section.lines() {
+                let trimmed = line.trim_start();
+                let is_step = trimmed.split_once(". ").is_some_and(|(head, _)| {
+                    !head.is_empty() && head.chars().all(|c| c.is_ascii_digit())
+                });
+                if is_step {
+                    verify_for_current = 0;
+                } else if parse_verify(trimmed).is_some() {
+                    verify_for_current += 1;
+                    note_duplicate(
+                        &mut ambiguities,
+                        &format!("Ticket {id} step `Verify` line"),
+                        verify_for_current,
+                    );
+                }
+            }
+        }
+    }
 
     ActiveTask {
         wave_name,
@@ -398,6 +546,7 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
         active_id,
         queue,
         active,
+        ambiguities,
     }
 }
 
@@ -500,10 +649,23 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
     let q = &parsed.queue;
     let id = parsed.active_id.as_deref();
 
+    // ADR-262: a singleton stated twice is ambiguous before
+    // any other check — the parsed first statement must not
+    // certify a file whose second statement disagrees.
+    if let Some(ambiguity) = parsed.ambiguities.first() {
+        return Some(format!("Ambiguous active_task.md: {ambiguity}."));
+    }
+
     // Duplicate ids make the pointer ambiguous before any other check.
     for (i, r) in q.iter().enumerate() {
         if q.iter().skip(i + 1).any(|o| o.id == r.id) {
             return Some(format!("Queue contains duplicate id {}.", r.id));
+        }
+        if q.iter().skip(i + 1).any(|o| o.order == r.order) {
+            return Some(format!(
+                "Queue order {} is stated more than once - orders must be unique.",
+                r.order
+            ));
         }
     }
 

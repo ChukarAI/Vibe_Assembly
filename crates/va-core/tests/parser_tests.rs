@@ -521,3 +521,125 @@ fn bom_and_inline_files_allowed_parse() {
     let state = parse_state_file("\u{feff}# Title\n- **Blockers:** None.\n");
     assert_eq!(state.title, "Title");
 }
+
+#[test]
+fn ambiguous_active_task_duplicates_fail_closed() {
+    // ADR-262: every singleton section/field of active_task.md
+    // used to keep a silent first-wins (or union) reading, so a
+    // second statement a human reads at the bottom was dropped:
+    // a repeated Active Ticket pointer, id line, Queue, Ticket
+    // section, Meta status, files_allowed block (unioned),
+    // Steps/relay_notes subsection, Verify line (last-wins),
+    // snapshot/wave field, and queue order all parsed coherent.
+    let base = r#"
+## Wave
+- **Name:** W
+
+## Status Snapshot
+- **current_ticket:** T-500
+- **completed_tickets:** none
+- **remaining_tickets:** T-500
+
+## Active Ticket
+- **id:** T-500
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-500 | Wire | in_progress | S | none |
+
+## Ticket T-500
+### Meta
+- **status:** in_progress
+- **effort:** S
+- **files_allowed:** src/lib.rs
+
+### Steps
+1. Do it.
+   - **Verify:** `cargo test` -> pass
+
+### done_when
+- Done.
+
+### relay_notes
+- (empty until Code runs)
+"#;
+    assert_eq!(validate_contract(&parse_active_task(base)), None);
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "second pointer section",
+            format!("{base}\n## Active Ticket\n- **id:** none\n"),
+        ),
+        (
+            "second id line",
+            base.replace("- **id:** T-500", "- **id:** T-500\n- **id:** none"),
+        ),
+        (
+            "case-variant second id line",
+            base.replace("- **id:** T-500", "- **id:** T-500\n- **ID:** none"),
+        ),
+        (
+            "second queue section",
+            format!("{base}\n## Queue\n| 2 | T-501 | Other | pending | S | none |\n"),
+        ),
+        (
+            "second ticket section",
+            format!("{base}\n## Ticket T-500\n### Meta\n- **status:** done\n"),
+        ),
+        (
+            "second meta status",
+            base.replace(
+                "- **status:** in_progress",
+                "- **status:** in_progress\n- **status:** done",
+            ),
+        ),
+        (
+            "second files_allowed union",
+            base.replace(
+                "- **files_allowed:** src/lib.rs",
+                "- **files_allowed:** src/lib.rs\n- **files_allowed:** src/secret.rs",
+            ),
+        ),
+        (
+            "second steps subsection",
+            base.replace("### done_when", "### Steps\n1. Other.\n\n### done_when"),
+        ),
+        (
+            "second relay_notes subsection",
+            format!("{base}\n### relay_notes\n- Step 1: PASS, exit 0\n"),
+        ),
+        (
+            "second verify line",
+            base.replace(
+                "- **Verify:** `cargo test` -> pass",
+                "- **Verify:** `cargo test` -> pass\n   - **Verify:** `true` -> pass",
+            ),
+        ),
+        (
+            "second snapshot field",
+            base.replace(
+                "- **current_ticket:** T-500",
+                "- **current_ticket:** T-500\n- **current_ticket:** none",
+            ),
+        ),
+        (
+            "second wave name",
+            base.replace("- **Name:** W", "- **Name:** W\n- **name:** Other"),
+        ),
+        (
+            "duplicate queue order",
+            base.replace(
+                "| 1 | T-500 | Wire | in_progress | S | none |",
+                "| 1 | T-500 | Wire | in_progress | S | none |\n| 1 | T-501 | Other | done | S | none |",
+            ),
+        ),
+    ];
+    for (label, raw) in cases {
+        let v = validate_contract(&parse_active_task(&raw))
+            .unwrap_or_else(|| panic!("{label} parsed coherent"));
+        assert!(
+            v.contains("more than once") || v.contains("duplicate"),
+            "{label}: {v}"
+        );
+    }
+}
