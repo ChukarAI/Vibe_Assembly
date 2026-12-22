@@ -406,6 +406,19 @@ pub fn parse_worker_announcement(
     if raw.starts_with('{') && crate::router_client::has_duplicate_keys(raw) {
         return None;
     }
+    // ADR-261: JSON-shaped bytes are read as JSON or not at all.
+    // Falling through to the key=value reading let trailing or
+    // embedded pairs (`{...};port=9999`, a broken object beside
+    // `host=...;port=...`) fabricate a worker the JSON never
+    // stated, aimed at the reinterpreted address.
+    if raw.starts_with(['{', '['])
+        && !matches!(
+            serde_json::from_str::<serde_json::Value>(raw),
+            Ok(serde_json::Value::Object(_))
+        )
+    {
+        return None;
+    }
     if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(raw) {
         // ADR-260: fields are read case-insensitively, so a
         // case-variant repeat (`Port` beside `port`) collapsed
@@ -416,7 +429,7 @@ pub fn parse_worker_announcement(
             if !seen.insert(key.to_ascii_lowercase()) {
                 return None;
             }
-            match key.as_str() {
+            match key.to_ascii_lowercase().as_str() {
                 "models" => match value {
                     serde_json::Value::Array(list) => {
                         for item in list {
@@ -462,10 +475,25 @@ pub fn parse_worker_announcement(
         }
     }
 
+    // ADR-261: alias pairs state one fact two ways; when both are
+    // present and disagree there is no precedence a reader can
+    // trust, so the announcement refuses instead of silently
+    // probing the preferred copy. Aliases agreeing parse as before.
+    if let (Some(port), Some(http_port)) = (fields.get("port"), fields.get("http_port")) {
+        let stated = |value: &str| value.trim().parse::<u16>().ok();
+        if stated(port).is_none() || stated(port) != stated(http_port) {
+            return None;
+        }
+    }
+    if let (Some(device), Some(device_name)) = (fields.get("device"), fields.get("device_name")) {
+        if device.trim() != device_name.trim() {
+            return None;
+        }
+    }
     let port: u16 = fields
         .get("port")
         .or_else(|| fields.get("http_port"))
-        .and_then(|p| p.parse().ok())?;
+        .and_then(|p| p.trim().parse().ok())?;
     if port == 0 {
         return None;
     }
@@ -1050,6 +1078,56 @@ mod tests {
         // Single statements still parse in both readings.
         assert!(parse_worker_announcement("host=10.0.0.1;port=20129", None).is_some());
         assert!(parse_worker_announcement(r#"{"host":"10.0.0.1","port":20129}"#, None).is_some());
+    }
+
+    #[test]
+    fn announcement_alias_conflicts_and_reinterpretation_fail_closed() {
+        // ADR-261: alias pairs stating one fact two ways kept a
+        // silent precedence, and a JSON-shaped payload that failed
+        // to parse fell through to the key=value reading of the same
+        // bytes, so trailing or embedded pairs fabricated a worker
+        // the JSON never stated.
+        let sender: IpAddr = "10.0.0.7".parse().unwrap();
+        for payload in [
+            // port beside a different http_port, both readings.
+            "host=10.0.0.1;port=1111;http_port=20129",
+            r#"{"host":"10.0.0.1","port":1111,"http_port":20129}"#,
+            // device beside a different device_name.
+            "host=10.0.0.1;port=20129;device=RTX;device_name=Other",
+            r#"{"host":"10.0.0.1","port":20129,"device":"RTX","device_name":"Other"}"#,
+            // JSON-shaped bytes reinterpreted as key=value.
+            r#"{"host":"10.0.0.1","port":20129};port=9999"#,
+            r#"{"broken":true};host=10.0.0.1;port=20129"#,
+            r#"{"host":"10.0.0.1","port":20129} trailing"#,
+            "[{\"host\":\"10.0.0.1\",\"port\":20129}]",
+        ] {
+            assert!(
+                parse_worker_announcement(payload, Some(sender)).is_none(),
+                "{payload} must refuse"
+            );
+            assert!(
+                parse_worker_announcement(payload, None).is_none(),
+                "{payload} must refuse without a sender too"
+            );
+        }
+        // Aliases stating the same fact, and each alias alone, parse.
+        let node =
+            parse_worker_announcement("host=10.0.0.1;port=20129;http_port=20129", None).unwrap();
+        assert_eq!(node.port, 20129);
+        let node = parse_worker_announcement(
+            r#"{"host":"10.0.0.1","http_port":20129,"device":"RTX","device_name":"RTX"}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(node.port, 20129);
+        assert_eq!(node.device.as_deref(), Some("RTX"));
+        // Key-shaped text inside a JSON string stays content.
+        let node = parse_worker_announcement(
+            r#"{"host":"10.0.0.1","port":20129,"device":"a;port=9999"}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(node.port, 20129);
     }
 
     #[test]
