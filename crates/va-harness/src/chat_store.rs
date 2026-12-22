@@ -471,8 +471,40 @@ pub fn validate_message_shape(message: &ChatMessage) -> Result<(), String> {
         ));
     }
     if let Some(call) = &message.call {
+        // ADR-299: the call record states the measured wire
+        // call behind an assistant reply or a system failure
+        // notice; every writer attaches it to one of those,
+        // never to a user turn. A crafted user message
+        // carrying one read as model-produced in the CLI
+        // caption while the desktop rail silently dropped
+        // the attribution, so the two readers disagreed on
+        // who wrote the turn.
+        if message.role == ChatRole::User {
+            return Err("user chat message carries a model call record; refusing".to_string());
+        }
         bounded_field(&call.role, 128, "chat call role")?;
         bounded_field(&call.model, CONVERSATION_TITLE_MAX_CHARS, "chat call model")?;
+        // The writer's role and model are single tokens
+        // (a role slug and a model id): a blank or spaced
+        // copy captions the reply with a call that cannot
+        // have happened as stated.
+        for (value, what) in [(&call.role, "role"), (&call.model, "model")] {
+            if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!(
+                    "chat call {what} must be one non-blank token; refusing"
+                ));
+            }
+        }
+        // A failed attempt records zero completion bytes
+        // (the writer has no completion to measure); a
+        // failed call claiming completion bytes states a
+        // reply the wire never delivered.
+        if !call.succeeded && call.completion_bytes > 0 {
+            return Err(format!(
+                "failed chat call claims {} completion bytes; refusing",
+                call.completion_bytes
+            ));
+        }
     }
     Ok(())
 }
@@ -1226,6 +1258,81 @@ mod tests {
             load_conversation(&root, "chat-dup").unwrap().messages.len(),
             1
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incoherent_call_attribution_fails_closed() {
+        // ADR-299: the call record is the measured wire call
+        // behind an assistant reply or a system failure notice.
+        // A user turn is never produced by a wire call, the
+        // writer's role/model are single non-blank tokens, and
+        // a failed attempt records zero completion bytes.
+        let mut failed_with_completion = sample_call();
+        failed_with_completion.succeeded = false;
+        let mut blank_role = sample_call();
+        blank_role.role = "  ".to_string();
+        let mut spaced_role = sample_call();
+        spaced_role.role = "chat role".to_string();
+        let mut blank_model = sample_call();
+        blank_model.model = String::new();
+        let mut spaced_model = sample_call();
+        spaced_model.model = "two words".to_string();
+        let cases = [
+            (
+                ChatMessage::new(ChatRole::User, "hi").with_call(Some(sample_call())),
+                "user",
+            ),
+            (
+                ChatMessage::new(ChatRole::Assistant, "hi").with_call(Some(failed_with_completion)),
+                "failed",
+            ),
+            (
+                ChatMessage::new(ChatRole::Assistant, "hi").with_call(Some(blank_role)),
+                "role",
+            ),
+            (
+                ChatMessage::new(ChatRole::Assistant, "hi").with_call(Some(spaced_role)),
+                "role",
+            ),
+            (
+                ChatMessage::new(ChatRole::Assistant, "hi").with_call(Some(blank_model)),
+                "model",
+            ),
+            (
+                ChatMessage::new(ChatRole::Assistant, "hi").with_call(Some(spaced_model)),
+                "model",
+            ),
+        ];
+        for (message, needle) in &cases {
+            let error = validate_message_shape(message).unwrap_err();
+            assert!(error.contains(needle), "case {message:?}: {error}");
+        }
+        // Survivors: assistant + succeeded call, system notice
+        // + failed call with zero completion, and no call at
+        // all (offline/legacy) on any role.
+        let mut failed = sample_call();
+        failed.succeeded = false;
+        failed.completion_bytes = 0;
+        for message in [
+            ChatMessage::new(ChatRole::Assistant, "hi").with_call(Some(sample_call())),
+            ChatMessage::new(ChatRole::System, "failed").with_call(Some(failed)),
+            ChatMessage::new(ChatRole::User, "hi"),
+            ChatMessage::new(ChatRole::Assistant, "hi"),
+        ] {
+            validate_message_shape(&message).unwrap();
+        }
+        // The append boundary refuses the same shape, so it
+        // never reaches disk through this store either.
+        let root = temp_root("call_coherence");
+        let conversation = Conversation::new("chat-call".to_string(), "T".to_string(), None);
+        create_conversation(&root, &conversation).unwrap();
+        assert!(append_message(
+            &root,
+            "chat-call",
+            &ChatMessage::new(ChatRole::User, "hi").with_call(Some(sample_call())),
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

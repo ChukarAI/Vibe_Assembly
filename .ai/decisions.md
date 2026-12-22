@@ -2885,3 +2885,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** Start/resume clear `finished_at_ms`/`stop_reason`/`budget_kind`/`failure_category`/`error`, the terminal write sets them, `interrupted` is derived from a stale running record and never stored, and `budget_kind` exists only beside `budget_exhausted` (ADR-061). `validate_record_shape` checked only the id and collection caps, so a crafted record could state running-yet-finished, ok-yet-failed, a complete reason on an error run, a kind with no budget stop, or a stored interrupted status.
 - **Decision:** `validate_record_shape` refuses terminal fields that disagree with the stored status, naming the disagreement, so load, save, and sync-bundle import share one boundary.
 - **Consequence:** Absent structured fields stay absent: pre-ADR-061/157 records and the cancel-finalized shape derive their reason from the stored status as before.
+
+## [ADR-299] Chat call records must agree with the message they caption
+- **Date:** 2026-12-22
+- **Status:** Implemented (wave 214, unreleased)
+- **Context:** Every writer attaches the measured `ChatCall` to an assistant reply or a system failure notice, never to a user turn; its role and model are single non-blank tokens, and a failed attempt records zero completion bytes. `validate_message_shape` checked only caps, so a crafted conversation could attribute a user turn to a model call (read as model-produced by the CLI, silently dropped by the desktop rail), name a blank/spaced role or model, or claim completion bytes on a failed call.
+- **Decision:** `validate_message_shape` refuses call records that disagree with the message role or the writer's token/completion shape, naming the disagreement, so load, append, and sync-bundle import share one boundary.
+- **Consequence:** Assistant-plus-succeeded, system-notice-plus-failed, and call-free offline/legacy turns validate unchanged.
