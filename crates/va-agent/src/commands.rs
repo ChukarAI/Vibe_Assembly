@@ -132,13 +132,18 @@ pub fn parse_fallbacks_flag(s: &str) -> Result<Vec<String>, String> {
 }
 
 /// Parse a `--tools` flag: comma list of `patch` and/or `verify`;
-/// `none` (or empty) means read-only.
+/// `none` (or empty) means read-only. ADR-293: `none` stated
+/// beside a grant is a contradiction about the safety scope,
+/// not a no-op: it refuses whole instead of silently widening
+/// the role past the read-only half of the statement.
 pub fn parse_tools_flag(s: &str) -> Result<RoleScope, String> {
     let mut patch = false;
     let mut verify = false;
+    let mut none = false;
     for part in s.split(',') {
         match part.trim() {
-            "" | "none" => {}
+            "" => {}
+            "none" => none = true,
             "patch" => patch = true,
             "verify" => verify = true,
             other => {
@@ -147,6 +152,12 @@ pub fn parse_tools_flag(s: &str) -> Result<RoleScope, String> {
                 ))
             }
         }
+    }
+    if none && (patch || verify) {
+        return Err(
+            "`none` cannot be combined with `patch`/`verify` in --tools; state the scope once"
+                .to_string(),
+        );
     }
     Ok(RoleScope::new(patch, verify))
 }
@@ -3918,6 +3929,49 @@ mod tests {
             parse_role_models(&["boss=model-a".to_string(), "code=model-b".to_string()]).unwrap();
         assert_eq!(ok.len(), 2);
         assert_eq!(ok["boss"].model, "model-a");
+    }
+
+    #[test]
+    fn contradictory_tools_flag_fail_closed() {
+        // ADR-293: `none` stated beside a grant silently
+        // widened the role scope past the read-only the
+        // operator stated first (or last), so `--tools
+        // none,patch` saved a patching role. A contradiction
+        // about the safety scope refuses whole instead of
+        // guessing which half was meant.
+        for flags in [
+            "none,patch",
+            "patch,none",
+            "none,verify",
+            "verify,none",
+            "none,patch,verify",
+            " patch , none ",
+        ] {
+            let error = parse_tools_flag(flags).unwrap_err();
+            assert!(error.contains("none"), "{flags}: {error}");
+        }
+        // Survivors: each plain statement parses as written,
+        // a repeated grant states the same fact twice, and
+        // empty/none alone stay read-only.
+        assert_eq!(parse_tools_flag("").unwrap(), RoleScope::read_only());
+        assert_eq!(parse_tools_flag("none").unwrap(), RoleScope::read_only());
+        assert_eq!(
+            parse_tools_flag("none,none").unwrap(),
+            RoleScope::read_only()
+        );
+        assert_eq!(
+            parse_tools_flag("patch").unwrap(),
+            RoleScope::new(true, false)
+        );
+        assert_eq!(
+            parse_tools_flag("verify,patch").unwrap(),
+            RoleScope::new(true, true)
+        );
+        assert_eq!(
+            parse_tools_flag("patch,patch").unwrap(),
+            RoleScope::new(true, false)
+        );
+        assert!(parse_tools_flag("bogus").is_err());
     }
 
     fn temp_root(tag: &str) -> PathBuf {
