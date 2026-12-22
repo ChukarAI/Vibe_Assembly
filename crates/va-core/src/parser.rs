@@ -2813,18 +2813,86 @@ fn evidence_negated(chars: &[char], evidence_start: usize) -> bool {
         .any(|w| EVIDENCE_NEGATORS.contains(w))
 }
 
+/// Is this evidence stated as a future, a requirement, a
+/// question, or a pending outcome rather than an
+/// occurrence (ADR-292)? A modal immediately before it
+/// ("will pass", "must exit 0"), a "needs/going/hopes
+/// to" infinitive, a `?` directly after it, or a
+/// pending/not/never/expected/required/or/fail qualifier
+/// directly after it states a pass that has not
+/// happened. Only the words touching the evidence
+/// count, so "may merge: PASS" and "PASS, will merge
+/// next" still state the pass that ran, and a clause
+/// boundary resets the modal exactly as it resets a
+/// negator.
+fn evidence_is_future(chars: &[char], start: usize, end: usize) -> bool {
+    if chars.get(end) == Some(&'?') {
+        return true;
+    }
+    let clause_start = chars[..start]
+        .iter()
+        .rposition(|c| matches!(c, ';' | '.' | '!' | '?' | '\n'))
+        .map_or(0, |i| i + 1);
+    let before: String = chars[clause_start..start].iter().collect();
+    let words: Vec<&str> = before
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let modal = matches!(
+        words.last(),
+        Some(&"will" | &"would" | &"could" | &"can" | &"may" | &"might" | &"shall" | &"must")
+    ) || (words.last() == Some(&"to")
+        && matches!(
+            words.get(words.len().saturating_sub(2)),
+            Some(
+                &"needs"
+                    | &"need"
+                    | &"has"
+                    | &"have"
+                    | &"ought"
+                    | &"going"
+                    | &"about"
+                    | &"hopes"
+                    | &"hope"
+                    | &"hoping"
+                    | &"aims"
+                    | &"aim"
+                    | &"plans"
+                    | &"plan"
+                    | &"tries"
+                    | &"trying"
+                    | &"attempts"
+            )
+        ));
+    if modal {
+        return true;
+    }
+    let after: String = chars[end..].iter().collect();
+    let next_word = after
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+        .find(|w| !w.is_empty());
+    matches!(
+        next_word,
+        Some(
+            "pending"
+                | "not"
+                | "never"
+                | "expected"
+                | "required"
+                | "or"
+                | "fail"
+                | "failed"
+                | "failure"
+        )
+    )
+}
+
 fn has_success_evidence(note: &str) -> bool {
     let chars: Vec<char> = note.chars().collect();
-    // \bpass\b, unnegated and not immediately failed.
+    // \bpass\b, unnegated, not future/conditional
+    // (ADR-292), and not immediately failed.
     for start in word_occurrence_starts(&chars, "pass") {
-        if evidence_negated(&chars, start) {
-            continue;
-        }
-        let after: String = chars[start + 4..].iter().collect();
-        let next_word = after
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
-            .find(|w| !w.is_empty());
-        if matches!(next_word, Some("failed" | "failure")) {
+        if evidence_negated(&chars, start) || evidence_is_future(&chars, start, start + 4) {
             continue;
         }
         return true;
@@ -2860,7 +2928,7 @@ fn has_success_evidence(note: &str) -> bool {
         }
         if j < chars.len() && chars[j] == '0' {
             let after_ok = j + 1 >= chars.len() || !is_word_char(chars[j + 1]);
-            if after_ok {
+            if after_ok && !evidence_is_future(&chars, i, j + 1) {
                 return true;
             }
         }

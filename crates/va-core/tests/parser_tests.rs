@@ -2123,3 +2123,70 @@ fn conditional_and_animation_elements_never_state_structure_or_evidence() {
     assert_eq!(p.active_id.as_deref(), Some("T-500"));
     assert_eq!(validate_contract(&p), None);
 }
+
+#[test]
+fn future_or_conditional_evidence_never_verifies_a_step() {
+    // ADR-292: a claim about a pass that has not happened
+    // yet states no verification. The negator window
+    // (did not / no / expected / should / hope) left the
+    // modal and pending spellings reading as stated:
+    // "will pass", "must pass", "needs to pass",
+    // "pass pending", "pass not yet", "pass/fail",
+    // "pass?", and their exit-0 twins all verified the
+    // step and moved the resume point past work nobody
+    // ran.
+    let steps = vec![step(1)];
+    for note in [
+        "Step 1 will pass",
+        "Step 1 would pass",
+        "Step 1 could pass",
+        "Step 1 may pass",
+        "Step 1 might pass",
+        "Step 1 shall pass",
+        "Step 1 must pass",
+        "Step 1 needs to pass",
+        "Step 1 need to pass",
+        "Step 1 is going to pass",
+        "Step 1 hopes to pass",
+        "Step 1: pass pending",
+        "Step 1: pass not yet achieved",
+        "Step 1: pass never ran",
+        "Step 1: pass expected",
+        "Step 1: pass required",
+        "Step 1: pass/fail pending",
+        "Step 1: pass or fail",
+        "Step 1: pass?",
+        "Step 1 will exit 0",
+        "Step 1 must exit code 0",
+        "Step 1 needs to exit 0",
+        "Step 1: exit 0 expected",
+        "Step 1: exit 0 required",
+        "Step 1: exit 0 pending",
+        "Step 1: exit 0?",
+    ] {
+        assert!(
+            verified_steps(&steps, &[note.to_string()]).is_empty(),
+            "future/conditional evidence verified: {note}"
+        );
+    }
+
+    // Survivors: a stated pass still verifies, a modal
+    // about later work in its own clause or after the
+    // evidence states nothing about the pass itself, and
+    // a rerun after a pending claim verifies on its own
+    // clause.
+    for note in [
+        "Step 1: PASS, exit 0",
+        "Step 1: PASS, will merge next",
+        "Step 1 will rerun; PASS, exit 0",
+        "Step 1: pass pending; reran: PASS, exit 0",
+        "Step 1 may merge: PASS, exit 0",
+        "Step 1: PASS must hold",
+    ] {
+        assert_eq!(
+            verified_steps(&steps, &[note.to_string()]),
+            vec![1],
+            "stated evidence blanked: {note}"
+        );
+    }
+}
