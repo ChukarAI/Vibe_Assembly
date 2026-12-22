@@ -667,6 +667,45 @@ fn adapt_replacement_endings(source: &str, anchor: &str, replacement: &str) -> S
     adapted
 }
 
+/// Adapt a whole-file rewrite to the file it replaces
+/// (ADR-264): the patch/hashline tiers preserve line endings
+/// and final-newline presence (ADR-239), but a rewrite wrote
+/// model content verbatim, so rewriting a CRLF file flipped
+/// every line to LF, the final newline was stripped or
+/// invented, and a BOM was dropped (or invented). The file's
+/// own conventions win: every terminator becomes the
+/// source's ending (its first terminated line decides, as in
+/// the patch tiers), final-newline presence matches the
+/// source exactly, and a BOM is present exactly when the
+/// source carries one. An empty source states no convention,
+/// so its content stands verbatim; lone CRs inside a line
+/// are content and stay.
+pub fn adapt_rewrite_to_source(source: &str, content: &str) -> String {
+    if source.is_empty() {
+        return content.to_string();
+    }
+    let ending = source_line_ending(source);
+    let body = content.trim_start_matches('\u{feff}');
+    let mut adapted = body.replace("\r\n", "\n");
+    if ending == "\r\n" {
+        adapted = adapted.replace('\n', "\r\n");
+    }
+    if source.ends_with('\n') {
+        if !adapted.ends_with('\n') {
+            adapted.push_str(ending);
+        }
+    } else {
+        while adapted.ends_with('\n') {
+            let keep = adapted.len() - ending.len().min(adapted.len());
+            adapted.truncate(keep);
+        }
+    }
+    if source.starts_with('\u{feff}') {
+        adapted.insert(0, '\u{feff}');
+    }
+    adapted
+}
+
 /// Splice replacement lines over the 0-based line range
 /// `start..end`, preserving every untouched line byte-exact
 /// (content and terminator), giving replaced lines the

@@ -2306,7 +2306,10 @@ impl Engine {
                             actual: crate::patcher::hash_file(&before),
                         })
                     } else {
-                        Ok(content.clone())
+                        // ADR-264: a rewrite keeps the file's own
+                        // line endings, final-newline presence,
+                        // and BOM, exactly as the patch tiers do.
+                        Ok(crate::patcher::adapt_rewrite_to_source(&before, &content))
                     };
                     let after = match after {
                         Ok(after) => after,
@@ -4181,6 +4184,88 @@ mod tests {
             before
         );
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn rewrite_preserves_line_endings_final_newline_and_bom() {
+        // ADR-264: patch/hashline tiers preserve a file's line
+        // endings and final-newline presence (ADR-239), but the
+        // whole-file rewrite tier wrote model content verbatim,
+        // so a weak coder rewriting a CRLF file flipped every
+        // line to LF (a whole-file diff, and a broken batch
+        // script where CRLF is load-bearing), stripped or
+        // invented the final newline, and dropped a BOM.
+        let lf = "fn a() {\n    let x = 2;\n    x\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        for (tag, before, content, expected) in [
+            // CRLF file, LF content with no final newline.
+            (
+                "rewrite-crlf",
+                crlf.replace("x = 2", "x = 1"),
+                lf.trim_end_matches('\n').to_string(),
+                crlf.clone(),
+            ),
+            // LF file, CRLF content.
+            (
+                "rewrite-lf",
+                lf.replace("x = 2", "x = 1"),
+                crlf.clone(),
+                lf.to_string(),
+            ),
+            // No final newline is not invented.
+            (
+                "rewrite-no-final",
+                lf.replace("x = 2", "x = 1")
+                    .trim_end_matches('\n')
+                    .to_string(),
+                lf.to_string(),
+                lf.trim_end_matches('\n').to_string(),
+            ),
+            // A BOM the file carries survives content without one.
+            (
+                "rewrite-bom",
+                format!("\u{feff}{}", crlf.replace("x = 2", "x = 1")),
+                lf.to_string(),
+                format!("\u{feff}{crlf}"),
+            ),
+            // A BOM the file never had is not invented.
+            (
+                "rewrite-no-bom",
+                lf.replace("x = 2", "x = 1"),
+                format!("\u{feff}{lf}"),
+                lf.to_string(),
+            ),
+            // Trailing blank lines in the content stay.
+            (
+                "rewrite-blank-tail",
+                lf.replace("x = 2", "x = 1"),
+                format!("{lf}\n"),
+                format!("{lf}\n"),
+            ),
+        ] {
+            let repo = temp_repo(tag);
+            std::fs::write(repo.join("lib.rs"), &before).unwrap();
+            let mut engine = Engine::new(&repo);
+            let mut session = Session::new();
+            let mut planner = ScriptedPlanner {
+                script: vec![
+                    Action::Rewrite {
+                        path: PathBuf::from("lib.rs"),
+                        content,
+                        expected_file_hash: crate::patcher::hash_file(&before),
+                    },
+                    Action::Done,
+                ],
+                index: 0,
+            };
+            engine.run(&mut session, &mut planner).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(repo.join("lib.rs")).unwrap(),
+                expected,
+                "{tag}"
+            );
+            let _ = std::fs::remove_dir_all(&repo);
+        }
     }
 
     /// A git-initialised tiny Rust crate for ADR-142 tests:
