@@ -460,6 +460,43 @@ pub fn validate_conversation_shape(conversation: &Conversation) -> Result<(), St
     for message in &conversation.messages {
         validate_message_shape(message)?;
     }
+    // ADR-301: the recorded chronology must be one appends
+    // could have left. Each append stamps its message as it
+    // lands, so stamped turns never predate the header and
+    // never run backwards; zero is the legacy unknown and
+    // states only before the first stamped turn. A crafted
+    // thread stating otherwise loaded clean, with
+    // updated_ms (a max) masking the disorder while the
+    // rail and handoff read file order as happened order.
+    let mut last_stamped: Option<u64> = None;
+    for message in &conversation.messages {
+        if message.at_ms == 0 {
+            if last_stamped.is_some() {
+                return Err(
+                    "chat message carries a legacy zero timestamp after a stamped turn; \
+                     refusing"
+                        .to_string(),
+                );
+            }
+            continue;
+        }
+        if conversation.created_ms > 0 && message.at_ms < conversation.created_ms {
+            return Err(format!(
+                "chat message at_ms {} is before the conversation created_ms {}; refusing",
+                message.at_ms, conversation.created_ms
+            ));
+        }
+        if let Some(last) = last_stamped {
+            if message.at_ms < last {
+                return Err(format!(
+                    "chat message at_ms {} runs backwards from the previous turn at {last}; \
+                     refusing",
+                    message.at_ms
+                ));
+            }
+        }
+        last_stamped = Some(message.at_ms);
+    }
     Ok(())
 }
 
@@ -1333,6 +1370,66 @@ mod tests {
             &ChatMessage::new(ChatRole::User, "hi").with_call(Some(sample_call())),
         )
         .is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incoherent_conversation_chronology_fails_closed() {
+        // ADR-301: appends stamp each message as it lands, so
+        // a recorded thread's times never run backwards and
+        // never predate the header; zero is the legacy
+        // unknown, stated only before the first stamped turn.
+        // A crafted file or bundle stating otherwise loaded
+        // clean, with updated_ms (a max) masking the disorder
+        // while the handoff and rail read turns in file order
+        // as if that were the order they happened.
+        let shaped = |created_ms: u64, stamps: &[u64]| {
+            let mut conversation =
+                Conversation::new("chat-chrono".to_string(), "T".to_string(), None);
+            conversation.created_ms = created_ms;
+            conversation.messages = stamps
+                .iter()
+                .map(|at_ms| {
+                    let mut message = ChatMessage::new(ChatRole::User, "hi");
+                    message.at_ms = *at_ms;
+                    message
+                })
+                .collect();
+            conversation
+        };
+        for (created, stamps, needle) in [
+            (2_000, vec![1_000], "before"),
+            (1_000, vec![3_000, 2_000], "backwards"),
+            (1_000, vec![2_000, 0], "legacy"),
+            (0, vec![2_000, 1_000], "backwards"),
+        ] {
+            let error = validate_conversation_shape(&shaped(created, &stamps)).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+        }
+        // Survivors: equal stamps, a legacy zero prefix (or a
+        // wholly legacy thread, header included), and an
+        // empty thread.
+        for (created, stamps) in [
+            (1_000, vec![1_000, 1_000, 2_000]),
+            (1_000, vec![0, 0, 2_000]),
+            (0, vec![0, 0]),
+            (0, vec![1_000, 2_000]),
+            (1_000, vec![]),
+        ] {
+            validate_conversation_shape(&shaped(created, &stamps)).unwrap();
+        }
+        // The load boundary refuses the same shape, so a
+        // crafted file never reaches the rail or a handoff.
+        let root = temp_root("chronology");
+        let dir = chats_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("chat-chrono.jsonl"),
+            "{\"type\":\"conversation\",\"id\":\"chat-chrono\",\"title\":\"T\",\"created_ms\":2000}\n\
+             {\"type\":\"message\",\"role\":\"user\",\"text\":\"hi\",\"at_ms\":1000}\n",
+        )
+        .unwrap();
+        assert!(load_conversation(&root, "chat-chrono").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
