@@ -479,7 +479,8 @@ pub struct VerifiedLocation {
 
 /// Verify claimed locations against the workspace. A claim
 /// survives only when its file is a relative, non-secret path
-/// that resolves inside the workspace (symlink escapes refuse),
+/// that resolves inside the workspace to a non-secret target
+/// (symlink escapes and secret aliases refuse, ADR-312),
 /// its line exists, and that line contains one of the search
 /// terms. Duplicates collapse to the first claim. Returns the
 /// survivors in claim order plus how many claims were dropped —
@@ -527,6 +528,22 @@ pub fn verify_locations(
             continue;
         }
         if !canonical.starts_with(&canonical_root) || !canonical.is_file() {
+            dropped += 1;
+            continue;
+        }
+        // ADR-312: the secret denylist binds the canonical
+        // target, not only the claimed spelling: an
+        // innocent-named symlink to `.env`, or a
+        // parent-directory symlink into `.ssh`, verified and
+        // its secret line rode into the Boss prompt as the
+        // snippet (the alias shape ADR-213/214 closed on the
+        // read and tournament surfaces). An in-workspace alias
+        // to a non-secret file still verifies.
+        if canonical
+            .strip_prefix(&canonical_root)
+            .map(is_secret_path)
+            .unwrap_or(true)
+        {
             dropped += 1;
             continue;
         }
@@ -834,6 +851,54 @@ mod tests {
         let (verified, dropped) = verify_locations(&root, &terms, &claimed);
         assert_eq!(verified.len(), 1, "{verified:?}");
         assert_eq!(dropped, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verification_drops_secret_aliases_by_canonical_target() {
+        // ADR-312: the secret check read only the claimed
+        // spelling, so an innocent-named symlink to `.env`
+        // (or a parent-directory symlink into `.ssh`) verified
+        // and its secret line rode into the Boss prompt as the
+        // snippet, the alias shape ADR-213/214 closed elsewhere.
+        let root = scratch("secret-alias");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".ssh")).unwrap();
+        fs::write(root.join("src/retry.rs"), "fn retry_budget() {}\n").unwrap();
+        fs::write(root.join(".env"), "retry_budget=secret-value\n").unwrap();
+        fs::write(root.join(".ssh/config"), "retry_budget secret-host\n").unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("notes.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join(".ssh"), root.join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(root.join("src/retry.rs"), root.join("alias.rs")).unwrap();
+        let terms = vec!["retry_budget".to_string()];
+        let claimed = vec![
+            ClaimedLocation {
+                file: "notes.txt".into(),
+                line: 1,
+                why: "alias to env".into(),
+            },
+            ClaimedLocation {
+                file: "linked-dir/config".into(),
+                line: 1,
+                why: "alias into ssh".into(),
+            },
+            // An in-workspace alias to a non-secret file is
+            // legitimate and still verifies (ADR-213 shape).
+            ClaimedLocation {
+                file: "alias.rs".into(),
+                line: 1,
+                why: "alias to source".into(),
+            },
+        ];
+        let (verified, dropped) = verify_locations(&root, &terms, &claimed);
+        assert_eq!(verified.len(), 1, "{verified:?}");
+        assert_eq!(verified[0].file, PathBuf::from("alias.rs"));
+        assert_eq!(dropped, 2);
+        assert!(
+            !verified.iter().any(|v| v.snippet.contains("secret")),
+            "{verified:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

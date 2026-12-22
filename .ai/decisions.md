@@ -2969,3 +2969,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** The tournament diff was set-based: a second copy of an existing production `unwrap()` line never reached the judge, a removed duplicate assertion was invisible to test-weakening counts, a pure reorder stated zero churn and won on minimality it never had, and judge findings carried diff positions instead of real file line numbers.
 - **Decision:** Judging and churn reuse the run-diff order-aware LCS (`agent_runs::diff_ops`, capped with a whole-block-replace fallback); line equality includes the ending, so a final-newline-only change is judged and counted, and each diff line carries its real old/new file number.
 - **Consequence:** Honest candidates judge and rank as before, with true churn; the judge still sees no unchanged context (an added `unwrap()` inside an existing inline test module reads as production, the pre-existing shape), and an over-cap middle judges as a whole-block replace, stricter than the true diff.
+
+## [ADR-312] Finder verification must bind the canonical target
+- **Date:** 2026-12-22
+- **Status:** Implemented (wave 227, unreleased)
+- **Context:** Finder verification checked the secret denylist only on the claimed spelling, so an innocent-named symlink to `.env` and a parent-directory symlink into `.ssh` verified, and their secret lines rode into the Boss prompt as the disk snippet verification vouches for.
+- **Decision:** The canonical target inside the workspace must also be non-secret, the shape ADR-213/214 already enforce on the read and tournament surfaces; an in-workspace alias to a non-secret file still verifies.
+- **Consequence:** Honest claims and non-secret aliases verify as before; a hard link to a secret file under an innocent name still verifies, since the canonical path is itself and no name check can see the other link.
