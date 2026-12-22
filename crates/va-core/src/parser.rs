@@ -2080,6 +2080,81 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
         }
     }
 
+    // ADR-295: the dependency graph of unfinished rows
+    // must be startable. Only the active row's depends_on
+    // was checked, so a pending row depending on a missing
+    // id, on itself, or on a cycle of unfinished rows
+    // validated as coherent while no session could ever
+    // start it. A pending chain on unfinished rows is
+    // ordinary queue order and a done row's dependency
+    // states history, so neither is refused here; the
+    // active row's stricter done-dependency rule below
+    // is unchanged.
+    let deps_of = |row: &QueueRow| -> Vec<String> {
+        row.depends_on
+            .split(',')
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("none"))
+            .map(str::to_string)
+            .collect()
+    };
+    for row in q.iter().filter(|r| !r.is_done()) {
+        for dep in deps_of(row) {
+            if dep == row.id {
+                return Some(format!(
+                    "Queue row {} depends_on itself - a ticket cannot wait on its own completion.",
+                    row.id
+                ));
+            }
+            if !q.iter().any(|r| r.id == dep) {
+                return Some(format!(
+                    "{} depends_on {dep}, which is not in the Queue.",
+                    row.id
+                ));
+            }
+        }
+    }
+    // Cycle check over unfinished rows only: an edge to a
+    // done row terminates, since that dependency is met.
+    fn visit(
+        id: &str,
+        q: &[QueueRow],
+        deps_of: &dyn Fn(&QueueRow) -> Vec<String>,
+        path: &mut Vec<String>,
+        settled: &mut Vec<String>,
+    ) -> Option<Vec<String>> {
+        if settled.iter().any(|s| s == id) {
+            return None;
+        }
+        if let Some(at) = path.iter().position(|s| s == id) {
+            let mut cycle = path[at..].to_vec();
+            cycle.push(id.to_string());
+            return Some(cycle);
+        }
+        let row = q.iter().find(|r| r.id == id)?;
+        path.push(id.to_string());
+        for dep in deps_of(row) {
+            if q.iter().any(|r| r.id == dep && !r.is_done()) {
+                if let Some(cycle) = visit(&dep, q, deps_of, path, settled) {
+                    return Some(cycle);
+                }
+            }
+        }
+        path.pop();
+        settled.push(id.to_string());
+        None
+    }
+    let mut settled: Vec<String> = Vec::new();
+    for row in q.iter().filter(|r| !r.is_done()) {
+        let mut path: Vec<String> = Vec::new();
+        if let Some(cycle) = visit(&row.id, q, &deps_of, &mut path, &mut settled) {
+            return Some(format!(
+                "Queue dependency cycle: {} - no row in the cycle can start.",
+                cycle.join(" -> ")
+            ));
+        }
+    }
+
     let work_remains = q.iter().any(|r| !r.is_done());
 
     let id = match id {

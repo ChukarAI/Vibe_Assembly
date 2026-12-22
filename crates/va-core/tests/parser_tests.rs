@@ -2235,3 +2235,54 @@ fn cross_step_evidence_attribution_fails_closed() {
         );
     }
 }
+
+#[test]
+fn queue_dependency_graph_incoherence_fails_closed() {
+    // ADR-295 (wave 210): only the active row's
+    // depends_on was checked, so an unfinished row
+    // depending on a missing, itself, or a cycle of
+    // unfinished rows validated as coherent while no
+    // session could ever start it: the queue was
+    // deadlocked behind a clean contract.
+    let contract = |rows: &str| {
+        format!(
+            "## Active Ticket\n- **id:** T-500\n\n## Queue\n| order | id | title | status | effort | depends_on |\n|------:|----|-------|--------|--------|------------|\n| 1 | T-500 | Active | in_progress | S | none |\n{rows}\n## Ticket T-500\n### Meta\n- **status:** in_progress\n### Steps\n1. Do it.\n"
+        )
+    };
+    for (rows, needle) in [
+        ("| 2 | T-501 | Later | pending | S | T-999 |", "T-999"),
+        ("| 2 | T-501 | Later | pending | S | T-501 |", "itself"),
+        (
+            "| 2 | T-501 | Later | pending | S | T-502 |\n| 3 | T-502 | Last | pending | S | T-501 |",
+            "cycle",
+        ),
+        (
+            "| 2 | T-501 | Later | blocked | S | T-502 |\n| 3 | T-502 | Last | pending | S | T-503 |\n| 4 | T-503 | End | pending | S | T-501 |",
+            "cycle",
+        ),
+        ("| 2 | T-501 | Later | failed | S | T-999 |", "T-999"),
+    ] {
+        let v = validate_contract(&parse_active_task(&contract(rows)))
+            .expect("deadlocked queue must fail closed");
+        assert!(v.contains(needle), "got: {v}");
+    }
+
+    // Survivors: a pending chain on unfinished rows is
+    // ordinary queue order, a done dependency and a
+    // multi-dependency on done rows state as written,
+    // and a done row's historical dependency (the range
+    // rows the project's own active_task.md carries)
+    // states history, not a deadlock.
+    for rows in [
+        "| 2 | T-501 | Later | pending | S | T-500 |",
+        "| 2 | T-501 | Later | pending | S | T-502 |\n| 3 | T-502 | Last | done | S | none |",
+        "| 2 | T-501 | Later | pending | S | T-502, T-503 |\n| 3 | T-502 | A | done | S | none |\n| 4 | T-503 | B | done | S | T-502 |",
+        "| 2 | T-501 | Later | done | S | T-499 |",
+    ] {
+        assert_eq!(
+            validate_contract(&parse_active_task(&contract(rows))),
+            None,
+            "coherent queue refused: {rows}"
+        );
+    }
+}
