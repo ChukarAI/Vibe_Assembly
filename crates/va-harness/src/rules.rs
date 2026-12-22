@@ -128,12 +128,14 @@ pub fn parse_rule(text: &str, source: &str) -> Result<Rule, String> {
                         )));
                     }
                     if glob.chars().count() > RULE_GLOB_MAX_CHARS
-                        || glob
-                            .chars()
-                            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                        || glob.chars().any(|c| {
+                            c.is_control()
+                                || matches!(c, '\u{2028}' | '\u{2029}')
+                                || crate::recipes::prompt_text_spoof(c)
+                        })
                     {
                         return Err(fail(&format!(
-                            "glob is over the {RULE_GLOB_MAX_CHARS}-character cap or contains control characters"
+                            "glob is over the {RULE_GLOB_MAX_CHARS}-character cap or contains control or spoofing characters"
                         )));
                     }
                 }
@@ -154,11 +156,10 @@ pub fn parse_rule(text: &str, source: &str) -> Result<Rule, String> {
     if body.is_empty() {
         return Err(fail("empty body"));
     }
-    if body
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
-    {
-        return Err(fail("body contains control characters"));
+    if body.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\t')) || crate::recipes::prompt_text_spoof(c)
+    }) {
+        return Err(fail("body contains control or spoofing characters"));
     }
     if body.len() > RULE_BODY_MAX_BYTES {
         return Err(fail(&format!(
@@ -217,6 +218,14 @@ pub fn discover_rules(repo_root: &Path) -> Result<Vec<Rule>, String> {
             ".ai/rules/{}",
             path.file_name().unwrap_or_default().to_string_lossy()
         );
+        // ADR-309: the label rides the rendered rules
+        // section; a spoofing file name states a source no
+        // surface can name as written.
+        if label.chars().any(crate::recipes::prompt_text_spoof) {
+            return Err(format!(
+                "rule {label}: file name contains spoofing characters; rename it plainly"
+            ));
+        }
         // Regular files only, size-checked before reading: a
         // symlink, FIFO, or device named *.md must not pull
         // outside content (or block forever) into discovery.

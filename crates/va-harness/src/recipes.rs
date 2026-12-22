@@ -78,6 +78,19 @@ const BUILTIN_RECIPES: &[(&str, &str)] = &[
     ("rename-symbol", include_str!("../recipes/rename-symbol.md")),
 ];
 
+/// ADR-309: characters that state prompt text no reviewer
+/// can read as written: bidi embeddings/overrides and
+/// isolates reorder displayed guidance, zero-width space
+/// and an interior BOM hide it. The desktop identity rule
+/// (ADR-285/289) refuses the same set in names. ZWNJ/ZWJ
+/// stay legal: Persian and Indic guidance needs them.
+pub(crate) fn prompt_text_spoof(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200b}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Parse one recipe file. Fail-closed on every shape fault,
 /// naming the source and the fault.
 pub fn parse_recipe(text: &str, source: &str) -> Result<Recipe, String> {
@@ -148,9 +161,9 @@ pub fn parse_recipe(text: &str, source: &str) -> Result<Recipe, String> {
     // extra catalog lines or escape sequences.
     if description
         .chars()
-        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || prompt_text_spoof(c))
     {
-        return Err(fail("description contains control characters"));
+        return Err(fail("description contains control or spoofing characters"));
     }
     if description.chars().count() > RECIPE_DESCRIPTION_MAX_CHARS {
         return Err(fail(&format!(
@@ -164,9 +177,9 @@ pub fn parse_recipe(text: &str, source: &str) -> Result<Recipe, String> {
     }
     if body
         .chars()
-        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+        .any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || prompt_text_spoof(c))
     {
-        return Err(fail("body contains control characters"));
+        return Err(fail("body contains control or spoofing characters"));
     }
     if body.len() > RECIPE_BODY_MAX_BYTES {
         return Err(fail(&format!(
@@ -244,6 +257,14 @@ pub fn discover_recipes(repo_root: &Path) -> Result<Vec<Recipe>, String> {
                 ".ai/recipes/{}",
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
+            // ADR-309: the label rides the event log and
+            // error text; a spoofing file name states a
+            // source no surface can name as written.
+            if label.chars().any(prompt_text_spoof) {
+                return Err(format!(
+                    "recipe {label}: file name contains spoofing characters; rename it plainly"
+                ));
+            }
             // Regular files only, size-checked before reading: a
             // symlink, FIFO, or device named *.md must not pull
             // outside content (or block forever) into discovery.
@@ -316,6 +337,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ai")).unwrap();
         dir
+    }
+
+    #[test]
+    fn spoofing_characters_never_ride_recipe_or_rule_text() {
+        // ADR-309: description/body/glob checks refused
+        // control characters and line separators, but bidi
+        // overrides/isolates, zero-width space, and an
+        // interior BOM rode into the Boss catalog and coder
+        // slices: guidance an operator reviewing the file
+        // reads in one order (or not at all) while the
+        // prompt carries another. The desktop identity rule
+        // (ADR-285/289) already refuses this set in names.
+        let spoofs = [
+            '\u{202e}', '\u{202a}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{feff}',
+        ];
+        for spoof in spoofs {
+            let recipe = format!("---\nname: x\ndescription: safe{spoof}text\n---\nBody.\n");
+            assert!(
+                parse_recipe(&recipe, "test").is_err(),
+                "description spoof {spoof:?} must refuse"
+            );
+            let recipe = format!("---\nname: x\ndescription: Safe.\n---\nDo{spoof}not do this.\n");
+            assert!(
+                parse_recipe(&recipe, "test").is_err(),
+                "recipe body spoof {spoof:?} must refuse"
+            );
+            let rule = format!("---\nglobs: src/{spoof}*.rs\n---\nBody.\n");
+            assert!(
+                crate::rules::parse_rule(&rule, "test").is_err(),
+                "glob spoof {spoof:?} must refuse"
+            );
+            let rule = format!("---\nglobs: src/**/*.rs\n---\nNever{spoof}unwrap.\n");
+            assert!(
+                crate::rules::parse_rule(&rule, "test").is_err(),
+                "rule body spoof {spoof:?} must refuse"
+            );
+        }
+        // The source label rendered into the prompt is the
+        // file name: a spoofing name refuses discovery too.
+        let root = temp_root("spoof-name");
+        let dir = root.join(".ai/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("safe\u{202e}gpj.md"),
+            "---\nname: x\ndescription: Safe.\n---\nBody.\n",
+        )
+        .unwrap();
+        assert!(discover_recipes(&root).is_err());
+        let rules_dir = root.join(".ai/rules");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(
+            rules_dir.join("safe\u{200b}.md"),
+            "---\nglobs: src/**/*.rs\n---\nBody.\n",
+        )
+        .unwrap();
+        assert!(crate::rules::discover_rules(&root).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+        // Survivors: ordinary Unicode guidance, including
+        // the ZWNJ Persian text needs, parses as stated.
+        let recipe =
+            "---\nname: x\ndescription: راهنمای\u{200c}فارسی — café.\n---\nبدنه\u{200c}ی راهنما.\n";
+        assert!(parse_recipe(recipe, "test").is_ok());
+        let rule = "---\nglobs: src/**/*.rs\n---\nهرگز unwrap نکن\u{200c}ید.\n";
+        assert!(crate::rules::parse_rule(rule, "test").is_ok());
     }
 
     #[test]

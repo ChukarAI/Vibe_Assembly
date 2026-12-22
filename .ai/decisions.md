@@ -2950,3 +2950,9 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** Every event writer stamps the envelope run_id with the id whose log it appends to, but the loader aggregated any line that parsed, so a foreign run's calls and terminal event copied into a log stated this run's usage, cost, and outcome; inner plan and digest identities could likewise disagree with the envelope.
 - **Decision:** One `event_attribution_coherent` boundary for event-log load (misattributed lines skipped and counted) and append (never persisted) requires the envelope run_id to be the log's id, a PlanStarted to name its own plan, and an embedded RunFinished digest to be the same run's.
 - **Consequence:** Honest run and plan logs load unchanged, including a PlanStepFinished naming its step run; a coherent event forged under this run's own id still loads, since shape binds attribution, not authorship.
+## [ADR-309] Recipe and rule text must read as written
+- **Date:** 2026-12-22
+- **Status:** Implemented (wave 224, unreleased)
+- **Context:** Recipe and rule parsers refused control characters, but bidi overrides/isolates, zero-width space, and an interior BOM rode into the Boss catalog and coder slices, so reviewed guidance could display in a different order than the prompt carries; spoofing file names stated the rendered source label.
+- **Decision:** One `prompt_text_spoof` predicate (the desktop identity set: U+200B, U+FEFF, U+202A-U+202E, U+2066-U+2069) refuses recipe description/body, rule glob/body, and spoofing recipe/rule file names at discovery, while ZWNJ/ZWJ stay legal for Persian and Indic guidance.
+- **Consequence:** Honest Unicode guidance parses unchanged; homoglyphs and plainly hostile guidance still load, since this binds readability, not intent.
