@@ -4501,6 +4501,13 @@ mod tests {
         record.status = RunStatus::Running;
         record.error = None;
         record.error_kind = None;
+        // ADR-298: a killed segment never reached the
+        // terminal write, so every terminal field is absent,
+        // exactly as start/resume cleared them.
+        record.finished_at_ms = None;
+        record.stop_reason = None;
+        record.budget_kind = None;
+        record.failure_category = None;
         record.last_heartbeat_ms = now_ms();
         record.owner_pid = Some(dead_pid);
         record.owner_started_at_ms = Some(1);

@@ -2878,3 +2878,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** Export writes exactly one of `content_base64` / `content_omitted` per manifest entry when contents are included, and neither when they are not. The parser refused both together and content under a manifest-only header, but accepted contents claimed with neither (import silently wrote nothing while inspect claimed contents), an omission reason under a manifest-only header, and an empty reason.
 - **Decision:** `parse_manifest_payload` refuses any manifest entry whose content state disagrees with the header `includes_contents`, naming the mismatch; the whole bundle refuses before any write.
 - **Consequence:** A bundle states its contents exactly as an honest export wrote them; manifest-only, carried-content, and stated-omission entries parse unchanged.
+
+## [ADR-298] Run-record terminal fields must agree with the stored status
+- **Date:** 2026-12-22
+- **Status:** Implemented (wave 213, unreleased)
+- **Context:** Start/resume clear `finished_at_ms`/`stop_reason`/`budget_kind`/`failure_category`/`error`, the terminal write sets them, `interrupted` is derived from a stale running record and never stored, and `budget_kind` exists only beside `budget_exhausted` (ADR-061). `validate_record_shape` checked only the id and collection caps, so a crafted record could state running-yet-finished, ok-yet-failed, a complete reason on an error run, a kind with no budget stop, or a stored interrupted status.
+- **Decision:** `validate_record_shape` refuses terminal fields that disagree with the stored status, naming the disagreement, so load, save, and sync-bundle import share one boundary.
+- **Consequence:** Absent structured fields stay absent: pre-ADR-061/157 records and the cancel-finalized shape derive their reason from the stored status as before.

@@ -594,6 +594,71 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
     if !valid_run_id(&record.run_id) {
         return Err(format!("invalid run id `{}`", record.run_id));
     }
+    // ADR-298: the terminal fields must agree with the
+    // stored status the way the writer leaves them. Start
+    // and resume clear finished_at/stop_reason/budget_kind/
+    // failure_category/error and the terminal write sets
+    // them; `interrupted` is derived from a stale running
+    // record and never stored; budget_kind exists only
+    // beside a budget_exhausted stop reason (ADR-061); a
+    // completed run carries no error or failure label
+    // (ADR-157). A crafted record stating otherwise read as
+    // two stories at once: running yet finished, ok yet
+    // failed, stored-interrupted yet terminal to cancel and
+    // resumable to resume. Absent structured fields stay
+    // absent: pre-ADR-061/157 records and the
+    // cancel-finalized shape derive their reason from the
+    // stored status exactly as before.
+    if record.status == RunStatus::Interrupted {
+        return Err(
+            "run record stores status `interrupted`; interrupted is derived \
+             from a stale running record and is never stored; refusing"
+                .to_string(),
+        );
+    }
+    if record.status == RunStatus::Running
+        && (record.finished_at_ms.is_some()
+            || record.stop_reason.is_some()
+            || record.budget_kind.is_some()
+            || record.failure_category.is_some()
+            || record.error.is_some()
+            || record.error_kind.is_some())
+    {
+        return Err("run record is `running` but carries terminal fields \
+             (finished_at_ms/stop_reason/budget_kind/failure_category/error); \
+             a running segment has not stopped; refusing"
+            .to_string());
+    }
+    if record.budget_kind.is_some() && record.stop_reason != Some(StopReason::BudgetExhausted) {
+        return Err(
+            "run record carries `budget_kind` without a `budget_exhausted` \
+             stop_reason; the kind exists only when a budget fired; refusing"
+                .to_string(),
+        );
+    }
+    if record.stop_reason == Some(StopReason::Complete) && record.status != RunStatus::Ok {
+        return Err(format!(
+            "run record stop_reason is `complete` but status is `{}`; \
+             only an ok run completes; refusing",
+            record.status.as_str()
+        ));
+    }
+    if record.status == RunStatus::Ok
+        && (record.error.is_some()
+            || record.error_kind.is_some()
+            || record.failure_category.is_some()
+            || matches!(
+                record.stop_reason,
+                Some(reason) if reason != StopReason::Complete
+            ))
+    {
+        return Err(
+            "run record is `ok` but carries an error, a failure category, \
+             or a non-complete stop_reason; a completed run states none \
+             of them; refusing"
+                .to_string(),
+        );
+    }
     if record.files_touched.len() > RUN_RECORD_MAX_FILES_TOUCHED {
         return Err(format!(
             "run record lists {} touched files, over the {RUN_RECORD_MAX_FILES_TOUCHED} cap; refusing",
@@ -3218,6 +3283,108 @@ mod tests {
             summary.lines
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_record_terminal_fields_must_agree_with_status() {
+        // ADR-298: the writer clears every terminal field on
+        // start/resume and sets them only at the terminal
+        // write, `interrupted` is a derived status that is
+        // never stored, and budget_kind exists only beside a
+        // budget_exhausted stop reason. A crafted record (disk
+        // or sync bundle) stating otherwise validated clean:
+        // a running record carrying a finished time and a
+        // budget stop, an ok record carrying an error and a
+        // failure category, a stored interrupted record that
+        // reads terminal to cancel and resumable to resume.
+        let base = || RunRecord::new("run-shape", "task", "code");
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        let mut r = base();
+        r.finished_at_ms = Some(1);
+        cases.push((r, "running"));
+        let mut r = base();
+        r.stop_reason = Some(StopReason::BudgetExhausted);
+        r.budget_kind = Some(BudgetKind::Cost);
+        cases.push((r, "running"));
+        let mut r = base();
+        r.error = Some("boom".to_string());
+        cases.push((r, "running"));
+        let mut r = base();
+        r.failure_category = Some(FailureCategory::Transport);
+        cases.push((r, "running"));
+        let mut r = base();
+        r.status = RunStatus::Interrupted;
+        cases.push((r, "interrupted"));
+        let mut r = base();
+        r.status = RunStatus::Ok;
+        r.finished_at_ms = Some(1);
+        r.error = Some("boom".to_string());
+        cases.push((r, "ok"));
+        let mut r = base();
+        r.status = RunStatus::Ok;
+        r.finished_at_ms = Some(1);
+        r.stop_reason = Some(StopReason::BudgetExhausted);
+        r.budget_kind = Some(BudgetKind::Cost);
+        cases.push((r, "ok"));
+        let mut r = base();
+        r.status = RunStatus::Ok;
+        r.finished_at_ms = Some(1);
+        r.failure_category = Some(FailureCategory::Transport);
+        cases.push((r, "ok"));
+        let mut r = base();
+        r.status = RunStatus::Error;
+        r.finished_at_ms = Some(1);
+        r.stop_reason = Some(StopReason::Complete);
+        cases.push((r, "complete"));
+        let mut r = base();
+        r.status = RunStatus::Error;
+        r.finished_at_ms = Some(1);
+        r.stop_reason = Some(StopReason::Other);
+        r.budget_kind = Some(BudgetKind::Steps);
+        cases.push((r, "budget_kind"));
+        let mut r = base();
+        r.status = RunStatus::Cancelled;
+        r.finished_at_ms = Some(1);
+        r.budget_kind = Some(BudgetKind::Deadline);
+        cases.push((r, "budget_kind"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(
+                error.contains(needle),
+                "error `{error}` must name {needle} (status {})",
+                record.status.as_str()
+            );
+            // The save boundary refuses the same shapes, so a
+            // writer can never persist what the loader refuses.
+            let root = temp_root("record-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: fresh running, ok with and without the
+        // structured reason (pre-ADR-061), a budget stop with
+        // its kind, and the cancel-finalized shape (error
+        // stated, stop reason still absent for the fallback).
+        assert!(validate_record_shape(&base()).is_ok());
+        let mut r = base();
+        r.status = RunStatus::Ok;
+        r.finished_at_ms = Some(1);
+        assert!(validate_record_shape(&r).is_ok());
+        r.stop_reason = Some(StopReason::Complete);
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.status = RunStatus::Error;
+        r.finished_at_ms = Some(1);
+        r.error = Some("cost cap".to_string());
+        r.stop_reason = Some(StopReason::BudgetExhausted);
+        r.budget_kind = Some(BudgetKind::Cost);
+        r.failure_category = Some(FailureCategory::Budget);
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.status = RunStatus::Cancelled;
+        r.finished_at_ms = Some(1);
+        r.error = Some("cancelled by operator".to_string());
+        r.error_kind = Some("cancelled".to_string());
+        assert!(validate_record_shape(&r).is_ok());
     }
 
     #[test]
