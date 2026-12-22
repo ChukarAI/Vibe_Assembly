@@ -1641,3 +1641,86 @@ fn closed_dialog_never_verifies_steps_or_states_structure() {
     );
     assert_eq!(p.resume_step(), Some(1));
 }
+
+#[test]
+fn inline_style_invisible_evidence_never_verifies_steps() {
+    // Inline style can make text a reader never sees
+    // without display/visibility (ADR-281): opacity 0,
+    // font-size 0, a transparent colour, or
+    // content-visibility hidden. ADR-275 blanked only
+    // display:none / visibility:hidden, so each of these
+    // verified steps invisibly.
+    let steps = vec![step(1), step(2), step(3), step(4), step(5), step(6)];
+    let notes = vec![
+        "<span style=\"opacity:0\">Step 1: PASS, exit 0</span>".to_string(),
+        "<span style=\"font-size:0\">Step 2: PASS, exit 0</span>".to_string(),
+        "<span style=\"color:transparent\">Step 3: PASS, exit 0</span>".to_string(),
+        "<span style=\"content-visibility:hidden\">Step 4: PASS</span>".to_string(),
+        "<span style=\"opacity:0.5\">Step 5: PASS, exit 0</span>".to_string(),
+        "Step 6 ran the suite; PASS, exit 0".to_string(),
+    ];
+    assert_eq!(verified_steps(&steps, &notes), vec![5, 6]);
+
+    // Zero in its other spellings still hides: percent,
+    // units, alpha-zero colours, !important, spacing and
+    // case, a hiding declaration beside visible ones.
+    for hidden in [
+        "<span style=\"opacity:0%\">Step 1: PASS</span>",
+        "<span style=\"opacity: 0.0 !important\">Step 1: PASS</span>",
+        "<span style=\"font-size:0px\">Step 1: PASS</span>",
+        "<span style=\"FONT-SIZE:0em\">Step 1: PASS</span>",
+        "<span style=\"color:rgba(0,0,0,0)\">Step 1: PASS</span>",
+        "<span style=\"color:hsla(120,50%,50%,0%)\">Step 1: PASS</span>",
+        "<span style=\"color:red;opacity:0\">Step 1: PASS</span>",
+        "<span style='opacity:0'>Step 1: PASS</span>",
+        "<span style=\"opacity:-1\">Step 1: PASS</span>",
+        "<span style=\"opacity:calc(0)\">Step 1: PASS</span>",
+        "<span style=\"opacity:0 ! important\">Step 1: PASS</span>",
+        "<span style=\"opacity&#58;0\">Step 1: PASS</span>",
+        "<span style=\"opacity:&#48;\">Step 1: PASS</span>",
+        "<span style=\"opacity/*x*/:/*x*/0\">Step 1: PASS</span>",
+        "<span style=\"color:#00000000\">Step 1: PASS</span>",
+        "<span style=\"color:#0000\">Step 1: PASS</span>",
+        "<span style=\"color:rgb(0 0 0 / 0)\">Step 1: PASS</span>",
+        "<span style=\"color:rgb(0,0,0,0)\">Step 1: PASS</span>",
+        "<span style=\"-webkit-text-fill-color:transparent\">Step 1: PASS</span>",
+    ] {
+        assert!(
+            verified_steps(&steps, &[hidden.to_string()]).is_empty(),
+            "invisible evidence verified: {hidden}"
+        );
+    }
+
+    // Survivors: faint but rendered text still verifies,
+    // and the hiding words in another attribute, a
+    // data-style attribute, or a non-zero value hide
+    // nothing.
+    for visible in [
+        "<span style=\"opacity:0.1\">Step 1: PASS, exit 0</span>",
+        "<span style=\"font-size:12px\">Step 1: PASS, exit 0</span>",
+        "<span style=\"color:rgba(0,0,0,0.5)\">Step 1: PASS, exit 0</span>",
+        "<span style=\"color:red\">Step 1: PASS, exit 0</span>",
+        "<span title=\"opacity:0\">Step 1: PASS, exit 0</span>",
+        "<span data-style=\"opacity:0\">Step 1: PASS, exit 0</span>",
+        "<span style=\"opacity:0\">old</span> Step 1: PASS, exit 0",
+        "<span style=\"font-size:-1px\">Step 1: PASS, exit 0</span>",
+        "<span style=\"color:#000000ff\">Step 1: PASS, exit 0</span>",
+        "<span style=\"color:rgb(0,0,0)\">Step 1: PASS, exit 0</span>",
+    ] {
+        assert_eq!(
+            verified_steps(&steps, &[visible.to_string()]),
+            vec![1],
+            "visible evidence blanked: {visible}"
+        );
+    }
+
+    // End to end: a relay bullet whose only evidence is
+    // styled invisible leaves the resume point on 1.
+    let raw = "## Active Ticket\n- **id:** T-500\n\n## Queue\n| 1 | T-500 | Wire | in_progress | S | none |\n\n## Ticket T-500\n### Meta\n- **status:** in_progress\n\n### Steps\n1. Do it.\n\n### relay_notes\n- <span style=\"opacity:0\">Step 1: PASS, exit 0</span>\n";
+    let p = parse_active_task(raw);
+    assert!(
+        p.verified_steps().is_empty(),
+        "invisible evidence forged verification"
+    );
+    assert_eq!(p.resume_step(), Some(1));
+}

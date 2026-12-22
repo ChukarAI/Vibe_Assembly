@@ -1896,8 +1896,9 @@ fn strip_struck(note: &str) -> String {
 /// destinations and titles, reference labels and
 /// definitions, HTML tags with their attributes, HTML
 /// comments, and the body of an element that renders
-/// nothing (a `hidden` attribute, `display:none` /
-/// `visibility:hidden` styling, or a script/style/
+/// nothing (a `hidden` attribute, invisibility styling
+/// such as `display:none` or zero `opacity`, or a
+/// script/style/
 /// template/title body), a closed details element's
 /// body beyond its summary, a closed dialog element's
 /// whole body, and an image's alt text.
@@ -1965,8 +1966,10 @@ fn strip_markup_internals(note: &str) -> String {
     /// script/style/template/title body renders nothing,
     /// and so does any element carrying the boolean
     /// `hidden` attribute (present hides, whatever its
-    /// value) or a `display:none` / `visibility:hidden`
-    /// style declaration. The word hidden inside another
+    /// value) or an inline style that renders nothing:
+    /// `display:none`, `visibility:hidden`,
+    /// `content-visibility:hidden`, zero `opacity` or
+    /// `font-size`, or a transparent `color` (ADR-281). The word hidden inside another
     /// attribute's value, a `data-hidden` attribute, and
     /// `aria-hidden` (shown to a reader, hidden only from
     /// assistive tech) hide nothing. `attrs` is the text
@@ -2021,15 +2024,147 @@ fn strip_markup_internals(note: &str) -> String {
                 return true;
             }
             if attr == "style" {
+                // The browser decodes character references
+                // in an attribute value before CSS sees it,
+                // so `opacity&#58;0` hides exactly like
+                // `opacity:0`; decode numeric references
+                // and the punctuation names CSS needs.
+                fn decode_refs(value: &str) -> String {
+                    let mut out = String::with_capacity(value.len());
+                    let mut rest = value;
+                    while let Some(at) = rest.find('&') {
+                        out.push_str(&rest[..at]);
+                        let tail = &rest[at..];
+                        let Some(end) = tail.find(';').filter(|end| *end <= 10) else {
+                            out.push('&');
+                            rest = &tail[1..];
+                            continue;
+                        };
+                        let body = &tail[1..end];
+                        let decoded = match body {
+                            "colon" => Some(':'),
+                            "semi" => Some(';'),
+                            "equals" => Some('='),
+                            "percnt" => Some('%'),
+                            "lpar" => Some('('),
+                            "rpar" => Some(')'),
+                            "sol" => Some('/'),
+                            "num" => Some('#'),
+                            "excl" => Some('!'),
+                            _ => body
+                                .strip_prefix("#x")
+                                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                                .or_else(|| {
+                                    body.strip_prefix('#')
+                                        .and_then(|dec| dec.parse::<u32>().ok())
+                                })
+                                .and_then(char::from_u32),
+                        };
+                        match decoded {
+                            Some(ch) => out.push(ch),
+                            None => out.push_str(&tail[..=end]),
+                        }
+                        rest = &tail[end + 1..];
+                    }
+                    out.push_str(rest);
+                    out
+                }
+                // CSS comments vanish before parsing, so
+                // `opacity/*x*/:/*x*/0` still hides; an
+                // unterminated comment eats the rest.
+                fn strip_css_comments(value: &str) -> String {
+                    let mut out = String::with_capacity(value.len());
+                    let mut rest = value;
+                    while let Some(at) = rest.find("/*") {
+                        out.push_str(&rest[..at]);
+                        match rest[at + 2..].find("*/") {
+                            Some(end) => rest = &rest[at + 2 + end + 2..],
+                            None => return out,
+                        }
+                    }
+                    out.push_str(rest);
+                    out
+                }
+                // A numeric setting, in any spelling: `0`,
+                // `0.0`, `0%`, `0px`, `calc(0px)` (ADR-281).
+                fn number(setting: &str) -> Option<f64> {
+                    let setting = setting
+                        .strip_prefix("calc(")
+                        .and_then(|rest| rest.strip_suffix(')'))
+                        .unwrap_or(setting)
+                        .trim();
+                    setting
+                        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%')
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                }
+                // A non-zero value is faint or small text
+                // a reader still sees, never hidden. A
+                // negative opacity or alpha clamps to zero
+                // and hides; a negative font-size is an
+                // invalid declaration the browser drops.
+                fn is_zero(setting: &str) -> bool {
+                    number(setting).is_some_and(|n| n == 0.0)
+                }
+                fn clamped_zero(setting: &str) -> bool {
+                    number(setting).is_some_and(|n| n <= 0.0)
+                }
+                // A colour whose alpha is zero: the
+                // `transparent` keyword, a hex colour with
+                // a zero alpha digit/pair, or an rgb/hsl
+                // alpha component (comma or slash form).
+                fn transparent(setting: &str) -> bool {
+                    if setting == "transparent" {
+                        return true;
+                    }
+                    if let Some(hex) = setting.strip_prefix('#') {
+                        let alpha = match hex.len() {
+                            4 => &hex[3..],
+                            8 => &hex[6..],
+                            _ => return false,
+                        };
+                        return hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            && alpha.bytes().all(|b| b == b'0');
+                    }
+                    let Some(inner) = ["rgba(", "hsla(", "rgb(", "hsl("]
+                        .iter()
+                        .find_map(|prefix| setting.strip_prefix(prefix))
+                        .and_then(|rest| rest.strip_suffix(')'))
+                    else {
+                        return false;
+                    };
+                    let alpha = match inner.rsplit_once('/') {
+                        Some((_, alpha)) => Some(alpha),
+                        None if inner.matches(',').count() == 3 => {
+                            inner.rsplit_once(',').map(|(_, alpha)| alpha)
+                        }
+                        None => None,
+                    };
+                    alpha.is_some_and(|alpha| clamped_zero(alpha.trim()))
+                }
+                let value = strip_css_comments(&decode_refs(&value));
                 for declaration in value.split(';') {
                     let Some((property, setting)) = declaration.split_once(':') else {
                         continue;
                     };
-                    let setting = setting.trim().trim_end_matches("!important").trim();
-                    if (property.trim() == "display" && setting == "none")
-                        || (property.trim() == "visibility"
-                            && matches!(setting, "hidden" | "collapse"))
-                    {
+                    // `!important`, with any spacing.
+                    let setting = setting.trim();
+                    let setting = match setting.strip_suffix("important") {
+                        Some(head) => head.trim_end().strip_suffix('!').unwrap_or(setting),
+                        None => setting,
+                    }
+                    .trim();
+                    let hides = match property.trim() {
+                        "display" => setting == "none",
+                        "visibility" => matches!(setting, "hidden" | "collapse"),
+                        "content-visibility" => setting == "hidden",
+                        "opacity" => clamped_zero(setting),
+                        "font-size" => is_zero(setting),
+                        "color" | "-webkit-text-fill-color" => transparent(setting),
+                        _ => false,
+                    };
+                    if hides {
                         return true;
                     }
                 }
