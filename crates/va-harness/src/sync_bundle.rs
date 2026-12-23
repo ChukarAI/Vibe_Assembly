@@ -89,7 +89,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::agent_runs::{
-    list_run_ids, load_record, now_ms, record_path, save_record, validate_record_shape, RunRecord,
+    list_run_ids, load_record, now_ms, record_path, save_record,
+    validate_new_run_records_fit_registry_cap, validate_record_shape, RunRecord,
+    RUN_REGISTRY_MAX_ENTRIES_SCANNED,
 };
 use crate::chat_store::{
     append_messages, chats_dir, create_conversation, list_conversations, load_conversation,
@@ -1348,6 +1350,11 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
         )));
     }
     let expected_runs = field_usize(&counts, "runs", "bundle header counts")?;
+    if expected_runs > RUN_REGISTRY_MAX_ENTRIES_SCANNED {
+        return Err(invalid(format!(
+            "bundle header counts {expected_runs} runs, over the {RUN_REGISTRY_MAX_ENTRIES_SCANNED}-run cap an honest export enforces"
+        )));
+    }
     let expected_manifest_raw = field_u64(&counts, "manifest_files", "bundle header counts")?;
     if expected_manifest_raw > MAX_MANIFEST_FILES as u64 {
         return Err(invalid(format!(
@@ -1721,6 +1728,20 @@ pub fn import_bundle(
         };
         local_runs.insert(run.run_id.clone(), local);
     }
+    // ADR-367: the new run records are registry-scan
+    // cap-judged against the target before the first write,
+    // the run twin of the ADR-365 chat file-count
+    // preflight. The header cap bounds the bundle alone; a
+    // target registry already near the scan bound landed
+    // past it at success and listing then scanned past a
+    // record the report called added.
+    let new_runs = local_runs.values().filter(|local| local.is_none()).count();
+    validate_new_run_records_fit_registry_cap(root, new_runs).map_err(|e| {
+        invalid(format!(
+            "the bundle's new run records cannot land in this workspace: {e}. \
+             Nothing was imported"
+        ))
+    })?;
 
     let mut report = ImportReport {
         schema_version: bundle.schema_version,
@@ -3043,5 +3064,23 @@ mod tests {
         assert!(error.contains("cap"), "{error}");
         assert!(!dir.join("chat-one-too-many.jsonl").exists());
         cleanup(&target);
+    }
+
+    #[test]
+    fn bundle_run_count_past_registry_scan_cap_refuses_at_parse() {
+        // The bundle header capped chats and manifest files
+        // but not runs: a crafted header counting 100,001
+        // runs, one past the registry scan bound an honest
+        // export enforces, fell through to the checksum
+        // instead of refusing by name, and a checksum-valid
+        // bundle that size would import records the registry
+        // listing then scans past in readdir order, hiding
+        // runs the report called added. Parse and inspect
+        // now refuse the count before any entry is read.
+        let mut bundle = crafted_bundle(Vec::new(), false);
+        bundle = bundle.replacen("\"runs\":0", "\"runs\":100001", 1);
+        let error = parse_bundle(&bundle).unwrap_err();
+        assert!(error.message.contains("run cap"), "error: {error}");
+        assert!(inspect_bundle(&bundle).is_err());
     }
 }

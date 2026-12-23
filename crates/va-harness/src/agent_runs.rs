@@ -479,7 +479,7 @@ pub const RUN_RECORD_MAX_MAP_ENTRIES: usize = 1_000;
 /// Registry entries examined at most by `list_run_ids`
 /// (ADR-211), so a seeded directory of millions of names cannot
 /// make every listing allocate without bound.
-const RUN_REGISTRY_MAX_ENTRIES_SCANNED: usize = 100_000;
+pub const RUN_REGISTRY_MAX_ENTRIES_SCANNED: usize = 100_000;
 
 /// Why a registry read produced no text: the file is absent
 /// (callers keep their missing-file semantics), or it refused
@@ -1343,6 +1343,73 @@ pub fn load_record(root: &Path, run_id: &str) -> Result<RunRecord, AgentError> {
     Ok(record)
 }
 
+/// Refuse new run records that would push the registry past
+/// the scan bound `list_run_ids` examines, before anything
+/// is written (ADR-367): the bound capped listing and, for
+/// chats and manifest files, the sync bundle header, but no
+/// writer judged runs, so a bundle or a locally started run
+/// past the bound landed at success and listing then
+/// scanned past the record in readdir order, hiding a run
+/// just reported added. Every registry entry counts, as
+/// the scan counts entries before filtering to records.
+/// Adding nothing always binds, so a merge-only import into
+/// a registry already past the bound still lands.
+pub fn validate_new_run_records_fit_registry_cap(
+    root: &Path,
+    new_count: usize,
+) -> Result<(), String> {
+    validate_new_run_records_fit_registry_cap_with_cap(
+        root,
+        new_count,
+        RUN_REGISTRY_MAX_ENTRIES_SCANNED,
+    )
+}
+
+pub(crate) fn validate_new_run_records_fit_registry_cap_with_cap(
+    root: &Path,
+    new_count: usize,
+    cap: usize,
+) -> Result<(), String> {
+    if new_count == 0 {
+        return Ok(());
+    }
+    refuse_symlinked_registry_dirs(root, None)?;
+    let dir = runs_dir(root);
+    let mut existing = 0usize;
+    let mut exact = true;
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => {
+            for entry in entries {
+                if entry.is_err() {
+                    continue;
+                }
+                existing += 1;
+                if existing > cap {
+                    // The exact total past the cap changes
+                    // no judgement; stop counting there so
+                    // a seeded directory of millions of
+                    // names costs one bounded scan.
+                    exact = false;
+                    break;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),
+    }
+    if existing + new_count > cap {
+        return Err(format!(
+            "{} holds {}{existing} registry entries and adding {new_count} new \
+             run record(s) would pass the {cap}-entry registry scan cap; \
+             refusing, because run listing would scan past the record(s) \
+             past the cap",
+            dir.display(),
+            if exact { "" } else { "at least " }
+        ));
+    }
+    Ok(())
+}
+
 pub fn save_record(root: &Path, record: &RunRecord) -> Result<(), String> {
     if !valid_run_id(&record.run_id) {
         return Err(invalid_run_id_error(&record.run_id).to_string());
@@ -1352,6 +1419,13 @@ pub fn save_record(root: &Path, record: &RunRecord) -> Result<(), String> {
     let dir = runs_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     refuse_symlinked_registry_dirs(root, None)?;
+    // ADR-367: a new record past the registry scan bound
+    // would land a run listing scans past; refuse by name.
+    // Updating an existing record adds no entry and binds
+    // at any registry size.
+    if !record_path(root, &record.run_id).exists() {
+        validate_new_run_records_fit_registry_cap(root, 1)?;
+    }
     let text = serde_json::to_string_pretty(record)
         .map_err(|e| format!("cannot serialize run record: {e}"))?;
     if text.len() as u64 > RUN_RECORD_MAX_BYTES {
@@ -3307,6 +3381,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ai")).unwrap();
         dir
+    }
+
+    #[test]
+    fn new_run_records_refuse_past_registry_scan_cap() {
+        // ADR-367: the registry scan bound capped listing
+        // but no writer judged it, so a new record past the
+        // bound landed at success and listing scanned past
+        // it. The judge refuses past the cap, binds exactly
+        // at it, and adding nothing binds at any size so a
+        // merge-only import still lands.
+        let root = temp_root("registry-cap");
+        let dir = runs_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..3 {
+            std::fs::write(dir.join(format!("seed-{index}.json")), "{}").unwrap();
+        }
+        let error = validate_new_run_records_fit_registry_cap_with_cap(&root, 1, 3).unwrap_err();
+        assert!(error.contains("registry scan cap"), "{error}");
+        validate_new_run_records_fit_registry_cap_with_cap(&root, 0, 3).unwrap();
+        std::fs::remove_file(dir.join("seed-0.json")).unwrap();
+        validate_new_run_records_fit_registry_cap_with_cap(&root, 1, 3).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
