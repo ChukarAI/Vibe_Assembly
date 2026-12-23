@@ -1050,97 +1050,363 @@ struct CheckOutcome {
     output_tail: String,
 }
 
-/// Split a check command on `&`/`|`/`;` separators that sit
-/// outside single/double quotes. A quoted pattern may itself
-/// contain separators (ADR-144: `grep -qF 'assert_eq!(f(1), 2);'`
-/// split naively produced an empty "program" and the preflight
-/// refused a valid fixture). Backslash escapes the next character
-/// outside single quotes, as in shell.
-fn check_segments(command: &str) -> Vec<String> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in command.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        match quote {
-            Some('\'') => {
-                current.push(ch);
-                if ch == '\'' {
-                    quote = None;
-                }
-            }
-            Some(_) => {
-                current.push(ch);
-                if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    quote = None;
-                }
-            }
-            None => match ch {
-                '\'' | '"' => {
-                    quote = Some(ch);
-                    current.push(ch);
-                }
-                '\\' => {
-                    escaped = true;
-                    current.push(ch);
-                }
-                '&' | '|' | ';' => {
-                    segments.push(std::mem::take(&mut current));
-                }
-                _ => current.push(ch),
-            },
-        }
-    }
-    segments.push(current);
-    segments
+/// Programs a check command invokes: every simple command
+/// the shared invoked-command reader binds (keywords,
+/// wrappers, redirections, comments, and a shell `-c` script
+/// read as the shell reads them), plus every command inside
+/// a `$(...)` or backtick substitution, which the shell runs
+/// however deeply it is quoted. A substitution spelled inside
+/// single quotes or a comment is pattern data and invokes
+/// nothing (ADR-144), arithmetic `$((...))` invokes nothing
+/// itself, and a function the command defines is not a
+/// program the PATH must provide.
+fn check_programs(command: &str) -> Vec<String> {
+    check_programs_inner(command, 0, &[])
 }
 
-/// Programs a check command invokes: the first word of each
-/// `&&`/`||`/`;`/`|` segment, skipping a leading `!` negation and
-/// `NAME=value` environment assignments. Only the segment-leading
-/// program matters for the preflight; quoted separators inside a
-/// segment are fixture data, not segment boundaries.
-fn check_programs(command: &str) -> Vec<String> {
-    let mut programs = Vec::new();
-    for segment in check_segments(command) {
-        for word in segment.split_whitespace() {
-            if word == "!" {
-                continue;
-            }
-            if word.contains('=')
-                && word.split('=').next().is_some_and(|name| {
-                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                })
-            {
-                continue;
-            }
-            programs.push(word.trim_matches(['"', '\'']).to_string());
-            break;
+fn check_programs_inner(command: &str, depth: u8, inherited: &[String]) -> Vec<String> {
+    if depth > 8 {
+        return Vec::new();
+    }
+    let mut defined: Vec<String> = inherited.to_vec();
+    for name in defined_functions(command) {
+        if !defined.contains(&name) {
+            defined.push(name);
         }
+    }
+    let mut programs: Vec<String> = crate::baseline::invoked_commands(command, 0)
+        .iter()
+        .filter_map(|argv| argv.first())
+        .filter(|program| !defined.contains(program))
+        .cloned()
+        .collect();
+    for script in substitution_scripts(command) {
+        programs.extend(check_programs_inner(&script, depth + 1, &defined));
     }
     programs
 }
 
-/// Whether `program` resolves the way the check shell would find
-/// it: a path containing `/` must exist as written, a bare name
-/// must exist in some `PATH` directory. Shell builtins resolve
-/// without a file.
+/// Function names a command defines (`name() { ...; }`,
+/// `function name { ...; }`), read outside quotes and
+/// comments so a quoted mention defines nothing.
+fn defined_functions(command: &str) -> Vec<String> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut masked = chars.clone();
+    let mut quote: Option<char> = None;
+    let mut comment = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if comment {
+            if c == '\n' {
+                comment = false;
+            } else {
+                masked[i] = ' ';
+            }
+            i += 1;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                masked[i] = ' ';
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => {
+                masked[i] = ' ';
+                if c == '\\' && i + 1 < chars.len() {
+                    masked[i + 1] = ' ';
+                    i += 1;
+                } else if c == '"' {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    masked[i] = ' ';
+                }
+                '\\' => {
+                    masked[i] = ' ';
+                    if i + 1 < chars.len() && chars[i + 1] != '\n' {
+                        masked[i + 1] = ' ';
+                        i += 1;
+                    }
+                }
+                '#' if i == 0
+                    || matches!(
+                        chars[i - 1],
+                        ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')'
+                    ) =>
+                {
+                    comment = true;
+                    masked[i] = ' ';
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    let identifier = |from: usize| -> Option<(String, usize)> {
+        if from >= masked.len() || !(masked[from].is_ascii_alphabetic() || masked[from] == '_') {
+            return None;
+        }
+        let mut end = from + 1;
+        while end < masked.len() && (masked[end].is_ascii_alphanumeric() || masked[end] == '_') {
+            end += 1;
+        }
+        Some((masked[from..end].iter().collect(), end))
+    };
+    let mut defined = Vec::new();
+    let mut i = 0;
+    while i < masked.len() {
+        let Some((name, end)) = identifier(i) else {
+            i += 1;
+            continue;
+        };
+        let mut next = end;
+        while next < masked.len() && matches!(masked[next], ' ' | '\t') {
+            next += 1;
+        }
+        if name == "function" {
+            if let Some((defined_name, _)) = identifier(next) {
+                if !defined.contains(&defined_name) {
+                    defined.push(defined_name);
+                }
+            }
+        } else if masked.get(next) == Some(&'(')
+            && masked.get(next + 1) == Some(&')')
+            && !defined.contains(&name)
+        {
+            defined.push(name);
+        }
+        i = end;
+    }
+    defined
+}
+
+/// The scripts inside a command's `$(...)` and backtick
+/// substitutions, outermost first. Single-quoted and
+/// commented spellings are data; a substitution inside
+/// double quotes or inside another substitution still runs,
+/// and the recursion in [`check_programs_inner`] reads the
+/// nested ones from the extracted script.
+fn substitution_scripts(command: &str) -> Vec<String> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut scripts = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut comment = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if comment {
+            if c == '\n' {
+                comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+                i += 1;
+            }
+            Some(_) => {
+                if c == '\\'
+                    && chars
+                        .get(i + 1)
+                        .is_some_and(|next| matches!(next, '$' | '`' | '"' | '\\' | '\n'))
+                {
+                    i += 2;
+                } else if c == '"' {
+                    quote = None;
+                    i += 1;
+                } else if c == '$' && chars.get(i + 1) == Some(&'(') {
+                    i = take_substitution(&chars, i, &mut scripts);
+                } else if c == '`' {
+                    i = take_backtick(&chars, i, &mut scripts);
+                } else {
+                    i += 1;
+                }
+            }
+            None => match c {
+                '\\' => i += 2,
+                '\'' | '"' => {
+                    // `$'...'` is ANSI-C quoting: backslash
+                    // escapes inside it, and nothing in it runs.
+                    if c == '\'' && i > 0 && chars[i - 1] == '$' {
+                        i += 1;
+                        while i < chars.len() {
+                            if chars[i] == '\\' {
+                                i += 2;
+                            } else if chars[i] == '\'' {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        quote = Some(c);
+                        i += 1;
+                    }
+                }
+                '#' if i == 0
+                    || matches!(
+                        chars[i - 1],
+                        ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')'
+                    ) =>
+                {
+                    comment = true;
+                    i += 1;
+                }
+                '$' if chars.get(i + 1) == Some(&'(') => {
+                    i = take_substitution(&chars, i, &mut scripts);
+                }
+                '`' => {
+                    i = take_backtick(&chars, i, &mut scripts);
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    scripts
+}
+
+/// At a `$(`: arithmetic `$((...))` invokes nothing itself,
+/// so scanning continues inside it for a nested substitution;
+/// a command substitution's script is recorded whole and
+/// scanning resumes after its closing parenthesis. Returns
+/// the next index to scan.
+fn take_substitution(chars: &[char], start: usize, scripts: &mut Vec<String>) -> usize {
+    if chars.get(start + 2) == Some(&'(') {
+        return start + 2;
+    }
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut i = start + 2;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+                i += 1;
+            }
+            Some(_) => {
+                if c == '\\' {
+                    i += 2;
+                } else {
+                    if c == '"' {
+                        quote = None;
+                    }
+                    i += 1;
+                }
+            }
+            None => match c {
+                '\\' => i += 2,
+                '\'' | '"' => {
+                    quote = Some(c);
+                    i += 1;
+                }
+                '(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                ')' => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        scripts.push(chars[start + 2..i - 1].iter().collect());
+                        return i;
+                    }
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    // Unterminated: malformed shell, nothing provably runs.
+    chars.len()
+}
+
+/// At a backtick: record the script up to the closing
+/// backtick, with the shell's backslash escapes inside it
+/// (`\$`, `` \` ``, `\\`) read through. Returns the next
+/// index to scan.
+fn take_backtick(chars: &[char], start: usize, scripts: &mut Vec<String>) -> usize {
+    let mut script = String::new();
+    let mut i = start + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '`' => {
+                scripts.push(script);
+                return i + 1;
+            }
+            '\\' if chars
+                .get(i + 1)
+                .is_some_and(|next| matches!(next, '$' | '`' | '\\')) =>
+            {
+                script.push(chars[i + 1]);
+                i += 2;
+            }
+            c => {
+                script.push(c);
+                i += 1;
+            }
+        }
+    }
+    chars.len()
+}
+
+/// Whether `path` is a file the shell can execute: a regular
+/// file carrying an execute bit where the platform has one.
+/// A non-executable namesake on PATH is not a resolution;
+/// the shell reports permission denied, not a run.
+fn executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Whether `program` resolves the way the check shell would
+/// find it: a shell builtin needs no file, an absolute path
+/// must be executable as written, and a bare name must be
+/// executable in some `PATH` directory. A workspace-relative
+/// path (`./check.sh`, `scripts/check.sh`) is the seed's or
+/// the task's to provide inside the attempt workspace, so
+/// the preflight cannot prove it missing and does not refuse
+/// it; the check itself still fails honestly if it is absent.
 fn program_resolves(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
+    // The `sh` builtins a check command can invoke with no
+    // PATH at all, `printf` and `[` included.
     const BUILTINS: &[&str] = &[
-        "cd", "echo", "exit", "export", "false", "pwd", "set", "test", "true", "[",
+        ":", ".", "[", "alias", "bg", "break", "builtin", "cd", "command", "continue", "echo",
+        "eval", "exec", "exit", "export", "false", "fc", "fg", "getopts", "hash", "jobs", "kill",
+        "local", "printf", "pwd", "read", "readonly", "return", "set", "shift", "test", "times",
+        "trap", "true", "type", "ulimit", "umask", "unalias", "unset", "wait",
     ];
     if BUILTINS.contains(&program) {
         return true;
     }
     if program.contains('/') {
-        return Path::new(program).is_file();
+        let path = Path::new(program);
+        return !path.is_absolute() || executable_file(path);
     }
     let Some(path) = path else {
         return false;
@@ -1150,7 +1416,7 @@ fn program_resolves(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
     // must not make a planted namesake look resolvable.
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
-        .any(|dir| dir.join(program).is_file())
+        .any(|dir| executable_file(&dir.join(program)))
 }
 
 /// Refuse the eval before any attempt when a fixture check names a
@@ -1173,8 +1439,9 @@ fn preflight_check_programs(
             if !program_resolves(&program, path) {
                 return Err(format!(
                     "eval preflight: fixture `{}` check command `{}` needs `{program}`, \
-                     which does not resolve on PATH; fix PATH (the check environment \
-                     inherits it) and re-run — no attempts were run",
+                     which the check shell cannot resolve; fix PATH (the check \
+                     environment inherits it) or the check command and re-run — \
+                     no attempts were run",
                     fixture.name, fixture.check_command
                 ));
             }
@@ -2093,9 +2360,11 @@ mod tests {
             ),
             vec!["cargo", "grep"]
         );
+        // Programs inside command substitutions are invoked
+        // too; only the quoted separator is pattern data.
         assert_eq!(
             check_programs("test \"$(cargo run --quiet)\" = \"$(printf 'a;b')\" && grep -q x f"),
-            vec!["test", "grep"]
+            vec!["test", "grep", "cargo", "printf"]
         );
     }
 
@@ -2164,6 +2433,78 @@ mod tests {
                 "{}: seed has no Cargo.toml",
                 fixture.name
             );
+        }
+    }
+
+    /// The eval preflight must bind every program the check
+    /// shell will invoke, not only segment-leading words: a
+    /// shipped fixture whose cargo runs only inside
+    /// `test "$(cargo run ...)"` passed the preflight on the
+    /// `test` builtin alone, so a PATH without cargo burned
+    /// every attempt instead of refusing before the first.
+    /// Keywords, wrappers, redirections, substitutions, and
+    /// comments read as the shell reads them; a mention in
+    /// quotes or a comment invokes nothing.
+    #[test]
+    fn check_programs_binds_every_invoked_program() {
+        let cases: &[(&str, &[&str])] = &[
+            ("test \"$(cargo run --quiet)\" = hi", &["test", "cargo"]),
+            ("test \"$(grep -c x f)\" = 1", &["test", "grep"]),
+            ("cargo test\nmissingtool --check", &["cargo", "missingtool"]),
+            ("if cargo test; then grep -q x f; fi", &["cargo", "grep"]),
+            ("env FOO=1 missingtool", &["env", "missingtool"]),
+            ("command cargo test", &["cargo"]),
+            ("printf 'x\\n' | cargo run", &["printf", "cargo"]),
+            ("sh -c 'missingtool --check'", &["sh", "missingtool"]),
+            ("X=$(missingtool); true", &["true", "missingtool"]),
+            ("test \"`missingtool`\" = hi", &["test", "missingtool"]),
+            ("time cargo test", &["cargo"]),
+            ("exec cargo test", &["cargo"]),
+            ("{ cargo test; }", &["cargo"]),
+            ("! grep -q x f", &["grep"]),
+            ("cargo test > out.txt 2> err.log", &["cargo"]),
+            (">out.txt cargo test", &["cargo"]),
+            ("cargo test 2>&1 | tee log.txt", &["cargo", "tee"]),
+            ("echo hi > cargo test", &["echo"]),
+            ("for f in a b; do grep -q x \"$f\"; done", &["grep"]),
+            ("while grep -q x f; do sleep 1; done", &["grep", "sleep"]),
+            ("cargo test # ; missingtool", &["cargo"]),
+            ("test '$(cargo run)' = hi", &["test"]),
+            ("test $((1 + 2)) = 3", &["test"]),
+            (
+                "test \"$(printf '%s' \"$(cargo run)\")\" = hi",
+                &["test", "printf", "cargo"],
+            ),
+            ("check_it() { cargo test; }; check_it", &["cargo"]),
+            ("cat <<EOF\nhello\nEOF\ngrep -q x f", &["cat", "grep"]),
+            ("case x in x) cargo test;; esac", &["cargo"]),
+        ];
+        for (command, want) in cases {
+            assert_eq!(check_programs(command), *want, "{command}");
+        }
+        // Resolution binds executability and the shell's own
+        // builtins: `printf` runs with no PATH at all, a
+        // non-executable namesake on PATH is not a program the
+        // shell can run, and a workspace-relative path is the
+        // seed's or the task's to provide, so the preflight
+        // cannot prove it missing.
+        assert!(program_resolves("printf", None));
+        assert!(program_resolves("[", None));
+        assert!(program_resolves("./check.sh", None));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = temp_dir("preflight-exec");
+            let tool = root.join("missingtool");
+            std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let path = root.as_os_str();
+            assert!(!program_resolves("missingtool", Some(path)));
+            assert!(!program_resolves(tool.to_str().unwrap(), None));
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(program_resolves("missingtool", Some(path)));
+            assert!(program_resolves(tool.to_str().unwrap(), None));
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }

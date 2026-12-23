@@ -786,31 +786,214 @@ enum ShellWord {
     Separator,
 }
 
+/// Read one shell word: quotes group and come off, a backslash
+/// escapes the next character outside single quotes, and a
+/// command or arithmetic substitution stays inside the word it
+/// is part of. `None` is an unterminated quote or substitution:
+/// malformed, so no reading of it can earn a gate decision.
+fn read_shell_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    let mut word = String::new();
+    while let Some(&next) = chars.peek() {
+        match next {
+            ' ' | '\t' | '\r' | '\n' | ';' | '(' | ')' | '<' | '>' | '&' | '|' => {
+                break;
+            }
+            '\'' => {
+                chars.next();
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(quoted) => word.push(quoted),
+                        None => return None,
+                    }
+                }
+            }
+            '"' => {
+                chars.next();
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(escaped @ ('"' | '\\' | '$' | '`')) => {
+                                word.push(escaped);
+                            }
+                            Some(other) => {
+                                word.push('\\');
+                                word.push(other);
+                            }
+                            None => return None,
+                        },
+                        Some(quoted) => word.push(quoted),
+                        None => return None,
+                    }
+                }
+            }
+            '\\' => {
+                chars.next();
+                let escaped = chars.next()?;
+                // A backslash-newline is a line continuation,
+                // never word content.
+                if escaped != '\n' {
+                    word.push(escaped);
+                }
+            }
+            '$' => {
+                // `$(...)` / `$((...))` is part of this word,
+                // parentheses and all; splitting at its `(` used
+                // to invent commands out of its contents.
+                let mut lookahead = chars.clone();
+                lookahead.next();
+                if lookahead.peek() != Some(&'(') {
+                    word.push(next);
+                    chars.next();
+                    continue;
+                }
+                let mut depth = 0usize;
+                let mut quote: Option<char> = None;
+                loop {
+                    let c = chars.next()?;
+                    word.push(c);
+                    match quote {
+                        Some('\'') => {
+                            if c == '\'' {
+                                quote = None;
+                            }
+                        }
+                        Some(_) => {
+                            if c == '\\' {
+                                if let Some(escaped) = chars.next() {
+                                    word.push(escaped);
+                                }
+                            } else if c == '"' {
+                                quote = None;
+                            }
+                        }
+                        None => match c {
+                            '\'' | '"' => quote = Some(c),
+                            '\\' => {
+                                if let Some(escaped) = chars.next() {
+                                    word.push(escaped);
+                                }
+                            }
+                            '(' => depth += 1,
+                            ')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+            }
+            '`' => {
+                word.push(next);
+                chars.next();
+                loop {
+                    match chars.next() {
+                        Some('`') => {
+                            word.push('`');
+                            break;
+                        }
+                        Some('\\') => {
+                            word.push('\\');
+                            if let Some(escaped) = chars.next() {
+                                word.push(escaped);
+                            }
+                        }
+                        Some(quoted) => word.push(quoted),
+                        None => return None,
+                    }
+                }
+            }
+            _ => {
+                word.push(next);
+                chars.next();
+            }
+        }
+    }
+    Some(word)
+}
+
 /// Split a gate command into shell words the way a shell reads
 /// them (ADR-325): quotes group and come off, a backslash
 /// escapes the next character outside single quotes, and
-/// `;`, `&`, `|`, parentheses, redirections, and newlines
-/// separate simple commands. A `#` at a word start comments
-/// out the rest of the line. An unterminated quote is
-/// malformed and splits as nothing, so no reading of it can
-/// earn a gate decision.
+/// `;`, `&`, `|`, parentheses, and newlines separate simple
+/// commands. A redirection and its target are not a command
+/// and not arguments: `echo hi > cargo test` invokes `echo`
+/// with `hi` and `test`, and `>out cargo test` invokes cargo.
+/// A heredoc body is data, never commands. A `#` at a word
+/// start comments out the rest of the line. An unterminated
+/// quote is malformed and splits as nothing, so no reading of
+/// it can earn a gate decision.
 fn shell_words(command: &str) -> Option<Vec<ShellWord>> {
     let mut words = Vec::new();
     let mut chars = command.chars().peekable();
+    // Heredocs opened on this line: (delimiter, strip tabs).
+    // Their bodies start after the line's newline.
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
     while let Some(&c) = chars.peek() {
         match c {
             ' ' | '\t' | '\r' => {
                 chars.next();
             }
-            '\n' | ';' | '(' | ')' | '<' | '>' => {
+            '\n' => {
+                chars.next();
+                words.push(ShellWord::Separator);
+                for (delimiter, strip_tabs) in heredocs.drain(..) {
+                    loop {
+                        let mut line = String::new();
+                        let mut hit_newline = false;
+                        for next in chars.by_ref() {
+                            if next == '\n' {
+                                hit_newline = true;
+                                break;
+                            }
+                            line.push(next);
+                        }
+                        let candidate = if strip_tabs {
+                            line.trim_start_matches('\t')
+                        } else {
+                            line.as_str()
+                        };
+                        if candidate.trim_end_matches('\r') == delimiter || !hit_newline {
+                            break;
+                        }
+                    }
+                }
+            }
+            ';' | '(' | ')' => {
                 chars.next();
                 words.push(ShellWord::Separator);
             }
             '&' | '|' => {
-                while chars.peek() == Some(&c) {
+                // `&>file` / `&>>file` is a redirection, not a
+                // separator; every other run separates.
+                let mut lookahead = chars.clone();
+                lookahead.next();
+                if c == '&' && lookahead.peek() == Some(&'>') {
                     chars.next();
+                    consume_redirection(&mut chars, &mut heredocs)?;
+                } else {
+                    while chars.peek() == Some(&c) {
+                        chars.next();
+                    }
+                    words.push(ShellWord::Separator);
                 }
-                words.push(ShellWord::Separator);
+            }
+            '<' | '>' => {
+                // `<(cmd)` / `>(cmd)` is process substitution:
+                // the inner words are commands of their own.
+                let mut lookahead = chars.clone();
+                lookahead.next();
+                if lookahead.peek() == Some(&'(') {
+                    chars.next();
+                    chars.next();
+                    words.push(ShellWord::Separator);
+                } else {
+                    consume_redirection(&mut chars, &mut heredocs)?;
+                }
             }
             '#' => {
                 while let Some(&next) = chars.peek() {
@@ -821,58 +1004,76 @@ fn shell_words(command: &str) -> Option<Vec<ShellWord>> {
                 }
             }
             _ => {
-                let mut word = String::new();
-                while let Some(&next) = chars.peek() {
-                    match next {
-                        ' ' | '\t' | '\r' | '\n' | ';' | '(' | ')' | '<' | '>' | '&' | '|' => {
-                            break;
-                        }
-                        '\'' => {
-                            chars.next();
-                            loop {
-                                match chars.next() {
-                                    Some('\'') => break,
-                                    Some(quoted) => word.push(quoted),
-                                    None => return None,
-                                }
-                            }
-                        }
-                        '"' => {
-                            chars.next();
-                            loop {
-                                match chars.next() {
-                                    Some('"') => break,
-                                    Some('\\') => match chars.next() {
-                                        Some(escaped @ ('"' | '\\' | '$' | '`')) => {
-                                            word.push(escaped);
-                                        }
-                                        Some(other) => {
-                                            word.push('\\');
-                                            word.push(other);
-                                        }
-                                        None => return None,
-                                    },
-                                    Some(quoted) => word.push(quoted),
-                                    None => return None,
-                                }
-                            }
-                        }
-                        '\\' => {
-                            chars.next();
-                            let escaped = chars.next()?;
-                            word.push(escaped);
-                        }
-                        _ => {
-                            word.push(next);
+                // An fd number glued to a redirection (`2>err`)
+                // is part of the redirection, not an argument;
+                // a spaced number (`echo 2 > file`) is one.
+                if c.is_ascii_digit() {
+                    let mut lookahead = chars.clone();
+                    while lookahead.peek().is_some_and(|d| d.is_ascii_digit()) {
+                        lookahead.next();
+                    }
+                    if matches!(lookahead.peek(), Some('<' | '>')) {
+                        while chars.peek().is_some_and(|d| d.is_ascii_digit()) {
                             chars.next();
                         }
+                        continue;
                     }
                 }
-                words.push(ShellWord::Word(word));
+                words.push(ShellWord::Word(read_shell_word(&mut chars)?));
             }
         }
     }
     Some(words)
+}
+
+/// Consume one redirection operator and its target word,
+/// neither of which is a command or an argument. The caller
+/// has consumed any fd number or leading `&`; `chars` sits on
+/// the `<`/`>` run. A heredoc operator queues its delimiter
+/// for the body skip at the line's newline.
+fn consume_redirection(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    heredocs: &mut Vec<(String, bool)>,
+) -> Option<()> {
+    let mut operator = String::new();
+    while let Some(&c) = chars.peek() {
+        if c == '<' || c == '>' {
+            operator.push(c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let mut strip_tabs = false;
+    match chars.peek() {
+        // `>&1`, `>&-`, `>file` spelled with a clobber `>|`,
+        // and `<<-EOF`'s tab strip.
+        Some('&' | '|') => {
+            chars.next();
+        }
+        Some('-') if operator == "<<" => {
+            strip_tabs = true;
+            chars.next();
+        }
+        _ => {}
+    }
+    while matches!(chars.peek(), Some(' ' | '\t' | '\r')) {
+        chars.next();
+    }
+    // The target is one word, when one is stated; a separator
+    // here is malformed shell, and consuming it would hide
+    // the command after it.
+    if matches!(
+        chars.peek(),
+        Some(' ' | '\t' | '\r' | '\n' | ';' | '(' | ')' | '<' | '>' | '&' | '|' | '#') | None
+    ) {
+        return Some(());
+    }
+    let target = read_shell_word(chars)?;
+    if operator == "<<" && !target.is_empty() {
+        heredocs.push((target, strip_tabs));
+    }
+    Some(())
 }
 
 /// Whether a word is a shell environment assignment
@@ -897,11 +1098,16 @@ fn program_name(word: &str) -> &str {
 }
 
 /// The simple commands a gate command invokes, each as its
-/// argument words with leading environment assignments and an
-/// `env` wrapper read through, and a shell `-c` script read
-/// as the commands it runs (ADR-325). A mention inside another
-/// command's arguments is never an invoked command.
-fn invoked_commands(command: &str, depth: u8) -> Vec<Vec<String>> {
+/// argument words with leading environment assignments, shell
+/// keywords, and plain wrappers read through, an `env`
+/// wrapper kept as a command of its own beside the command it
+/// wraps, and a shell `-c` script read as the commands it
+/// runs (ADR-325). A mention inside another command's
+/// arguments is never an invoked command. A wrapper carrying
+/// flags this reader does not model (`command -v cargo`)
+/// stays the invoked command itself, so no reading of it
+/// earns a gate decision for the words after it.
+pub(crate) fn invoked_commands(command: &str, depth: u8) -> Vec<Vec<String>> {
     let Some(words) = shell_words(command) else {
         return Vec::new();
     };
@@ -912,21 +1118,69 @@ fn invoked_commands(command: &str, depth: u8) -> Vec<Vec<String>> {
             return;
         }
         let mut argv: &[String] = current;
+        let mut wrappers: Vec<String> = Vec::new();
         loop {
             while argv.first().is_some_and(|word| is_env_assignment(word)) {
                 argv = &argv[1..];
             }
-            if argv.first().is_some_and(|word| program_name(word) == "env") {
-                argv = &argv[1..];
-                while argv
-                    .first()
-                    .is_some_and(|word| word.starts_with('-') || is_env_assignment(word))
-                {
+            let Some(first) = argv.first().map(String::as_str) else {
+                break;
+            };
+            match first {
+                // Keywords that introduce a command: the
+                // command after them is the invoked one.
+                "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{"
+                | "builtin" => {
                     argv = &argv[1..];
                 }
-                continue;
+                // Headers and closers invoke nothing themselves;
+                // the commands they govern are their own simple
+                // commands beside them.
+                "for" | "select" | "case" | "esac" | "fi" | "done" | "}" => {
+                    argv = &[];
+                    break;
+                }
+                "time" => {
+                    argv = &argv[1..];
+                    if argv.first().is_some_and(|word| word == "-p") {
+                        argv = &argv[1..];
+                    }
+                }
+                "command" => {
+                    if argv.get(1).is_some_and(|word| word == "-p") {
+                        argv = &argv[2..];
+                    } else if argv.get(1).is_some_and(|word| word.starts_with('-')) {
+                        break;
+                    } else {
+                        argv = &argv[1..];
+                    }
+                }
+                "exec" => {
+                    // `exec -a name cmd`, `exec -c cmd`,
+                    // `exec -l cmd`, plain `exec cmd`; any
+                    // other flag shape stays unmodelled.
+                    match argv.get(1).map(String::as_str) {
+                        Some("-a") if argv.len() > 3 => argv = &argv[3..],
+                        Some("-c" | "-l") if argv.len() > 2 => argv = &argv[2..],
+                        Some(flag) if flag.starts_with('-') => break,
+                        _ => argv = &argv[1..],
+                    }
+                }
+                _ if program_name(first) == "env" => {
+                    wrappers.push(argv[0].clone());
+                    argv = &argv[1..];
+                    while argv
+                        .first()
+                        .is_some_and(|word| word.starts_with('-') || is_env_assignment(word))
+                    {
+                        argv = &argv[1..];
+                    }
+                }
+                _ => break,
             }
-            break;
+        }
+        for wrapper in wrappers {
+            commands.push(vec![wrapper]);
         }
         if !argv.is_empty() {
             commands.push(argv.to_vec());
@@ -2184,6 +2438,12 @@ mod tests {
             "mycargo test",
             "cargo-test",
             "pytest -q",
+            // A redirection target is a file, never a command:
+            // the words after it are the first command's
+            // arguments, however they spell a test gate.
+            "echo hi > cargo test",
+            "echo hi >out.txt cargo test",
+            "command -v cargo test",
         ] {
             let judged = judge_gate(command, false, &output, "", &[], Some(&baseline));
             assert!(
@@ -2204,6 +2464,13 @@ mod tests {
             "sh -c 'cargo test --workspace'",
             "\"cargo\" test",
             "./tools/cargo test",
+            "if cargo test; then echo ok; fi",
+            "cargo test > out.txt 2> err.log",
+            ">out.txt cargo test",
+            "time cargo test",
+            "command cargo test",
+            "{ cargo test; }",
+            "! cargo test",
         ] {
             let judged = judge_gate(command, false, &output, "", &[], Some(&baseline));
             assert!(judged.passed, "honest invocation must exclude: {command}");
