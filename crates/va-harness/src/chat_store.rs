@@ -656,6 +656,16 @@ struct MessageLine {
 /// overwritten or merged.
 pub fn create_conversation(root: &Path, conversation: &Conversation) -> Result<PathBuf, String> {
     validate_conversation_shape(conversation)?;
+    // Create writes the header alone; messages handed to it
+    // would vanish silently, so refuse and let the caller
+    // append them explicitly (ADR-340).
+    if !conversation.messages.is_empty() {
+        return Err(format!(
+            "conversation {} carries {} message(s); create writes the header alone, append the messages explicitly instead of dropping them",
+            conversation.id,
+            conversation.messages.len()
+        ));
+    }
     let path = conversation_path(root, &conversation.id)?;
     refuse_symlinked_state_dirs(root)?;
     let dir = chats_dir(root);
@@ -694,7 +704,40 @@ pub fn create_conversation(root: &Path, conversation: &Conversation) -> Result<P
 /// missing id is an error, not a silent create, so a lost
 /// header is never papered over.
 pub fn append_message(root: &Path, id: &str, message: &ChatMessage) -> Result<(), String> {
-    validate_message_shape(message)?;
+    append_messages(root, id, std::slice::from_ref(message))
+}
+
+/// Append message lines to an existing conversation as one
+/// judged batch (ADR-340): the file on disk must parse as
+/// the conversation it claims to be, the merged chronology
+/// must be one the load boundary accepts, and the result
+/// must stay under the conversation cap, or nothing is
+/// written and the file stays byte-identical. Appending
+/// into a corrupt, empty, or renamed file, or stamping a
+/// turn backwards, before the header, or legacy-zero after
+/// a stamped turn, used to report success and strand the
+/// new turn in a file no reader could load; a sync merge
+/// of two diverged copies did the same to the local thread.
+/// One parse per batch keeps a bundle import linear in the
+/// conversation size instead of quadratic.
+pub fn append_messages(root: &Path, id: &str, messages: &[ChatMessage]) -> Result<(), String> {
+    let mut lines = Vec::with_capacity(messages.len());
+    for message in messages {
+        validate_message_shape(message)?;
+        let line = MessageLine {
+            kind: "message".to_string(),
+            message: message.clone(),
+        };
+        let raw = serde_json::to_string(&line)
+            .map_err(|e| format!("cannot serialize chat message: {e}"))?;
+        if raw.len() > CONVERSATION_MESSAGE_MAX_BYTES + 4096 {
+            return Err(format!(
+                "serialized chat message is {} bytes, over the per-message cap; refusing to append",
+                raw.len()
+            ));
+        }
+        lines.push(raw);
+    }
     let path = conversation_path(root, id)?;
     refuse_symlinked_state_dirs(root)?;
     match std::fs::symlink_metadata(&path) {
@@ -711,51 +754,52 @@ pub fn append_message(root: &Path, id: &str, message: &ChatMessage) -> Result<()
             ));
         }
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "conversation {id} does not exist at {}",
+                path.display()
+            ));
+        }
         Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
     }
-    if !path.exists() {
+    // The existing file binds the append: strict parse (a
+    // corrupt line, a missing header, or a header naming
+    // another conversation refuses by name) and the merged
+    // shape, chronology included, judged before any write.
+    let existing = read_conversation_file(&path)
+        .map_err(|e| format!("cannot append to conversation {id}: {e}"))?;
+    let mut merged = parse_conversation(&existing, &path)
+        .map_err(|e| format!("cannot append to conversation {id}: {e}"))?;
+    merged.messages.extend(messages.iter().cloned());
+    validate_conversation_shape(&merged)
+        .map_err(|e| format!("cannot append to conversation {id}: {e}"))?;
+    // A file whose last line lost its newline (hand edit,
+    // truncated copy) must not have the new message glued
+    // onto that line, corrupting both (ADR-182); the repair
+    // byte counts toward the cap the result must stay under.
+    let repair = usize::from(!existing.is_empty() && !existing.ends_with('\n'));
+    let added: usize = lines.iter().map(|line| line.len() + 1).sum();
+    let resulting = existing.len() + repair + added;
+    if resulting as u64 > CONVERSATION_MAX_BYTES {
         return Err(format!(
-            "conversation {id} does not exist at {}",
-            path.display()
+            "appending to conversation {id} would grow it to {resulting} bytes, over the {CONVERSATION_MAX_BYTES}-byte cap; start a new conversation instead of appending"
         ));
     }
-    let line = MessageLine {
-        kind: "message".to_string(),
-        message: message.clone(),
-    };
-    let raw =
-        serde_json::to_string(&line).map_err(|e| format!("cannot serialize chat message: {e}"))?;
-    if raw.len() > CONVERSATION_MESSAGE_MAX_BYTES + 4096 {
-        return Err(format!(
-            "serialized chat message is {} bytes, over the per-message cap; refusing to append",
-            raw.len()
-        ));
+    if lines.is_empty() {
+        return Ok(());
     }
     let mut file = std::fs::OpenOptions::new()
-        .read(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    // A file whose last line lost its newline (hand edit,
-    // truncated copy) must not have the new message glued
-    // onto that line, corrupting both (ADR-182).
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let len = file
-        .metadata()
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
-        .len();
-    if len > 0 {
-        file.seek(SeekFrom::Start(len - 1))
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let mut last = [0u8; 1];
-        file.read_exact(&mut last)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        if last[0] != b'\n' {
-            writeln!(file).map_err(|e| format!("cannot append to {}: {e}", path.display()))?;
-        }
+    if repair == 1 {
+        writeln!(file).map_err(|e| format!("cannot append to {}: {e}", path.display()))?;
     }
-    writeln!(file, "{raw}").map_err(|e| format!("cannot append to {}: {e}", path.display()))
+    for line in &lines {
+        writeln!(file, "{line}")
+            .map_err(|e| format!("cannot append to {}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Load one conversation, strictly: a missing file, a bad
@@ -1430,6 +1474,114 @@ mod tests {
         )
         .unwrap();
         assert!(load_conversation(&root, "chat-chrono").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_binds_the_existing_conversation_and_create_drops_nothing() {
+        // An append that reports success must leave a
+        // conversation the load boundary accepts: appending
+        // into a corrupt, empty, or renamed file, or stamping
+        // a turn the recorded chronology refuses, used to
+        // succeed and strand the new turn in a file no reader
+        // could load. A create carrying messages dropped them
+        // silently, writing the header alone.
+        let root = temp_root("append_binds");
+        let dir = chats_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamped = |at_ms: u64| {
+            let mut message = ChatMessage::new(ChatRole::User, "hi");
+            message.at_ms = at_ms;
+            message
+        };
+        for (id, raw) in [
+            ("chat-corrupt", "not json\n"),
+            ("chat-empty", ""),
+            (
+                "chat-renamed",
+                "{\"type\":\"conversation\",\"id\":\"chat-other\",\"title\":\"T\",\"created_ms\":1000}\n",
+            ),
+        ] {
+            let path = dir.join(format!("{id}.jsonl"));
+            std::fs::write(&path, raw).unwrap();
+            assert!(
+                append_message(&root, id, &stamped(2_000)).is_err(),
+                "append into {id} must refuse"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                raw,
+                "a refused append leaves {id} byte-identical"
+            );
+        }
+
+        let mut conversation = Conversation::new("chat-chrono".to_string(), "T".to_string(), None);
+        conversation.created_ms = 1_000;
+        create_conversation(&root, &conversation).unwrap();
+        append_message(&root, "chat-chrono", &stamped(2_000)).unwrap();
+        let path = conversation_path(&root, "chat-chrono").unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        for at_ms in [1_500, 0] {
+            assert!(
+                append_message(&root, "chat-chrono", &stamped(at_ms)).is_err(),
+                "append at {at_ms} after 2000 must refuse"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        // Equal stamps and a later stamp still append.
+        append_message(&root, "chat-chrono", &stamped(2_000)).unwrap();
+        append_message(&root, "chat-chrono", &stamped(3_000)).unwrap();
+        assert_eq!(
+            load_conversation(&root, "chat-chrono")
+                .unwrap()
+                .messages
+                .len(),
+            3
+        );
+
+        // A turn predating the header refuses the same way.
+        let mut early = Conversation::new("chat-early".to_string(), "T".to_string(), None);
+        early.created_ms = 5_000;
+        create_conversation(&root, &early).unwrap();
+        assert!(append_message(&root, "chat-early", &stamped(4_000)).is_err());
+
+        // Create writes the header alone, so messages handed
+        // to it would vanish: refuse instead of dropping.
+        let mut carrying = Conversation::new("chat-carrying".to_string(), "T".to_string(), None);
+        carrying.messages.push(stamped(2_000));
+        assert!(create_conversation(&root, &carrying).is_err());
+        assert!(!conversation_path(&root, "chat-carrying").unwrap().exists());
+
+        // A batch is judged whole: a backwards second turn
+        // refuses both, and a batch that would grow the file
+        // past the conversation cap writes nothing instead of
+        // leaving an unloadable over-cap thread.
+        let mut batch = Conversation::new("chat-batch".to_string(), "T".to_string(), None);
+        batch.created_ms = 1_000;
+        create_conversation(&root, &batch).unwrap();
+        let batch_path = conversation_path(&root, "chat-batch").unwrap();
+        let header_only = std::fs::read_to_string(&batch_path).unwrap();
+        assert!(append_messages(&root, "chat-batch", &[stamped(3_000), stamped(2_000)]).is_err());
+        assert_eq!(std::fs::read_to_string(&batch_path).unwrap(), header_only);
+        let huge: Vec<ChatMessage> = (0..17)
+            .map(|i| {
+                let mut message =
+                    ChatMessage::new(ChatRole::User, "x".repeat(CONVERSATION_MESSAGE_MAX_BYTES));
+                message.at_ms = 2_000 + i;
+                message
+            })
+            .collect();
+        let error = append_messages(&root, "chat-batch", &huge).unwrap_err();
+        assert!(error.contains("cap"), "{error}");
+        assert_eq!(std::fs::read_to_string(&batch_path).unwrap(), header_only);
+        append_messages(&root, "chat-batch", &[stamped(2_000), stamped(3_000)]).unwrap();
+        assert_eq!(
+            load_conversation(&root, "chat-batch")
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

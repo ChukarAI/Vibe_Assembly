@@ -92,7 +92,7 @@ use crate::agent_runs::{
     list_run_ids, load_record, now_ms, record_path, save_record, validate_record_shape, RunRecord,
 };
 use crate::chat_store::{
-    append_message, chats_dir, create_conversation, list_conversations, load_conversation,
+    append_messages, chats_dir, create_conversation, list_conversations, load_conversation,
     valid_conversation_id, validate_conversation_shape, ChatMessage, Conversation,
     CONVERSATION_MAX_FILES,
 };
@@ -1664,9 +1664,8 @@ pub fn import_bundle(
                     ..chat.clone()
                 };
                 create_conversation(root, &header).map_err(|e| SyncError::new("io", e))?;
-                for message in &chat.messages {
-                    append_message(root, &chat.id, message).map_err(|e| SyncError::new("io", e))?;
-                }
+                append_messages(root, &chat.id, &chat.messages)
+                    .map_err(|e| SyncError::new("io", e))?;
                 report.chats_added += 1;
                 report.messages_appended += chat.messages.len();
             }
@@ -1694,18 +1693,60 @@ pub fn import_bundle(
                 // Count-aware exact match: each local message
                 // can absorb one identical incoming message.
                 let mut unmatched: Vec<&ChatMessage> = local.messages.iter().collect();
-                let mut appended = 0usize;
+                let mut missing: Vec<ChatMessage> = Vec::new();
                 for message in &chat.messages {
                     if let Some(position) =
                         unmatched.iter().position(|candidate| *candidate == message)
                     {
                         unmatched.remove(position);
                     } else {
-                        append_message(root, &chat.id, message)
-                            .map_err(|e| SyncError::new("io", e))?;
-                        appended += 1;
+                        missing.push(message.clone());
                     }
                 }
+                // ADR-340: two diverged copies merge at the
+                // end of the local thread, so a missing turn
+                // stamped before the local last turn (or
+                // legacy-zero after one, or before the local
+                // header) cannot append without making the
+                // whole conversation unloadable. Those turns
+                // are a stated conflict, never silently
+                // appended into corruption and never silently
+                // dropped; the coherent rest still merges.
+                let mut last_stamped = local
+                    .messages
+                    .iter()
+                    .map(|message| message.at_ms)
+                    .rfind(|at_ms| *at_ms > 0);
+                let mut appendable: Vec<ChatMessage> = Vec::new();
+                let mut incoherent = 0usize;
+                for message in missing {
+                    let coherent = if message.at_ms == 0 {
+                        last_stamped.is_none()
+                    } else {
+                        (local.created_ms == 0 || message.at_ms >= local.created_ms)
+                            && last_stamped.is_none_or(|last| message.at_ms >= last)
+                    };
+                    if coherent {
+                        if message.at_ms > 0 {
+                            last_stamped = Some(message.at_ms);
+                        }
+                        appendable.push(message);
+                    } else {
+                        incoherent += 1;
+                    }
+                }
+                if incoherent > 0 {
+                    report.conflicts.push(SyncConflict {
+                        section: "chat".to_string(),
+                        id: chat.id.clone(),
+                        detail: format!(
+                            "{incoherent} bundle message(s) are stamped before the local thread's recorded chronology; appending them would make the conversation unloadable, so they were not merged and the local thread is unchanged by them"
+                        ),
+                    });
+                }
+                let appended = appendable.len();
+                append_messages(root, &chat.id, &appendable)
+                    .map_err(|e| SyncError::new("io", e))?;
                 if appended > 0 {
                     report.chats_merged += 1;
                     report.messages_appended += appended;
@@ -1849,7 +1890,7 @@ pub fn import_bundle(
 mod tests {
     use super::*;
     use crate::agent_runs::{save_record, RunStatus};
-    use crate::chat_store::ChatRole;
+    use crate::chat_store::{append_message, ChatRole};
 
     fn temp_root(name: &str) -> PathBuf {
         // Both roots in a round-trip test share the leaf name
@@ -2282,6 +2323,64 @@ mod tests {
         assert_eq!(error.kind, "corrupt_workspace");
         // The run was not imported either: fail before writes.
         assert!(list_run_ids(&target).is_empty());
+        cleanup(&source);
+        cleanup(&target);
+    }
+
+    #[test]
+    fn diverged_chat_merge_never_makes_the_local_thread_unloadable() {
+        // ADR-340: the local copy diverged past two bundle
+        // turns, so appending those missing turns at the end
+        // would stamp the thread backwards and every later
+        // load would refuse the whole conversation. The
+        // incoherent turns are a stated conflict; the
+        // coherent later turn still merges.
+        let source = temp_root("diverged_src");
+        let target = temp_root("diverged_dst");
+        seed_workspace(&source);
+        append_message(
+            &source,
+            "chat-alpha",
+            &message(ChatRole::Assistant, "later", 1_500),
+        )
+        .unwrap();
+        let (bundle, _) = export_at(&source, false);
+
+        let mut local = Conversation::new("chat-alpha".to_string(), "Alpha".to_string(), None);
+        local.created_ms = 1_000;
+        create_conversation(&target, &local).unwrap();
+        append_message(&target, "chat-alpha", &message(ChatRole::User, "hi", 1_100)).unwrap();
+        append_message(
+            &target,
+            "chat-alpha",
+            &message(ChatRole::User, "mine", 1_400),
+        )
+        .unwrap();
+
+        let report = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap();
+        assert_eq!(report.messages_appended, 1, "{report:?}");
+        assert_eq!(report.conflicts.len(), 1, "{report:?}");
+        assert!(
+            report.conflicts[0].detail.contains("2 bundle message(s)"),
+            "{report:?}"
+        );
+        let loaded = load_conversation(&target, "chat-alpha").unwrap();
+        let texts: Vec<&str> = loaded.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["hi", "mine", "later"]);
+
+        // Re-import states the same conflict and changes
+        // nothing; the thread stays loadable.
+        let again = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap();
+        assert!(!again.changed, "{again:?}");
+        assert_eq!(again.messages_appended, 0);
+        assert_eq!(again.conflicts.len(), 1, "{again:?}");
+        assert_eq!(
+            load_conversation(&target, "chat-alpha")
+                .unwrap()
+                .messages
+                .len(),
+            3
+        );
         cleanup(&source);
         cleanup(&target);
     }
