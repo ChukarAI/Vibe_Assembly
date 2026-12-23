@@ -355,3 +355,119 @@ fn global_json_and_summary_bind_every_command() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn subcommand_flags_bind_or_refuse_never_silently_drop() {
+    // ADR-341: contradictory subcommand flags used to drop one
+    // silently and exit 0: export-diagram --out beside --check
+    // never wrote the out file, graph --resolved beside
+    // export-diagram resolved nothing, patch --list dropped its
+    // --target and replacement (yet demanded a dummy --target),
+    // and chat list/show/handoff dropped --model, --judge-model,
+    // --continue and an explicit --lang.
+    let base = std::env::temp_dir().join(format!("va-flag-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(base.join("code.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        base.join("Cargo.toml"),
+        "[workspace]\nmembers = [\".\"]\n\n[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \"demo\"\n",
+    )
+    .unwrap();
+
+    // Survivors: each flag alone still binds.
+    let (code, _, stderr) =
+        run_cli_full(&base, &["graph", "export-diagram", "--out", "diagram.json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(base.join("diagram.json").is_file());
+    let (code, stdout, _) = run_cli_full(
+        &base,
+        &["graph", "export-diagram", "--check", "diagram.json"],
+    );
+    assert_eq!(code, 0, "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["patch", "code.rs", "--list"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("lines"), "{stdout}");
+    let (code, _, stderr) = run_cli_full(&base, &["chat", "list"]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Contradictions refuse at exit 2 naming the dropped flag,
+    // and nothing is written or patched.
+    for (args, needle) in [
+        (
+            vec![
+                "graph",
+                "export-diagram",
+                "--out",
+                "never.json",
+                "--check",
+                "diagram.json",
+            ],
+            "--out",
+        ),
+        (
+            vec![
+                "graph",
+                "--resolved",
+                "export-diagram",
+                "--check",
+                "diagram.json",
+            ],
+            "--resolved",
+        ),
+        (
+            vec![
+                "patch",
+                "code.rs",
+                "--list",
+                "--target",
+                "ABCD",
+                "fn other() {}",
+            ],
+            "--list",
+        ),
+        (vec!["chat", "--model", "some-model", "list"], "--model"),
+        (
+            vec!["chat", "--judge-model", "some-model", "list"],
+            "--judge-model",
+        ),
+        (vec!["chat", "--continue", "abc123", "list"], "--continue"),
+        (vec!["chat", "--lang", "rust", "list"], "--lang"),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains(needle) || stderr.contains(needle),
+            "{args:?} must name {needle}: {stdout} {stderr}"
+        );
+    }
+    assert!(!base.join("never.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(base.join("code.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+
+    // A JSON-promised refusal stays JSON.
+    let (code, stdout, _) = run_cli_full(
+        &base,
+        &[
+            "graph",
+            "--json",
+            "export-diagram",
+            "--out",
+            "never2.json",
+            "--check",
+            "diagram.json",
+        ],
+    );
+    assert_eq!(code, 2, "{stdout}");
+    assert!(
+        stdout.contains("\"status\": \"error\"") || stdout.contains("\"status\":\"error\""),
+        "{stdout}"
+    );
+    assert!(!base.join("never2.json").exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -439,8 +439,8 @@ enum Command {
     /// `chat list|show|handoff`
     Chat {
         /// Language lens: auto | rust | c | python | ts | go
-        #[arg(long, default_value = "auto")]
-        lang: String,
+        #[arg(long)]
+        lang: Option<String>,
         /// Pin a router model/alias (default: auto-combo)
         #[arg(long)]
         model: Option<String>,
@@ -497,8 +497,9 @@ enum Command {
         /// File to patch
         file: PathBuf,
         /// Target block hash, e.g. 3A7F or the full 64-bit value
-        #[arg(long)]
-        target: String,
+        /// (required to patch; refused beside --list)
+        #[arg(long, required_unless_present = "list")]
+        target: Option<String>,
         /// Replacement text (reads stdin when omitted)
         replacement: Option<String>,
         /// Show the file's block hashes and exit
@@ -953,7 +954,7 @@ fn real_main() -> ExitCode {
         }) => {
             return run_patch(
                 file,
-                target,
+                target.as_deref(),
                 replacement.as_deref(),
                 *list,
                 cli.json || *json,
@@ -1097,13 +1098,36 @@ fn real_main() -> ExitCode {
                     return no_workspace_error(&start, command_wants_json(&cli));
                 }
             };
-            let language = match lang.parse::<LanguageLens>() {
+            // ADR-341: the interactive-chat flags bind only to
+            // interactive chat; beside list/show/handoff they
+            // used to drop silently while the action ran.
+            if let Some(action) = action {
+                let dropped = if lang.is_some() {
+                    Some("--lang")
+                } else if model.is_some() {
+                    Some("--model")
+                } else if judge_model.is_some() {
+                    Some("--judge-model")
+                } else if continue_id.is_some() {
+                    Some("--continue")
+                } else {
+                    None
+                };
+                if let Some(flag) = dropped {
+                    return refuse(
+                        command_wants_json(&cli),
+                        2,
+                        &format!(
+                            "{flag} applies to interactive chat only and would be ignored beside `chat list|show|handoff`; drop {flag} or drop the subcommand"
+                        ),
+                    );
+                }
+                return run_chat_action(&root, action, cli.json);
+            }
+            let language = match lang.as_deref().unwrap_or("auto").parse::<LanguageLens>() {
                 Ok(l) => l,
                 Err(e) => return refuse(command_wants_json(&cli), 2, &e),
             };
-            if let Some(action) = action {
-                return run_chat_action(&root, action, cli.json);
-            }
             return run_chat(
                 &root,
                 language,
@@ -2001,14 +2025,34 @@ fn parse_hash(text: &str) -> Option<u64> {
 
 fn run_patch(
     file: &Path,
-    target: &str,
+    target: Option<&str>,
     replacement: Option<&str>,
     list: bool,
     json: bool,
 ) -> ExitCode {
     if list {
+        // ADR-341: --list only shows hashes; a --target or
+        // replacement beside it used to drop silently at exit 0
+        // while the file stayed unpatched.
+        if target.is_some() || replacement.is_some() {
+            return refuse(
+                json,
+                2,
+                "--list only shows block hashes and would ignore --target and the replacement, leaving the file unpatched; drop --list to patch, or drop --target and the replacement to list",
+            );
+        }
         return run_blocks(file, json);
     }
+    let target = match target {
+        Some(target) => target,
+        None => {
+            return refuse(
+                json,
+                2,
+                "--target is required to patch; pass --list to only show block hashes",
+            )
+        }
+    };
     let source = match va_core::router::read_operator_text(file, va_core::router::SOURCE_MAX_BYTES)
     {
         Ok(s) => s,
@@ -3455,6 +3499,16 @@ fn run_repomap(root: &Path, max_tokens: usize, priority: &[PathBuf], json: bool)
 
 fn run_graph(root: &Path, json: bool, resolved: bool, action: Option<&GraphAction>) -> ExitCode {
     if let Some(GraphAction::ExportDiagram { out, check }) = action {
+        // ADR-341: --resolved resolves graph edges; the diagram
+        // export reads manifests only, so the flag used to drop
+        // silently beside it.
+        if resolved {
+            return refuse(
+                json,
+                2,
+                "--resolved applies to the graph and `graph path` only and would be ignored beside `graph export-diagram`; drop --resolved or drop export-diagram",
+            );
+        }
         return run_export_diagram(root, out.as_deref(), check.as_deref(), json);
     }
     use va_harness::repomap::{
@@ -3573,6 +3627,16 @@ fn run_export_diagram(
     check: Option<&Path>,
     json: bool,
 ) -> ExitCode {
+    // ADR-341: --out writes and --check only compares; together
+    // the check used to win and the out file was never written,
+    // at exit 0.
+    if out.is_some() && check.is_some() {
+        return refuse(
+            json,
+            2,
+            "--out and --check contradict: --check only compares and would leave the --out file unwritten; pass one of them",
+        );
+    }
     let generated = match va_harness::diagram_export::export_diagram_json(root) {
         Ok(text) => text,
         Err(e) => {
