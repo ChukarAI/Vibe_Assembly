@@ -772,9 +772,13 @@ mod tests {
 
     #[test]
     fn test_confinement_rejects_outside_root() {
-        let root = std::env::temp_dir().join("va_sandbox_test_root_12345");
+        let root =
+            std::env::temp_dir().join(format!("va_sandbox_test_root_12345-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&root);
-        let outside = std::env::temp_dir().join("va_sandbox_test_outside_12345");
+        let outside = std::env::temp_dir().join(format!(
+            "va_sandbox_test_outside_12345-{}",
+            std::process::id()
+        ));
         let _ = std::fs::create_dir_all(&outside);
 
         let config = SandboxConfig::default_for(&root);
@@ -996,9 +1000,12 @@ mod tests {
     fn read_only_mode_blocks_writes_outside_tmp_when_bwrap_works() {
         // Live probe proof where bwrap enforces; where it cannot,
         // the note must admit unconfined instead of passing here.
-        let root = std::env::temp_dir().join("va_sandbox_ro_root");
+        let root = std::env::temp_dir().join(format!("va_sandbox_ro_root-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&root);
-        let outside = std::env::temp_dir().join("va_sandbox_ro_outside_marker");
+        let outside = std::env::temp_dir().join(format!(
+            "va_sandbox_ro_outside_marker-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&outside);
         let sandbox = SandboxExecutor::new(
             SandboxConfig::default_for(&root)
@@ -1029,7 +1036,8 @@ mod tests {
     fn relative_root_gate_runs_inside_the_workspace() {
         // ADR-156 cold-drive: `--root .` from inside the workspace
         // must still run the gate there under bwrap confinement.
-        let root = std::env::temp_dir().join("va_sandbox_relative_root");
+        let root =
+            std::env::temp_dir().join(format!("va_sandbox_relative_root-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&root);
         std::fs::write(root.join("marker.txt"), "inside").unwrap();
         let sandbox = SandboxExecutor::new(

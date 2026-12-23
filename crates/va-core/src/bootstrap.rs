@@ -918,7 +918,8 @@ mod tests {
 
     #[test]
     fn resets_template_state_with_task_lock() {
-        let temp_dir = std::env::temp_dir().join("va-bootstrap-test-reset");
+        let temp_dir =
+            std::env::temp_dir().join(format!("va-bootstrap-test-reset-{}", std::process::id()));
         let ai = temp_dir.join(".ai");
         let _ = fs::create_dir_all(&ai);
         let _ = fs::write(ai.join("active_task.md"), "mutated content");
@@ -1156,7 +1157,10 @@ mod tests {
 
     #[test]
     fn reset_reports_template_write_failures() {
-        let temp_dir = std::env::temp_dir().join("va-bootstrap-test-reset-error");
+        let temp_dir = std::env::temp_dir().join(format!(
+            "va-bootstrap-test-reset-error-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&temp_dir);
         let ai = temp_dir.join(".ai");
         fs::create_dir_all(&ai).unwrap();

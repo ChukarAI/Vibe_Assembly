@@ -2775,7 +2775,10 @@ mod tests {
         // Plain doctor's whole Router surface is the one model list:
         // driven with that list already fetched, the checks pass with
         // no probe entries — there is no completer on this path at all.
-        let root = std::env::temp_dir().join("va-doctor-plain-no-completions");
+        let root = std::env::temp_dir().join(format!(
+            "va-doctor-plain-no-completions-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".ai")).unwrap();
         std::fs::write(

@@ -333,7 +333,15 @@ mod tests {
     use super::*;
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("va-recipes-test-{tag}"));
+        // Unique per call and per process: a tag-only root is
+        // shared by concurrent test processes, and the remove
+        // below would delete it under the other process.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "va-recipes-test-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ai")).unwrap();
         dir

@@ -240,7 +240,7 @@ fn state_file_keeps_duplicate_keys() {
 #[test]
 fn none_with_a_period_is_not_a_blocker() {
     use va_core::state::Workspace;
-    let dir = std::env::temp_dir().join("va-blockers-test");
+    let dir = std::env::temp_dir().join(format!("va-blockers-test-{}", std::process::id()));
     let ai = dir.join(".ai");
     std::fs::create_dir_all(&ai).unwrap();
     std::fs::write(
@@ -257,7 +257,7 @@ fn none_with_a_period_is_not_a_blocker() {
 #[test]
 fn a_real_blocker_is_reported() {
     use va_core::state::Workspace;
-    let dir = std::env::temp_dir().join("va-blockers-real");
+    let dir = std::env::temp_dir().join(format!("va-blockers-real-{}", std::process::id()));
     let ai = dir.join(".ai");
     std::fs::create_dir_all(&ai).unwrap();
     std::fs::write(

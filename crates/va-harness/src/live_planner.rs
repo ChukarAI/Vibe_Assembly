@@ -16920,10 +16920,37 @@ mod tests {
     use super::*;
 
     fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("va-planner-test-{tag}"));
+        // Unique per call and per process: a tag-only root is
+        // shared by concurrent test processes, and the remove
+        // below would delete it under the other process.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "va-planner-test-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ai").join("models")).unwrap();
         dir
+    }
+
+    #[test]
+    fn temp_root_same_tag_twice_never_shares_a_directory() {
+        // A fixed tag-only root is shared by every concurrent test
+        // process on the machine, and each call removes the directory
+        // first, so one process deletes the root under another and the
+        // survivor fails with NotFound (windows-arm64 CI, wave 270).
+        // Two calls with the same tag must land in distinct roots and
+        // the second call must not disturb the first root's contents.
+        let first = temp_root("same-tag-twice");
+        std::fs::write(first.join(".ai").join("marker.txt"), "first\n").unwrap();
+        let second = temp_root("same-tag-twice");
+        assert_ne!(first, second, "same-tag temp roots must be distinct");
+        assert_eq!(
+            std::fs::read_to_string(first.join(".ai").join("marker.txt")).unwrap(),
+            "first\n",
+            "the second temp_root call removed the first root"
+        );
     }
 
     #[test]

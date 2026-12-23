@@ -69,7 +69,7 @@ impl Drop for EnvGuard {
 }
 
 fn temp_repo() -> PathBuf {
-    let dir = std::env::temp_dir().join("va-router-endpoint-test");
+    let dir = std::env::temp_dir().join(format!("va-router-endpoint-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".ai")).unwrap();
     std::fs::write(

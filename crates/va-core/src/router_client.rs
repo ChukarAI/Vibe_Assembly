@@ -5939,7 +5939,7 @@ mod tests {
         // operator-dotfile trust class (symlink allowed),
         // defeating the ADR-212 seeded-symlink rule.
         use std::ffi::OsStr;
-        let root = std::env::temp_dir().join("va-adr222-root");
+        let root = std::env::temp_dir().join(format!("va-adr222-root-{}", std::process::id()));
         let candidates =
             legacy_token_candidates(Some(&root), Some(OsStr::new("")), Some(OsStr::new(".")));
         assert_eq!(candidates.len(), 3, "{candidates:?}");
@@ -5977,7 +5977,7 @@ mod tests {
     fn model_pool_reads_the_combo_file_and_never_invents_ids() {
         // No Router on 127.0.0.1:20128 in the test sandbox, and no Vibe
         // Local node: the pool must be exactly the combo file's plain ids.
-        let dir = std::env::temp_dir().join("va-pool-test");
+        let dir = std::env::temp_dir().join(format!("va-pool-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ai")).unwrap();
         std::fs::write(
@@ -5996,7 +5996,7 @@ mod tests {
         );
 
         // Empty combo, no Router: the pool is empty, honestly.
-        let bare = std::env::temp_dir().join("va-pool-test-bare");
+        let bare = std::env::temp_dir().join(format!("va-pool-test-bare-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&bare);
         std::fs::create_dir_all(bare.join(".ai")).unwrap();
         let (models, _) = available_model_pool(&bare);

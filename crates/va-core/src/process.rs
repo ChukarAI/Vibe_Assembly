@@ -1581,7 +1581,7 @@ mod tests {
         // never rewritten and duplicates never repeat.
         // Absolute on every platform: "/usr/bin" has no drive
         // letter on Windows, so ADR-221 drops it there.
-        let base = std::env::temp_dir().join("va-adr168-path");
+        let base = std::env::temp_dir().join(format!("va-adr168-path-{}", std::process::id()));
         let cargo_bin = base.join("home-op").join(".cargo").join("bin");
         let usr_bin = base.join("usr").join("bin");
         let bin = base.join("bin");
@@ -1762,7 +1762,7 @@ mod tests {
     fn toolchain_dirs_come_from_cargo_home_then_home_and_must_exist() {
         // Absolute on every platform ("/home/op" has no drive
         // letter on Windows, so it is not absolute there).
-        let root = std::env::temp_dir().join("va-adr168-roots");
+        let root = std::env::temp_dir().join(format!("va-adr168-roots-{}", std::process::id()));
         let cargo_home = root.join("cargo-home");
         let home = root.join("home-op");
         let home_bin = home.join(".cargo").join("bin");

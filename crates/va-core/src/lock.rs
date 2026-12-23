@@ -636,7 +636,7 @@ mod tests {
 
     #[test]
     fn acquires_and_releases_task_lock() {
-        let dir = std::env::temp_dir().join("va-lock-rust-test");
+        let dir = std::env::temp_dir().join(format!("va-lock-rust-test-{}", std::process::id()));
         let ai = dir.join(".ai");
         let _ = fs::create_dir_all(&ai);
 
@@ -688,7 +688,8 @@ mod tests {
 
     #[test]
     fn fails_closed_on_active_lock() {
-        let dir = std::env::temp_dir().join("va-lock-rust-fail-closed");
+        let dir =
+            std::env::temp_dir().join(format!("va-lock-rust-fail-closed-{}", std::process::id()));
         let ai = dir.join(".ai");
         let _ = fs::create_dir_all(&ai);
 

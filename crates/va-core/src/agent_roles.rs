@@ -2226,7 +2226,8 @@ mod tests {
 
     #[test]
     fn save_and_load_round_trip() {
-        let dir = std::env::temp_dir().join("va_agent_roles_roundtrip");
+        let dir =
+            std::env::temp_dir().join(format!("va_agent_roles_roundtrip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ai")).unwrap();
         assert!(load_agent_roles(&dir).unwrap().is_none());

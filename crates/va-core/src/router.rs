@@ -804,7 +804,10 @@ mod tests {
     #[test]
     fn symlinked_or_oversize_ai_state_fails_closed() {
         // ADR-212: seeded .ai state must not read/write outside.
-        let dir = std::env::temp_dir().join("va-router-ai-state-symlink-test");
+        let dir = std::env::temp_dir().join(format!(
+            "va-router-ai-state-symlink-test-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         let outside = dir.join("outside");
         fs::create_dir_all(&outside).unwrap();
@@ -826,7 +829,10 @@ mod tests {
 
         // Symlinked file: read/write refuse, victim untouched;
         // oversize and FIFO refuse by shape; traversal names refuse.
-        let dir = std::env::temp_dir().join("va-router-ai-state-file-test");
+        let dir = std::env::temp_dir().join(format!(
+            "va-router-ai-state-file-test-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".ai")).unwrap();
         let victim = dir.join("victim.txt");
@@ -860,7 +866,10 @@ mod tests {
     fn workspace_source_boundary_confines_symlink_escapes() {
         // ADR-213: in-workspace symlinks resolve by design;
         // escapes, FIFO, oversize, and escaping writes refuse.
-        let dir = std::env::temp_dir().join("va-router-source-boundary-test");
+        let dir = std::env::temp_dir().join(format!(
+            "va-router-source-boundary-test-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("ws");
         let outside = dir.join("outside");
@@ -929,7 +938,8 @@ mod tests {
         // No combo file, no knowledge file: the honest answer is zero
         // roles. Inventing `fallback-<class>` ids here used to leak into
         // machine-readable `--json status` output.
-        let dir = std::env::temp_dir().join("va-router-offline-test");
+        let dir =
+            std::env::temp_dir().join(format!("va-router-offline-test-{}", std::process::id()));
         let ai = dir.join(".ai");
         let _ = fs::create_dir_all(&ai);
 
@@ -948,7 +958,10 @@ mod tests {
 
     #[test]
     fn offline_fallback_uses_the_combo_first_line() {
-        let dir = std::env::temp_dir().join("va-router-offline-combo-test");
+        let dir = std::env::temp_dir().join(format!(
+            "va-router-offline-combo-test-{}",
+            std::process::id()
+        ));
         let ai = dir.join(".ai");
         let _ = fs::create_dir_all(&ai);
         fs::write(
@@ -972,7 +985,10 @@ mod tests {
 
     #[test]
     fn offline_fallback_honours_combo_locks_per_role() {
-        let dir = std::env::temp_dir().join("va-router-offline-lock-test");
+        let dir = std::env::temp_dir().join(format!(
+            "va-router-offline-lock-test-{}",
+            std::process::id()
+        ));
         let ai = dir.join(".ai");
         let _ = fs::create_dir_all(&ai);
         fs::write(

@@ -4053,7 +4053,15 @@ mod tests {
     /// A unique temp repo per call - cargo runs tests in parallel threads, so
     /// a shared fixed name would let one test delete another's directory.
     fn temp_repo(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("va-engine-test-{tag}"));
+        // Unique per call and per process: a tag-only root is
+        // shared by concurrent test processes, and the remove
+        // below would delete it under the other process.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "va-engine-test-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("lib.rs"), "fn a() {\n    let x = 1;\n    x\n}\n").unwrap();
@@ -5474,7 +5482,15 @@ mod tests {
     /// A tiny real cargo crate for gate-baseline tests
     /// (ADR-118): capture runs the actual canonical gate.
     fn temp_crate(tag: &str, lib_rs: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("va-engine-baseline-{tag}"));
+        // Unique per call and per process: a tag-only root is
+        // shared by concurrent test processes, and the remove
+        // below would delete it under the other process.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "va-engine-baseline-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(

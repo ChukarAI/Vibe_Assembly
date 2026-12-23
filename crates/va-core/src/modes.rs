@@ -1584,7 +1584,7 @@ mod tests {
 
     #[test]
     fn language_auto_detects_rust_manifests() {
-        let dir = std::env::temp_dir().join("va_lens_rust_detect");
+        let dir = std::env::temp_dir().join(format!("va_lens_rust_detect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
@@ -1605,7 +1605,11 @@ mod tests {
             ("CMakeLists.txt", "project(x)", LanguageLens::C),
         ];
         for (file, body, expected) in cases {
-            let dir = std::env::temp_dir().join(format!("va_lens_{}", expected.as_str()));
+            let dir = std::env::temp_dir().join(format!(
+                "va_lens_{}-{}",
+                expected.as_str(),
+                std::process::id()
+            ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(file), body).unwrap();
@@ -1659,7 +1663,7 @@ mod tests {
         // Go always have one; C has none; TypeScript only when a
         // test script exists; Python picks pytest on a pytest
         // signal, else the stdlib runner.
-        let dir = std::env::temp_dir().join("va_lens_test_table");
+        let dir = std::env::temp_dir().join(format!("va_lens_test_table-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(

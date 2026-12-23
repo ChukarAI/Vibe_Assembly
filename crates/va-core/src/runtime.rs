@@ -618,7 +618,10 @@ mod tests {
 
     #[test]
     fn test_drive_letter_independence_token_normalization() {
-        let temp = std::env::temp_dir().join("va_test_portable_root_drive");
+        let temp = std::env::temp_dir().join(format!(
+            "va_test_portable_root_drive-{}",
+            std::process::id()
+        ));
         let _ = std::fs::create_dir_all(&temp);
         let sub = temp.join(".ai").join("active_task.md");
 
@@ -649,7 +652,8 @@ mod tests {
 
     #[test]
     fn test_crash_safe_atomic_sync() {
-        let temp = std::env::temp_dir().join("va_atomic_sync_test.txt");
+        let temp =
+            std::env::temp_dir().join(format!("va_atomic_sync_test-{}.txt", std::process::id()));
         let content = b"hello crash-safe atomic sync";
         assert!(AtomicStateSync::write_atomic(&temp, content).is_ok());
         let read_back = std::fs::read(&temp).unwrap();

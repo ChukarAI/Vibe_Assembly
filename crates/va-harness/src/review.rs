@@ -1300,7 +1300,7 @@ mod tests {
 
     #[test]
     fn non_repository_is_reported_not_panicked() {
-        let dir = std::env::temp_dir().join("va-review-not-a-repo");
+        let dir = std::env::temp_dir().join(format!("va-review-not-a-repo-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let mut r = Reviewer::new(&dir);
         // A temp dir is not a repo, so checkpointing must error cleanly.

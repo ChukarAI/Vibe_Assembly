@@ -18,7 +18,15 @@ use va_harness::patcher::segment_blocks;
 use va_harness::session::{ContextWindowConfig, Session};
 
 fn temp_repo(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("va-live-http-{tag}"));
+    // Unique per call and per process: a tag-only root is
+    // shared by concurrent test processes, and the remove
+    // below would delete it under the other process.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "va-live-http-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::create_dir_all(dir.join(".ai")).unwrap();
