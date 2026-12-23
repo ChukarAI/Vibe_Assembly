@@ -4233,10 +4233,13 @@ fn run_computer_use_live(
     json: bool,
 ) -> ExitCode {
     if !enable_live || allow_app.is_empty() {
-        eprintln!(
-            "❌ Live computer-use is off by default. Re-run with --enable-live --allow-app <app> for this session only; use `computer-use dry-run` to simulate without touching the OS."
+        // ADR-352: a refusal under --json is the promised
+        // error document, not prose on stderr.
+        return refuse(
+            json,
+            1,
+            "Live computer-use is off by default. Re-run with --enable-live --allow-app <app> for this session only; use `computer-use dry-run` to simulate without touching the OS.",
         );
-        return ExitCode::from(1);
     }
     // ADR-350: a stated empty approver would write an
     // unnamed approver into the live audit log; refuse
@@ -4253,10 +4256,11 @@ fn run_computer_use_live(
     {
         // ADR-202: a blank entry is not an allowlist; refuse
         // before reading the plan or constructing any driver.
-        eprintln!(
-            "❌ --allow-app/--allow-domain must not be blank; name each app/domain explicitly, or use `computer-use dry-run` to simulate without touching the OS."
+        return refuse(
+            json,
+            1,
+            "--allow-app/--allow-domain must not be blank; name each app/domain explicitly, or use `computer-use dry-run` to simulate without touching the OS.",
         );
-        return ExitCode::from(1);
     }
     const MAX_PLAN_BYTES: u64 = 1024 * 1024;
     // ADR-214: growth-capped regular-file read; the old
@@ -4265,8 +4269,11 @@ fn run_computer_use_live(
     let text = match va_core::router::read_operator_text(plan_path, MAX_PLAN_BYTES) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("❌ Cannot read plan {}: {e}", plan_path.display());
-            return ExitCode::from(1);
+            return refuse(
+                json,
+                1,
+                &format!("Cannot read plan {}: {e}", plan_path.display()),
+            );
         }
     };
     // Live plans state target + actions only; scale/bounds/policy
@@ -4275,10 +4282,11 @@ fn run_computer_use_live(
         if let Some(obj) = value.as_object() {
             for key in obj.keys() {
                 if matches!(key.as_str(), "scale" | "bounds" | "policy") {
-                    eprintln!(
-                        "❌ Live plan field `{key}` is dry-run only; live coordinates are physical pixels validated against the real screen and the --allow-app flags govern"
+                    return refuse(
+                        json,
+                        1,
+                        &format!("Live plan field `{key}` is dry-run only; live coordinates are physical pixels validated against the real screen and the --allow-app flags govern"),
                     );
-                    return ExitCode::from(1);
                 }
             }
         }
@@ -4286,15 +4294,13 @@ fn run_computer_use_live(
     let plan = match parse_cu_plan(&text) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("❌ {e}");
-            return ExitCode::from(1);
+            return refuse(json, 1, &e);
         }
     };
     let mut driver = match live_driver() {
         Ok(driver) => driver,
         Err(e) => {
-            eprintln!("❌ {e}");
-            return ExitCode::from(1);
+            return refuse(json, 1, &e.to_string());
         }
     };
     let enable = LiveEnable {
@@ -4372,10 +4378,7 @@ fn run_computer_use_live(
                 ExitCode::SUCCESS
             }
         }
-        Err(e) => {
-            eprintln!("❌ {e}");
-            ExitCode::from(1)
-        }
+        Err(e) => refuse(json, 1, &e.to_string()),
     }
 }
 
@@ -4494,15 +4497,17 @@ fn run_computer_use_dry_run(plan_path: &Path, json: bool) -> ExitCode {
     let text = match va_core::router::read_operator_text(plan_path, MAX_PLAN_BYTES) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("❌ Cannot read plan {}: {e}", plan_path.display());
-            return ExitCode::from(1);
+            return refuse(
+                json,
+                1,
+                &format!("Cannot read plan {}: {e}", plan_path.display()),
+            );
         }
     };
     let plan = match parse_cu_plan(&text) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("❌ {e}");
-            return ExitCode::from(1);
+            return refuse(json, 1, &e);
         }
     };
     let preflight = plan.policy.preflight(&plan.actions, &plan.target);

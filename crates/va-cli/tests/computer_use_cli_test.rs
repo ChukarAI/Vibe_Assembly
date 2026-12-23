@@ -14,6 +14,18 @@ fn run_cli(args: &[&str]) -> (bool, String) {
     )
 }
 
+fn run_cli_full(args: &[&str]) -> (Option<i32>, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(args)
+        .output()
+        .expect("run vibe-assembly");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
 fn write_plan(tag: &str, plan: serde_json::Value) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("va-cu-plan-{tag}-{}.json", std::process::id()));
     std::fs::write(&path, plan.to_string()).unwrap();
@@ -245,4 +257,150 @@ fn computer_use_live_refuses_without_explicit_enable() {
         assert!(stderr.contains("blank"), "stderr: {stderr}");
     }
     let _ = std::fs::remove_file(plan);
+}
+
+#[test]
+fn computer_use_refusals_bind_the_promised_json_document() {
+    // ADR-352: every computer-use refusal printed prose on
+    // stderr even under --json, so an agent that asked for a
+    // document got a parse error instead of the refusal (the
+    // census ADR-350 left beside the approver check).
+    let missing = std::env::temp_dir().join(format!(
+        "va-cu-missing-{}-{}.json",
+        std::process::id(),
+        "adr352"
+    ));
+    let _ = std::fs::remove_file(&missing);
+    let missing = missing.to_str().unwrap().to_string();
+    let typo = write_plan(
+        "adr352-typo",
+        serde_json::json!({
+            "target": target(),
+            "approvd": true,
+            "actions": [{ "type": "screenshot" }]
+        }),
+    );
+    let typo = typo.to_str().unwrap().to_string();
+    let scale = write_plan(
+        "adr352-scale",
+        serde_json::json!({
+            "target": target(),
+            "scale": 2.0,
+            "actions": [{ "type": "screenshot" }]
+        }),
+    );
+    let scale = scale.to_str().unwrap().to_string();
+    let broken = std::env::temp_dir().join(format!("va-cu-broken-{}.json", std::process::id()));
+    std::fs::write(&broken, "{not json").unwrap();
+    let broken = broken.to_str().unwrap().to_string();
+
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["computer-use", "dry-run", &missing, "--json"],
+            "Cannot read plan",
+        ),
+        (
+            vec!["computer-use", "dry-run", &typo, "--json"],
+            "unknown plan field `approvd`",
+        ),
+        (
+            vec!["computer-use", "dry-run", &broken, "--json"],
+            "invalid plan JSON",
+        ),
+        (
+            vec!["computer-use", "live", &missing, "--json"],
+            "--enable-live",
+        ),
+        (
+            vec![
+                "computer-use",
+                "live",
+                &missing,
+                "--enable-live",
+                "--allow-app",
+                "  ",
+                "--json",
+            ],
+            "must not be blank",
+        ),
+        (
+            vec![
+                "computer-use",
+                "live",
+                &missing,
+                "--enable-live",
+                "--allow-app",
+                "TestApp",
+                "--json",
+            ],
+            "Cannot read plan",
+        ),
+        (
+            vec![
+                "computer-use",
+                "live",
+                &scale,
+                "--enable-live",
+                "--allow-app",
+                "TestApp",
+                "--json",
+            ],
+            "dry-run only",
+        ),
+        (
+            vec![
+                "computer-use",
+                "live",
+                &broken,
+                "--enable-live",
+                "--allow-app",
+                "TestApp",
+                "--json",
+            ],
+            "invalid plan JSON",
+        ),
+        (
+            vec!["--json", "computer-use", "live", &missing],
+            "--enable-live",
+        ),
+    ];
+    for (args, needle) in &cases {
+        let (code, stdout, stderr) = run_cli_full(args);
+        assert_eq!(code, Some(1), "args {args:?} stdout {stdout} stderr {stderr}");
+        let value: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("args {args:?} stdout not JSON ({e}): {stdout} stderr {stderr}"));
+        assert_eq!(value["status"], "error", "args {args:?}: {value}");
+        assert!(
+            value["error"].as_str().is_some_and(|m| m.contains(needle)),
+            "args {args:?} error must name {needle:?}: {value}"
+        );
+        assert!(stderr.is_empty(), "args {args:?} stderr must stay empty: {stderr}");
+    }
+
+    // Survivors: without --json the same refusals stay prose on
+    // stderr, and a valid dry-run still returns its verdict.
+    let (code, stdout, stderr) = run_cli_full(&["computer-use", "live", &missing]);
+    assert_eq!(code, Some(1));
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    assert!(stderr.contains("--enable-live"), "stderr: {stderr}");
+    let (code, stdout, stderr) = run_cli_full(&["computer-use", "dry-run", &missing]);
+    assert_eq!(code, Some(1));
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    assert!(stderr.contains("Cannot read plan"), "stderr: {stderr}");
+    let good = write_plan(
+        "adr352-good",
+        serde_json::json!({
+            "target": target(),
+            "policy": { "allowed_apps": ["TestApp"] },
+            "actions": [{ "type": "screenshot" }]
+        }),
+    );
+    let (ok, stdout) = run_cli(&["computer-use", "dry-run", good.to_str().unwrap(), "--json"]);
+    assert!(ok, "stdout: {stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["verdict"], "allowed");
+    let _ = std::fs::remove_file(good);
+    let _ = std::fs::remove_file(typo);
+    let _ = std::fs::remove_file(scale);
+    let _ = std::fs::remove_file(broken);
 }
