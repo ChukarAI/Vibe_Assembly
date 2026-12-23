@@ -3045,3 +3045,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** `spec.success` was bounded at 512 bytes with no control characters (ADR-147), but legacy `verify` was only non-empty, so an overlong or newline-bearing legacy check became the same gate command, coder-prompt criterion, and persisted config; neither spelling refused the ADR-309 spoofing set (bidi overrides/isolates, zero-width space, interior BOM), so the check the coder read could differ from the check the gate ran.
 - **Decision:** Both spellings resolve through one declared-check rule in `resolve_slice_spec`: non-empty, at most 512 bytes, no control, line-separator, or spoofing characters; ZWNJ/ZWJ stay legal, and the denial names the sanctioned shape.
 - **Consequence:** Honest declared checks in both spellings pass unchanged; an operator-configured inherited check is not re-judged here, and a coherent declared command still runs exactly what it states. Not live-model-proven: no Router completion was run for this wave.
+
+## [ADR-323] Honest diff shapes must still bind header coherence
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 238, unreleased)
+- **Context:** The ADR-318 reader accepted plain `diff -ruN` roots, plain two-file `diff -u`, and mixed C-quoted git renames, but a mixed-quoted `diff --git` line yielded no git pair to check `+++` against and a differing prefixed `---`/`+++` pair with no git line was believed, so production lines could be attributed to a claimed test path through shapes that look honest.
+- **Decision:** Mixed quoted/plain `diff --git` pairs decode exactly; a differing pair carrying either git side prefix refuses unless a `diff --git` line or an exact rename/copy pair states that move; plain unprefixed differing pairs parse as stated, attributed to the new side; `diff_since` states `--src-prefix=a/ --dst-prefix=b/` explicitly.
+- **Consequence:** The honest plain and mixed-quoted shapes parse with exact paths and their spoof twins refuse; a coherent diff claiming a test path still judges as that path, as provenance of supplied text cannot be verified.

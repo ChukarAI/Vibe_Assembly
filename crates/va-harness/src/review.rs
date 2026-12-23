@@ -216,9 +216,21 @@ impl Reviewer {
         let tree = index.worktree_tree()?;
         // ADR-216: external-diff/textconv drivers are
         // repo-configured commands; never run them.
+        // ADR-323: the checked parser reads the git side
+        // prefixes as written, so state them explicitly
+        // instead of inheriting a repo's noprefix or
+        // mnemonic-prefix configuration.
         git(
             &self.repo,
-            &["diff", "--no-ext-diff", "--no-textconv", &base, &tree],
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                &base,
+                &tree,
+            ],
         )
     }
 
@@ -454,7 +466,9 @@ impl Reviewer {
                 if section.minus.is_some() {
                     return Err(incoherent("duplicate `---` header in one file section"));
                 }
-                section.minus = Some(diff_header_path(rest, "a/"));
+                let (stated, prefixed) = diff_header_path(rest, "a/");
+                section.minus = Some(stated);
+                section.minus_prefixed = prefixed;
                 continue;
             }
             if let Some(rest) = raw_line.strip_prefix("+++ ") {
@@ -466,7 +480,9 @@ impl Reviewer {
                 if section.plus.is_some() {
                     return Err(incoherent("duplicate `+++` header in one file section"));
                 }
-                section.plus = Some(diff_header_path(rest, "b/"));
+                let (stated, prefixed) = diff_header_path(rest, "b/");
+                section.plus = Some(stated);
+                section.plus_prefixed = prefixed;
                 continue;
             }
             if raw_line.starts_with('+') || raw_line.starts_with('-') {
@@ -477,9 +493,37 @@ impl Reviewer {
                     "added or removed line outside any hunk; the diff states content its headers do not cover",
                 ));
             }
-            // Between-section metadata (index, mode, rename,
-            // binary, similarity, a `git show` preamble) states
-            // no judged content and is ignored as before.
+            // ADR-323: a rename/copy pair is the one header
+            // that states a move, so it is kept to prove a
+            // differing prefixed `---`/`+++` pair whose
+            // `diff --git` line a caller trimmed.
+            if let Some(rest) = raw_line.strip_prefix("rename from ") {
+                section
+                    .rename_from
+                    .get_or_insert_with(|| plain_header_path(rest));
+                continue;
+            }
+            if let Some(rest) = raw_line.strip_prefix("rename to ") {
+                section
+                    .rename_to
+                    .get_or_insert_with(|| plain_header_path(rest));
+                continue;
+            }
+            if let Some(rest) = raw_line.strip_prefix("copy from ") {
+                section
+                    .copy_from
+                    .get_or_insert_with(|| plain_header_path(rest));
+                continue;
+            }
+            if let Some(rest) = raw_line.strip_prefix("copy to ") {
+                section
+                    .copy_to
+                    .get_or_insert_with(|| plain_header_path(rest));
+                continue;
+            }
+            // Between-section metadata (index, mode, binary,
+            // similarity, a `git show` preamble) states no
+            // judged content and is ignored as before.
         }
         if in_hunk && (old_remaining > 0 || new_remaining > 0) {
             return Err(incoherent(
@@ -504,6 +548,17 @@ struct DiffSection {
     git_pairs: Vec<(String, String)>,
     minus: Option<Option<String>>,
     plus: Option<Option<String>>,
+    /// Whether each side carried its git `a/`/`b/` prefix
+    /// (ADR-323): a differing pair with a prefix claims a
+    /// rename no header states, while a plain unprefixed
+    /// pair is plain `diff -u`/`diff -ruN` stating its two
+    /// files (or two roots) as written.
+    minus_prefixed: bool,
+    plus_prefixed: bool,
+    rename_from: Option<String>,
+    rename_to: Option<String>,
+    copy_from: Option<String>,
+    copy_to: Option<String>,
     seen_hunk: bool,
 }
 
@@ -537,6 +592,21 @@ impl DiffSection {
             return Err(incoherent(
                 "both sides of the file header are /dev/null; no file is stated",
             ));
+        }
+        if self.git_pairs.is_empty() {
+            if let (Some(old), Some(new)) = (minus, plus) {
+                let stated_move = [
+                    (&self.rename_from, &self.rename_to),
+                    (&self.copy_from, &self.copy_to),
+                ]
+                .iter()
+                .any(|(from, to)| from.as_deref() == Some(old) && to.as_deref() == Some(new));
+                if old != new && (self.minus_prefixed || self.plus_prefixed) && !stated_move {
+                    return Err(incoherent(
+                        "`---` and `+++` headers state different files with no `diff --git` or rename/copy header stating that move",
+                    ));
+                }
+            }
         }
         if !self.git_pairs.is_empty() {
             let agrees = self.git_pairs.iter().any(|(old, new)| {
@@ -580,6 +650,31 @@ fn parse_git_header_pairs(rest: &str) -> Vec<(String, String)> {
     let rest = rest.trim();
     if let Some(pair) = parse_quoted_pair(rest) {
         return vec![pair];
+    }
+    // ADR-323: git C-quotes each path independently, so a
+    // rename between a quotable and a plain name states one
+    // quoted and one plain path, either way round. Reading
+    // only the both-quoted shape left the `---`/`+++`
+    // agreement check with no git pair to bind against, and
+    // a spoofed `+++` rode the honest mixed shape unchecked.
+    if let Some((first, remainder)) = take_quoted(rest) {
+        if let (Some(old), Some(new)) = (
+            first.strip_prefix("a/"),
+            remainder.trim_start().strip_prefix("b/"),
+        ) {
+            return vec![(old.to_string(), new.to_string())];
+        }
+    }
+    if let Some(split) = rest.find(" \"") {
+        if let Some(old) = rest[..split].strip_prefix("a/") {
+            if let Some((second, tail)) = take_quoted(&rest[split + 1..]) {
+                if tail.trim().is_empty() {
+                    if let Some(new) = second.strip_prefix("b/") {
+                        return vec![(old.to_string(), new.to_string())];
+                    }
+                }
+            }
+        }
     }
     let mut pairs = Vec::new();
     let mut from = 0usize;
@@ -710,26 +805,35 @@ fn parse_hunk_number(field: &str) -> Option<usize> {
 /// prefix stripped when present (plain `diff -u` paths carry
 /// no prefix and stay as written), a tab-separated timestamp
 /// dropped, and git's C-quoting decoded.
-fn diff_header_path(header: &str, side_prefix: &str) -> Option<String> {
+fn diff_header_path(header: &str, side_prefix: &str) -> (Option<String>, bool) {
     let stated = header.split('\t').next().unwrap_or(header).trim();
     if stated == "/dev/null" {
-        return None;
+        return (None, false);
     }
     if let Some((decoded, tail)) = take_quoted(stated) {
         if tail.trim().is_empty() {
-            let path = decoded
-                .strip_prefix(side_prefix)
-                .unwrap_or(&decoded)
-                .to_string();
-            return Some(path);
+            return match decoded.strip_prefix(side_prefix) {
+                Some(path) => (Some(path.to_string()), true),
+                None => (Some(decoded), false),
+            };
         }
     }
-    Some(
-        stated
-            .strip_prefix(side_prefix)
-            .unwrap_or(stated)
-            .to_string(),
-    )
+    match stated.strip_prefix(side_prefix) {
+        Some(path) => (Some(path.to_string()), true),
+        None => (Some(stated.to_string()), false),
+    }
+}
+
+/// A rename/copy header path (ADR-323): quoted or plain, no
+/// side prefix, no timestamp.
+fn plain_header_path(rest: &str) -> String {
+    let stated = rest.trim();
+    if let Some((decoded, tail)) = take_quoted(stated) {
+        if tail.trim().is_empty() {
+            return decoded;
+        }
+    }
+    stated.to_string()
 }
 
 /// Standalone checked parser for unified diff text (ADR-318).
@@ -937,6 +1041,76 @@ mod tests {
         )
         .unwrap();
         assert!(lines.iter().all(|line| line.path == "my file.rs"));
+    }
+
+    #[test]
+    fn honest_plain_and_mixed_quoted_diff_shapes_bind_coherence() {
+        // ADR-323, measured first on the ADR-318 reader: the
+        // honest shapes below already parsed, but so did
+        // their spoof twins, because a mixed C-quoted
+        // `diff --git` line produced no git pair to check
+        // `+++` against and a differing prefixed pair with
+        // no git line was believed as stated.
+        for (raw, expected_path) in [
+            // Plain `diff -ruN` differing roots and plain
+            // two-file `diff -u`: unprefixed differing paths
+            // state their two files as written; lines belong
+            // to the new side.
+            (
+                "diff -ruN old/src/lib.rs new/src/lib.rs\n--- old/src/lib.rs\t2026-01-01\n+++ new/src/lib.rs\t2026-01-02\n@@ -1,1 +1,2 @@\n fn a() {}\n+    new();\n",
+                "new/src/lib.rs",
+            ),
+            (
+                "--- file1.rs\t2026-01-01\n+++ file2.rs\t2026-01-02\n@@ -1,1 +1,2 @@\n fn a() {}\n+    new();\n",
+                "file2.rs",
+            ),
+            // Git C-quotes each rename path independently:
+            // one quoted, one plain, either way round.
+            (
+                "diff --git \"a/caf\\303\\251.rs\" b/plain.rs\nsimilarity index 90%\nrename from \"caf\\303\\251.rs\"\nrename to plain.rs\n--- \"a/caf\\303\\251.rs\"\n+++ b/plain.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+    new();\n",
+                "plain.rs",
+            ),
+            (
+                "diff --git a/plain.rs \"b/caf\\303\\251.rs\"\nsimilarity index 90%\nrename from plain.rs\nrename to \"caf\\303\\251.rs\"\n--- a/plain.rs\n+++ \"b/caf\\303\\251.rs\"\n@@ -1,1 +1,2 @@\n fn a() {}\n+    new();\n",
+                "caf\u{e9}.rs",
+            ),
+            // A trimmed rename diff: the rename pair states
+            // the move the prefixed headers claim.
+            (
+                "rename from src/old.rs\nrename to tests/new.rs\n--- a/src/old.rs\n+++ b/tests/new.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+    x.unwrap();\n",
+                "tests/new.rs",
+            ),
+        ] {
+            let (lines, numbers) = parse_unified_diff(raw)
+                .unwrap_or_else(|e| panic!("honest diff refused: {e}\n{raw}"));
+            assert_eq!(lines.len(), 2, "{raw:?}");
+            assert_eq!(numbers.len(), lines.len());
+            assert!(
+                lines.iter().all(|line| line.path == expected_path),
+                "{raw:?} -> {:?}",
+                lines.iter().map(|line| &line.path).collect::<Vec<_>>()
+            );
+        }
+
+        for raw in [
+            // Mixed-quoted git line, spoofed `+++` claiming
+            // a test path, either way round.
+            "diff --git \"a/caf\\303\\251.rs\" b/src/lib.rs\n--- \"a/caf\\303\\251.rs\"\n+++ b/tests/lib.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+    x.unwrap();\n",
+            "diff --git a/src/lib.rs \"b/caf\\303\\251.rs\"\n--- a/src/lib.rs\n+++ b/tests/lib.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+    x.unwrap();\n",
+            // Differing prefixed pair with no git line and
+            // no rename/copy header stating that move.
+            "--- a/src/lib.rs\n+++ b/tests/lib.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+    x.unwrap();\n",
+            // One side prefixed, the other plain, differing.
+            "--- a/src/lib.rs\n+++ tests/lib.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+    x.unwrap();\n",
+            "--- src/lib.rs\n+++ b/tests/lib.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+    x.unwrap();\n",
+            // Rename headers stating a different move than
+            // the prefixed pair claims.
+            "rename from src/old.rs\nrename to src/new.rs\n--- a/src/lib.rs\n+++ b/tests/lib.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+    x.unwrap();\n",
+        ] {
+            let err = parse_unified_diff(raw).unwrap_err();
+            assert!(err.contains("incoherent diff"), "{raw:?} -> {err}");
+            assert!(err.contains("next_action"), "{err}");
+        }
     }
 
     fn git_in(dir: &Path, args: &[&str]) -> String {
