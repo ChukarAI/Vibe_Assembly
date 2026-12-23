@@ -76,17 +76,27 @@ pub struct WireContract {
     pub known: bool,
 }
 
-/// Registry lookup by model id. Matching is by family substring
-/// on the lowercased id, like the effort class tables: a routed
-/// id (`qwen/qwen4-35b-a3b`, `local:qwen4-...`) still names its
-/// family. The `local:` prefix is stripped by callers before the
-/// wire, but stripping here too keeps the lookup total.
+/// Registry lookup by model id. ADR-319: matching binds the
+/// family segment the model name itself starts with, never a
+/// substring of the whole id. Substring matching claimed the
+/// measured Qwen4 row (known, temperature omitted, labelled
+/// measured in the doctor probe) for `notqwen4-35b`,
+/// `qwen40-35b`, `qwen4.5-35b`, a clone merely naming qwen4
+/// mid-id, and any model served under a `qwen4/` provider
+/// prefix: an unmeasured model silently ran a different wire
+/// shape under a measured label. A routed id
+/// (`qwen/qwen4-35b-a3b`, `local:qwen4-...`) still names its
+/// family in the model component after the last `/`, and that
+/// is the component read here. The `local:` prefix is
+/// stripped by callers before the wire, but stripping here
+/// too keeps the lookup total.
 pub fn wire_contract_for(model_id: &str) -> WireContract {
     let id = model_id
         .strip_prefix("local:")
         .unwrap_or(model_id)
         .to_ascii_lowercase();
-    if id.contains("qwen4") {
+    let family = model_family_segment(&id);
+    if family == "qwen4" {
         // Measured clash (harness leaderboard, 2026-12-19):
         // hardcoded 0.2 hung Qwen4 reasoning inside one reply
         // (16/48 tries >600 s or >30k tokens vs 2/48 at the
@@ -98,7 +108,7 @@ pub fn wire_contract_for(model_id: &str) -> WireContract {
             known: true,
         };
     }
-    if id.contains("deepseek") || id.contains("qwen") {
+    if family == "deepseek" || is_qwen_family_segment(family) {
         // Stated shape only: these families split reasoning into
         // `reasoning_content`. No temperature measurement exists
         // for them here, so temperature stays legacy-unmeasured
@@ -116,6 +126,28 @@ pub fn wire_contract_for(model_id: &str) -> WireContract {
         reasoning_field: None,
         known: false,
     }
+}
+
+/// The family segment of a model id: the first segment of
+/// the model component (after the last `/`), where segments
+/// split on `-`, `_`, `:`, and space but keep `.` inside, so
+/// `qwen4.5` is one segment and never the measured `qwen4`.
+fn model_family_segment(id: &str) -> &str {
+    let model = id.rsplit('/').next().unwrap_or(id);
+    let end = model.find(['-', '_', ':', ' ']).unwrap_or(model.len());
+    &model[..end]
+}
+
+/// A Qwen family segment as written: `qwen` alone or `qwen`
+/// plus a version (`qwen3`, `qwen2.5`). Glued letters
+/// (`qwen4x`, `notqwen`) state no family this registry knows.
+fn is_qwen_family_segment(segment: &str) -> bool {
+    let Some(version) = segment.strip_prefix("qwen") else {
+        return false;
+    };
+    version.is_empty()
+        || (version.starts_with(|c: char| c.is_ascii_digit())
+            && version.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
 /// Resolve the temperature for one call: an operator value from
@@ -276,6 +308,68 @@ mod tests {
         );
         assert!(!qwen3.known);
         assert_eq!(qwen3.reasoning_field, Some("reasoning_content"));
+    }
+
+    #[test]
+    fn family_rows_bind_the_model_name_not_a_substring() {
+        // Measured shapes: substring matching claimed the
+        // measured Qwen4 row (known, temperature omitted)
+        // for ids that merely contain the letters.
+        for spoof in [
+            "notqwen4-35b",
+            "qwen40-35b",
+            "qwen4.5-35b",
+            "antique-qwen4-clone",
+            "qwen4/other-model",
+            "provider/notdeepseek-r1",
+            "provider/my-qwen3-coder",
+        ] {
+            let contract = wire_contract_for(spoof);
+            assert!(!contract.known, "{spoof} claimed a measured row");
+            assert_eq!(
+                contract.temperature,
+                TemperaturePolicy::Value(LEGACY_TEMPERATURE),
+                "{spoof}"
+            );
+        }
+        // Shapes stating no known family claim no reasoning
+        // field either; `qwen40`/`qwen4.5` above are Qwen
+        // family spellings, so the stated reasoning shape
+        // still applies to them without the measured row.
+        for spoof in [
+            "notqwen4-35b",
+            "antique-qwen4-clone",
+            "qwen4/other-model",
+            "provider/notdeepseek-r1",
+            "provider/my-qwen3-coder",
+        ] {
+            assert_eq!(wire_contract_for(spoof).reasoning_field, None, "{spoof}");
+        }
+        // Honest family spellings keep their rows.
+        for honest in [
+            "qwen/qwen4-35b-a3b",
+            "local:Qwen4-35B-A3B",
+            "openrouter/qwen/qwen4_35b:free",
+            "qwen4-35b-a3b",
+        ] {
+            let contract = wire_contract_for(honest);
+            assert!(contract.known, "{honest}");
+            assert_eq!(contract.temperature, TemperaturePolicy::Omit, "{honest}");
+        }
+        for honest in [
+            "deepseek/deepseek-r1:free",
+            "bazaarlink/deepseek/deepseek-flash-free:free",
+            "qwen/qwen3-coder",
+            "qwen/qwen2.5-coder-32b",
+        ] {
+            let contract = wire_contract_for(honest);
+            assert!(!contract.known, "{honest}");
+            assert_eq!(
+                contract.reasoning_field,
+                Some("reasoning_content"),
+                "{honest}"
+            );
+        }
     }
 
     #[test]
