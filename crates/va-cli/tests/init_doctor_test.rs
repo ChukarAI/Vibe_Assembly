@@ -755,8 +755,17 @@ fn explicit_root_binds_or_refuses_never_silently_drops() {
         assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
         assert!(stdout.contains("fn other"), "{args:?}: {stdout}");
     }
-    let (code, stdout, stderr) =
-        run_cli_full(&base, &["--root", "other", "sync", "inspect", "bundle.jsonl", "--json"]);
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "--root",
+            "other",
+            "sync",
+            "inspect",
+            "bundle.jsonl",
+            "--json",
+        ],
+    );
     assert_eq!(code, 0, "{stdout} {stderr}");
 
     // A stated root that is not an existing directory refuses
@@ -784,7 +793,14 @@ fn explicit_root_binds_or_refuses_never_silently_drops() {
             2,
         ),
         (
-            vec!["--root", "nope", "sync", "inspect", "bundle.jsonl", "--json"],
+            vec![
+                "--root",
+                "nope",
+                "sync",
+                "inspect",
+                "bundle.jsonl",
+                "--json",
+            ],
             2,
         ),
     ] {
