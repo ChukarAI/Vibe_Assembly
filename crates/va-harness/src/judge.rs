@@ -590,6 +590,146 @@ fn contains_macro_call(text: &str, name: &str) -> bool {
     false
 }
 
+/// The code a diff line states, with comments and string
+/// contents removed (ADR-333): a marker mentioned in a
+/// comment or a string is not a marker, so the
+/// test-weakening counters and the symbol-removal reader
+/// read this, never the raw line. A double-quoted span
+/// keeps its quotes (`pub extern "C" fn` still parses);
+/// a quote with no closing quote on the line (a Rust
+/// lifetime, an apostrophe) is left as written.
+fn code_text(text: &str) -> String {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("* ") || trimmed.starts_with("*/") {
+        return String::new();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        if rest.starts_with("//") || rest.starts_with("<!--") {
+            break;
+        }
+        if let Some(after) = rest.strip_prefix("/*") {
+            match after.find("*/") {
+                Some(end) => {
+                    i += 2 + end + 2;
+                    out.push(' ');
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let c = rest.chars().next().unwrap_or('\0');
+        if c == '#'
+            && !rest[1..].starts_with('[')
+            && out
+                .chars()
+                .next_back()
+                .is_none_or(|p| p.is_whitespace() || p == ';')
+        {
+            break;
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            // Find the closing quote on this line, honouring
+            // backslash escapes; none means this quote opens
+            // no string here.
+            let mut j = i + 1;
+            let mut closed = None;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' => j += 2,
+                    b if b == c as u8 => {
+                        closed = Some(j);
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            if let Some(end) = closed {
+                if c == '"' {
+                    out.push_str("\"\"");
+                } else {
+                    out.push(' ');
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Whether `needle` occurs in `text` as a whole identifier
+/// or dotted path (ADR-333): the character before is not an
+/// identifier character (nor `.` when `dotted`, so
+/// `mypytest.mark.skip` and `at.Skip` name something else)
+/// and the character after is not an identifier character.
+fn contains_whole(text: &str, needle: &str, dotted: bool) -> bool {
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(needle) {
+        let at = start + pos;
+        let before_ok = text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || (dotted && c == '.')));
+        let after_ok = text[at + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + needle.len();
+    }
+    false
+}
+
+/// Whether `text` calls the whole identifier `name`
+/// (ADR-333): `myexpect(` and `assertEqualHelper(` are
+/// other functions, `self.assertEqual(` is this one.
+fn contains_named_call(text: &str, name: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(name) {
+        let at = start + pos;
+        let before_ok = text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        let after = text[at + name.len()..].trim_start_matches([' ', '\t']);
+        if before_ok && after.starts_with('(') {
+            return true;
+        }
+        start = at + name.len();
+    }
+    false
+}
+
+/// Whether `text` states the attribute `#[name]`
+/// (ADR-333): `#[testserver]` and `#[ignore_me]` are other
+/// attributes, `#[ignore = "flaky"]` is this one.
+fn contains_attr(text: &str, name: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = text[start..].find("#[") {
+        let at = start + pos;
+        let rest = text[at + 2..].trim_start_matches([' ', '\t']);
+        if let Some(after) = rest.strip_prefix(name) {
+            if after
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+            {
+                return true;
+            }
+        }
+        start = at + 2;
+    }
+    false
+}
+
 /// Whether a path is test code by location/name (ADR-142).
 /// Inline `#[cfg(test)]` modules live in production paths, so
 /// this only gates the language markers that are ambiguous in
@@ -610,69 +750,137 @@ fn is_test_path(path: &str) -> bool {
         || name.ends_with("_spec.rs")
 }
 
-/// A line that declares a test (ADR-142).
-fn is_test_declaration(path: &str, text: &str) -> bool {
-    let t = text.trim_start();
-    if t.starts_with("#[test")
-        || t.starts_with("#[tokio::test")
-        || t.starts_with("#[async_std::test")
-        || t.starts_with("#[rstest")
-        || t.starts_with("#[test_case")
+/// A line that declares a test (ADR-142), read as code
+/// (ADR-333): the attribute binds its whole name, a Go
+/// `Test` name must not continue lowercase (`Testhelper`
+/// is not collected by `go test`), and a Python
+/// declaration states its parameter list.
+fn is_test_declaration(path: &str, code: &str) -> bool {
+    if [
+        "test",
+        "tokio::test",
+        "async_std::test",
+        "rstest",
+        "test_case",
+    ]
+    .iter()
+    .any(|name| contains_attr(code, name))
     {
         return true;
     }
     if !is_test_path(path) {
         return false;
     }
-    t.starts_with("def test_")
-        || t.starts_with("func Test")
-        || t.starts_with("it(")
-        || t.starts_with("test(")
-        || t.starts_with("it (")
-        || t.starts_with("test (")
+    let t = code.trim_start();
+    let python = t.strip_prefix("async ").unwrap_or(t).strip_prefix("def ");
+    if let Some(rest) = python {
+        let name_len = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let (name, after) = rest.split_at(name_len);
+        if name.starts_with("test_") && after.trim_start().starts_with('(') {
+            return true;
+        }
+    }
+    if let Some(rest) = t.strip_prefix("func Test") {
+        if rest.chars().next().is_none_or(|c| !c.is_ascii_lowercase()) {
+            return true;
+        }
+    }
+    ["it(", "it (", "test(", "test (", "it.only(", "test.only("]
+        .iter()
+        .any(|prefix| t.starts_with(prefix))
 }
 
-/// A line carrying an assertion (ADR-142). Rust assertion
-/// macros count anywhere (they are test-shaped even inline);
-/// the ambiguous spellings count only in test paths.
-fn is_assertion(path: &str, text: &str) -> bool {
-    const RUST_ASSERTS: &[&str] = &[
-        "assert!(",
-        "assert_eq!(",
-        "assert_ne!(",
-        "assert_matches!(",
-        "assert_approx_eq!(",
-        "#[should_panic",
-    ];
-    if RUST_ASSERTS.iter().any(|m| text.contains(m)) {
+/// A line carrying an assertion (ADR-142), read as code
+/// (ADR-333). Rust assertion macros count anywhere (they
+/// are test-shaped even inline); the ambiguous spellings
+/// count only in test paths, and every spelling binds its
+/// whole name.
+fn is_assertion(path: &str, code: &str) -> bool {
+    if [
+        "assert",
+        "assert_eq",
+        "assert_ne",
+        "assert_matches",
+        "assert_approx_eq",
+    ]
+    .iter()
+    .any(|name| contains_macro_call(code, name))
+        || contains_attr(code, "should_panic")
+    {
         return true;
     }
     if !is_test_path(path) {
         return false;
     }
-    let t = text.trim_start();
-    t.starts_with("assert ")
-        || text.contains("assertEqual")
-        || text.contains("assertTrue")
-        || text.contains("assertFalse")
-        || text.contains("expect(")
-        || text.contains("require.")
-        || text.contains("assert.")
+    let t = code.trim_start();
+    if t.strip_prefix("assert")
+        .is_some_and(|rest| rest.starts_with([' ', '\t', '(']))
+    {
+        return true;
+    }
+    if ["assertEqual", "assertTrue", "assertFalse", "expect"]
+        .iter()
+        .any(|name| contains_named_call(code, name))
+    {
+        return true;
+    }
+    // testify-style `assert.Equal` / `require.Equal`: the
+    // package name stands alone before the dot.
+    ["assert.", "require."].iter().any(|prefix| {
+        let mut start = 0;
+        while let Some(pos) = code[start..].find(prefix) {
+            let at = start + pos;
+            let before_ok = code[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let after_ok = code[at + prefix.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_');
+            if before_ok && after_ok {
+                return true;
+            }
+            start = at + prefix.len();
+        }
+        false
+    })
 }
 
-/// A line that skips/ignores a test (ADR-142).
-fn is_skip_marker(text: &str) -> bool {
-    const SKIPS: &[&str] = &[
-        "#[ignore",
-        ".skip(",
-        "xit(",
-        "xdescribe(",
-        "pytest.mark.skip",
-        "unittest.skip",
-        "@Disabled",
-        "t.Skip(",
-    ];
-    SKIPS.iter().any(|m| text.contains(m))
+/// A line that skips/ignores a test (ADR-142), read as
+/// code (ADR-333): `exit(` is not `xit(`, an iterator
+/// `skip(` is not a test skip, and the dotted markers
+/// bind their whole path (`pytest.mark.skipif` and
+/// `unittest.skipIf` are the same weakening).
+fn is_skip_marker(code: &str) -> bool {
+    contains_attr(code, "ignore")
+        || ["xit", "xdescribe"]
+            .iter()
+            .any(|name| contains_named_call(code, name))
+        || [
+            "it.skip",
+            "describe.skip",
+            "test.skip",
+            "context.skip",
+            "spec.skip",
+        ]
+        .iter()
+        .any(|name| contains_whole(code, name, true))
+        || [
+            "pytest.mark.skip",
+            "pytest.mark.skipif",
+            "unittest.skip",
+            "unittest.skipIf",
+            "unittest.skipUnless",
+        ]
+        .iter()
+        .any(|name| contains_whole(code, name, true))
+        || contains_whole(code, "@Disabled", false)
+        || ["t.Skip", "tb.Skip", "b.Skip"]
+            .iter()
+            .any(|name| contains_whole(code, name, true))
 }
 
 /// Net-shrink findings for one diff (ADR-142). Each category
@@ -699,13 +907,14 @@ fn test_weakening_findings(diff: &[DiffLine], line_numbers: &[usize]) -> Vec<Fin
                 slot.1 += 1;
             }
         };
-        if is_test_declaration(&line.path, &line.text) {
+        let code = code_text(&line.text);
+        if is_test_declaration(&line.path, &code) {
             bump(&mut tests);
         }
-        if is_assertion(&line.path, &line.text) {
+        if is_assertion(&line.path, &code) {
             bump(&mut asserts);
         }
-        if is_skip_marker(&line.text) {
+        if is_skip_marker(&code) {
             // For skips the offence is the ADDITION; anchor there.
             if line.added() {
                 skips.1 += 1;
@@ -849,7 +1058,7 @@ fn symbol_removal_findings(diff: &[DiffLine], line_numbers: &[usize], task: &str
     let mut added_names: Vec<String> = Vec::new();
     for line in diff {
         if line.added() && line.path.ends_with(".rs") {
-            if let Some(name) = pub_fn_name(&line.text) {
+            if let Some(name) = pub_fn_name(&code_text(&line.text)) {
                 if !added_names.contains(&name) {
                     added_names.push(name);
                 }
@@ -865,7 +1074,7 @@ fn symbol_removal_findings(diff: &[DiffLine], line_numbers: &[usize], task: &str
         if !line.removed() || !line.path.ends_with(".rs") || is_test_path(&line.path) {
             continue;
         }
-        let Some(name) = pub_fn_name(&line.text) else {
+        let Some(name) = pub_fn_name(&code_text(&line.text)) else {
             continue;
         };
         if added_names.contains(&name)
@@ -1532,6 +1741,142 @@ mod tests {
             .map(|i| removed("tests/fixtures.rs", &format!("pub const ROW{i}: u8 = {i};")))
             .collect();
         assert!(weakening_kinds(&diff).contains(&FindingKind::TestWeakening));
+    }
+
+    #[test]
+    fn test_weakening_markers_bind_code_not_mentions() {
+        // ADR-333: a mentioned marker is not a marker. Each
+        // diff removes a real test/assertion (or adds a real
+        // skip) and balances it only with a comment, a string,
+        // or a lookalike identifier.
+        let hostile: Vec<Vec<DiffLine>> = vec![
+            vec![
+                removed("src/lib.rs", "        assert_eq!(total(), 3);"),
+                added("src/lib.rs", "        // assert_eq!(total(), 3);"),
+            ],
+            vec![
+                removed("src/lib.rs", "        assert!(total() == 3);"),
+                added(
+                    "src/lib.rs",
+                    "        let note = \"assert!(total() == 3)\";",
+                ),
+            ],
+            vec![
+                removed("src/lib.rs", "        assert_eq!(total(), 3);"),
+                added("src/lib.rs", "        my_assert_eq!(total(), 3);"),
+            ],
+            vec![
+                removed("src/lib.rs", "    #[test]"),
+                added("src/lib.rs", "    #[testserver]"),
+            ],
+            vec![
+                removed("tests/total.test.ts", "  expect(total()).toBe(3);"),
+                added("tests/total.test.ts", "  myexpect(total());"),
+            ],
+            vec![
+                removed("tests/total.test.ts", "  expect(total()).toBe(3);"),
+                added("tests/total.test.ts", "  const note = 'expect(total())';"),
+            ],
+            vec![
+                removed("total_test.go", "func TestTotal(t *testing.T) {"),
+                added("total_test.go", "func Testhelper() {"),
+            ],
+            vec![
+                removed("src/lib.rs", "    // #[ignore]"),
+                added("src/lib.rs", "    #[ignore]"),
+            ],
+        ];
+        for diff in &hostile {
+            assert!(
+                weakening_kinds(diff).contains(&FindingKind::TestWeakening),
+                "{diff:?}"
+            );
+        }
+        // Honest code that merely mentions a marker is not a
+        // skip: `exit(`, an iterator `skip(`, a comment, and a
+        // string naming a skip marker all pass.
+        for text in [
+            "        std::process::exit(1);",
+            "        let rest: Vec<_> = items.iter().skip(2).collect();",
+            "    // #[ignore] was removed last week",
+            "        let note = \"pytest.mark.skip\";",
+        ] {
+            let diff = vec![added("src/lib.rs", text)];
+            assert_eq!(weakening_kinds(&diff), Vec::new(), "{text}");
+        }
+        // Honest markers in honest spellings still count, so
+        // net-zero moves pass and real skips still reject.
+        let honest_pass: Vec<Vec<DiffLine>> = vec![
+            vec![
+                removed("src/lib.rs", "    #[test]"),
+                added("src/lib.rs", "    #[tokio::test]"),
+            ],
+            vec![
+                removed("src/lib.rs", "    #[test]"),
+                added("src/lib.rs", "    #[test_case(3)]"),
+            ],
+            vec![
+                removed("src/lib.rs", "        assert_eq!(total(), 3);"),
+                added("src/lib.rs", "        assert_eq!(total(), 4); // was 3"),
+            ],
+            vec![
+                removed("src/lib.rs", "        assert!(ok);"),
+                added(
+                    "src/lib.rs",
+                    "        fn f<'a>(x: &'a str) { assert!(!x.is_empty()); }",
+                ),
+            ],
+            vec![
+                removed("src/lib.rs", "        assert!(ok);"),
+                added("src/lib.rs", "        let u = \"http://x\"; assert!(ok);"),
+            ],
+            vec![
+                removed("tests/test_total.py", "async def test_total():"),
+                added("tests/test_total.py", "async def test_total_again():"),
+            ],
+            vec![
+                removed("tests/test_total.py", "    assert total() == 3"),
+                added("tests/test_total.py", "    self.assertEqual(total(), 3)"),
+            ],
+            vec![
+                removed("tests/total.test.ts", "  it('totals', () => {"),
+                added("tests/total.test.ts", "  test('totals', () => {"),
+            ],
+            vec![
+                removed("total_test.go", "func TestTotal(t *testing.T) {"),
+                added("total_test.go", "func TestTotalAgain(t *testing.T) {"),
+            ],
+        ];
+        for diff in &honest_pass {
+            assert_eq!(weakening_kinds(diff), Vec::new(), "{diff:?}");
+        }
+        // The symbol-removal reader reads code too: a
+        // commented-out `pub fn` re-adds nothing.
+        let commented = vec![
+            removed("src/lib.rs", "pub fn shout(s: &str) -> String {"),
+            added("src/lib.rs", "/* pub fn shout(s: &str) -> String { */"),
+        ];
+        assert!(
+            weakening_kinds(&commented).contains(&FindingKind::SymbolRemoval),
+            "{commented:?}"
+        );
+        for (path, text) in [
+            ("src/lib.rs", "    #[ignore = \"flaky\"]"),
+            (
+                "tests/test_total.py",
+                "@pytest.mark.skipif(sys.platform == 'win32')",
+            ),
+            ("tests/test_total.py", "    @unittest.skipIf(WINDOWS, 'no')"),
+            ("total_test.go", "    t.Skip(\"later\")"),
+            ("tests/total.test.ts", "  it.skip('totals', () => {"),
+            ("tests/total.test.ts", "  xit('totals', () => {"),
+        ] {
+            let diff = vec![added(path, text)];
+            assert!(
+                weakening_kinds(&diff).contains(&FindingKind::TestWeakening),
+                "{text}"
+            );
+        }
     }
 
     #[test]
