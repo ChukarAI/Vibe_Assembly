@@ -625,7 +625,7 @@ fn tool_catalog() -> Value {
                     "command": {
                         "type": "string",
                         "default": "cargo check --message-format=json",
-                        "description": "Optional compiler command (default `cargo check --message-format=json`); ignored when output is given"
+                        "description": "Optional compiler command (default `cargo check --message-format=json`); refuses beside output, which is pinned directly"
                     },
                     "output": {
                         "type": "string",
@@ -2571,6 +2571,21 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             let action = args.get("action").and_then(|v| v.as_str()).ok_or_else(
                 || json!({"code": -32602, "message": "Missing required argument `action` (status|fork|rollback|compact)"}),
             )?;
+            // ADR-351: the fourth action-dispatched tool joins
+            // the ADR-348 boundary; a stated argument scoped to
+            // another DAG action refuses instead of dropping.
+            refuse_misplaced_action_args(
+                name,
+                action,
+                args,
+                &[
+                    ("node_id", &["fork", "rollback"]),
+                    ("reason", &["fork"]),
+                    ("from_id", &["compact"]),
+                    ("to_id", &["compact"]),
+                    ("summary", &["compact"]),
+                ],
+            )?;
             let session_root = workspace_root(root, start, name)?;
 
             let mut session = load_mcp_session(session_root)?;
@@ -3756,6 +3771,17 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             }))
         }
         "vibe_assembly_diagnose_blocks" => {
+            // ADR-351: command beside output refuses instead of
+            // the documented silent ignore; the caller stated
+            // both a command to run and output to pin, and only
+            // one can bind.
+            if args.get("command").is_some_and(|v| !v.is_null())
+                && args.get("output").is_some_and(|v| !v.is_null())
+            {
+                return Err(
+                    json!({"code": -32602, "message": "`command` would be ignored beside `output`, which is pinned directly; drop `command` to pin the stated output or drop `output` to run the command"}),
+                );
+            }
             let r = workspace_root(root, start, name)?;
             let (output_text, exit) = if let Some(raw) = args.get("output").and_then(|v| v.as_str())
             {
@@ -5351,6 +5377,65 @@ mod tests {
             })
             .unwrap_or(0);
         assert_eq!(plans, 1, "refused calls must write nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_session_dag_and_diagnose_arguments_bind_or_refuse_never_drop() {
+        // ADR-351: session_dag was the fourth action-dispatched
+        // tool ADR-348 never reached, and diagnose documented its
+        // command as ignored beside output: status beside a
+        // node_id or summary, rollback beside a reason, compact
+        // beside a node_id, and diagnose beside both command and
+        // output all dropped the stated argument at success.
+        let root = mcp_temp_root("dag-diagnose-scoped");
+        for (tool, args) in [
+            (
+                "vibe_assembly_session_dag",
+                json!({"action": "status", "node_id": 3}),
+            ),
+            (
+                "vibe_assembly_session_dag",
+                json!({"action": "status", "summary": "done"}),
+            ),
+            (
+                "vibe_assembly_session_dag",
+                json!({"action": "fork", "node_id": 0, "from_id": 0}),
+            ),
+            (
+                "vibe_assembly_session_dag",
+                json!({"action": "rollback", "reason": "why"}),
+            ),
+            (
+                "vibe_assembly_session_dag",
+                json!({"action": "compact", "from_id": 0, "to_id": 0, "summary": "s", "node_id": 0}),
+            ),
+            (
+                "vibe_assembly_diagnose_blocks",
+                json!({"command": "exit 0", "output": ""}),
+            ),
+        ] {
+            let resp = call_tool(&root, tool, args.clone());
+            assert_eq!(resp["error"]["code"], -32602, "{tool} {args}: {resp}");
+        }
+        // Survivors: each action with only its own arguments, a
+        // null argument counts as omitted (ADR-198), and diagnose
+        // with only one of command/output.
+        for (tool, args) in [
+            ("vibe_assembly_session_dag", json!({"action": "status"})),
+            (
+                "vibe_assembly_session_dag",
+                json!({"action": "status", "node_id": null}),
+            ),
+            (
+                "vibe_assembly_diagnose_blocks",
+                json!({"command": "exit 0"}),
+            ),
+            ("vibe_assembly_diagnose_blocks", json!({"output": ""})),
+        ] {
+            let resp = call_tool(&root, tool, args.clone());
+            assert!(resp.get("error").is_none(), "{tool} {args}: {resp}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
