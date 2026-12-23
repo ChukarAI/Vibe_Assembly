@@ -780,6 +780,223 @@ pub fn command_not_found_tool(stdout: &str, stderr: &str) -> Option<String> {
         .and_then(|did| did.tool)
 }
 
+/// One shell word, or a separator between simple commands.
+enum ShellWord {
+    Word(String),
+    Separator,
+}
+
+/// Split a gate command into shell words the way a shell reads
+/// them (ADR-325): quotes group and come off, a backslash
+/// escapes the next character outside single quotes, and
+/// `;`, `&`, `|`, parentheses, redirections, and newlines
+/// separate simple commands. A `#` at a word start comments
+/// out the rest of the line. An unterminated quote is
+/// malformed and splits as nothing, so no reading of it can
+/// earn a gate decision.
+fn shell_words(command: &str) -> Option<Vec<ShellWord>> {
+    let mut words = Vec::new();
+    let mut chars = command.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        match c {
+            ' ' | '\t' | '\r' => {
+                chars.next();
+            }
+            '\n' | ';' | '(' | ')' | '<' | '>' => {
+                chars.next();
+                words.push(ShellWord::Separator);
+            }
+            '&' | '|' => {
+                while chars.peek() == Some(&c) {
+                    chars.next();
+                }
+                words.push(ShellWord::Separator);
+            }
+            '#' => {
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' {
+                        break;
+                    }
+                    chars.next();
+                }
+            }
+            _ => {
+                let mut word = String::new();
+                while let Some(&next) = chars.peek() {
+                    match next {
+                        ' ' | '\t' | '\r' | '\n' | ';' | '(' | ')' | '<' | '>' | '&' | '|' => {
+                            break;
+                        }
+                        '\'' => {
+                            chars.next();
+                            loop {
+                                match chars.next() {
+                                    Some('\'') => break,
+                                    Some(quoted) => word.push(quoted),
+                                    None => return None,
+                                }
+                            }
+                        }
+                        '"' => {
+                            chars.next();
+                            loop {
+                                match chars.next() {
+                                    Some('"') => break,
+                                    Some('\\') => match chars.next() {
+                                        Some(escaped @ ('"' | '\\' | '$' | '`')) => {
+                                            word.push(escaped);
+                                        }
+                                        Some(other) => {
+                                            word.push('\\');
+                                            word.push(other);
+                                        }
+                                        None => return None,
+                                    },
+                                    Some(quoted) => word.push(quoted),
+                                    None => return None,
+                                }
+                            }
+                        }
+                        '\\' => {
+                            chars.next();
+                            let escaped = chars.next()?;
+                            word.push(escaped);
+                        }
+                        _ => {
+                            word.push(next);
+                            chars.next();
+                        }
+                    }
+                }
+                words.push(ShellWord::Word(word));
+            }
+        }
+    }
+    Some(words)
+}
+
+/// Whether a word is a shell environment assignment
+/// (`NAME=value`) standing before the invoked program.
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The program name a word invokes: its last path segment,
+/// without a Windows `.exe` suffix.
+fn program_name(word: &str) -> &str {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    base.strip_suffix(".exe").unwrap_or(base)
+}
+
+/// The simple commands a gate command invokes, each as its
+/// argument words with leading environment assignments and an
+/// `env` wrapper read through, and a shell `-c` script read
+/// as the commands it runs (ADR-325). A mention inside another
+/// command's arguments is never an invoked command.
+fn invoked_commands(command: &str, depth: u8) -> Vec<Vec<String>> {
+    let Some(words) = shell_words(command) else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let finish = |current: &mut Vec<String>, commands: &mut Vec<Vec<String>>| {
+        if current.is_empty() {
+            return;
+        }
+        let mut argv: &[String] = current;
+        loop {
+            while argv.first().is_some_and(|word| is_env_assignment(word)) {
+                argv = &argv[1..];
+            }
+            if argv.first().is_some_and(|word| program_name(word) == "env") {
+                argv = &argv[1..];
+                while argv
+                    .first()
+                    .is_some_and(|word| word.starts_with('-') || is_env_assignment(word))
+                {
+                    argv = &argv[1..];
+                }
+                continue;
+            }
+            break;
+        }
+        if !argv.is_empty() {
+            commands.push(argv.to_vec());
+        }
+        current.clear();
+    };
+    for word in words {
+        match word {
+            ShellWord::Word(word) => current.push(word),
+            ShellWord::Separator => finish(&mut current, &mut commands),
+        }
+    }
+    finish(&mut current, &mut commands);
+    if depth < 3 {
+        let scripts: Vec<String> = commands
+            .iter()
+            .filter(|argv| GATE_SHELLS.contains(&program_name(&argv[0])))
+            .filter_map(|argv| {
+                argv.iter()
+                    .position(|word| word == "-c")
+                    .and_then(|index| argv.get(index + 1))
+                    .cloned()
+            })
+            .collect();
+        for script in scripts {
+            commands.extend(invoked_commands(&script, depth + 1));
+        }
+    }
+    commands
+}
+
+/// Whether the gate command invokes `cargo test` (ADR-325):
+/// the cargo program in command position, an optional
+/// `+toolchain`, then the `test` subcommand as its own word.
+/// `echo cargo test`, `cargo testament`, and `mycargo test`
+/// invoke no test gate.
+pub(crate) fn command_invokes_cargo_test(command: &str) -> bool {
+    invoked_commands(command, 0).iter().any(|argv| {
+        program_name(&argv[0]) == "cargo"
+            && match argv.get(1).map(String::as_str) {
+                Some("test") => true,
+                Some(toolchain) if toolchain.starts_with('+') => {
+                    argv.get(2).map(String::as_str) == Some("test")
+                }
+                _ => false,
+            }
+    })
+}
+
+/// Whether the gate command invokes a test gate at all
+/// (ADR-325): `cargo test`, the pytest program, or
+/// `python -m pytest`, each in command position.
+pub(crate) fn command_invokes_test_gate(command: &str) -> bool {
+    if command_invokes_cargo_test(command) {
+        return true;
+    }
+    invoked_commands(command, 0).iter().any(|argv| {
+        let program = program_name(&argv[0]);
+        program == "pytest"
+            || ((program == "python"
+                || program == "python3"
+                || program == "py"
+                || program
+                    .strip_prefix("python3.")
+                    .is_some_and(|minor| minor.chars().all(|c| c.is_ascii_digit())))
+                && argv.get(1).map(String::as_str) == Some("-m")
+                && argv.get(2).map(String::as_str) == Some("pytest"))
+    })
+}
+
 /// Judge one gate result against the declared known-failing
 /// list plus the captured baseline. Fail-closed: anything not
 /// provably pre-existing fails exactly as before ADR-118.
@@ -814,7 +1031,7 @@ pub fn judge_gate(
         };
     }
     let baseline_names: &[String] = baseline.map(|b| b.failing_tests.as_slice()).unwrap_or(&[]);
-    if command.contains("cargo test")
+    if command_invokes_cargo_test(command)
         && (!known_failing_tests.is_empty() || !baseline_names.is_empty())
     {
         let failing = failing_test_names(stdout, stderr);
@@ -1948,6 +2165,81 @@ mod tests {
             None,
         );
         assert!(declared.passed);
+    }
+
+    #[test]
+    fn judge_baseline_exclusion_binds_the_invoked_test_command() {
+        // ADR-325: the exclusion reads the invoked command, not
+        // a substring. A command that merely mentions cargo test
+        // (echo, grep, a lookalike binary or subcommand) never
+        // earns the baseline pass, however its output reads.
+        let baseline = baseline_with(&["a::tests::old_one"]);
+        let output = cargo_test_output(&["a::tests::old_one"]);
+        for command in [
+            "echo cargo test",
+            "grep -rn \"cargo test\" src",
+            "cargo check && echo cargo test",
+            "cargo testament",
+            "cargo test-foo",
+            "mycargo test",
+            "cargo-test",
+            "pytest -q",
+        ] {
+            let judged = judge_gate(command, false, &output, "", &[], Some(&baseline));
+            assert!(
+                !judged.passed,
+                "mention must not earn the exclusion: {command}"
+            );
+            assert!(judged.excluded.is_empty(), "{command}");
+        }
+        // Honest invocations keep the exclusion in every
+        // spelling a shell would run the same way.
+        for command in [
+            "cargo test",
+            "cargo  test --workspace",
+            "cargo +nightly test",
+            "RUSTFLAGS=-Awarnings cargo test",
+            "env RUSTFLAGS=-Awarnings cargo test",
+            "cargo check --all-targets && cargo test",
+            "sh -c 'cargo test --workspace'",
+            "\"cargo\" test",
+            "./tools/cargo test",
+        ] {
+            let judged = judge_gate(command, false, &output, "", &[], Some(&baseline));
+            assert!(judged.passed, "honest invocation must exclude: {command}");
+            assert_eq!(judged.excluded.len(), 1, "{command}");
+        }
+        // The test-gate reading the planner clears its excluded
+        // record on binds the invoked command the same way,
+        // pytest included.
+        for command in [
+            "cargo test",
+            "cargo +nightly test --workspace",
+            "pytest -q",
+            "python -m pytest -q",
+            "python3 -m pytest",
+            "./venv/bin/pytest -q",
+            "sh -c 'pytest -q'",
+        ] {
+            assert!(
+                command_invokes_test_gate(command),
+                "honest test gate: {command}"
+            );
+        }
+        for command in [
+            "echo pytest",
+            "grep -rn pytest tests",
+            "notpytest -q",
+            "pytest-cov -q",
+            "python -m pytester",
+            "cargo check --all-targets",
+            "echo cargo test",
+        ] {
+            assert!(
+                !command_invokes_test_gate(command),
+                "mention is not a test gate: {command}"
+            );
+        }
     }
 
     #[test]

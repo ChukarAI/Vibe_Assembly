@@ -11088,7 +11088,9 @@ impl Planner for LiveRouterPlanner {
     fn on_gate_result(&mut self, command: &str, excluded: &[String]) {
         if !excluded.is_empty() {
             self.gate_excluded_failures = excluded.to_vec();
-        } else if command.contains("cargo test") || command.contains("pytest") {
+        } else if crate::baseline::command_invokes_test_gate(command) {
+            // ADR-325: only an invoked test gate clears the
+            // record; a check command mentioning one does not.
             self.gate_excluded_failures.clear();
         }
     }

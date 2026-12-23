@@ -3059,3 +3059,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** Fallback eligibility, timeout detection, and same-model retry matched substrings anywhere in the failure text, so a 401 quoting HTTP 500 or a timeout in its body fell back and auto-resumed instead of naming the credential fix, `HTTP 55` claimed the 5xx class, `disconnect:` claimed `connect:`, body digits vetoed a 503 retry, and `notupstream` dropped the token prescription.
 - **Decision:** The earliest stated status head decides as one whole 100-599 status or the failure classifies as nothing; ADR-199 body evidence reads only after that status with `upstream` as its own word; transport phrases and timeouts require no stated status and stand as their own words; same-model retry binds the stated status.
 - **Consequence:** Honest 429/413/5xx, model-404, upstream-403 relay, bare-status excerpt, and transport shapes keep their class; a provider excerpt stating a status first still reads as that status, because it is the only evidence read.
+
+## [ADR-325] A gate decision binds the invoked test command
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 240, unreleased)
+- **Context:** `judge_gate` earned the baseline exclusion from a `cargo test` substring, so `echo cargo test`, a grep for the phrase, `cargo testament`, and `mycargo test` passed a failing gate by exclusion, honest `cargo +nightly test` earned none, and the planner cleared its excluded-failure record on a mentioned `cargo test` or `pytest`.
+- **Decision:** The gate command splits into shell words as a shell reads them and invoked commands read through environment assignments, an `env` wrapper, and a shell `-c` script; the exclusion binds the cargo program in command position with an optional `+toolchain` and the `test` subcommand as its own word, and the planner record clears only on an invoked test gate (`cargo test`, pytest, or `python -m pytest`).
+- **Consequence:** Honest spellings keep the exclusion and clear the record; wrappers beyond `env` and shell `-c` fail closed with no exclusion, and a genuinely invoked `cargo test` still judges by its output names.
