@@ -82,6 +82,101 @@ pub(crate) fn display_rel_path(path: &Path) -> String {
     normalize_path_separators(&path.to_string_lossy())
 }
 
+/// Whether one folded component name carries a secret segment
+/// (ADR-331): segments are split on `-`, `_`, and `.`, so
+/// `credentials`, `secrets`, and `secret` bind anywhere in the
+/// name, and the compounds that name a stored secret value
+/// (`private-key`, `api-key`, `access-token`, `auth-token`,
+/// `refresh-token`, `client-secret`, `service-account`, and
+/// their fused camel spellings once folded) bind as a pair. A
+/// lone `token` or `tokens` segment does not: `src/token.rs`,
+/// `design/tokens.json`, and `design-token.json` are ordinary
+/// source and design files, and `secretary` is not a segment.
+fn secret_name_segments(name: &str) -> bool {
+    let segments: Vec<&str> = name
+        .split(['-', '_', '.'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    // A secret segment naming stored values binds anywhere,
+    // with one stated survivor shape: code that manages
+    // secrets (`src/secrets_manager.rs`, the ADR-042 ordinary
+    // file) is source, not a secret store. The role segment
+    // and a source extension must both be present, so
+    // `secret_manager.json` and `my-secrets.yaml` still bind.
+    let source_file = segments.last().is_some_and(|extension| {
+        matches!(
+            *extension,
+            "rs" | "py"
+                | "js"
+                | "ts"
+                | "tsx"
+                | "jsx"
+                | "go"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "cxx"
+                | "hpp"
+                | "java"
+                | "rb"
+                | "php"
+                | "swift"
+                | "kt"
+                | "scala"
+                | "hs"
+                | "lua"
+                | "dart"
+                | "cs"
+                | "fs"
+        )
+    });
+    for (index, segment) in segments.iter().enumerate() {
+        if matches!(*segment, "credentials" | "secrets" | "secret") {
+            let manages = source_file
+                && segments.get(index + 1).is_some_and(|role| {
+                    matches!(
+                        *role,
+                        "manager" | "handler" | "service" | "client" | "loader" | "provider"
+                    )
+                });
+            if !manages {
+                return true;
+            }
+        }
+    }
+    if segments.iter().any(|segment| {
+        matches!(
+            *segment,
+            "privatekey"
+                | "apikey"
+                | "accesstoken"
+                | "authtoken"
+                | "refreshtoken"
+                | "clientsecret"
+                | "serviceaccount"
+        )
+    }) {
+        return true;
+    }
+    segments.windows(2).any(|pair| {
+        matches!(
+            (pair[0], pair[1]),
+            ("private", "key")
+                | ("api", "key")
+                | ("access", "key")
+                | ("secret", "key")
+                | ("access", "token")
+                | ("auth", "token")
+                | ("refresh", "token")
+                | ("api", "token")
+                | ("bearer", "token")
+                | ("session", "token")
+                | ("service", "account")
+        )
+    })
+}
+
 /// Whether a workspace-relative path names an obvious secret
 /// file (ADR-042). Inlining sends the content to the model
 /// provider, so secret-looking files are refused outright, before
@@ -93,17 +188,26 @@ pub(crate) fn display_rel_path(path: &Path) -> String {
 /// over every path component, so `.ssh/config` and
 /// `credentials/prod.json` are refused as surely as `.env` itself.
 /// The exact list: any component named `.ssh`, `.aws`, `.gnupg`,
-/// `.git`, `.hg`, `.svn`, or `.kube`; any component starting with
+/// `.git`, `.hg`, `.svn`, `.kube`, or `.docker`; any component starting with
 /// `.env`, `credentials`, `id_rsa`, `id_ed25519`, `id_ecdsa`, or
 /// `id_dsa`; a component named exactly `.netrc`, `.npmrc`,
 /// `.pypirc`, `.git-credentials`, `.vibe_router_token` (this
 /// product's own gateway token, whose documented placement is
 /// the workspace root), `.vault-token`, `kubeconfig`,
-/// `.terraformrc`, or `secrets`, or starting with `secrets.`;
-/// and any component ending with `.key`, `.pem`, `.p12`, `.pfx`,
-/// `.ppk`, `.keystore`, `.jks`, `.kdbx`, `.secret`, `.token`,
-/// `.keytab`, `.p8`, or `.tfstate` (Terraform state carries
-/// plaintext secrets), or containing `.tfstate.` (its backups).
+/// `.terraformrc`, `.pgpass`, `.htpasswd`, `htpasswd`, or
+/// `secrets`, or starting with `secrets.`;
+/// and any component ending with `.env`, `.key`, `.pem`, `.p12`,
+/// `.pfx`, `.ppk`, `.keystore`, `.jks`, `.kdbx`, `.secret`,
+/// `.token`, `.keytab`, `.p8`, `.ovpn`, or `.tfstate`
+/// (Terraform state carries plaintext secrets), or containing
+/// `.tfstate.` (its backups). Name segments bind as segments
+/// (ADR-331), not only as prefixes: a `credentials`, `secrets`,
+/// or `secret` segment anywhere in the component, a compound
+/// such as `private-key`, `api-key`, `access-token`,
+/// `client-secret`, or `service-account` in hyphen, underscore,
+/// or fused camel spelling, refuses the file, so a qualifying
+/// prefix (`prod-credentials.json`, `aws_credentials`,
+/// `my-secrets.yaml`) no longer evades the denylist.
 /// Matching first folds the Windows alias spellings of a name:
 /// trailing dots and spaces are stripped by that filesystem and
 /// `name:stream` opens an alternate data stream of `name`, so
@@ -121,8 +225,9 @@ pub fn is_secret_path(relative: &Path) -> bool {
         let name = base.trim_end_matches(['.', ' ']);
         matches!(
             name,
-            ".ssh" | ".aws" | ".gnupg" | ".git" | ".hg" | ".svn" | ".kube"
-        ) || name.starts_with(".env")
+            ".ssh" | ".aws" | ".gnupg" | ".git" | ".hg" | ".svn" | ".kube" | ".docker"
+        ) || secret_name_segments(name)
+            || name.starts_with(".env")
             || name.starts_with("credentials")
             || name.starts_with("id_rsa")
             || name.starts_with("id_ed25519")
@@ -138,11 +243,15 @@ pub fn is_secret_path(relative: &Path) -> bool {
                     | ".vault-token"
                     | "kubeconfig"
                     | ".terraformrc"
+                    | ".pgpass"
+                    | ".htpasswd"
+                    | "htpasswd"
                     | "secrets"
             )
             || name.starts_with("secrets.")
             || name.contains(".tfstate.")
             || [
+                ".env",
                 ".key",
                 ".pem",
                 ".p12",
@@ -155,6 +264,7 @@ pub fn is_secret_path(relative: &Path) -> bool {
                 ".token",
                 ".keytab",
                 ".p8",
+                ".ovpn",
                 ".tfstate",
             ]
             .iter()
@@ -277,6 +387,63 @@ mod tests {
             "variables.tf",
             "kubeconfig.example",
             "notes:todo.md",
+            "archive.pem.md",
+            "monkey",
+        ] {
+            assert!(!is_secret_path(Path::new(survivor)), "survivor: {survivor}");
+        }
+    }
+
+    #[test]
+    fn secret_denylist_binds_name_segments_not_only_prefixes() {
+        // The denylist matched component prefixes, so a
+        // qualifying prefix evaded it: prod-credentials.json,
+        // aws_credentials, my-secrets.yaml, and prod.env (the
+        // .env suffix was never judged) inlined into a prompt
+        // or rode a sync bundle, while .env itself was refused.
+        for secret in [
+            "prod-credentials.json",
+            "aws_credentials",
+            "config/prod_credentials.yaml",
+            "my-secrets.yaml",
+            "app-secrets.json",
+            "prod.env",
+            "config/app.env",
+            "local.env",
+            "client-secret.json",
+            "api-secret.txt",
+            "secret.txt",
+            "private-key.txt",
+            "api-key.json",
+            "access-token.txt",
+            "auth_token.json",
+            "service-account.json",
+            "service_account_key.json",
+            "apiKey.json",
+            "privateKey.txt",
+            "accessToken.json",
+            "clientSecret.json",
+            ".pgpass",
+            ".htpasswd",
+            ".docker/config.json",
+            "vpn/client.ovpn",
+        ] {
+            assert!(is_secret_path(Path::new(secret)), "secret: {secret}");
+        }
+        // Ordinary source, design, and template files stay
+        // readable: a token type, design tokens, a rotation
+        // note, and an env template declare no secret value.
+        for survivor in [
+            "src/token.rs",
+            "design/tokens.json",
+            "design-token.json",
+            "notes/token-rotation.md",
+            "src/secretary.rs",
+            "src/secrets_manager.rs",
+            "src/keyboard.rs",
+            "src/env.rs",
+            "prod.env.example",
+            "kubeconfig.example",
             "archive.pem.md",
             "monkey",
         ] {
