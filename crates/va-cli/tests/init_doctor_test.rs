@@ -99,11 +99,13 @@ fn first_touch_error_paths_fail_closed() {
     std::fs::create_dir_all(base.join("sub/deep")).unwrap();
 
     // An explicit `--root` naming a file or a missing directory
-    // must not silently doctor the cwd workspace.
+    // must not silently doctor the cwd workspace. ADR-346
+    // names the root itself as the refusal (exit 2), where the
+    // old shape reported a generic missing workspace.
     for root in ["afile", "nope", "nope/deeper"] {
         let (code, stdout, _) = run_cli_full(&base, &["doctor", "--root", root, "--json"]);
-        assert_eq!(code, 1, "--root {root}: {stdout}");
-        assert!(stdout.contains("init_workspace"), "--root {root}: {stdout}");
+        assert_eq!(code, 2, "--root {root}: {stdout}");
+        assert!(stdout.contains("--root"), "--root {root}: {stdout}");
     }
     // A real subdirectory resolves upward, with a non-empty root.
     let (code, stdout, _) = run_cli_full(&base, &["doctor", "--root", "sub/deep", "--json"]);
@@ -701,6 +703,116 @@ fn run_prompt_flags_bind_or_refuse_never_silently_drop() {
             "{args:?}: {stdout}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn explicit_root_binds_or_refuses_never_silently_drops() {
+    // ADR-346: a stated --root naming a missing directory or a
+    // file was silently reinterpreted by the commands that fall
+    // back to the start path: graph/repomap reported an empty
+    // project at exit 0, harness inspect reported pristine
+    // defaults, up reported ready, and agent roles reported an
+    // empty map, while blocks/patch/sync inspect ignored even a
+    // valid --root and read or patched the cwd file instead of
+    // the file under the stated root.
+    let base = std::env::temp_dir().join(format!("va-root-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("other")).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(base.join("code.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(base.join("other/code.rs"), "fn other() {}\n").unwrap();
+    std::fs::write(base.join("afile"), "x").unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["sync", "export", "bundle.jsonl", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // Survivors: a stated existing root binds, init creates
+    // under a stated parent, and the rootless file commands
+    // keep reading the cwd path.
+    for args in [
+        vec!["--root", ".", "graph", "--json"],
+        vec!["--root", "other", "repomap", "--json"],
+        vec!["blocks", "code.rs", "--json"],
+        vec!["sync", "inspect", "bundle.jsonl", "--json"],
+        vec!["--root", "newparent", "init", "proj", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+    }
+    assert!(base.join("newparent/proj/.ai").is_dir());
+    // A relative file path beside a stated root resolves
+    // under that root, not the cwd: blocks and patch list the
+    // other directory's file, and sync inspect reads the
+    // bundle copy placed there.
+    std::fs::copy(base.join("bundle.jsonl"), base.join("other/bundle.jsonl")).unwrap();
+    for args in [
+        vec!["--root", "other", "blocks", "code.rs", "--json"],
+        vec!["patch", "code.rs", "--list", "--root", "other", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+        assert!(stdout.contains("fn other"), "{args:?}: {stdout}");
+    }
+    let (code, stdout, stderr) =
+        run_cli_full(&base, &["--root", "other", "sync", "inspect", "bundle.jsonl", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // A stated root that is not an existing directory refuses
+    // at exit 2 (the delegated agent surface keeps its exit 1),
+    // in JSON where a document was promised.
+    for (args, want) in [
+        (vec!["--root", "nope", "graph", "--json"], 2),
+        (vec!["--root", "afile", "repomap", "--json"], 2),
+        (vec!["--root", "nope", "harness", "inspect", "--json"], 2),
+        (vec!["--root", "nope", "up", "--json"], 2),
+        (vec!["--root", "nope", "profile", "--json"], 2),
+        (
+            vec!["--root", "nope", "computer-use", "policy", "--json"],
+            2,
+        ),
+        (
+            vec!["--root", "nope", "diagnose", "--json", "--command", "true"],
+            2,
+        ),
+        (vec!["--root", "nope", "status", "--json"], 2),
+        (vec!["--root", "nope", "agent", "roles", "--json"], 1),
+        (vec!["--root", "nope", "blocks", "code.rs", "--json"], 2),
+        (
+            vec!["patch", "code.rs", "--list", "--root", "nope", "--json"],
+            2,
+        ),
+        (
+            vec!["--root", "nope", "sync", "inspect", "bundle.jsonl", "--json"],
+            2,
+        ),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, want, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("--root") || stderr.contains("--root"),
+            "{args:?} must name --root: {stdout} {stderr}"
+        );
+        assert!(
+            stdout.contains("\"status\": \"error\"") || stdout.contains("\"status\":\"error\""),
+            "{args:?}: {stdout}"
+        );
+    }
+    // The MCP server refuses a missing root before speaking
+    // stdio, in prose (no JSON document was promised).
+    let (code, _, stderr) = run_cli_full(&base, &["--root", "nope", "mcp"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("--root"), "{stderr}");
+    // Nothing was patched under either root.
+    assert_eq!(
+        std::fs::read_to_string(base.join("code.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base.join("other/code.rs")).unwrap(),
+        "fn other() {}\n"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

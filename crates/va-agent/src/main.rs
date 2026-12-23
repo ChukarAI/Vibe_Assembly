@@ -12,8 +12,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use va_agent::commands::{
-    agent_command_requires_workspace, no_workspace_refusal, run_agent, run_init, run_up,
-    AgentCommand, Style,
+    agent_command_json, agent_command_requires_workspace, agent_error, no_workspace_refusal,
+    run_agent, run_init, run_up, AgentCommand, Style,
 };
 use va_agent::mcp::run_mcp_server;
 use va_core::state::Workspace;
@@ -122,6 +122,24 @@ fn parse_cli() -> Cli {
 
 fn real_main() -> ExitCode {
     let cli = parse_cli();
+    // ADR-346: a stated --root binds or refuses, as in the
+    // human CLI. Init creates under its stated parent and is
+    // exempt; every other command, the bare MCP server
+    // included, refuses a root that is not an existing
+    // directory instead of reporting the empty defaults a
+    // typo'd path used to produce at exit 0.
+    if let Some(root) = &cli.root {
+        if !matches!(&cli.command, Some(Command::Init { .. })) {
+            if let Some(message) = va_core::state::explicit_root_error(root) {
+                let json = match &cli.command {
+                    Some(Command::Agent(action)) => agent_command_json(action),
+                    Some(Command::Up { json, .. }) => *json,
+                    _ => false,
+                };
+                return agent_error(&message, json);
+            }
+        }
+    }
     let start = cli
         .root
         .clone()

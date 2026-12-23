@@ -1,0 +1,68 @@
+//! ADR-346: a stated `--root` binds or refuses in the agent
+//! binary too. A missing root used to report empty role
+//! defaults and a ready `up` at exit 0, indistinguishable from
+//! an empty workspace, and the bare MCP server started on a
+//! directory that does not exist.
+
+use std::path::Path;
+use std::process::Command;
+
+fn run_agent(cwd: &Path, args: &[&str]) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly-agent"))
+        .args(args)
+        .current_dir(cwd)
+        .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run vibe-assembly-agent");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+#[test]
+fn explicit_root_binds_or_refuses_in_agent_binary() {
+    let base = std::env::temp_dir().join(format!("va-agent-root-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_agent(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(base.join("afile"), "x").unwrap();
+
+    // Survivors: an existing root binds, and init still
+    // creates under a stated parent that does not exist yet.
+    for args in [
+        vec!["--root", ".", "roles", "--json"],
+        vec!["--root", "newparent", "init", "proj", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_agent(&base, &args);
+        assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+    }
+    assert!(base.join("newparent/proj/.ai").is_dir());
+
+    for args in [
+        vec!["--root", "nope", "roles", "--json"],
+        vec!["--root", "afile", "roles", "--json"],
+        vec!["--root", "nope", "up", "--json"],
+        vec!["--root", "nope", "doctor", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_agent(&base, &args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        assert!(stdout.contains("--root"), "{args:?}: {stdout}");
+        assert!(
+            stdout.contains("\"status\": \"error\"") || stdout.contains("\"status\":\"error\""),
+            "{args:?}: {stdout}"
+        );
+    }
+    // The bare MCP server and the explicit mcp subcommand
+    // refuse in prose before speaking stdio.
+    for args in [vec!["--root", "nope"], vec!["--root", "nope", "mcp"]] {
+        let (code, _, stderr) = run_agent(&base, &args);
+        assert_eq!(code, 1, "{args:?}: {stderr}");
+        assert!(stderr.contains("--root"), "{args:?}: {stderr}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

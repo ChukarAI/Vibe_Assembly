@@ -20,6 +20,26 @@ pub struct Workspace {
     pub router_assignment: crate::router::RouterAssignment,
 }
 
+/// ADR-346: a stated `--root` must name an existing directory.
+/// Discovery already refuses a non-directory start (ADR-179),
+/// but the commands that fall back to the start path when no
+/// workspace is found (graph, repomap, harness inspect, up,
+/// the delegated discovery commands) reinterpreted a typo'd
+/// root as an empty project and reported success, so the
+/// caller could not tell a wrong path from an empty workspace.
+/// Both binaries check this before dispatch; `init` is exempt
+/// because its stated root is the parent it creates under.
+pub fn explicit_root_error(root: &Path) -> Option<String> {
+    if root.is_dir() {
+        None
+    } else {
+        Some(format!(
+            "--root '{}' is not an existing directory; point --root at the workspace directory (or a directory inside it), or drop --root to search upward from the current directory",
+            root.display()
+        ))
+    }
+}
+
 impl Workspace {
     /// Walk up from `start` looking for a `.ai/` directory, mirroring the
     /// `vibe-assembly` CLI's discovery rule.

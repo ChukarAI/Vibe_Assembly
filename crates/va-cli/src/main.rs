@@ -837,10 +837,43 @@ fn parse_cli() -> Cli {
     }
 }
 
+/// ADR-346: a relative file path beside a stated --root
+/// resolves under that root; without a stated root, and for
+/// absolute paths, the path stands as given (cwd-relative).
+fn resolve_under_root(root: Option<&Path>, path: &Path) -> PathBuf {
+    match root {
+        Some(root) if path.is_relative() => root.join(path),
+        _ => path.to_path_buf(),
+    }
+}
+
 fn real_main() -> ExitCode {
     let cli = parse_cli();
     if let Some(code) = global_flag_refusal(&cli) {
         return code;
+    }
+    // ADR-346: a stated --root binds or refuses. Init creates
+    // under its stated parent, so it is exempt; every other
+    // command refuses a root that is not an existing directory
+    // instead of reporting the empty project a typo looks
+    // like, and the file commands (blocks, patch, sync)
+    // resolve a relative file path under the stated root
+    // instead of silently reading or patching the cwd file.
+    if let Some(root) = &cli.root {
+        if !matches!(&cli.command, Some(Command::Init { .. })) {
+            if let Some(message) = va_core::state::explicit_root_error(root) {
+                // The delegated agent surface keeps its own
+                // error shape and exit code, as in the agent
+                // binary, so the two surfaces cannot drift.
+                if let Some(Command::Agent { action }) = &cli.command {
+                    return va_agent::commands::agent_error(
+                        &message,
+                        va_agent::commands::agent_command_json(action),
+                    );
+                }
+                return refuse(command_wants_json(&cli), 2, &message);
+            }
+        }
     }
 
     let start = cli
@@ -950,7 +983,8 @@ fn real_main() -> ExitCode {
             return run_computer_use(&root, action, cli.json);
         }
         Some(Command::Blocks { file, json }) => {
-            return run_blocks(file, cli.json || *json);
+            let file = resolve_under_root(cli.root.as_deref(), file);
+            return run_blocks(&file, cli.json || *json);
         }
         Some(Command::Patch {
             file,
@@ -959,8 +993,9 @@ fn real_main() -> ExitCode {
             list,
             json,
         }) => {
+            let file = resolve_under_root(cli.root.as_deref(), file);
             return run_patch(
-                file,
+                &file,
                 target.as_deref(),
                 replacement.as_deref(),
                 *list,
@@ -970,7 +1005,7 @@ fn real_main() -> ExitCode {
         Some(Command::Sync { action }) => {
             // Inspect needs no workspace; export/import do.
             let root = Workspace::discover(&start);
-            return run_sync(root.as_deref(), action, cli.json);
+            return run_sync(root.as_deref(), cli.root.as_deref(), action, cli.json);
         }
         Some(Command::Session { action }) => {
             let root = match Workspace::discover(&start) {
@@ -3017,7 +3052,12 @@ fn read_bundle_file(path: &Path) -> Result<String, SyncError> {
 
 /// `sync export|import|inspect` (ADR-114, beta). Export and
 /// import need a workspace root; inspect works anywhere.
-fn run_sync(root: Option<&Path>, action: &SyncAction, global_json: bool) -> ExitCode {
+fn run_sync(
+    root: Option<&Path>,
+    stated_root: Option<&Path>,
+    action: &SyncAction,
+    global_json: bool,
+) -> ExitCode {
     match action {
         SyncAction::Export {
             path,
@@ -3035,6 +3075,7 @@ fn run_sync(root: Option<&Path>, action: &SyncAction, global_json: bool) -> Exit
                     global_json || *json,
                 );
             };
+            let path = &resolve_under_root(stated_root, path);
             if path.exists() && !force {
                 return sync_error_exit(
                     &SyncError {
@@ -3132,6 +3173,7 @@ fn run_sync(root: Option<&Path>, action: &SyncAction, global_json: bool) -> Exit
                     global_json || *json,
                 );
             };
+            let path = &resolve_under_root(stated_root, path);
             let text = match read_bundle_file(path) {
                 Ok(text) => text,
                 Err(error) => return sync_error_exit(&error, global_json || *json),
@@ -3190,6 +3232,7 @@ fn run_sync(root: Option<&Path>, action: &SyncAction, global_json: bool) -> Exit
             ExitCode::SUCCESS
         }
         SyncAction::Inspect { path, json } => {
+            let path = &resolve_under_root(stated_root, path);
             let text = match read_bundle_file(path) {
                 Ok(text) => text,
                 Err(error) => return sync_error_exit(&error, global_json || *json),
