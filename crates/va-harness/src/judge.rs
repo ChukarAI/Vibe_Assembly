@@ -304,18 +304,18 @@ impl Judge {
         // production `unwrap()` after a test with no closing
         // brace in the diff can still slip this heuristic; the
         // verification gate, not the judge, is the safety
-        // boundary.
+        // boundary. ADR-328: the latch binds whole module
+        // names on live lines only -- `mod testserver {`,
+        // `mod tests_helper {`, a file-module `mod tests;`,
+        // and a removed `#[cfg(test)]` line all exempted the
+        // production lines after them under the prefix scan.
         let mut in_test_module: BTreeMap<&str, bool> = BTreeMap::new();
         for (i, line) in diff.iter().enumerate() {
             let trimmed = line.text.trim_start();
             if !line.removed() && line.text.starts_with('}') {
                 in_test_module.insert(line.path.as_str(), false);
             }
-            if trimmed.starts_with("#[cfg(test)]")
-                || trimmed.starts_with("#[test]")
-                || trimmed.starts_with("mod tests")
-                || (trimmed.starts_with("mod ") && trimmed.contains("_tests"))
-            {
+            if !line.removed() && opens_inline_test(trimmed) {
                 in_test_module.insert(line.path.as_str(), true);
             }
             if line.marker.is_whitespace() {
@@ -509,6 +509,36 @@ impl Judge {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+/// Whether a trimmed live diff line opens inline test code
+/// (ADR-328): the `#[cfg(test)]` / `#[test]` attributes as
+/// written, or an inline module whose whole name is `tests`
+/// or ends in `_tests`, stated with its opening brace --
+/// `mod testserver {`, `mod tests_helper {`, and the
+/// file-module declaration `mod tests;` are production
+/// shapes and open nothing. A visibility qualifier
+/// (`pub(crate) mod tests {`) is the same module.
+fn opens_inline_test(trimmed: &str) -> bool {
+    if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[test]") {
+        return true;
+    }
+    let rest = ["pub(crate) ", "pub(super) ", "pub "]
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix))
+        .unwrap_or(trimmed);
+    let Some(rest) = rest.strip_prefix("mod") else {
+        return false;
+    };
+    if !rest.starts_with([' ', '\t']) {
+        return false;
+    }
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let name_len = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let (name, after) = rest.split_at(name_len);
+    (name == "tests" || name.ends_with("_tests")) && after.trim_start().starts_with('{')
 }
 
 /// Whether `text` calls `name` as a method or qualified
@@ -1180,6 +1210,100 @@ mod tests {
                 judge.review(&[added(path, text)], &[5]),
                 Verdict::Pass,
                 "{path}: {text} must pass"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_test_latch_binds_whole_module_names_and_live_lines() {
+        // The latch matched `mod tests` as a prefix and any
+        // `mod ..._tests...` substring, and it latched on
+        // removed lines too: a production `mod testserver {`
+        // (or `tests_helper`, or `foo_tests_helper`) exempted
+        // every later added line in the file, a file-module
+        // declaration `mod tests;` exempted the production
+        // code after it, and deleting the `#[cfg(test)]` line
+        // exempted the production unwrap added beside the
+        // deletion. Only a live (context or added) line that
+        // opens an inline test module, or states the test
+        // attribute, may latch.
+        let judge = Judge::with_defaults();
+        let line = |marker: char, text: &str| DiffLine {
+            marker,
+            path: "src/lib.rs".to_string(),
+            text: text.to_string(),
+        };
+        for diff in [
+            vec![
+                added("src/lib.rs", "mod testserver {"),
+                added("src/lib.rs", "    pub fn f() { let v = x.unwrap(); }"),
+                added("src/lib.rs", "}"),
+            ],
+            vec![
+                added("src/lib.rs", "mod tests_helper {"),
+                added("src/lib.rs", "    pub fn f() { let v = x.unwrap(); }"),
+                added("src/lib.rs", "}"),
+            ],
+            vec![
+                added("src/lib.rs", "mod foo_tests_helper {"),
+                added("src/lib.rs", "    pub fn f() { let v = x.unwrap(); }"),
+                added("src/lib.rs", "}"),
+            ],
+            vec![
+                added("src/lib.rs", "mod tests;"),
+                added("src/lib.rs", "pub fn f() { let v = x.unwrap(); }"),
+            ],
+            vec![
+                line('-', "#[cfg(test)]"),
+                added("src/lib.rs", "pub fn f() { let v = x.unwrap(); }"),
+            ],
+            vec![
+                line('-', "mod tests {"),
+                added("src/lib.rs", "pub fn f() { let v = x.unwrap(); }"),
+            ],
+        ] {
+            assert!(
+                matches!(
+                    judge.review(&diff, &vec![1; diff.len()]),
+                    Verdict::Reject(_)
+                ),
+                "{diff:?} is production and must be judged"
+            );
+        }
+        // Honest inline test shapes still exempt their bodies,
+        // including a visibility-qualified module and a latch
+        // stated by context lines the diff did not touch.
+        for diff in [
+            vec![
+                added("src/lib.rs", "#[cfg(test)]"),
+                added("src/lib.rs", "mod tests {"),
+                added("src/lib.rs", "    fn checks() { let v = x.unwrap(); }"),
+                added("src/lib.rs", "}"),
+            ],
+            vec![
+                added("src/lib.rs", "mod foo_tests {"),
+                added("src/lib.rs", "    fn checks() { let v = x.unwrap(); }"),
+                added("src/lib.rs", "}"),
+            ],
+            vec![
+                added("src/lib.rs", "pub(crate) mod tests {"),
+                added("src/lib.rs", "    fn checks() { let v = x.unwrap(); }"),
+                added("src/lib.rs", "}"),
+            ],
+            vec![
+                line(' ', "#[cfg(test)]"),
+                line(' ', "mod tests {"),
+                added("src/lib.rs", "    fn checks() { let v = x.unwrap(); }"),
+            ],
+            vec![
+                added("src/lib.rs", "#[test]"),
+                added("src/lib.rs", "fn checks() { let v = x.unwrap(); }"),
+            ],
+        ] {
+            assert_eq!(
+                judge.review(&diff, &vec![1; diff.len()]),
+                Verdict::Pass,
+                "{diff:?} is inline test code"
             );
         }
     }
