@@ -501,6 +501,69 @@ impl RepoMap {
         self.render_ranked(max_tokens, priority_files, None, &[])
     }
 
+    /// Bind stated priority files to scanned files, or refuse
+    /// by name. A priority that matched no scanned file used
+    /// to drop silently in the render filter, so a typo, a
+    /// directory, an escaping path, and an absolute path under
+    /// the root all rendered the unprioritised map at success
+    /// while the caller believed the file was emphasized.
+    /// Root-relative spellings as listed by the map bind, as
+    /// do `./` prefixes, lexically normalisable spellings, and
+    /// absolute paths under the root; anything else refuses
+    /// naming the stated value, and a partial list refuses
+    /// whole rather than honouring the good half.
+    pub fn bind_priority_files(&self, stated: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+        let mut bound: Vec<PathBuf> = Vec::new();
+        for path in stated {
+            let shown = path.display().to_string();
+            if shown.trim().is_empty() {
+                return Err(
+                    "--priority is empty; state a root-relative path as listed by repomap, or drop --priority"
+                        .to_string(),
+                );
+            }
+            if self.files.contains_key(path) {
+                if !bound.contains(path) {
+                    bound.push(path.clone());
+                }
+                continue;
+            }
+            let rel = if path.is_absolute() {
+                let absolute = lexical_normalize(path);
+                let root = if self.root.is_absolute() {
+                    lexical_normalize(&self.root)
+                } else {
+                    match std::env::current_dir() {
+                        Ok(cwd) => lexical_normalize(&cwd.join(&self.root)),
+                        Err(_) => lexical_normalize(&self.root),
+                    }
+                }
+                .unwrap_or_else(|| self.root.clone());
+                absolute
+                    .as_ref()
+                    .and_then(|a| a.strip_prefix(&root).ok())
+                    .map(|r| r.to_path_buf())
+            } else {
+                Some(path.clone())
+            };
+            let normalized = rel.and_then(|r| lexical_normalize(&r));
+            match normalized {
+                Some(candidate) if self.files.contains_key(&candidate) => {
+                    if !bound.contains(&candidate) {
+                        bound.push(candidate);
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "--priority {shown} matches no scanned file under {}; state a root-relative path as listed by repomap, or drop --priority",
+                        self.root.display()
+                    ));
+                }
+            }
+        }
+        Ok(bound)
+    }
+
     /// Ranked repomap render (ADR-100, graph decision engine II;
     /// ADR-149 personalized PageRank).
     ///
@@ -848,6 +911,46 @@ fn personalized_pagerank(
         }
     }
     nodes.into_iter().zip(rank).collect()
+}
+
+/// Lexically normalise a path without touching the
+/// filesystem: `.` components drop, `..` pops the previous
+/// normal component, and a `..` that would escape the start
+/// (or any root/prefix component in a relative path) makes
+/// the whole path unbindable. Backslashes read as separators
+/// so a Windows-spelled priority binds on every platform;
+/// an exact scanned-file key is checked before this runs,
+/// so a real backslash in a Unix file name still binds.
+fn lexical_normalize(p: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let spelled = p.to_string_lossy().replace('\\', "/");
+    let path = Path::new(&spelled);
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut absolute = false;
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => absolute = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::Prefix(part) => {
+                prefix = PathBuf::from(part.as_os_str());
+                absolute = true;
+            }
+        }
+    }
+    let mut out = if absolute && prefix.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        prefix
+    };
+    for part in parts {
+        out.push(part);
+    }
+    Some(out)
 }
 
 fn normalize_rel_path(p: &Path) -> PathBuf {

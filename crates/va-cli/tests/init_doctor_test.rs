@@ -1383,3 +1383,67 @@ fn empty_record_values_refuse_never_falsify_the_record() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn repomap_priority_binds_or_refuses_never_silently_drops() {
+    // A stated --priority that matched no scanned file used to
+    // drop silently at exit 0: a typo, an absolute path under
+    // the root, a directory, and an escaping path all rendered
+    // the unprioritised map while the caller believed the file
+    // was emphasized (the repomap --priority residual ADR-349
+    // named). A priority must bind to a scanned file or refuse
+    // by name.
+    let base = std::env::temp_dir().join(format!("va-repomap-priority-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("sub")).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(base.join("aaa.rs"), "pub fn aaa() {}\n").unwrap();
+    std::fs::write(base.join("zzz.rs"), "pub fn zzz() {}\n").unwrap();
+
+    // Survivors bind: root-relative, ./-prefixed, lexically
+    // normalised, and absolute-under-root spellings all put
+    // zzz.rs ahead of the alphabetical aaa.rs.
+    let absolute = base.join("zzz.rs").to_string_lossy().to_string();
+    for priority in ["zzz.rs", "./zzz.rs", "sub/../zzz.rs", absolute.as_str()] {
+        let (code, stdout, stderr) = run_cli_full(&base, &["repomap", "--priority", priority]);
+        assert_eq!(code, 0, "{priority}: {stdout} {stderr}");
+        let zzz = stdout.find("zzz.rs").expect("zzz.rs in map");
+        let aaa = stdout.find("aaa.rs").expect("aaa.rs in map");
+        assert!(zzz < aaa, "{priority} must bind: {stdout}");
+    }
+    // Beside a stated --root the priority is root-relative,
+    // never cwd-relative (ADR-349).
+    let parent = base.parent().unwrap();
+    let leaf = base.file_name().unwrap().to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_cli_full(
+        parent,
+        &["--root", &leaf, "repomap", "--priority", "zzz.rs"],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.find("zzz.rs").unwrap() < stdout.find("aaa.rs").unwrap(),
+        "{stdout}"
+    );
+
+    // Refusals name the stated value and exit 2; a partial
+    // list refuses whole rather than honouring the good half.
+    let outside = parent.join("va-priority-outside.rs");
+    let outside = outside.to_string_lossy().to_string();
+    for priority in ["typo.rs", "", "sub", "../zzz.rs", outside.as_str()] {
+        let (code, stdout, stderr) = run_cli_full(&base, &["repomap", "--priority", priority]);
+        assert_eq!(code, 2, "{priority:?}: {stdout} {stderr}");
+        assert!(
+            stderr.contains("--priority") && stderr.contains(priority),
+            "{priority:?} must be named: {stdout} {stderr}"
+        );
+    }
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &["repomap", "--priority", "zzz.rs", "--priority", "typo.rs"],
+    );
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stderr.contains("typo.rs"), "{stdout} {stderr}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

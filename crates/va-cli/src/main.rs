@@ -332,6 +332,8 @@ enum Command {
         #[arg(long)]
         max_tokens: Option<usize>,
         /// Priority file paths to emphasize at the top
+        /// (root-relative as listed by repomap, or absolute
+        /// under the root; an unmatched path refuses)
         #[arg(long)]
         priority: Vec<PathBuf>,
         /// Emit machine-readable JSON
@@ -3689,6 +3691,14 @@ fn run_repomap(
         return refuse(json, 2, "--priority orders the text rendering only and would be ignored beside --json, which returns the full structured map; drop --priority or drop --json");
     }
     let repomap = va_harness::repomap::RepoMap::scan(root);
+    // A stated priority binds to a scanned file or refuses
+    // by name; an unmatched one used to drop silently in the
+    // render filter and the unprioritised map reported
+    // success.
+    let priority = match repomap.bind_priority_files(priority) {
+        Ok(bound) => bound,
+        Err(message) => return refuse(json, 2, &message),
+    };
     if json {
         match serde_json::to_string_pretty(&repomap) {
             Ok(s) => {
@@ -3701,7 +3711,7 @@ fn run_repomap(
             }
         }
     } else {
-        let rendered = repomap.render_within_budget(max_tokens.unwrap_or(2048), priority);
+        let rendered = repomap.render_within_budget(max_tokens.unwrap_or(2048), &priority);
         print!("{rendered}");
         let p = Palette::detect();
         println!(
