@@ -943,3 +943,194 @@ fn empty_stated_values_refuse_never_silently_pass_or_drop() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn relative_path_arguments_bind_to_stated_root_never_cwd() {
+    // ADR-349: ADR-346 bound blocks/patch/sync paths to a
+    // stated --root, but the other relative path arguments
+    // still resolved from the cwd: graph export-diagram
+    // --out wrote the cwd file and --check compared it (a
+    // drift check passing on a file the stated workspace
+    // never had), computer-use dry-run simulated the cwd
+    // plan (the live twin would execute it), delegated
+    // agent plan-create read the cwd plan file, and init
+    // --templates-dir copied the cwd template.
+    let base = std::env::temp_dir().join(format!("va-root-paths-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for args in [vec!["init", "."], vec!["init", "other"]] {
+        let (code, _, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+    }
+    // Cwd decoys beside the stated root's real files.
+    let target = r#"{"app_name":"TestApp","window_title":"Doc","domain":null,"field_hint":null,"is_password_or_payment":false}"#;
+    std::fs::write(
+        base.join("plan.json"),
+        format!(
+            r#"{{"target":{target},"policy":{{"allowed_apps":["TestApp"]}},"actions":[{{"type":"click","button":"left","x":10,"y":10}}]}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("other/plan.json"),
+        format!(
+            r#"{{"target":{target},"policy":{{"allowed_apps":["TestApp"]}},"actions":[{{"type":"screenshot"}}]}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("task-plan.json"),
+        r#"{"steps":[{"role":"code","task":"cwd task"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("other/task-plan.json"),
+        r#"{"steps":[{"role":"code","task":"other task"}]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(base.join("tpl/starter/app")).unwrap();
+    std::fs::create_dir_all(base.join("other/tpl/starter/app")).unwrap();
+    std::fs::write(base.join("tpl/starter/app/marker.txt"), "cwd").unwrap();
+    std::fs::write(base.join("other/tpl/starter/app/marker.txt"), "other").unwrap();
+    // The stated root is a real Cargo workspace so the
+    // diagram export has manifests to read.
+    std::fs::create_dir_all(base.join("other/crates/a")).unwrap();
+    std::fs::write(
+        base.join("other/Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/a\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("other/crates/a/Cargo.toml"),
+        "[package]\nname = \"a\"\ndescription = \"x\"\n",
+    )
+    .unwrap();
+
+    // The dry-run simulates the stated root's plan, not the
+    // cwd decoy (mutating, would need approval).
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "--root",
+            "other",
+            "computer-use",
+            "dry-run",
+            "plan.json",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"verdict\": \"allowed\""), "{stdout}");
+    assert!(stdout.contains("\"executed\": 1"), "{stdout}");
+
+    // Export writes under the stated root; the cwd file is
+    // never created, and --check compares the root's file:
+    // a correct cwd copy cannot mask drift in the root.
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "--root",
+            "other",
+            "graph",
+            "--json",
+            "export-diagram",
+            "--out",
+            "diagram.json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(base.join("other/diagram.json").is_file(), "{stdout}");
+    assert!(!base.join("diagram.json").exists(), "{stdout}");
+    std::fs::copy(base.join("other/diagram.json"), base.join("diagram.json")).unwrap();
+    std::fs::write(base.join("other/diagram.json"), "drift").unwrap();
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "--root",
+            "other",
+            "graph",
+            "--json",
+            "export-diagram",
+            "--check",
+            "diagram.json",
+        ],
+    );
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("drift"), "{stdout}");
+    std::fs::copy(base.join("diagram.json"), base.join("other/diagram.json")).unwrap();
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "--root",
+            "other",
+            "graph",
+            "--json",
+            "export-diagram",
+            "--check",
+            "diagram.json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // The delegated agent surface reads the stated root's
+    // plan file, not the cwd decoy.
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "--root",
+            "other",
+            "agent",
+            "plan-create",
+            "--file",
+            "task-plan.json",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("other task"), "{stdout}");
+    assert!(!stdout.contains("cwd task"), "{stdout}");
+
+    // Init copies the template from under its stated parent.
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "--root",
+            "other",
+            "init",
+            "proj2",
+            "--template",
+            "starter",
+            "--templates-dir",
+            "tpl",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(base.join("other/proj2/app/marker.txt")).unwrap(),
+        "other"
+    );
+
+    // Survivors: without a stated root the cwd path binds as
+    // before, and an absolute path stands as given.
+    let (code, stdout, stderr) =
+        run_cli_full(&base, &["computer-use", "dry-run", "plan.json", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("needs_approval"), "{stdout}");
+    let absolute = base.join("other/plan.json");
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "--root",
+            "other",
+            "computer-use",
+            "dry-run",
+            absolute.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"executed\": 1"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

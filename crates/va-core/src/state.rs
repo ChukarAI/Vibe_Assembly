@@ -40,6 +40,21 @@ pub fn explicit_root_error(root: &Path) -> Option<String> {
     }
 }
 
+/// ADR-349: a relative path argument beside a stated
+/// `--root` resolves under that root, never the cwd. ADR-346
+/// bound blocks/patch/sync, but the other path arguments
+/// (graph export-diagram --out/--check, computer-use plans,
+/// agent --file and eval paths, init --templates-dir) still
+/// read, wrote, compared, or executed the cwd file in the
+/// stated workspace. Without a stated root, and for absolute
+/// paths, the path stands as given (cwd-relative).
+pub fn resolve_under_stated_root(stated_root: Option<&Path>, path: &Path) -> PathBuf {
+    match stated_root {
+        Some(root) if path.is_relative() => root.join(path),
+        _ => path.to_path_buf(),
+    }
+}
+
 impl Workspace {
     /// Walk up from `start` looking for a `.ai/` directory, mirroring the
     /// `vibe-assembly` CLI's discovery rule.

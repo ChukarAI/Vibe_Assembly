@@ -66,3 +66,68 @@ fn explicit_root_binds_or_refuses_in_agent_binary() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn relative_file_arguments_bind_to_stated_root_in_agent_binary() {
+    // ADR-349: the agent binary read --file from the cwd
+    // beside a stated --root, so `agent run --file task.txt`
+    // previewed (and a live run would execute) the cwd task
+    // in the stated workspace, and plan-create stored the
+    // cwd plan there.
+    let base = std::env::temp_dir().join(format!("va-agent-root-paths-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for args in [vec!["init", "."], vec!["init", "other"]] {
+        let (code, _, stderr) = run_agent(&base, &args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+    }
+    std::fs::write(base.join("task.txt"), "cwd task").unwrap();
+    std::fs::write(base.join("other/task.txt"), "other task").unwrap();
+    std::fs::write(
+        base.join("task-plan.json"),
+        r#"{"steps":[{"role":"code","task":"cwd task"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("other/task-plan.json"),
+        r#"{"steps":[{"role":"code","task":"other task"}]}"#,
+    )
+    .unwrap();
+
+    let (_, stdout, stderr) = run_agent(
+        &base,
+        &[
+            "--root",
+            "other",
+            "run",
+            "--file",
+            "task.txt",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(stdout.contains("other task"), "{stdout} {stderr}");
+    assert!(!stdout.contains("cwd task"), "{stdout} {stderr}");
+
+    let (code, stdout, stderr) = run_agent(
+        &base,
+        &[
+            "--root",
+            "other",
+            "plan-create",
+            "--file",
+            "task-plan.json",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("other task"), "{stdout}");
+    assert!(!stdout.contains("cwd task"), "{stdout}");
+
+    // Survivor: without a stated root the cwd file binds.
+    let (_, stdout, stderr) =
+        run_agent(&base, &["run", "--file", "task.txt", "--dry-run", "--json"]);
+    assert!(stdout.contains("cwd task"), "{stdout} {stderr}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

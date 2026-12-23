@@ -164,6 +164,11 @@ fn real_main() -> ExitCode {
             json,
         }) => {
             let target = start.join(name);
+            // ADR-349: a relative --templates-dir beside a
+            // stated --root resolves under that parent.
+            let templates_dir = templates_dir
+                .as_ref()
+                .map(|dir| va_core::state::resolve_under_stated_root(cli.root.as_deref(), dir));
             run_init(
                 &target,
                 name,
@@ -189,11 +194,11 @@ fn real_main() -> ExitCode {
             // refuses instead of silently creating `.ai/` here.
             // Discovery commands (doctor, models, ...) still run.
             match Workspace::discover(&start) {
-                Some(root) => run_agent(&root, action, &style),
+                Some(root) => run_agent(&root, cli.root.as_deref(), action, &style),
                 None if agent_command_requires_workspace(action) => {
                     no_workspace_refusal(&start, action)
                 }
-                None => run_agent(&start, action, &style),
+                None => run_agent(&start, cli.root.as_deref(), action, &style),
             }
         }
     }

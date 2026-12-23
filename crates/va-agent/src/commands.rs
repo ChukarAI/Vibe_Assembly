@@ -1786,6 +1786,18 @@ pub enum AgentCommand {
     },
 }
 
+/// ADR-349: a relative path argument beside a stated
+/// `--root` resolves under that root, never the cwd (the
+/// shared va-core rule the human CLI applies, so the two
+/// binaries cannot drift).
+fn resolve_stated(stated_root: Option<&Path>, path: &Path) -> PathBuf {
+    va_core::state::resolve_under_stated_root(stated_root, path)
+}
+
+fn resolve_stated_opt(stated_root: Option<&Path>, path: Option<&Path>) -> Option<PathBuf> {
+    path.map(|p| resolve_stated(stated_root, p))
+}
+
 /// Fixtures dir resolution for `agent eval`: as given when it
 /// exists (cwd-relative or absolute), else under the workspace
 /// root when that exists, else as given so the error names the
@@ -1808,6 +1820,7 @@ fn resolve_fixtures_dir(root: &Path, fixtures_dir: &Path) -> PathBuf {
 #[allow(clippy::too_many_arguments)]
 fn run_eval_command(
     root: &Path,
+    stated_root: Option<&Path>,
     fixtures_dir: &Path,
     repeat: u32,
     only: Option<&str>,
@@ -1823,7 +1836,16 @@ fn run_eval_command(
     // fixtures path that does not exist relative to the cwd
     // but does under the workspace root resolves there; when
     // neither exists the error names the exact fix.
-    let fixtures_dir = resolve_fixtures_dir(root, fixtures_dir);
+    // ADR-349: beside a stated --root the fixtures bind to
+    // that root even when a cwd copy exists; the cwd-first
+    // fallback is only for the rootless invocation.
+    let fixtures_dir = match stated_root {
+        Some(_) => resolve_stated(stated_root, fixtures_dir),
+        None => resolve_fixtures_dir(root, fixtures_dir),
+    };
+    let roles_file = resolve_stated_opt(stated_root, roles_file);
+    let offline_script_file = resolve_stated_opt(stated_root, offline_script_file);
+    let out = resolve_stated_opt(stated_root, out);
     let mut fixtures = match load_fixtures(&fixtures_dir) {
         Ok(fixtures) => fixtures,
         Err(e) => {
@@ -1859,7 +1881,7 @@ fn run_eval_command(
         }
         fixtures.retain(|f| wanted.contains(&f.name.as_str()));
     }
-    let roles = match roles_file {
+    let roles = match roles_file.as_deref() {
         Some(path) => match va_core::router::read_operator_text(path, 1024 * 1024)
             .map_err(|e| format!("cannot read roles file {}: {e}", path.display()))
             .and_then(|text| parse_agent_roles(&text))
@@ -1872,7 +1894,7 @@ fn run_eval_command(
             Err(e) => return agent_error(&e, json),
         },
     };
-    let offline_script = match offline_script_file {
+    let offline_script = match offline_script_file.as_deref() {
         Some(path) => {
             let parsed =
                 va_core::router::read_operator_text(path, va_core::router::SOURCE_MAX_BYTES)
@@ -1898,12 +1920,12 @@ fn run_eval_command(
     options.keep_workspaces = keep_workspaces;
     // ADR-158: --out doubles as the per-attempt checkpoint, so
     // a crash mid-eval keeps every finished attempt.
-    options.checkpoint_path = out.map(Path::to_path_buf);
+    options.checkpoint_path = out.clone();
     let report = match run_eval(&fixtures, &options) {
         Ok(report) => report,
         Err(e) => return agent_error(&e, json),
     };
-    if let Some(path) = out {
+    if let Some(path) = out.as_deref() {
         let text = serde_json::to_string_pretty(&report).unwrap_or_default();
         if let Err(e) = va_core::router::write_operator_text(path, &text) {
             return agent_error(
@@ -1930,7 +1952,12 @@ fn run_eval_command(
 /// Agent-facing surface (ADR-024). Every subcommand is scriptable:
 /// `--json` prints a machine-readable document and errors as JSON too.
 #[allow(clippy::too_many_lines)]
-pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode {
+pub fn run_agent(
+    root: &Path,
+    stated_root: Option<&Path>,
+    action: &AgentCommand,
+    style: &Style,
+) -> ExitCode {
     match action {
         AgentCommand::Roles { json } => {
             let loaded = match load_agent_roles(root) {
@@ -2537,6 +2564,9 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     *json,
                 );
             }
+            // ADR-349: --file beside a stated --root reads
+            // the root's task file, not the cwd decoy.
+            let file = resolve_stated_opt(stated_root, file.as_deref());
             let task_text = match (task.as_deref(), file.as_deref()) {
                 (Some(t), None) => t.to_string(),
                 (None, Some(f)) => {
@@ -2591,6 +2621,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             finish_run(&result, mode, *json, *stream_jsonl, style)
         }
         AgentCommand::PlanCreate { file, steps, json } => {
+            let file = resolve_stated_opt(stated_root, file.as_deref());
             let steps = match read_plan_input(file.as_deref(), steps.as_deref(), *json) {
                 Ok(s) => s,
                 Err(code) => return code,
@@ -2615,6 +2646,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             wait_ms,
             json,
         } => {
+            let file = resolve_stated_opt(stated_root, file.as_deref());
             let steps = match read_plan_input(file.as_deref(), steps.as_deref(), *json) {
                 Ok(s) => s,
                 Err(code) => return code,
@@ -3376,6 +3408,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             json,
         } => run_eval_command(
             root,
+            stated_root,
             fixtures,
             *repeat,
             only.as_deref(),
@@ -4620,6 +4653,7 @@ mod tests {
         let run_id = first.run_id.clone();
         let _ = run_agent(
             &root,
+            None,
             &AgentCommand::Resume {
                 run_id: run_id.clone(),
                 max_steps: Some(5),
@@ -4878,6 +4912,7 @@ mod tests {
         store.save().unwrap();
         let ok = run_agent(
             &root,
+            None,
             &AgentCommand::Runs {
                 action: Some(RunsCommand::Diff {
                     run_id: "run-cli-diff".to_string(),
@@ -4891,6 +4926,7 @@ mod tests {
         assert_eq!(ok, ExitCode::SUCCESS);
         let unknown = run_agent(
             &root,
+            None,
             &AgentCommand::Runs {
                 action: Some(RunsCommand::Diff {
                     run_id: "run-nope".to_string(),

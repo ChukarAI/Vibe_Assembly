@@ -852,14 +852,13 @@ fn parse_cli() -> Cli {
     }
 }
 
-/// ADR-346: a relative file path beside a stated --root
-/// resolves under that root; without a stated root, and for
-/// absolute paths, the path stands as given (cwd-relative).
+/// ADR-346/349: a relative file path beside a stated
+/// --root resolves under that root; without a stated root,
+/// and for absolute paths, the path stands as given
+/// (cwd-relative). Shared with the agent surface so the two
+/// binaries cannot drift.
 fn resolve_under_root(root: Option<&Path>, path: &Path) -> PathBuf {
-    match root {
-        Some(root) if path.is_relative() => root.join(path),
-        _ => path.to_path_buf(),
-    }
+    va_core::state::resolve_under_stated_root(root, path)
 }
 
 fn real_main() -> ExitCode {
@@ -906,6 +905,12 @@ fn real_main() -> ExitCode {
     }) = &cli.command
     {
         let target = start.join(name);
+        // ADR-349: a relative --templates-dir beside a
+        // stated --root resolves under that parent, not the
+        // cwd template directory.
+        let templates_dir = templates_dir
+            .as_ref()
+            .map(|dir| resolve_under_root(cli.root.as_deref(), dir));
         return va_agent::commands::run_init(
             &target,
             name,
@@ -941,7 +946,13 @@ fn real_main() -> ExitCode {
             action,
         }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
-            return run_graph(&root, cli.json || *json, *resolved, action.as_ref());
+            return run_graph(
+                &root,
+                cli.root.as_deref(),
+                cli.json || *json,
+                *resolved,
+                action.as_ref(),
+            );
         }
         Some(Command::Diagnose { command, json }) => {
             // ADR-347: an empty --command ran an empty shell
@@ -1007,7 +1018,7 @@ fn real_main() -> ExitCode {
         }
         Some(Command::ComputerUse { action }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
-            return run_computer_use(&root, action, cli.json);
+            return run_computer_use(&root, cli.root.as_deref(), action, cli.json);
         }
         Some(Command::Blocks { file, json }) => {
             let file = resolve_under_root(cli.root.as_deref(), file);
@@ -1317,7 +1328,12 @@ fn real_main() -> ExitCode {
     if let Some(Command::Agent { action }) = &cli.command {
         if !va_agent::commands::agent_command_requires_workspace(action) {
             let root = Workspace::discover(&start).unwrap_or_else(|| start.clone());
-            return va_agent::run_agent(&root, action, &agent_style(&Palette::detect()));
+            return va_agent::run_agent(
+                &root,
+                cli.root.as_deref(),
+                action,
+                &agent_style(&Palette::detect()),
+            );
         }
     }
 
@@ -1350,7 +1366,7 @@ fn real_main() -> ExitCode {
         }
         Some(Command::Models { json }) => return run_models(&root, &p, cli.json || *json),
         Some(Command::Agent { action }) => {
-            return va_agent::run_agent(&root, action, &agent_style(&p))
+            return va_agent::run_agent(&root, cli.root.as_deref(), action, &agent_style(&p))
         }
         Some(Command::Doctor {
             accept_local,
@@ -3700,7 +3716,13 @@ fn run_repomap(
     }
 }
 
-fn run_graph(root: &Path, json: bool, resolved: bool, action: Option<&GraphAction>) -> ExitCode {
+fn run_graph(
+    root: &Path,
+    stated_root: Option<&Path>,
+    json: bool,
+    resolved: bool,
+    action: Option<&GraphAction>,
+) -> ExitCode {
     // ADR-342: the stated hop bound binds or refuses; values
     // outside 1..=8 used to clamp silently.
     if let Some(GraphAction::Path { max_hops, .. }) = action {
@@ -3723,6 +3745,11 @@ fn run_graph(root: &Path, json: bool, resolved: bool, action: Option<&GraphActio
                 "--resolved applies to the graph and `graph path` only and would be ignored beside `graph export-diagram`; drop --resolved or drop export-diagram",
             );
         }
+        // ADR-349: --out writes and --check compares under
+        // a stated --root, never the cwd file (a correct cwd
+        // copy used to mask drift in the stated workspace).
+        let out = out.as_ref().map(|p| resolve_under_root(stated_root, p));
+        let check = check.as_ref().map(|p| resolve_under_root(stated_root, p));
         return run_export_diagram(root, out.as_deref(), check.as_deref(), json);
     }
     use va_harness::repomap::{
@@ -4097,7 +4124,12 @@ fn run_profile(root: &Path, profile: Option<&str>, json: bool) -> ExitCode {
     }
 }
 
-fn run_computer_use(root: &Path, command: &ComputerUseCommand, global_json: bool) -> ExitCode {
+fn run_computer_use(
+    root: &Path,
+    stated_root: Option<&Path>,
+    command: &ComputerUseCommand,
+    global_json: bool,
+) -> ExitCode {
     match command {
         ComputerUseCommand::Policy { json } => {
             let policy = SafetyPolicy::default();
@@ -4153,7 +4185,11 @@ fn run_computer_use(root: &Path, command: &ComputerUseCommand, global_json: bool
             ExitCode::SUCCESS
         }
         ComputerUseCommand::DryRun { plan, json } => {
-            run_computer_use_dry_run(plan, global_json || *json)
+            // ADR-349: the plan beside a stated --root is
+            // the root's plan; the cwd decoy used to be
+            // simulated here and executed by the live twin.
+            let plan = resolve_under_root(stated_root, plan);
+            run_computer_use_dry_run(&plan, global_json || *json)
         }
         ComputerUseCommand::Live {
             plan,
@@ -4163,16 +4199,22 @@ fn run_computer_use(root: &Path, command: &ComputerUseCommand, global_json: bool
             approver,
             stop_file,
             json,
-        } => run_computer_use_live(
-            root,
-            plan,
-            *enable_live,
-            allow_app,
-            allow_domain,
-            approver,
-            stop_file.as_deref(),
-            global_json || *json,
-        ),
+        } => {
+            let plan = resolve_under_root(stated_root, plan);
+            let stop_file = stop_file
+                .as_ref()
+                .map(|p| resolve_under_root(stated_root, p));
+            run_computer_use_live(
+                root,
+                &plan,
+                *enable_live,
+                allow_app,
+                allow_domain,
+                approver,
+                stop_file.as_deref(),
+                global_json || *json,
+            )
+        }
     }
 }
 
