@@ -3004,3 +3004,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** After ADR-315 bound the allowance to real path segments, the token check still matched one spelling: `unwrap ()`, `Option::unwrap(x)`, `panic !("boom")`, and argued placeholders `todo!("later")` passed in production, and the inline-test latch never cleared after a closed test module.
 - **Decision:** Unsafe/placeholder detection reads whole-identifier method, qualified, and macro calls with optional whitespace and any arguments, while `unwrap_or`/`expect_err`/`my_unwrap` stay clean; a column-0 `}` closes the inline-test latch.
 - **Consequence:** Honest test code and lookalike identifiers pass unchanged; a production unwrap after a test with no closing brace in the diff can still slip the latch heuristic, tokens in strings/comments still flag, and `unreachable!` stays allowed.
+
+## [ADR-317] Diagnostics must state one coherent header and span
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 232, unreleased)
+- **Context:** The text parser matched `error:` anywhere, took level/code from message substrings, borrowed the next diagnostic's arrow span, and accepted line 0 or a non-numeric column; the JSON parser guessed mistyped `is_primary`/code and a first unprimary span; a text diagnostic beside a JSON one was dropped.
+- **Decision:** Headers start the line with level, code, and message as written; span lookahead stops at the next header; line/column are stated numbers at least 1; the inline boundary is the first whose prefix states a file span; JSON fields must state one coherent diagnostic; JSON and text diagnostics merge with JSON lines blanked from the text pass.
+- **Consequence:** Honest rustc text/JSON diagnostics pin unchanged; merged order is JSON-then-text, not interleaved chronology, and a single span with no `is_primary` still pins.

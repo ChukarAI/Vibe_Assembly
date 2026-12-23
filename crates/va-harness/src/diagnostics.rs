@@ -270,26 +270,27 @@ impl DiagnosticPinpointer {
     /// Parse compiler output (auto-detecting JSON lines or standard text).
     pub fn parse_output(output: &str) -> Vec<RawDiagnostic> {
         let mut results = Vec::new();
-        let mut is_json = false;
         // ADR-258: a JSON line repeating an object key is
         // ambiguous at every level (reason, level, span
         // target), so it pins nothing; blanking it in the
         // fallback input (line count preserved) also stops
         // the text parser reinterpreting its rendered text
-        // beside a following arrow line.
+        // beside a following arrow line. ADR-317: every
+        // JSON-object line is blanked there, and text
+        // diagnostics beside JSON ones merge instead of
+        // being dropped when a JSON diagnostic parsed.
         let mut fallback_lines: Vec<&str> = Vec::new();
 
         for line in output.lines() {
             let trimmed = line.trim();
-            let mut ambiguous = false;
+            let mut json_line = false;
             if trimmed.starts_with('{') && trimmed.ends_with('}') {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    if crate::envelope::has_duplicate_keys(trimmed) {
-                        ambiguous = true;
-                    } else if val.get("reason").and_then(|r| r.as_str()) == Some("compiler-message")
+                    json_line = true;
+                    if !crate::envelope::has_duplicate_keys(trimmed)
+                        && val.get("reason").and_then(|r| r.as_str()) == Some("compiler-message")
                     {
                         if let Some(msg) = val.get("message") {
-                            is_json = true;
                             if let Some(diag) = parse_json_compiler_message(msg) {
                                 results.push(diag);
                             }
@@ -297,15 +298,11 @@ impl DiagnosticPinpointer {
                     }
                 }
             }
-            fallback_lines.push(if ambiguous { "" } else { line });
+            fallback_lines.push(if json_line { "" } else { line });
         }
 
-        if is_json && !results.is_empty() {
-            return results;
-        }
-
-        // Fallback: parse standard text diagnostics
-        parse_text_diagnostics(&fallback_lines.join("\n"))
+        results.extend(parse_text_diagnostics(&fallback_lines.join("\n")));
+        results
     }
 
     /// Correlate raw diagnostics with file blocks on disk.
@@ -393,32 +390,73 @@ impl DiagnosticPinpointer {
 }
 
 fn parse_json_compiler_message(msg: &serde_json::Value) -> Option<RawDiagnostic> {
-    // ADR-258: mistyped or missing fields are never guessed
-    // (a non-string level used to become `error`, a string
-    // line_start line 1); a diagnostic the compiler did not
-    // unambiguously state pins nothing.
-    let level = msg.get("level").and_then(|v| v.as_str())?.to_string();
-    let message = msg.get("message").and_then(|v| v.as_str())?.to_string();
-    let error_code = msg
-        .get("code")
-        .and_then(|c| c.get("code"))
-        .and_then(|c| c.as_str())
-        .map(String::from);
+    // ADR-258/317: mistyped or missing fields are never
+    // guessed (a non-string level used to become `error`, a
+    // string line_start line 1, a string `is_primary` false,
+    // a mistyped code absent); a diagnostic the compiler
+    // did not unambiguously state pins nothing.
+    let level = msg.get("level").and_then(|v| v.as_str())?;
+    if !matches!(
+        level,
+        "error" | "warning" | "note" | "help" | "failure-note" | "error: internal compiler error"
+    ) {
+        return None;
+    }
+    let level = level.to_string();
+    let message = msg.get("message").and_then(|v| v.as_str())?;
+    if message.trim().is_empty()
+        || message
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return None;
+    }
+    let message = message.to_string();
+    let error_code = match msg.get("code") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(code) => {
+            let code = code.get("code").and_then(|c| c.as_str())?;
+            if code.trim().is_empty() || code.chars().any(char::is_control) {
+                return None;
+            }
+            Some(code.to_string())
+        }
+    };
 
     let spans = msg.get("spans").and_then(|v| v.as_array())?;
-    let mut primary_spans = spans.iter().filter(|s| {
-        s.get("is_primary")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    });
-    let primary_span = match (primary_spans.next(), primary_spans.next()) {
-        // Two primary spans name no single block.
-        (Some(_), Some(_)) => return None,
-        (Some(span), None) => span,
-        (None, _) => spans.first()?,
+    let mut primary: Vec<&serde_json::Value> = Vec::new();
+    for span in spans {
+        match span.get("is_primary") {
+            None => {}
+            Some(serde_json::Value::Bool(true)) => primary.push(span),
+            Some(serde_json::Value::Bool(false)) => {}
+            Some(_) => return None,
+        }
+        // A stated column must state a column.
+        let mut columns = [None, None];
+        for (slot, key) in columns.iter_mut().zip(["column_start", "column_end"]) {
+            if let Some(value) = span.get(key) {
+                *slot = Some(value.as_u64().filter(|n| *n >= 1)?);
+            }
+        }
+        if let (Some(start), Some(end)) = (columns[0], columns[1]) {
+            if end < start {
+                return None;
+            }
+        }
+    }
+    let primary_span = match primary.as_slice() {
+        [span] => *span,
+        // Two primary spans, or several spans with none
+        // primary, name no single block.
+        [] if spans.len() == 1 => &spans[0],
+        _ => return None,
     };
 
     let file_name = primary_span.get("file_name").and_then(|v| v.as_str())?;
+    if file_name.trim().is_empty() || file_name.chars().any(char::is_control) {
+        return None;
+    }
     // Saturating, never truncating: on a 32-bit build a crafted
     // line_start of 4294967297 cast to line 1 and pinned the
     // diagnostic on the wrong line; usize::MAX stays past every
@@ -457,23 +495,25 @@ fn parse_text_diagnostics(output: &str) -> Vec<RawDiagnostic> {
 
         // Format A: error[E0432]: unresolved import ...
         //             --> src/lib.rs:10:5
-        if line.contains("error[")
-            || line.contains("error:")
-            || line.contains("warning[")
-            || line.contains("warning:")
-        {
-            let (level, code, msg) = parse_error_header(line);
-
-            // Look ahead up to 5 lines for `--> file:line:col`
+        // ADR-317: the header starts the line; diagnostic
+        // text quoted inside a snippet is not a header.
+        if let Some((level, code, msg)) = parse_error_header(line) {
+            // Look ahead up to 5 lines for `--> file:line:col`,
+            // never past the next diagnostic header: a header
+            // without a span must not borrow the next one's.
             let mut file_span: Option<(PathBuf, usize, usize)> = None;
             for j in 1..=5 {
-                if i + j < lines.len() {
-                    let next_line = lines[i + j].trim();
-                    if let Some(rest) = next_line.strip_prefix("--> ") {
-                        if let Some((p, l)) = parse_file_line_col(rest.trim()) {
-                            file_span = Some((p, l, l));
-                            break;
-                        }
+                if i + j >= lines.len() {
+                    break;
+                }
+                let next_line = lines[i + j].trim();
+                if parse_error_header(next_line).is_some() {
+                    break;
+                }
+                if let Some(rest) = next_line.strip_prefix("--> ") {
+                    if let Some((p, l)) = parse_file_line_col(rest.trim()) {
+                        file_span = Some((p, l, l));
+                        break;
                     }
                 }
             }
@@ -506,63 +546,78 @@ fn parse_text_diagnostics(output: &str) -> Vec<RawDiagnostic> {
     diags
 }
 
-fn parse_error_header(line: &str) -> (String, Option<String>, String) {
-    let level = if line.contains("warning") {
-        "warning".to_string()
-    } else {
-        "error".to_string()
-    };
-
-    let mut code = None;
-    if let Some(start) = line.find('[') {
-        if let Some(end) = line[start..].find(']') {
-            let inner = &line[start + 1..start + end];
-            if inner.starts_with('E') || inner.starts_with("clippy::") {
-                code = Some(inner.to_string());
-            }
+/// Parse a diagnostic header at the start of a line
+/// (ADR-317): `error: msg`, `error[E0432]: msg`,
+/// `warning[clippy::all]: msg`. Level and code come from
+/// the header itself, never from words in the message,
+/// and the message must be stated.
+fn parse_error_header(line: &str) -> Option<(String, Option<String>, String)> {
+    let trimmed = line.trim_start();
+    let (level, rest) = ["error", "warning"]
+        .into_iter()
+        .find_map(|level| trimmed.strip_prefix(level).map(|rest| (level, rest)))?;
+    let (code, rest) = if let Some(bracketed) = rest.strip_prefix('[') {
+        let (inner, after) = bracketed.split_once(']')?;
+        let valid = (inner.len() > 1
+            && inner.starts_with('E')
+            && inner[1..].chars().all(|c| c.is_ascii_digit()))
+            || (inner.starts_with("clippy::")
+                && inner["clippy::".len()..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        if !valid {
+            return None;
         }
-    }
-
-    let msg = if let Some((_, after)) = line.split_once(':') {
-        after.trim().to_string()
+        (Some(inner.to_string()), after)
     } else {
-        line.trim().to_string()
+        (None, rest)
     };
-
-    (level, code, msg)
-}
-
-/// Parse `path:line[:col]` from the right so Windows drive letters
-/// (`C:\repo\src\lib.rs:10:5`) and colons in paths survive.
-fn parse_file_line_col(s: &str) -> Option<(PathBuf, usize)> {
-    let (rest, _col) = s.rsplit_once(':')?;
-    let (path, line) = rest.rsplit_once(':')?;
-    if path.is_empty() {
+    let msg = rest.strip_prefix(':')?.trim();
+    if msg.is_empty() {
         return None;
     }
-    let line = line.trim().parse::<usize>().ok()?;
-    Some((PathBuf::from(path.trim()), line))
+    Some((level.to_string(), code, msg.to_string()))
 }
 
-/// Parse `path:line[:col]: level: message` (rustc-style inline diagnostics).
-/// Splitting from the right keeps `C:\...` drive letters and colons inside
-/// the message intact.
+/// Parse `path:line:col` from the right so Windows drive letters
+/// (`C:\repo\src\lib.rs:10:5`) and colons in paths survive.
+/// ADR-317: line and column are stated numbers, at least 1;
+/// a non-numeric column or line 0 pins nothing.
+fn parse_file_line_col(s: &str) -> Option<(PathBuf, usize)> {
+    let (rest, col) = s.rsplit_once(':')?;
+    let (path, line) = rest.rsplit_once(':')?;
+    let path = path.trim();
+    if path.is_empty() || path.chars().any(char::is_control) {
+        return None;
+    }
+    let line = line.trim().parse::<usize>().ok().filter(|n| *n >= 1)?;
+    col.trim().parse::<usize>().ok().filter(|n| *n >= 1)?;
+    Some((PathBuf::from(path), line))
+}
+
+/// Parse `path:line:col: level: message` (rustc-style inline
+/// diagnostics). ADR-317: the level boundary is the first
+/// one whose prefix states a file span, so a level word
+/// inside the message stays message either way round.
 fn parse_inline_file_line(line: &str) -> Option<(PathBuf, usize, String, String)> {
-    // The level token is the last `: error:`/`: warning:` boundary before
-    // the message; find it from the right so messages may contain colons.
-    let (prefix, level, msg) = find_level_boundary(line)?;
-    let (path, line_num) = parse_file_line_col(prefix.trim())?;
-    Some((path, line_num, level, msg))
-}
-
-/// Split `...: error: message` into (prefix, level, message) using the
-/// right-most level boundary.
-fn find_level_boundary(line: &str) -> Option<(&str, String, String)> {
+    let mut boundaries: Vec<(usize, &str)> = Vec::new();
     for level in ["error", "warning"] {
         let needle = format!(": {level}:");
-        if let Some(pos) = line.rfind(&needle) {
-            let msg = line[pos + needle.len()..].trim().to_string();
-            return Some((line[..pos].trim(), level.to_string(), msg));
+        let mut start = 0;
+        while let Some(pos) = line[start..].find(&needle) {
+            boundaries.push((start + pos, level));
+            start += pos + needle.len();
+        }
+    }
+    boundaries.sort_unstable();
+    for (pos, level) in boundaries {
+        let needle_len = level.len() + 3;
+        let msg = line[pos + needle_len..].trim();
+        if msg.is_empty() {
+            continue;
+        }
+        if let Some((path, line_num)) = parse_file_line_col(line[..pos].trim()) {
+            return Some((path, line_num, level.to_string(), msg.to_string()));
         }
     }
     None
@@ -880,5 +935,89 @@ mod tests {
         let parsed = DiagnosticPinpointer::parse_output(&content);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].level, "error");
+    }
+
+    #[test]
+    fn diagnostic_headers_and_spans_read_as_written() {
+        // ADR-317: the text parser matched `error:` anywhere
+        // in a line, took the level from any `warning`
+        // substring, borrowed the next diagnostic's arrow
+        // span, and accepted line 0 / a non-numeric column;
+        // the JSON parser guessed a mistyped `is_primary`,
+        // a first span among several unprimary ones, and a
+        // mistyped error code; and a JSON diagnostic beside
+        // a text one silently dropped the text diagnostic.
+        let parse = DiagnosticPinpointer::parse_output;
+        // Quoted diagnostic text in a snippet is not a header.
+        assert!(parse("    let s = \"error: fake\";\n --> src/victim.rs:1:1").is_empty());
+        // Level and code come from the header, not the message.
+        let parsed = parse("error: warning handler broken, see [E0599] docs\n --> src/lib.rs:3:1");
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].level, "error");
+        assert_eq!(parsed[0].error_code, None);
+        // A header without a span never borrows the next one.
+        let parsed = parse("error: first without span\nerror[E0432]: second\n --> src/lib.rs:5:5");
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].error_code.as_deref(), Some("E0432"));
+        // Line and column are stated numbers, at least 1.
+        for bad in [
+            "error: boom\n --> src/lib.rs:0:0",
+            "error: boom\n --> src/lib.rs:5:banana",
+            "error:\n --> src/lib.rs:5:5",
+            "src/lib.rs:0:1: error: boom",
+            "src/lib.rs:5:banana: error: boom",
+        ] {
+            assert!(parse(bad).is_empty(), "incoherent diagnostic pinned: {bad}");
+        }
+        // A level word inside the message stays message.
+        let parsed = parse("src/lib.rs:10:3: warning: see: error: fake");
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].level, "warning");
+        assert_eq!(parsed[0].message, "see: error: fake");
+        let parsed = parse("src/lib.rs:10:3: error: see: warning: fake");
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].level, "error");
+        // JSON fields are stated, never guessed.
+        let span = r#"{"file_name":"src/lib.rs","is_primary":true,"line_start":10,"line_end":10,"column_start":3,"column_end":9}"#;
+        let clean = format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"error","message":"boom","code":{{"code":"E0599"}},"spans":[{span}]}}}}"#
+        );
+        assert_eq!(parse(&clean).len(), 1);
+        for bad in [
+            // is_primary mistyped.
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"boom","spans":[{"file_name":"src/lib.rs","is_primary":"true","line_start":10,"line_end":10}]}}"#.to_string(),
+            // Several spans, none primary: no single block named.
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","message":"boom","spans":[{span},{span}]}}}}"#
+            )
+            .replace("\"is_primary\":true", "\"is_primary\":false"),
+            // Error code mistyped either way.
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","message":"boom","code":{{"code":123}},"spans":[{span}]}}}}"#
+            ),
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","message":"boom","code":"E0599","spans":[{span}]}}}}"#
+            ),
+            // Unknown or blank level, blank message, blank file.
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"bogus","message":"boom","spans":[{span}]}}}}"#
+            ),
+            format!(
+                r#"{{"reason":"compiler-message","message":{{"level":"error","message":"  ","spans":[{span}]}}}}"#
+            ),
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"boom","spans":[{"file_name":"","is_primary":true,"line_start":10,"line_end":10}]}}"#.to_string(),
+            // Column stated incoherently.
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"boom","spans":[{"file_name":"src/lib.rs","is_primary":true,"line_start":10,"line_end":10,"column_start":0,"column_end":9}]}}"#.to_string(),
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"boom","spans":[{"file_name":"src/lib.rs","is_primary":true,"line_start":10,"line_end":10,"column_start":"3","column_end":9}]}}"#.to_string(),
+        ] {
+            assert!(parse(&bad).is_empty(), "incoherent JSON diagnostic pinned: {bad}");
+        }
+        // A text diagnostic beside a JSON one is not dropped.
+        let mixed = format!("{clean}\nwarning: unused variable\n --> src/lib.rs:15:9");
+        let parsed = parse(&mixed);
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert!(parsed
+            .iter()
+            .any(|d| d.level == "warning" && d.line_start == 15));
     }
 }
