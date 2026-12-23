@@ -378,3 +378,46 @@ fn jsonl_legacy_fallback_cannot_downgrade_a_modern_node() {
         );
     }
 }
+
+#[test]
+fn empty_fork_reason_and_compaction_summary_refuse() {
+    // ADR-350: the shared boundary behind the CLI and MCP
+    // session surfaces. An empty fork reason recorded a
+    // branch with no stated cause, and an empty compaction
+    // summary replaced the range with nothing, both at
+    // success; the record must refuse instead.
+    let mut s = Session::new();
+    let n1 = s.push(NodeKind::Prompt {
+        role: "user".into(),
+        text: "build it".into(),
+    });
+    s.commit().unwrap();
+    let n2 = s.push(NodeKind::Thought {
+        text: "thinking".into(),
+    });
+    s.commit().unwrap();
+
+    for reason in ["", "  "] {
+        assert_eq!(
+            s.fork(n1, reason),
+            Err(SessionError::EmptyForkReason),
+            "fork reason {reason:?} must refuse"
+        );
+    }
+    assert_eq!(s.len(), 2, "a refused fork adds no node");
+    let mut surface = s.context_surface().unwrap();
+    for summary in ["", "  "] {
+        assert_eq!(
+            surface.compact_range(n1, n2, summary),
+            Err(SessionError::EmptyCompactionSummary),
+            "compaction summary {summary:?} must refuse"
+        );
+    }
+    assert_eq!(surface.len(), 2, "a refused compaction keeps the range");
+
+    // Survivors: stated values bind as before.
+    surface.compact_range(n1, n2, "kept").unwrap();
+    assert_eq!(surface.len(), 1);
+    s.fork(n1, "why").unwrap();
+    assert_eq!(s.len(), 3);
+}

@@ -1836,6 +1836,17 @@ fn run_eval_command(
     // fixtures path that does not exist relative to the cwd
     // but does under the workspace root resolves there; when
     // neither exists the error names the exact fix.
+    // ADR-350: a stated --only naming no fixture filtered
+    // to zero and died naming the fixtures dir; refuse the
+    // empty flag itself, before loading anything.
+    if let Some(only) = only {
+        if only.split(',').all(|name| name.trim().is_empty()) {
+            return agent_error(
+                "--only is empty; name at least one fixture, or drop --only to run all fixtures",
+                json,
+            );
+        }
+    }
     // ADR-349: beside a stated --root the fixtures bind to
     // that root even when a cwd copy exists; the cwd-first
     // fallback is only for the rootless invocation.
@@ -2784,6 +2795,25 @@ pub fn run_agent(
             cost_micros,
             json,
         } => {
+            // ADR-350: a stated empty summary or file list
+            // falsifies the outcome record; refuse naming the
+            // flag. The harness guard covers the MCP twin,
+            // where an omitted list and an empty one differ.
+            if summary.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                return agent_error(
+                    "--summary is empty; state what the caller did, or drop --summary",
+                    *json,
+                );
+            }
+            if files_touched
+                .as_deref()
+                .is_some_and(|csv| csv.split(',').all(|f| f.trim().is_empty()))
+            {
+                return agent_error(
+                    "--files-touched is empty; list the files touched, or drop --files-touched",
+                    *json,
+                );
+            }
             let outcome = PlanStepOutcome {
                 status: Some(status.clone()),
                 summary: summary.clone(),

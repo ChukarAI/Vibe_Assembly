@@ -4238,6 +4238,16 @@ fn run_computer_use_live(
         );
         return ExitCode::from(1);
     }
+    // ADR-350: a stated empty approver would write an
+    // unnamed approver into the live audit log; refuse
+    // before reading the plan or constructing any driver.
+    if approver.trim().is_empty() {
+        return refuse(
+            json,
+            1,
+            "--approver is empty; name who enabled live control for the audit log, or drop --approver for the cli default",
+        );
+    }
     if allow_app.iter().any(|a| a.trim().is_empty())
         || allow_domain.iter().any(|d| d.trim().is_empty())
     {
@@ -4691,6 +4701,28 @@ fn run_session(root: &Path, command: &SessionCommand, global_json: bool) -> Exit
             | SessionCommand::Rollback { json, .. }
             | SessionCommand::Compact { json, .. } => *json,
         };
+    // ADR-350: a stated empty record value refuses naming
+    // the flag, before the trajectory is even loaded; the
+    // harness guards the same boundary for the MCP surface.
+    match command {
+        SessionCommand::Fork { reason, .. }
+            if reason.as_deref().is_some_and(|r| r.trim().is_empty()) =>
+        {
+            return refuse(
+                effective_json,
+                2,
+                "--reason is empty; state why the branch forks, or drop --reason for the default",
+            );
+        }
+        SessionCommand::Compact { summary, .. } if summary.trim().is_empty() => {
+            return refuse(
+                effective_json,
+                2,
+                "--summary is empty; compaction replaces the range with this text, pass a non-empty summary",
+            );
+        }
+        _ => {}
+    }
     let mut session = match load_ai_session_checked(root) {
         Ok(session) => session,
         Err(e) => return refuse(effective_json, 1, &e),

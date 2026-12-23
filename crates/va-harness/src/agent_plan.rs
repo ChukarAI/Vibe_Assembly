@@ -1213,6 +1213,29 @@ pub fn submit_plan_step_outcome(
             "this is an Assembly bug, not a plan problem — report it with the plan file",
         ));
     };
+    // ADR-350: a stated empty summary marks the step done
+    // with no account of what was done, and an empty
+    // files-touched entry records a file that is not one;
+    // refuse both instead of writing the record. An omitted
+    // summary and an empty file list still bind as before.
+    if outcome
+        .summary
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Err(AgentError::new(
+            "invalid_outcome",
+            "outcome summary is empty; state what the caller did, or omit the summary",
+            "submit a non-empty summary, or omit it",
+        ));
+    }
+    if outcome.files_touched.iter().any(|f| f.trim().is_empty()) {
+        return Err(AgentError::new(
+            "invalid_outcome",
+            "outcome files_touched carries an empty entry; name each file touched, or omit the list",
+            "submit only real file paths in files_touched",
+        ));
+    }
     let status = outcome.status.as_deref().unwrap_or("ok");
     if status != "ok" && status != "failed" {
         return Err(AgentError::new(
@@ -1290,6 +1313,16 @@ pub fn submit_plan_step_outcome(
 /// `Skipped`; finished steps stay as they are. A terminal plan
 /// refuses.
 pub fn cancel_plan(root: &Path, plan_id: &str, reason: &str) -> Result<PlanRecord, AgentError> {
+    // ADR-350: an empty stated reason records a cancellation
+    // with no cause instead of the default; refuse it. The
+    // CLI and MCP defaults bind when the caller omits it.
+    if reason.trim().is_empty() {
+        return Err(AgentError::new(
+            "invalid_outcome",
+            "cancel reason is empty; state why the plan is being cancelled, or omit the reason for the default",
+            "submit a non-empty reason, or omit it",
+        ));
+    }
     let _guard = acquire_plan_lock(root, plan_id)?;
     let mut plan = load_plan(root, plan_id)?;
     match plan.status {

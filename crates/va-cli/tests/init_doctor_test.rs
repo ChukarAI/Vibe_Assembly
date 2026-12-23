@@ -1134,3 +1134,259 @@ fn relative_path_arguments_bind_to_stated_root_never_cwd() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn empty_record_values_refuse_never_falsify_the_record() {
+    // ADR-350: the empty-value census ADR-347 left behind.
+    // A stated empty record value was written as if it were
+    // the record: session compact --summary "" replaced the
+    // range with an empty summary at exit 0, session fork
+    // --reason "" and agent plan-cancel --reason "" recorded
+    // an empty reason instead of the default, plan-step
+    // --summary "" marked an external step done with no
+    // account of what was done, --files-touched "" recorded
+    // no files, computer-use live --approver "" would write
+    // an empty approver into the audit log, and agent eval
+    // --only "" filtered to zero fixtures and died naming
+    // the fixtures dir instead of the empty flag.
+    let base = std::env::temp_dir().join(format!("va-empty-record-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    // Seed a two-node trajectory (legacy label lines).
+    // Reseed before each mutation: a persisted legacy node
+    // does not reload under the modern integrity check.
+    let seed_session = |base: &Path| {
+        std::fs::write(
+            base.join(".ai/session.jsonl"),
+            "{\"id\":1,\"parents\":[],\"label\":\"prompt\",\"content_hash\":0,\"state_hash\":0}\n{\"id\":2,\"parents\":[1],\"label\":\"thought\",\"content_hash\":0,\"state_hash\":0}\n",
+        )
+        .unwrap();
+    };
+
+    // Survivors: stated non-empty record values bind.
+    for args in [
+        vec![
+            "session",
+            "compact",
+            "--from",
+            "1",
+            "--to",
+            "2",
+            "--summary",
+            "kept",
+            "--json",
+        ],
+        vec!["session", "fork", "1", "--reason", "why", "--json"],
+    ] {
+        seed_session(&base);
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+    }
+    seed_session(&base);
+    let session_before = std::fs::read_to_string(base.join(".ai/session.jsonl")).unwrap();
+
+    for (args, want, needle) in [
+        (
+            vec![
+                "session",
+                "compact",
+                "--from",
+                "1",
+                "--to",
+                "2",
+                "--summary",
+                "",
+                "--json",
+            ],
+            2,
+            "--summary",
+        ),
+        (
+            vec![
+                "session",
+                "compact",
+                "--from",
+                "1",
+                "--to",
+                "2",
+                "--summary",
+                "  ",
+                "--json",
+            ],
+            2,
+            "--summary",
+        ),
+        (
+            vec!["session", "fork", "1", "--reason", "", "--json"],
+            2,
+            "--reason",
+        ),
+        (
+            vec!["session", "fork", "1", "--reason", " ", "--json"],
+            2,
+            "--reason",
+        ),
+        (
+            vec![
+                "computer-use",
+                "live",
+                "missing-plan.json",
+                "--enable-live",
+                "--allow-app",
+                "TestApp",
+                "--approver",
+                "",
+                "--json",
+            ],
+            1,
+            "--approver",
+        ),
+        (vec!["agent", "eval", "--only", "", "--json"], 1, "--only"),
+        (
+            vec!["agent", "eval", "--only", " , ", "--json"],
+            1,
+            "--only",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, want, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains(needle) || stderr.contains(needle),
+            "{args:?} must name {needle}: {stdout} {stderr}"
+        );
+        assert!(
+            stdout.contains("empty") || stderr.contains("empty"),
+            "{args:?} must state the value is empty: {stdout} {stderr}"
+        );
+    }
+    // No refused compaction or fork touched the trajectory.
+    assert_eq!(
+        std::fs::read_to_string(base.join(".ai/session.jsonl")).unwrap(),
+        session_before
+    );
+
+    // An external plan step pauses for the caller; its
+    // outcome record refuses empty stated values, then a
+    // stated outcome binds.
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "agent",
+            "roles-set",
+            "--role",
+            "code",
+            "--external",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let make_plan = |task: &str| -> String {
+        let steps = format!(r#"[{{"role":"code","task":"{task}"}}]"#);
+        let (code, stdout, stderr) = run_cli_full(
+            &base,
+            &["agent", "plan-create", "--steps", &steps, "--json"],
+        );
+        assert_eq!(code, 0, "{stdout} {stderr}");
+        let start = stdout
+            .find("\"plan_id\": \"plan-")
+            .map(|i| i + "\"plan_id\": \"".len())
+            .expect("plan id in output");
+        stdout[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect()
+    };
+    let plan_id = make_plan("caller step");
+    let (code, stdout, stderr) = run_cli_full(&base, &["agent", "plan-run", &plan_id, "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    for (args, needle) in [
+        (
+            vec![
+                "agent",
+                "plan-step",
+                plan_id.as_str(),
+                "--summary",
+                "",
+                "--json",
+            ],
+            "--summary",
+        ),
+        (
+            vec![
+                "agent",
+                "plan-step",
+                plan_id.as_str(),
+                "--summary",
+                "did it",
+                "--files-touched",
+                "",
+                "--json",
+            ],
+            "--files-touched",
+        ),
+        (
+            vec![
+                "agent",
+                "plan-step",
+                plan_id.as_str(),
+                "--summary",
+                "did it",
+                "--files-touched",
+                " , ",
+                "--json",
+            ],
+            "--files-touched",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains(needle) && stdout.contains("empty"),
+            "{args:?} must name {needle} as empty: {stdout} {stderr}"
+        );
+    }
+    // The step is still waiting after the refusals.
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "agent",
+            "plan-step",
+            &plan_id,
+            "--summary",
+            "did it",
+            "--files-touched",
+            "a.rs",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"status\": \"done\""), "{stdout}");
+    assert!(stdout.contains("a.rs"), "{stdout}");
+
+    let cancel_id = make_plan("cancel me");
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &["agent", "plan-cancel", &cancel_id, "--reason", "", "--json"],
+    );
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("empty"),
+        "cancel refusal must state the reason is empty: {stdout} {stderr}"
+    );
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "agent",
+            "plan-cancel",
+            &cancel_id,
+            "--reason",
+            "stop",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

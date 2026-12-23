@@ -135,6 +135,12 @@ pub enum SessionError {
     },
     /// A node was committed with no parents and no prior head (empty session).
     EmptySession,
+    /// ADR-350: a fork stated an empty reason; the branch
+    /// would record no cause instead of the default.
+    EmptyForkReason,
+    /// ADR-350: a compaction stated an empty summary; the
+    /// range would be replaced with nothing.
+    EmptyCompactionSummary,
     /// Compaction range does not correspond to a valid forward slice.
     InvalidCompactionRange {
         start: NodeId,
@@ -162,6 +168,13 @@ impl std::fmt::Display for SessionError {
                 "integrity violation at node {node}: expected state hash {expected:#018x}, got {actual:#018x}"
             ),
             SessionError::EmptySession => write!(f, "session has no committed nodes"),
+            SessionError::EmptyForkReason => {
+                write!(f, "fork reason is empty; state why the branch forks")
+            }
+            SessionError::EmptyCompactionSummary => write!(
+                f,
+                "compaction summary is empty; the summary replaces the range, state what it held"
+            ),
             SessionError::InvalidCompactionRange { start, end } => {
                 write!(f, "invalid compaction range from node {start} to {end}")
             }
@@ -397,6 +410,11 @@ impl Session {
     /// Create a new branch from `at`, leaving this session's head on the new
     /// branch. History up to `at` is shared, not copied.
     pub fn fork(&mut self, at: NodeId, reason: &str) -> Result<NodeId, SessionError> {
+        // ADR-350: an empty stated reason records a branch
+        // with no cause; refuse instead of writing it.
+        if reason.trim().is_empty() {
+            return Err(SessionError::EmptyForkReason);
+        }
         if !self.nodes.contains_key(&at) {
             return Err(SessionError::UnknownNode(at));
         }
@@ -1370,6 +1388,13 @@ impl ContextSurface {
         end_node: NodeId,
         summary_payload: &str,
     ) -> Result<(), SessionError> {
+        // ADR-350: an empty summary replaces the range with
+        // nothing; refuse instead of compacting the record
+        // away. The auto-compact caller treats any error as
+        // stop, so a generated empty summary is safe here.
+        if summary_payload.trim().is_empty() {
+            return Err(SessionError::EmptyCompactionSummary);
+        }
         let start_pos = self.items.iter().position(|item| match item {
             SurfaceItem::Node(n) => n.id == start_node,
             SurfaceItem::Summary { start, .. } => *start == start_node,
