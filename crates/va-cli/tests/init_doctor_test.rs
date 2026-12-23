@@ -333,8 +333,7 @@ fn global_json_and_summary_bind_every_command() {
         let (code, stdout, stderr) = run_cli_full(&base, &args);
         assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
         assert!(
-            stdout.contains("\"status\": \"error\"")
-                || stdout.contains("\"status\":\"error\""),
+            stdout.contains("\"status\": \"error\"") || stdout.contains("\"status\":\"error\""),
             "{args:?} must refuse in JSON: {stdout} {stderr}"
         );
         assert!(!stdout.contains("OFFLINE MOCK"), "{args:?}: {stdout}");

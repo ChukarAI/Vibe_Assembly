@@ -4526,7 +4526,11 @@ fn run_session(root: &Path, command: &SessionCommand, global_json: bool) -> Exit
                         summary: summary.clone(),
                     });
                     if let Err(e) = session.commit() {
-                        return refuse(effective_json, 1, &format!("compaction not committed: {e}"));
+                        return refuse(
+                            effective_json,
+                            1,
+                            &format!("compaction not committed: {e}"),
+                        );
                     }
                     let jsonl = session.to_jsonl();
                     if let Err(e) = va_core::router::write_ai_text(
@@ -4535,7 +4539,11 @@ fn run_session(root: &Path, command: &SessionCommand, global_json: bool) -> Exit
                         &jsonl,
                         va_core::router::AI_SESSION_MAX_BYTES,
                     ) {
-                        return refuse(effective_json, 1, &format!("compaction not persisted: {e}"));
+                        return refuse(
+                            effective_json,
+                            1,
+                            &format!("compaction not persisted: {e}"),
+                        );
                     }
 
                     if effective_json {

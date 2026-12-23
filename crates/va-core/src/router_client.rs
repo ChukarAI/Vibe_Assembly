@@ -156,13 +156,15 @@ pub fn resolve_models_timeout_ms_from(
     match parsed {
         Some(n) => validate_models_timeout_ms(n).map_err(|_| {
             format!(
-                "invalid {MODELS_TIMEOUT_ENV} `{value}`: expected a timeout in milliseconds \
-                 {MIN_MODELS_TIMEOUT_MS}..={MAX_MODELS_TIMEOUT_MS} (default {DEFAULT_MODELS_TIMEOUT_MS})"
+                "invalid {MODELS_TIMEOUT_ENV} `{}`: expected a timeout in milliseconds \
+                 {MIN_MODELS_TIMEOUT_MS}..={MAX_MODELS_TIMEOUT_MS} (default {DEFAULT_MODELS_TIMEOUT_MS})",
+                redact_endpoint_value(value)
             )
         }),
         None => Err(format!(
-            "invalid {MODELS_TIMEOUT_ENV} `{value}`: expected a timeout in milliseconds \
-             {MIN_MODELS_TIMEOUT_MS}..={MAX_MODELS_TIMEOUT_MS} (default {DEFAULT_MODELS_TIMEOUT_MS})"
+            "invalid {MODELS_TIMEOUT_ENV} `{}`: expected a timeout in milliseconds \
+             {MIN_MODELS_TIMEOUT_MS}..={MAX_MODELS_TIMEOUT_MS} (default {DEFAULT_MODELS_TIMEOUT_MS})",
+            redact_endpoint_value(value)
         )),
     }
 }
@@ -807,19 +809,56 @@ pub fn visible_stream_text(raw: &str) -> String {
     out
 }
 
+/// Redact a credential-bearing value for display (ADR-339):
+/// userinfo before the last `@` in the authority, everything
+/// after a `?` or `#`, and control characters never reach the
+/// output, and the shown value is length-bounded so a long
+/// pasted secret in a numeric slot cannot ride out whole.
+/// Ordinary typos stay visible so they can be fixed. ADR-184
+/// redacted proxy userinfo only; the endpoint validators
+/// quoted the offending value verbatim, so the refusal leaked
+/// the very credential it refused into doctor output and logs.
+fn redact_endpoint_value(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect();
+    let (head, tail) = match cleaned.find(['?', '#']) {
+        Some(at) => (
+            cleaned[..at].to_string(),
+            format!("{}***", &cleaned[at..at + 1]),
+        ),
+        None => (cleaned, String::new()),
+    };
+    let authority_start = head.find("://").map(|at| at + 3).unwrap_or(0);
+    let authority_end = head[authority_start..]
+        .find('/')
+        .map(|at| authority_start + at)
+        .unwrap_or(head.len());
+    let shown = match head[authority_start..authority_end].rfind('@') {
+        Some(at) => format!(
+            "{}***@{}",
+            &head[..authority_start],
+            &head[authority_start + at + 1..]
+        ),
+        None => head,
+    };
+    let shown = format!("{shown}{tail}");
+    if shown.chars().count() > 64 {
+        let cut: String = shown.chars().take(64).collect();
+        format!("{cut}...")
+    } else {
+        shown
+    }
+}
+
 /// Redact URL userinfo from a proxy string for display
 /// (ADR-184): proxy env values commonly embed credentials
 /// (`http://user:pass@host`), and the assignment-offline
 /// detail quoting one verbatim leaked them into doctor/up
 /// output and any log capturing it.
 fn redact_proxy_url(value: &str) -> String {
-    if let Some(scheme_end) = value.find("://") {
-        let rest = &value[scheme_end + 3..];
-        if let Some(at) = rest.rfind('@') {
-            return format!("{}://***@{}", &value[..scheme_end], &rest[at + 1..]);
-        }
-    }
-    value.to_string()
+    redact_endpoint_value(value)
 }
 
 /// Discover active host proxies or local VPN tunnel ports.
@@ -3967,15 +4006,16 @@ pub fn resolve_router_endpoint_from(
 /// No userinfo, query, or fragment: credentials travel via
 /// `VIBE_ROUTER_TOKEN`/`VIBE_ROUTER_API_KEY`, never inside the URL.
 fn parse_router_url(url: &str) -> Result<RouterEndpoint, String> {
+    let shown = redact_endpoint_value(url);
     let invalid = |why: &str| -> String {
         format!(
-            "invalid VIBE_ROUTER_URL `{url}`: {why}; expected http://host[:port][/base-prefix] \
+            "invalid VIBE_ROUTER_URL `{shown}`: {why}; expected http://host[:port][/base-prefix] \
              (e.g. http://127.0.0.1:20130)"
         )
     };
     if url.starts_with("https://") {
         return Err(format!(
-            "invalid VIBE_ROUTER_URL `{url}`: https is not supported for the Router endpoint \
+            "invalid VIBE_ROUTER_URL `{shown}`: https is not supported for the Router endpoint \
              (the client speaks raw HTTP); point it at a local http gateway, or use \
              VIBE_ROUTER_HOST/VIBE_ROUTER_PORT"
         ));
@@ -4031,9 +4071,14 @@ fn parse_router_authority(authority: &str) -> Result<(String, u16), String> {
         };
         let port = match after.strip_prefix(':') {
             Some(p) => parse_router_port("VIBE_ROUTER_URL", p)
-                .map_err(|_| format!("invalid port `{p}`"))?,
+                .map_err(|_| format!("invalid port `{}`", redact_endpoint_value(p)))?,
             None if after.is_empty() => 80,
-            None => return Err(format!("unexpected `{after}` after [IPv6] host")),
+            None => {
+                return Err(format!(
+                    "unexpected `{}` after [IPv6] host",
+                    redact_endpoint_value(after)
+                ))
+            }
         };
         (format!("[{inside}]"), port)
     } else {
@@ -4041,13 +4086,13 @@ fn parse_router_authority(authority: &str) -> Result<(String, u16), String> {
             Some((host, p)) => (
                 host.to_string(),
                 parse_router_port("VIBE_ROUTER_URL", p)
-                    .map_err(|_| format!("invalid port `{p}`"))?,
+                    .map_err(|_| format!("invalid port `{}`", redact_endpoint_value(p)))?,
             ),
             None => (authority.to_string(), 80),
         }
     };
     let host = validate_router_host("VIBE_ROUTER_URL", &host)
-        .map_err(|_| format!("invalid host `{host}`"))?;
+        .map_err(|_| format!("invalid host `{}`", redact_endpoint_value(&host)))?;
     Ok((host, port))
 }
 
@@ -4056,7 +4101,8 @@ fn parse_router_authority(authority: &str) -> Result<(String, u16), String> {
 /// unbracketed `host:port` in the host slot (the port has its own
 /// variable). Bracketed IPv6 must parse as an IPv6 address.
 fn validate_router_host(var_name: &str, host: &str) -> Result<String, String> {
-    let invalid = |why: &str| -> String { format!("invalid {var_name} `{host}`: {why}") };
+    let shown = redact_endpoint_value(host);
+    let invalid = |why: &str| -> String { format!("invalid {var_name} `{shown}`: {why}") };
     if host.is_empty() {
         return Err(invalid("host is empty"));
     }
@@ -4093,7 +4139,8 @@ fn parse_router_port(var_name: &str, value: &str) -> Result<u16, String> {
     match parsed {
         Some(p) if (1..=65_535).contains(&p) => Ok(p as u16),
         _ => Err(format!(
-            "invalid {var_name} `{value}`: expected a port number 1..=65535"
+            "invalid {var_name} `{}`: expected a port number 1..=65535",
+            redact_endpoint_value(value)
         )),
     }
 }
@@ -4103,7 +4150,8 @@ fn parse_router_port(var_name: &str, value: &str) -> Result<u16, String> {
 fn validate_router_path(var_name: &str, path: &str) -> Result<String, String> {
     if !path.starts_with('/') {
         return Err(format!(
-            "invalid {var_name} `{path}`: path must start with `/`"
+            "invalid {var_name} `{}`: path must start with `/`",
+            redact_endpoint_value(path)
         ));
     }
     if path
@@ -4111,7 +4159,8 @@ fn validate_router_path(var_name: &str, path: &str) -> Result<String, String> {
         .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
     {
         return Err(format!(
-            "invalid {var_name} `{path}`: path must not contain whitespace, `?`, or `#`"
+            "invalid {var_name} `{}`: path must not contain whitespace, `?`, or `#`",
+            redact_endpoint_value(path)
         ));
     }
     Ok(path.to_string())
@@ -4265,8 +4314,12 @@ pub fn fetch_provider_models(
     auth: &RouterAuth,
     timeout_ms: u64,
 ) -> Result<Vec<GatewayModel>, String> {
-    let (host, port, prefix, tls) = parse_provider_base_url(base_url)
-        .ok_or_else(|| format!("malformed provider base URL: {base_url}"))?;
+    let (host, port, prefix, tls) = parse_provider_base_url(base_url).ok_or_else(|| {
+        format!(
+            "malformed provider base URL: {}",
+            redact_endpoint_value(base_url)
+        )
+    })?;
     let path = format!("{prefix}/models");
     let body = if tls {
         let response =
@@ -6175,6 +6228,74 @@ mod tests {
         // The https refusal explains itself rather than just failing.
         let err = resolve_from(&[("VIBE_ROUTER_URL", "https://example.com")]).unwrap_err();
         assert!(err.contains("https is not supported"), "{err}");
+    }
+
+    #[test]
+    fn router_endpoint_errors_never_echo_credentials() {
+        // Wave 254 hostile hunt: ADR-184 redacted proxy userinfo
+        // for display, but the endpoint validators quoted the
+        // offending value verbatim, so the refusal itself leaked
+        // the credential it was refusing into doctor --json,
+        // logs, and any captured output.
+        let secret = "s3cr3t-value-254";
+        let cases: &[(&[(&str, &str)], &str)] = &[
+            (
+                &[(
+                    "VIBE_ROUTER_URL",
+                    "http://user:s3cr3t-value-254@127.0.0.1:9",
+                )],
+                "VIBE_ROUTER_URL",
+            ),
+            (
+                &[(
+                    "VIBE_ROUTER_URL",
+                    "https://user:s3cr3t-value-254@127.0.0.1:9",
+                )],
+                "VIBE_ROUTER_URL",
+            ),
+            (
+                &[(
+                    "VIBE_ROUTER_URL",
+                    "http://127.0.0.1:9/v1?api_key=s3cr3t-value-254",
+                )],
+                "VIBE_ROUTER_URL",
+            ),
+            (
+                &[("VIBE_ROUTER_URL", "http://127.0.0.1:9/v1#s3cr3t-value-254")],
+                "VIBE_ROUTER_URL",
+            ),
+            (
+                &[("VIBE_ROUTER_HOST", "user:s3cr3t-value-254@127.0.0.1")],
+                "VIBE_ROUTER_HOST",
+            ),
+            (
+                &[("VIBE_ROUTER_CHAT_PATH", "/v1/chat?api_key=s3cr3t-value-254")],
+                "VIBE_ROUTER_CHAT_PATH",
+            ),
+        ];
+        for (vars, named) in cases {
+            let err = resolve_from(vars).unwrap_err();
+            assert!(err.contains(named), "{err}");
+            assert!(!err.contains(secret), "credential echoed: {err}");
+            assert!(!err.contains("user:"), "userinfo echoed: {err}");
+        }
+        // The provider base URL refusal is the same shape.
+        let err = fetch_provider_models(
+            "https://user:s3cr3t-value-254@127.0.0.1:9/v1?api_key=s3cr3t-value-254",
+            &RouterAuth::default(),
+            10,
+        )
+        .unwrap_err();
+        assert!(!err.contains(secret), "credential echoed: {err}");
+        // Proxy display cuts query credentials too, not only userinfo.
+        let shown = redact_proxy_url("http://127.0.0.1:7890/?token=s3cr3t-value-254");
+        assert!(!shown.contains(secret), "{shown}");
+        // Control characters never reach the terminal raw.
+        let err = resolve_from(&[("VIBE_ROUTER_HOST", "bad\u{1b}[2Jhost")]).unwrap_err();
+        assert!(!err.contains('\u{1b}'), "{err:?}");
+        // An ordinary typo is still shown so it can be fixed.
+        let err = resolve_from(&[("VIBE_ROUTER_URL", "http://127.0.0.1:notaport")]).unwrap_err();
+        assert!(err.contains("127.0.0.1"), "{err}");
     }
 
     // The models fetch reads its endpoint from the environment, so the
