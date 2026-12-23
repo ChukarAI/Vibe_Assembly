@@ -546,6 +546,99 @@ pub fn validate_message_shape(message: &ChatMessage) -> Result<(), String> {
     Ok(())
 }
 
+/// The header line create writes: the conversation with no
+/// messages, since messages land as their own lines.
+fn serialized_header_line(conversation: &Conversation) -> Result<String, String> {
+    let header = HeaderLine {
+        kind: "conversation".to_string(),
+        conversation: Conversation {
+            messages: Vec::new(),
+            ..conversation.clone()
+        },
+    };
+    serde_json::to_string(&header).map_err(|e| format!("cannot serialize conversation header: {e}"))
+}
+
+/// The message lines an append writes, judged the way the
+/// append judges them: shape first, then the per-message
+/// serialized cap. Shared by the append and the cap
+/// preflights so the two cannot drift (ADR-364).
+fn serialized_message_lines(messages: &[ChatMessage]) -> Result<Vec<String>, String> {
+    let mut lines = Vec::with_capacity(messages.len());
+    for message in messages {
+        validate_message_shape(message)?;
+        let line = MessageLine {
+            kind: "message".to_string(),
+            message: message.clone(),
+        };
+        let raw = serde_json::to_string(&line)
+            .map_err(|e| format!("cannot serialize chat message: {e}"))?;
+        if raw.len() > CONVERSATION_MESSAGE_MAX_BYTES + 4096 {
+            return Err(format!(
+                "serialized chat message is {} bytes, over the per-message cap; refusing to append",
+                raw.len()
+            ));
+        }
+        lines.push(raw);
+    }
+    Ok(lines)
+}
+
+/// Bytes the conversation file holds after appending `lines`
+/// to `existing`, counting the repair newline a file whose
+/// last line lost its newline needs (ADR-182).
+fn resulting_append_bytes(existing: &str, lines: &[String]) -> usize {
+    let repair = usize::from(!existing.is_empty() && !existing.ends_with('\n'));
+    let added: usize = lines.iter().map(|line| line.len() + 1).sum();
+    existing.len() + repair + added
+}
+
+/// Refuse a conversation whose serialized file (header plus
+/// every message line) passes the conversation cap
+/// (ADR-364): each message can fit the per-message cap
+/// while the thread together cannot land, and a sync bundle
+/// carrying such a chat used to parse clean, then fail
+/// mid-import after its header and earlier chats had landed.
+pub fn validate_conversation_fits_cap(conversation: &Conversation) -> Result<(), String> {
+    let header = serialized_header_line(conversation)?;
+    let lines = serialized_message_lines(&conversation.messages)?;
+    let resulting = header.len() + 1 + lines.iter().map(|line| line.len() + 1).sum::<usize>();
+    if resulting as u64 > CONVERSATION_MAX_BYTES {
+        return Err(format!(
+            "conversation {} serializes to {resulting} bytes, over the {CONVERSATION_MAX_BYTES}-byte cap; refusing",
+            conversation.id
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse an append whose result passes the conversation
+/// cap, before anything is written (ADR-364): a sync merge
+/// preflights every chat it would touch, so a merge that
+/// cannot land refuses whole instead of landing the chats
+/// sorted before it and then failing with no report.
+pub fn validate_append_fits_cap(
+    root: &Path,
+    id: &str,
+    messages: &[ChatMessage],
+) -> Result<(), String> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let lines = serialized_message_lines(messages)?;
+    let path = conversation_path(root, id)?;
+    refuse_symlinked_state_dirs(root)?;
+    let existing = read_conversation_file(&path)
+        .map_err(|e| format!("cannot append to conversation {id}: {e}"))?;
+    let resulting = resulting_append_bytes(&existing, &lines);
+    if resulting as u64 > CONVERSATION_MAX_BYTES {
+        return Err(format!(
+            "appending to conversation {id} would grow it to {resulting} bytes, over the {CONVERSATION_MAX_BYTES}-byte cap; start a new conversation instead of appending"
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a symlinked `.ai` or `.ai/chats` below the workspace
 /// root (ADR-210): following one reads conversation text from
 /// outside the workspace into prompts and sync exports, and
@@ -671,12 +764,7 @@ pub fn create_conversation(root: &Path, conversation: &Conversation) -> Result<P
     let dir = chats_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     refuse_symlinked_state_dirs(root)?;
-    let header = HeaderLine {
-        kind: "conversation".to_string(),
-        conversation: conversation.clone(),
-    };
-    let line = serde_json::to_string(&header)
-        .map_err(|e| format!("cannot serialize conversation header: {e}"))?;
+    let line = serialized_header_line(conversation)?;
     // create_new, not exists-then-write (ADR-182): two
     // creators racing the same id must not truncate the
     // winner's header and messages.
@@ -721,23 +809,7 @@ pub fn append_message(root: &Path, id: &str, message: &ChatMessage) -> Result<()
 /// One parse per batch keeps a bundle import linear in the
 /// conversation size instead of quadratic.
 pub fn append_messages(root: &Path, id: &str, messages: &[ChatMessage]) -> Result<(), String> {
-    let mut lines = Vec::with_capacity(messages.len());
-    for message in messages {
-        validate_message_shape(message)?;
-        let line = MessageLine {
-            kind: "message".to_string(),
-            message: message.clone(),
-        };
-        let raw = serde_json::to_string(&line)
-            .map_err(|e| format!("cannot serialize chat message: {e}"))?;
-        if raw.len() > CONVERSATION_MESSAGE_MAX_BYTES + 4096 {
-            return Err(format!(
-                "serialized chat message is {} bytes, over the per-message cap; refusing to append",
-                raw.len()
-            ));
-        }
-        lines.push(raw);
-    }
+    let lines = serialized_message_lines(messages)?;
     let path = conversation_path(root, id)?;
     refuse_symlinked_state_dirs(root)?;
     match std::fs::symlink_metadata(&path) {
@@ -778,8 +850,7 @@ pub fn append_messages(root: &Path, id: &str, messages: &[ChatMessage]) -> Resul
     // onto that line, corrupting both (ADR-182); the repair
     // byte counts toward the cap the result must stay under.
     let repair = usize::from(!existing.is_empty() && !existing.ends_with('\n'));
-    let added: usize = lines.iter().map(|line| line.len() + 1).sum();
-    let resulting = existing.len() + repair + added;
+    let resulting = resulting_append_bytes(&existing, &lines);
     if resulting as u64 > CONVERSATION_MAX_BYTES {
         return Err(format!(
             "appending to conversation {id} would grow it to {resulting} bytes, over the {CONVERSATION_MAX_BYTES}-byte cap; start a new conversation instead of appending"

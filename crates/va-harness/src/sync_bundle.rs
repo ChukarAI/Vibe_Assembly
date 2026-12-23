@@ -93,8 +93,8 @@ use crate::agent_runs::{
 };
 use crate::chat_store::{
     append_messages, chats_dir, create_conversation, list_conversations, load_conversation,
-    valid_conversation_id, validate_conversation_shape, ChatMessage, Conversation,
-    CONVERSATION_MAX_FILES,
+    valid_conversation_id, validate_append_fits_cap, validate_conversation_fits_cap,
+    validate_conversation_shape, ChatMessage, Conversation, CONVERSATION_MAX_FILES,
 };
 
 /// Bundle format identifier written in the header line.
@@ -1123,6 +1123,12 @@ fn parse_chat_payload(id: &str, payload: &Value) -> Result<Conversation, SyncErr
     // at parse time so a crafted bundle fails before any write
     // instead of mid-import at create/append.
     validate_conversation_shape(&conversation).map_err(|e| invalid(format!("{context}: {e}")))?;
+    // ADR-364: the whole thread must fit the conversation
+    // cap as serialized, not only message by message, or
+    // import created the header and failed at the append
+    // after earlier chats had landed.
+    validate_conversation_fits_cap(&conversation)
+        .map_err(|e| invalid(format!("{context}: {e}")))?;
     Ok(conversation)
 }
 
@@ -1578,6 +1584,55 @@ fn ancestor_is_symlink(root: &Path, rel: &str) -> bool {
     false
 }
 
+/// The turns a bundle chat would append to its local copy,
+/// and how many missing turns cannot append coherently.
+/// Count-aware exact match: each local message can absorb
+/// one identical incoming message. ADR-340: two diverged
+/// copies merge at the end of the local thread, so a missing
+/// turn stamped before the local last turn (or legacy-zero
+/// after one, or before the local header) cannot append
+/// without making the whole conversation unloadable. Those
+/// turns are a stated conflict, never silently appended
+/// into corruption and never silently dropped; the coherent
+/// rest still merges. Planned once, before any write, so
+/// the cap preflight judges exactly what the merge appends
+/// (ADR-364).
+fn plan_chat_merge(local: &Conversation, chat: &Conversation) -> (Vec<ChatMessage>, usize) {
+    let mut unmatched: Vec<&ChatMessage> = local.messages.iter().collect();
+    let mut missing: Vec<ChatMessage> = Vec::new();
+    for message in &chat.messages {
+        if let Some(position) = unmatched.iter().position(|candidate| *candidate == message) {
+            unmatched.remove(position);
+        } else {
+            missing.push(message.clone());
+        }
+    }
+    let mut last_stamped = local
+        .messages
+        .iter()
+        .map(|message| message.at_ms)
+        .rfind(|at_ms| *at_ms > 0);
+    let mut appendable: Vec<ChatMessage> = Vec::new();
+    let mut incoherent = 0usize;
+    for message in missing {
+        let coherent = if message.at_ms == 0 {
+            last_stamped.is_none()
+        } else {
+            (local.created_ms == 0 || message.at_ms >= local.created_ms)
+                && last_stamped.is_none_or(|last| message.at_ms >= last)
+        };
+        if coherent {
+            if message.at_ms > 0 {
+                last_stamped = Some(message.at_ms);
+            }
+            appendable.push(message);
+        } else {
+            incoherent += 1;
+        }
+    }
+    (appendable, incoherent)
+}
+
 /// Import one bundle into the workspace at `root`. The whole
 /// bundle verifies first (`parse_bundle`), and every local
 /// chat/run the bundle touches is loaded before the first
@@ -1614,6 +1669,24 @@ pub fn import_bundle(
             None
         };
         local_chats.insert(chat.id.clone(), local);
+    }
+    // ADR-364: every merge append is cap-judged before the
+    // first write. A local thread and a bundle chat can each
+    // fit the conversation cap alone while the merged thread
+    // cannot land; that used to fail at the append, after
+    // every chat sorted before it had already landed and
+    // with no report to state the partial import.
+    for chat in &bundle.chats {
+        if let Some(local) = &local_chats[&chat.id] {
+            let (appendable, _) = plan_chat_merge(local, chat);
+            validate_append_fits_cap(root, &chat.id, &appendable).map_err(|e| {
+                invalid(format!(
+                    "local conversation {} cannot merge the bundle turns: {e}. \
+                     Nothing was imported",
+                    chat.id
+                ))
+            })?;
+        }
     }
     let mut local_runs: BTreeMap<String, Option<String>> = BTreeMap::new();
     for run in &bundle.runs {
@@ -1690,51 +1763,7 @@ pub fn import_bundle(
                         ),
                     });
                 }
-                // Count-aware exact match: each local message
-                // can absorb one identical incoming message.
-                let mut unmatched: Vec<&ChatMessage> = local.messages.iter().collect();
-                let mut missing: Vec<ChatMessage> = Vec::new();
-                for message in &chat.messages {
-                    if let Some(position) =
-                        unmatched.iter().position(|candidate| *candidate == message)
-                    {
-                        unmatched.remove(position);
-                    } else {
-                        missing.push(message.clone());
-                    }
-                }
-                // ADR-340: two diverged copies merge at the
-                // end of the local thread, so a missing turn
-                // stamped before the local last turn (or
-                // legacy-zero after one, or before the local
-                // header) cannot append without making the
-                // whole conversation unloadable. Those turns
-                // are a stated conflict, never silently
-                // appended into corruption and never silently
-                // dropped; the coherent rest still merges.
-                let mut last_stamped = local
-                    .messages
-                    .iter()
-                    .map(|message| message.at_ms)
-                    .rfind(|at_ms| *at_ms > 0);
-                let mut appendable: Vec<ChatMessage> = Vec::new();
-                let mut incoherent = 0usize;
-                for message in missing {
-                    let coherent = if message.at_ms == 0 {
-                        last_stamped.is_none()
-                    } else {
-                        (local.created_ms == 0 || message.at_ms >= local.created_ms)
-                            && last_stamped.is_none_or(|last| message.at_ms >= last)
-                    };
-                    if coherent {
-                        if message.at_ms > 0 {
-                            last_stamped = Some(message.at_ms);
-                        }
-                        appendable.push(message);
-                    } else {
-                        incoherent += 1;
-                    }
-                }
+                let (appendable, incoherent) = plan_chat_merge(local, chat);
                 if incoherent > 0 {
                     report.conflicts.push(SyncConflict {
                         section: "chat".to_string(),
@@ -2803,5 +2832,112 @@ mod tests {
         assert_eq!(error.kind, "corrupt_bundle", "{error}");
         assert!(error.message.contains("duplicate"), "{error}");
         cleanup(&source);
+    }
+
+    #[test]
+    fn over_cap_chat_import_refuses_before_any_write() {
+        // ADR-364: a bundle chat whose messages each fit the
+        // per-message cap but together pass the conversation
+        // cap parsed and inspected clean, then import created
+        // its header, append refused at the cap, and every
+        // chat sorted before it had already landed: a partial
+        // import with no report. A merge whose missing turns
+        // push a local thread over the cap did the same to
+        // the chats before it. Both shapes now refuse whole
+        // before the first write.
+        let bundle_with = |chats: &[Conversation]| -> String {
+            let header = serde_json::json!({
+                "type": "sync_bundle_header",
+                "format": SYNC_BUNDLE_FORMAT,
+                "schema_version": SYNC_SCHEMA_VERSION,
+                "exported_at_ms": 42_000,
+                "origin": "crafted",
+                "includes_contents": false,
+                "counts": {"chats": chats.len(), "runs": 0, "manifest_files": 0},
+            });
+            let mut lines = vec![canonical_json(&header)];
+            for chat in chats {
+                let payload = chat_payload(chat).unwrap();
+                lines.push(canonical_json(&serde_json::json!({
+                    "type": "chat",
+                    "id": chat.id,
+                    "checksum": entry_checksum(&payload),
+                    "payload": payload,
+                })));
+            }
+            let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            let trailer = serde_json::json!({
+                "type": "sync_bundle_trailer",
+                "entry_count": chats.len(),
+                "bundle_checksum": format!("sha256:{}", sha256_hex(body.as_bytes())),
+            });
+            format!("{body}{}\n", canonical_json(&trailer))
+        };
+        let big_chat = |id: &str, fill: char, turns: usize, start_ms: u64| -> Conversation {
+            let mut chat = Conversation::new(id.to_string(), "Big".to_string(), None);
+            chat.created_ms = 1_000;
+            chat.messages = (0..turns)
+                .map(|index| {
+                    message(
+                        ChatRole::User,
+                        &fill.to_string().repeat(1_000_000),
+                        start_ms + index as u64,
+                    )
+                })
+                .collect();
+            chat
+        };
+        let mut good = Conversation::new("chat-a-good".to_string(), "Good".to_string(), None);
+        good.created_ms = 1_000;
+        good.messages = vec![message(ChatRole::User, "hi", 1_100)];
+
+        // New chat over the cap beside a good chat sorted
+        // before it: parse, inspect, and import all refuse,
+        // and the good chat never lands.
+        let target = temp_root("over_cap_dst");
+        let bundle = bundle_with(&[good.clone(), big_chat("chat-z-huge", 'a', 17, 1_100)]);
+        // Inspect shares the parse boundary, so it refuses
+        // the same bundle instead of verifying a chat that
+        // could never land.
+        assert!(inspect_bundle(&bundle).is_err());
+        let error = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap_err();
+        assert!(error.message.contains("cap"), "{}", error.message);
+        assert!(
+            list_conversations(&target).conversations.is_empty(),
+            "partial import landed"
+        );
+        assert!(!chats_dir(&target).join("chat-z-huge.jsonl").exists());
+
+        // Merge over the cap: each side fits alone, together
+        // they do not. The local thread stays byte-identical
+        // and the good chat in the same bundle never lands.
+        let local = big_chat("chat-merged", 'b', 9, 1_100);
+        let header = Conversation {
+            messages: Vec::new(),
+            ..local.clone()
+        };
+        create_conversation(&target, &header).unwrap();
+        append_messages(&target, "chat-merged", &local.messages).unwrap();
+        let local_path = chats_dir(&target).join("chat-merged.jsonl");
+        let before = std::fs::read(&local_path).unwrap();
+        let bundle = bundle_with(&[good.clone(), big_chat("chat-merged", 'c', 9, 2_100)]);
+        // Each side fits alone; the refusal below is the
+        // merge preflight, named by its nothing-imported
+        // statement, not the parse boundary.
+        let error = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap_err();
+        assert!(error.message.contains("cap"), "{}", error.message);
+        assert!(
+            error.message.contains("Nothing was imported"),
+            "{}",
+            error.message
+        );
+        assert_eq!(std::fs::read(&local_path).unwrap(), before);
+        assert!(!chats_dir(&target).join("chat-a-good.jsonl").exists());
+
+        // Survivor: the good chat alone imports as before.
+        let bundle = bundle_with(&[good]);
+        let report = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap();
+        assert_eq!(report.chats_added, 1);
+        cleanup(&target);
     }
 }
