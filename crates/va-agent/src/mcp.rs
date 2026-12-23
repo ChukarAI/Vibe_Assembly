@@ -5582,6 +5582,14 @@ mod tests {
         // chat_ask, and an empty credential beside a live call
         // became an empty bearer instead of refusing (the MCP
         // twin of ADR-347).
+        // ADR-361: the survivor cases below execute real
+        // offline-mock runs, which raise VIBE_ASSEMBLY_DEPTH
+        // in this shared test process, so this test takes the
+        // same run guard as every other run-executing test.
+        // Without it, a guarded test starting a run in
+        // parallel (or this test's own survivors) was refused
+        // spuriously as nested: the CI flake from wave 268.
+        let _guard = RUN_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let root = mcp_temp_root("offline-cred");
         let created = call_tool(
             &root,
@@ -6548,7 +6556,7 @@ mod tests {
                 {"role": "chat", "task": "summarize the approach"}
             ]}),
         );
-        assert_eq!(created["result"]["isError"], false);
+        assert_eq!(created["result"]["isError"], false, "created: {created}");
         let doc = tool_doc(&created);
         let plan_id = doc["plan_id"].as_str().unwrap().to_string();
         assert!(plan_id.starts_with("plan-"));
@@ -6558,7 +6566,7 @@ mod tests {
             "vibe_assembly_plan",
             json!({"action": "run", "plan_id": plan_id, "offline_mock": true, "role_models": {"boss": "external"}}),
         );
-        assert_eq!(run["result"]["isError"], false);
+        assert_eq!(run["result"]["isError"], false, "run: {run}");
         let doc = tool_doc(&run);
         assert_eq!(doc["status"], "awaiting_caller");
         assert_eq!(doc["steps"][0]["status"], "needs_caller");
@@ -6568,7 +6576,7 @@ mod tests {
             "vibe_assembly_plan",
             json!({"action": "step", "plan_id": plan_id, "status": "ok", "summary": "approach: minimal patch", "files_touched": ["plan.md"]}),
         );
-        assert_eq!(stepped["result"]["isError"], false);
+        assert_eq!(stepped["result"]["isError"], false, "stepped: {stepped}");
         let doc = tool_doc(&stepped);
         assert_eq!(doc["status"], "pending");
         assert_eq!(doc["steps"][0]["status"], "done");
@@ -6578,7 +6586,7 @@ mod tests {
             "vibe_assembly_plan",
             json!({"action": "run", "plan_id": plan_id, "offline_mock": true, "role_models": {"boss": "external"}}),
         );
-        assert_eq!(run2["result"]["isError"], false);
+        assert_eq!(run2["result"]["isError"], false, "run2: {run2}");
         let doc = tool_doc(&run2);
         assert_eq!(doc["status"], "done");
         assert_eq!(doc["steps"][1]["status"], "done");
