@@ -3265,3 +3265,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** ADR-310 judged `tools/call` params and left the other three methods dropping theirs: a stated `tools/list` pagination cursor received the first (only) catalog page as if it had bound, typo'd params keys vanished beside `initialize` and `ping`, and a mistyped `protocolVersion` negotiated as if honest.
 - **Decision:** `method_params_refusal` in va-agent mcp judges params before `initialize`, `ping`, or `tools/list` answers: unknown params fields, non-object params, a stated `cursor` (the catalog is one complete page), a non-string or empty `protocolVersion`, and non-object `capabilities`/`clientInfo`/`_meta` refuse -32602 with the id echoed and the fix named; absent or null params and any stated protocol version value bind as before.
 - **Consequence:** A stated MCP params field either binds or refuses by name on every method the server answers; nested keys inside `capabilities` and `clientInfo` stay open for protocol growth, notifications keep their silence, and unknown methods keep -32601.
+
+## [ADR-355] A stated selector beside a desktop preview binds or refuses
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 270, unreleased)
+- **Context:** The overlay demo already refused selectors it cannot bind, but the design previews did not: `--design-preview --root ws` launched with the root discarded (the glass preview shows the launch checkout), and `--lang`/`--model` dropped beside a preview and on the bare launch, which opens the shipped preview and receives the mode only.
+- **Decision:** `parse_desktop_args` in va-desktop refuses a root, `--lang`, or `--model` beside a design preview and `--lang`/`--model` on the bare launch, naming the workspace surface where the selector binds; the help text states the rule and the mode keeps binding on every preview.
+- **Consequence:** A stated desktop selector either binds on the surface that opens or refuses by name; environment selectors beside a preview are not refused, and no visual surface changed.

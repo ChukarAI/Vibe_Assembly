@@ -84,7 +84,9 @@ Options:
 Value options also accept --option=value. Use -- before a root path
 that starts with a dash. One surface flag at a time: design previews,
 --workbench, and --overlay-demo do not combine, and each option may
-be given once.";
+be given once. A design preview (and the bare launch, which opens
+the shipped preview) takes --mode only: a root, --lang, or --model
+beside it refuses; add a root or --workbench for the workspace.";
 
 fn option_value(
     args: &mut (impl Iterator<Item = std::ffi::OsString> + ?Sized),
@@ -274,6 +276,47 @@ fn parse_desktop_args(
             || parsed.model.is_some())
     {
         return Err("--overlay-demo takes no root, --mode, --lang, or --model".to_string());
+    }
+    // ADR-355: a design preview receives the mode only, so
+    // a stated root, --lang, or --model beside it dropped
+    // silently (the glass preview showed the launch
+    // checkout, never the stated root); the bare launch
+    // opens the shipped preview, so --lang and --model
+    // dropped there too. Refuse naming the workspace
+    // surface where the selector binds, as the overlay
+    // demo already refuses its unbindable selectors.
+    if parsed.sample.is_some() {
+        if parsed.start.is_some() {
+            return Err(
+                "a design preview takes no root and would ignore it; drop the root, or use --workbench <root> for the workspace surface"
+                    .to_string(),
+            );
+        }
+        if parsed.lang.is_some() {
+            return Err(
+                "--lang would be ignored beside a design preview (the preview takes --mode only); drop --lang, or use --workbench for the workspace surface"
+                    .to_string(),
+            );
+        }
+        if parsed.model.is_some() {
+            return Err(
+                "--model would be ignored beside a design preview (the preview takes --mode only); drop --model, or use --workbench for the workspace surface"
+                    .to_string(),
+            );
+        }
+    } else if !parsed.workbench && parsed.start.is_none() {
+        if parsed.lang.is_some() {
+            return Err(
+                "--lang would be ignored on the bare launch, which opens the design preview surface; add a root or --workbench to open the workspace, or drop --lang"
+                    .to_string(),
+            );
+        }
+        if parsed.model.is_some() {
+            return Err(
+                "--model would be ignored on the bare launch, which opens the design preview surface; add a root or --workbench to open the workspace, or drop --model"
+                    .to_string(),
+            );
+        }
     }
     Ok(DesktopAction::Launch(parsed))
 }
@@ -593,7 +636,12 @@ mod tests {
         assert_eq!(parsed.start.as_deref(), Some(Path::new("workspace")));
         assert!(!parsed.workbench);
 
+        // ADR-355: selectors bind on the workspace surface;
+        // beside the bare preview launch --lang/--model now
+        // refuse instead of dropping (see
+        // desktop_preview_selectors_bind_or_refuse).
         let Ok(DesktopAction::Launch(parsed)) = parse_desktop_args(args(&[
+            "--workbench",
             "--mode",
             "debug",
             "--lang",
@@ -617,6 +665,52 @@ mod tests {
         assert!(parsed.overlay_demo);
         assert!(!parsed.workbench);
         assert!(parsed.start.is_none());
+    }
+
+    #[test]
+    fn desktop_preview_selectors_bind_or_refuse() {
+        // ADR-355: a design preview receives the mode only;
+        // a stated root, --lang, or --model beside it (or
+        // beside the bare launch, which opens the shipped
+        // preview) used to drop silently, and the glass
+        // preview showed the launch checkout instead of the
+        // stated root. The overlay demo already refused its
+        // unbindable selectors; the previews now match.
+        for bad in [
+            vec!["--design-preview", "--root", "ws"],
+            vec!["--design-preview-glass", "ws"],
+            vec!["--design-preview-friendly", "--lang", "ts"],
+            vec!["--design-preview-studio", "--model", "daily-free"],
+            vec!["--lang", "ts"],
+            vec!["--model", "daily-free"],
+            vec!["--mode", "chat", "--lang=ts"],
+        ] {
+            let err = match parse_desktop_args(args(&bad)) {
+                Err(err) => err,
+                Ok(action) => panic!("{bad:?} must refuse, got {action:?}"),
+            };
+            assert!(
+                err.contains("preview"),
+                "{bad:?} refusal must name the preview surface: {err}"
+            );
+        }
+        // Survivors: the mode binds on every preview, and
+        // root/lang/model bind on the workspace surfaces.
+        for good in [
+            vec!["--design-preview-glass", "--mode", "chat"],
+            vec!["--mode", "chat"],
+            vec!["--workbench", "--lang", "ts", "--model", "daily-free"],
+            vec!["ws", "--lang", "ts", "--model", "daily-free"],
+            vec![],
+        ] {
+            assert!(
+                matches!(
+                    parse_desktop_args(args(&good)),
+                    Ok(DesktopAction::Launch(_))
+                ),
+                "{good:?} must launch"
+            );
+        }
     }
 
     #[test]
@@ -663,9 +757,12 @@ mod tests {
             );
         }
         // --option=value and -- separator forms launch.
-        let Ok(DesktopAction::Launch(parsed)) =
-            parse_desktop_args(args(&["--mode=chat", "--lang=ts", "--model=daily-free"]))
-        else {
+        let Ok(DesktopAction::Launch(parsed)) = parse_desktop_args(args(&[
+            "--workbench",
+            "--mode=chat",
+            "--lang=ts",
+            "--model=daily-free",
+        ])) else {
             panic!("equals form must launch");
         };
         assert_eq!(parsed.mode, Some(ExecutionMode::Chat));
