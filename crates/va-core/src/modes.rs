@@ -442,9 +442,10 @@ impl LanguageLens {
     /// Per-lens table:
     /// - Rust: `cargo test` — every Cargo project has it.
     /// - Go: `go test ./...` — the standard recursive runner.
-    /// - Python: `pytest -q` when the project signals pytest
-    ///   (`pytest.ini`, `conftest.py`, or `pyproject.toml` /
-    ///   `setup.cfg` mentioning pytest), else `python -m unittest`
+    /// - Python: `pytest -q` when the project declares pytest
+    ///   (`pytest.ini`, `conftest.py`, or a declared signal in
+    ///   `pyproject.toml` / `setup.cfg` / `requirements.txt`,
+    ///   ADR-327), else `python -m unittest`
     ///   — the stdlib runner, always installed, exits 0 on an
     ///   empty suite, so a test-less project still gates on
     ///   `compileall` alone. It only collects `TestCase` classes,
@@ -489,24 +490,542 @@ impl LanguageLens {
     }
 
     /// Whether a Python workspace signals pytest as its test
-    /// runner: a pytest config file, a `conftest.py`, or a
-    /// packaging manifest that names pytest.
+    /// runner (ADR-327): a pytest config file, a `conftest.py`,
+    /// or a packaging manifest that declares pytest. A mention
+    /// declares nothing: a comment, a description, a keyword, or
+    /// a lookalike package name (`my-pytest`, `pytestx`) in
+    /// `pyproject.toml` / `setup.cfg` used to choose the pytest
+    /// gate for a unittest project by substring, while a
+    /// capitalised `PyTest` dependency and a `requirements.txt`
+    /// declaration were missed and plain-function tests were
+    /// silently skipped by the unittest gate. The manifests are
+    /// read as written: a `[tool.pytest]` table or `[tool:pytest]`
+    /// section, or a dependency declaration naming pytest (or a
+    /// `pytest-*` plugin, which installs the runner) in a
+    /// dependency context, with the package name normalised the
+    /// way packaging tools normalise it.
     fn python_uses_pytest(root: &Path) -> bool {
-        if root.join("pytest.ini").exists() || root.join("conftest.py").exists() {
+        if root.join("pytest.ini").is_file() || root.join("conftest.py").is_file() {
             return true;
         }
-        for manifest in ["pyproject.toml", "setup.cfg"] {
+        for (manifest, declares) in [
+            (
+                "pyproject.toml",
+                Self::pyproject_declares_pytest as fn(&str) -> bool,
+            ),
+            ("setup.cfg", Self::setup_cfg_declares_pytest),
+            ("requirements.txt", Self::requirements_declares_pytest),
+        ] {
             if let Ok(body) = crate::router::read_workspace_text(
                 root,
                 std::path::Path::new(manifest),
                 1024 * 1024,
             ) {
-                if body.contains("pytest") {
+                if declares(&body) {
                     return true;
                 }
             }
         }
         false
+    }
+
+    /// Whether one requirement string names pytest or a
+    /// `pytest-*` plugin: the package name is the leading token
+    /// (before extras, a version spec, a direct reference, or a
+    /// marker), normalised to lowercase with `_` and `.` folded
+    /// to `-`. An editable or URL requirement names its package
+    /// in the `egg=` fragment.
+    fn requirement_declares_pytest(requirement: &str) -> bool {
+        let requirement = requirement.trim();
+        let first_word = requirement.split_whitespace().next().unwrap_or("");
+        let name = if requirement.starts_with('-') || first_word.contains("://") {
+            match requirement.split("egg=").nth(1) {
+                Some(rest) => rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    .collect::<String>(),
+                None => return false,
+            }
+        } else {
+            requirement
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .collect::<String>()
+        };
+        let normalized: String = name
+            .chars()
+            .map(|c| match c {
+                '_' | '.' => '-',
+                c => c.to_ascii_lowercase(),
+            })
+            .collect();
+        normalized == "pytest" || normalized.starts_with("pytest-")
+    }
+
+    /// Whether a `requirements.txt` body declares pytest: one
+    /// requirement per line, comments and options declare
+    /// nothing, and a `-r` include is not followed.
+    fn requirements_declares_pytest(body: &str) -> bool {
+        let mut logical = String::new();
+        for line in body.lines() {
+            let line = line.trim_end();
+            if let Some(head) = line.strip_suffix('\\') {
+                logical.push_str(head);
+                continue;
+            }
+            logical.push_str(line);
+            let text = match logical.find(" #") {
+                Some(at) => &logical[..at],
+                None => logical.as_str(),
+            };
+            let text = text.trim();
+            if !text.is_empty() && !text.starts_with('#') && Self::requirement_declares_pytest(text)
+            {
+                return true;
+            }
+            logical.clear();
+        }
+        false
+    }
+
+    /// Whether a `setup.cfg` body declares pytest: a
+    /// `[tool:pytest]` section, or a requirement naming pytest
+    /// under `[options]` `install_requires` / `tests_require`
+    /// or any `[options.extras_require]` extra. Indented lines
+    /// continue the value above them, so a `long_description`
+    /// quoting a pytest section declares nothing.
+    fn setup_cfg_declares_pytest(body: &str) -> bool {
+        let mut section = String::new();
+        let mut collecting = false;
+        for line in body.lines() {
+            if line.starts_with('[') {
+                if let Some(end) = line.find(']') {
+                    section = line[1..end].trim().to_ascii_lowercase();
+                    collecting = false;
+                    if section == "tool:pytest" {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if line.starts_with(char::is_whitespace) {
+                if collecting && Self::requirement_declares_pytest(trimmed) {
+                    return true;
+                }
+                continue;
+            }
+            let Some(at) = line.find(['=', ':']) else {
+                collecting = false;
+                continue;
+            };
+            let key = line[..at].trim().to_ascii_lowercase();
+            collecting = (section == "options"
+                && (key == "install_requires" || key == "tests_require"))
+                || section == "options.extras_require";
+            if collecting && Self::requirement_declares_pytest(line[at + 1..].trim()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a `pyproject.toml` body declares pytest: a
+    /// `[tool.pytest]` table (or the dotted / inline spelling of
+    /// the same path), or a dependency declaration naming pytest
+    /// in a dependency context. Statements are split as TOML
+    /// reads them, so a comment, a description string quoting a
+    /// table header, a keyword, and a build-system requirement
+    /// declare nothing.
+    fn pyproject_declares_pytest(body: &str) -> bool {
+        let mut table: Vec<String> = Vec::new();
+        for statement in Self::toml_statements(body) {
+            let statement = statement.trim();
+            if statement.is_empty() {
+                continue;
+            }
+            let header = if statement.starts_with("[[") && statement.ends_with("]]") {
+                Some(&statement[2..statement.len() - 2])
+            } else if statement.starts_with('[') && statement.ends_with(']') {
+                Some(&statement[1..statement.len() - 1])
+            } else {
+                None
+            };
+            if let Some(header) = header {
+                match Self::toml_key_path(header) {
+                    Some(path) => {
+                        if path.len() >= 2 && path[0] == "tool" && path[1] == "pytest" {
+                            return true;
+                        }
+                        table = path;
+                    }
+                    None => table.clear(),
+                }
+                continue;
+            }
+            let Some((key, value)) = Self::toml_key_value(statement) else {
+                continue;
+            };
+            let mut path = table.clone();
+            path.extend(key);
+            if Self::toml_value_declares_pytest(&path, value) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the TOML value at one full key path declares
+    /// pytest. Inline tables recurse with the path extended, so
+    /// `project = {dependencies = ["pytest"]}` and
+    /// `tool = {pytest = {...}}` read exactly like their table
+    /// spellings.
+    fn toml_value_declares_pytest(path: &[String], value: &str) -> bool {
+        let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+        if segments.len() >= 2 && segments[0] == "tool" && segments[1] == "pytest" {
+            return true;
+        }
+        // Poetry names the package as the key itself.
+        let poetry_key = match segments.as_slice() {
+            ["tool", "poetry", "dependencies", name]
+            | ["tool", "poetry", "dev-dependencies", name]
+            | ["tool", "poetry", "group", _, "dependencies", name] => Some(*name),
+            _ => None,
+        };
+        if let Some(name) = poetry_key {
+            return Self::requirement_declares_pytest(name);
+        }
+        let value = value.trim();
+        if value.starts_with('{') {
+            if let Some(entries) = Self::toml_inline_table_entries(value) {
+                return entries.iter().any(|(key, entry_value)| {
+                    let mut entry_path = path.to_vec();
+                    entry_path.extend(key.iter().cloned());
+                    Self::toml_value_declares_pytest(&entry_path, entry_value)
+                });
+            }
+            return false;
+        }
+        let dependency_array = matches!(
+            segments.as_slice(),
+            ["project", "dependencies"]
+                | ["project", "optional-dependencies", ..]
+                | ["dependency-groups", ..]
+                | ["tool", "uv", "dev-dependencies"]
+        );
+        dependency_array
+            && Self::toml_array_strings(value)
+                .iter()
+                .any(|item| Self::requirement_declares_pytest(item))
+    }
+
+    /// Split a TOML body into statements: comments come off,
+    /// strings (including multiline strings quoting a table
+    /// header) stay content, and a statement ends at a newline
+    /// outside every array and inline table.
+    fn toml_statements(body: &str) -> Vec<String> {
+        #[derive(PartialEq)]
+        enum State {
+            Normal,
+            Basic,
+            Literal,
+            MultiBasic,
+            MultiLiteral,
+            Comment,
+        }
+        let chars: Vec<char> = body.chars().collect();
+        let mut statements = Vec::new();
+        let mut current = String::new();
+        let mut state = State::Normal;
+        let mut depth = 0i32;
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            match state {
+                State::Comment => {
+                    if c == '\n' {
+                        state = State::Normal;
+                        if depth <= 0 {
+                            statements.push(std::mem::take(&mut current));
+                        } else {
+                            current.push(c);
+                        }
+                    }
+                }
+                State::Basic => {
+                    current.push(c);
+                    if c == '\\' && i + 1 < chars.len() {
+                        current.push(chars[i + 1]);
+                        i += 1;
+                    } else if c == '"' || c == '\n' {
+                        state = State::Normal;
+                    }
+                }
+                State::Literal => {
+                    current.push(c);
+                    if c == '\'' || c == '\n' {
+                        state = State::Normal;
+                    }
+                }
+                State::MultiBasic | State::MultiLiteral => {
+                    let quote = if state == State::MultiBasic {
+                        '"'
+                    } else {
+                        '\''
+                    };
+                    if state == State::MultiBasic && c == '\\' && i + 1 < chars.len() {
+                        current.push(c);
+                        current.push(chars[i + 1]);
+                        i += 1;
+                    } else if c == quote
+                        && chars.get(i + 1) == Some(&quote)
+                        && chars.get(i + 2) == Some(&quote)
+                    {
+                        current.push(quote);
+                        current.push(quote);
+                        current.push(quote);
+                        i += 2;
+                        state = State::Normal;
+                    } else {
+                        current.push(c);
+                    }
+                }
+                State::Normal => {
+                    if c == '#' {
+                        state = State::Comment;
+                    } else if c == '"' || c == '\'' {
+                        let triple = chars.get(i + 1) == Some(&c) && chars.get(i + 2) == Some(&c);
+                        if triple {
+                            current.push(c);
+                            current.push(c);
+                            current.push(c);
+                            i += 2;
+                            state = if c == '"' {
+                                State::MultiBasic
+                            } else {
+                                State::MultiLiteral
+                            };
+                        } else {
+                            current.push(c);
+                            state = if c == '"' {
+                                State::Basic
+                            } else {
+                                State::Literal
+                            };
+                        }
+                    } else if c == '\n' && depth <= 0 {
+                        statements.push(std::mem::take(&mut current));
+                    } else {
+                        if c == '[' || c == '{' {
+                            depth += 1;
+                        } else if c == ']' || c == '}' {
+                            depth -= 1;
+                        }
+                        current.push(c);
+                    }
+                }
+            }
+            i += 1;
+        }
+        if !current.trim().is_empty() {
+            statements.push(current);
+        }
+        statements
+    }
+
+    /// Decode the TOML string starting at `start` in `chars`,
+    /// returning its content and the index just past it.
+    fn toml_string(chars: &[char], start: usize) -> Option<(String, usize)> {
+        let quote = *chars.get(start)?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let triple = chars.get(start + 1) == Some(&quote) && chars.get(start + 2) == Some(&quote);
+        let mut out = String::new();
+        let mut i = if triple { start + 3 } else { start + 1 };
+        while i < chars.len() {
+            let c = chars[i];
+            if triple {
+                if c == quote
+                    && chars.get(i + 1) == Some(&quote)
+                    && chars.get(i + 2) == Some(&quote)
+                {
+                    return Some((out, i + 3));
+                }
+            } else if c == quote {
+                return Some((out, i + 1));
+            } else if c == '\n' {
+                return None;
+            }
+            if quote == '"' && c == '\\' {
+                let next = *chars.get(i + 1)?;
+                match next {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'u' | 'U' => {
+                        let digits = if next == 'u' { 4 } else { 8 };
+                        let hex: String = chars.iter().skip(i + 2).take(digits).collect();
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                        i += 2 + digits;
+                        continue;
+                    }
+                    other => out.push(other),
+                }
+                i += 2;
+                continue;
+            }
+            out.push(c);
+            i += 1;
+        }
+        None
+    }
+
+    /// Parse a dotted TOML key into its segments. A quoted
+    /// segment is one segment even when it carries a dot, so
+    /// `["tool.pytest"]` is never the `[tool.pytest]` table.
+    fn toml_key_path(text: &str) -> Option<Vec<String>> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut segments = Vec::new();
+        let mut i = 0;
+        loop {
+            while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+                i += 1;
+            }
+            match chars.get(i) {
+                Some('"') | Some('\'') => {
+                    let (segment, next) = Self::toml_string(&chars, i)?;
+                    segments.push(segment);
+                    i = next;
+                }
+                Some(_) => {
+                    let start = i;
+                    while chars
+                        .get(i)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    {
+                        i += 1;
+                    }
+                    if i == start {
+                        return None;
+                    }
+                    segments.push(chars[start..i].iter().collect());
+                }
+                None => return None,
+            }
+            while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+                i += 1;
+            }
+            match chars.get(i) {
+                None => return Some(segments),
+                Some('.') => i += 1,
+                Some(_) => return None,
+            }
+        }
+    }
+
+    /// Split one TOML statement into its dotted key and value
+    /// at the first top-level `=`.
+    fn toml_key_value(statement: &str) -> Option<(Vec<String>, &str)> {
+        let chars: Vec<char> = statement.chars().collect();
+        let mut depth = 0i32;
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '"' | '\'' => {
+                    let (_, next) = Self::toml_string(&chars, i)?;
+                    i = next;
+                    continue;
+                }
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth -= 1,
+                '=' if depth == 0 => {
+                    let key: String = chars[..i].iter().collect();
+                    let byte_at = statement.char_indices().nth(i).map(|(at, _)| at)?;
+                    return Some((Self::toml_key_path(&key)?, statement[byte_at + 1..].trim()));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The entries of a TOML inline table value, split at
+    /// top-level commas.
+    fn toml_inline_table_entries(value: &str) -> Option<Vec<(Vec<String>, String)>> {
+        let inner = value.trim().strip_prefix('{')?.strip_suffix('}')?;
+        let chars: Vec<char> = inner.chars().collect();
+        let mut parts: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut depth = 0i32;
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '"' | '\'' => {
+                    let (_, next) = Self::toml_string(&chars, i)?;
+                    current.extend(&chars[i..next]);
+                    i = next;
+                    continue;
+                }
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(std::mem::take(&mut current));
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            current.push(chars[i]);
+            i += 1;
+        }
+        if !current.trim().is_empty() {
+            parts.push(current);
+        }
+        let mut entries = Vec::new();
+        for part in parts {
+            let (key, entry_value) = Self::toml_key_value(part.trim())?;
+            entries.push((key, entry_value.to_string()));
+        }
+        Some(entries)
+    }
+
+    /// The strings stated directly in a TOML array value.
+    /// Strings nested in an inline table inside the array (a
+    /// dependency-group `include-group`) are not requirements.
+    fn toml_array_strings(value: &str) -> Vec<String> {
+        let chars: Vec<char> = value.chars().collect();
+        let mut strings = Vec::new();
+        let mut stack: Vec<char> = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '"' | '\'' => match Self::toml_string(&chars, i) {
+                    Some((text, next)) => {
+                        if stack.last() == Some(&'[') {
+                            strings.push(text);
+                        }
+                        i = next;
+                        continue;
+                    }
+                    None => break,
+                },
+                '[' | '{' => stack.push(chars[i]),
+                ']' | '}' => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        strings
     }
 
     /// Whether any `scripts.test` copy in this manifest is a
@@ -1248,6 +1767,65 @@ mod tests {
             r#"{"description":"\"scripts\":{\"test\":\"jest\"}"}"#,
         ] {
             assert_eq!(probe(manifest), None, "gate invented for {manifest}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn python_pytest_gate_binds_declared_signals_not_mentions() {
+        // ADR-327: python_uses_pytest read a `pytest` substring
+        // anywhere in pyproject.toml / setup.cfg, so a comment, a
+        // description, a keyword, or a lookalike package name
+        // chose the pytest gate for a unittest project, while a
+        // capitalised PyTest dependency and a requirements.txt
+        // declaration were missed and plain-function tests were
+        // silently skipped by the unittest gate.
+        let dir =
+            std::env::temp_dir().join(format!("va_lens_pytest_signal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let probe = |file: &str, body: &str| {
+            for name in ["pyproject.toml", "setup.cfg", "requirements.txt"] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+            std::fs::write(dir.join(file), body).unwrap();
+            LanguageLens::Python.test_command(&dir)
+        };
+        let unittest = Some("python -m unittest".to_string());
+        let pytest = Some("pytest -q".to_string());
+        // Mentions and lookalikes declare nothing.
+        for (file, body) in [
+            ("pyproject.toml", "# we do not use pytest here\n[project]\nname = \"x\"\n"),
+            ("pyproject.toml", "[project]\nname = \"pytest-helper\"\ndescription = \"a pytest alternative\"\nkeywords = [\"pytest\"]\n"),
+            ("pyproject.toml", "[project]\nname = \"x\"\ndescription = \"\"\"\n[tool.pytest.ini_options]\n\"\"\"\n"),
+            ("pyproject.toml", "[project]\nname = \"x\"\ndependencies = [\"my-pytest\", \"pytestx\", \"notpytest\"]\n"),
+            ("pyproject.toml", "[build-system]\nrequires = [\"pytest\"]\n"),
+            ("setup.cfg", "[metadata]\nname = x\ndescription = pytest alternative\n"),
+            ("setup.cfg", "[metadata]\nname = x\nlong_description =\n    [tool:pytest]\n    testpaths = tests\n"),
+            ("requirements.txt", "# pytest goes here one day\nrequests\n"),
+            ("requirements.txt", "my-pytest\npytestx\n"),
+        ] {
+            assert_eq!(probe(file, body), unittest, "mention claimed the gate: {file} {body:?}");
+        }
+        // Declared signals keep the pytest gate, in every honest
+        // spelling a packaging manifest uses.
+        for (file, body) in [
+            ("pyproject.toml", "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"),
+            ("pyproject.toml", "[tool.\"pytest\".ini_options]\ntestpaths = [\"tests\"]\n"),
+            ("pyproject.toml", "[project]\nname = \"x\"\ndependencies = [\n    \"PyTest>=8\", # the runner\n]\n"),
+            ("pyproject.toml", "[project.optional-dependencies]\ntest = [\"pytest[testing]\"]\n"),
+            ("pyproject.toml", "[dependency-groups]\ndev = [{include-group = \"lint\"}, \"pytest-cov\"]\n"),
+            ("pyproject.toml", "[tool.poetry.dependencies]\npython = \"^3.11\"\npytest = \"^8\"\n"),
+            ("pyproject.toml", "[tool.poetry.group.dev.dependencies]\npytest = \"^8\"\n"),
+            ("pyproject.toml", "project = {name = \"x\", dependencies = [\"pytest @ https://example.invalid/pytest.whl\"]}\n"),
+            ("pyproject.toml", "[tool.uv]\ndev-dependencies = [\"pytest\"]\n"),
+            ("setup.cfg", "[tool:pytest]\ntestpaths = tests\n"),
+            ("setup.cfg", "[options]\ninstall_requires =\n    requests\n    pytest>=8\n"),
+            ("setup.cfg", "[options.extras_require]\ntest =\n    pytest\n"),
+            ("requirements.txt", "requests\nPyTest>=8\n"),
+            ("requirements.txt", "-e git+https://example.invalid/repo#egg=pytest\n"),
+        ] {
+            assert_eq!(probe(file, body), pytest, "declared signal missed: {file} {body:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

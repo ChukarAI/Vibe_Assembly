@@ -3073,3 +3073,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** `error_kind_for` matched substrings anywhere in the rendered engine error, so a plain abort mentioning a budget, a deadline, a cancellation, a scope denial, or an external role claimed that kind, gating auto-resume and driving next-action advice from model-written or quoted text.
 - **Decision:** The kind is a pure match on the typed `EngineError` variant; the external-role refusal is a typed `RoleExternal` variant with the same rendered message, and a read-only mode refusal states `scope_denied` beside its stop reason.
 - **Consequence:** Mentioned kinds stay the generic `error` kind and honest typed failures keep theirs; records written before this wave keep their stored kind, and the unclassified-abort auto-resume text classifier is unchanged.
+
+## [ADR-327] A Python pytest gate binds a declared signal, not a mention
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 242, unreleased)
+- **Context:** `python_uses_pytest` read a `pytest` substring anywhere in `pyproject.toml` or `setup.cfg`, so comments, descriptions, keywords, quoted table headers, lookalike package names, and build-system requirements chose the pytest gate, while a capitalised `PyTest` dependency and a `requirements.txt` declaration were missed and plain-function tests were silently skipped.
+- **Decision:** The manifests are read as written: a `[tool.pytest]` table or `[tool:pytest]` section in any honest spelling, or a dependency declaration naming pytest or a `pytest-*` plugin in a dependency context across `pyproject.toml`, `setup.cfg`, and `requirements.txt`, with package names normalised as packaging tools normalise them.
+- **Consequence:** Mentions keep the unittest gate and declared signals keep the pytest gate; a requirements include is not followed and a bare URL without an egg fragment declares nothing.
