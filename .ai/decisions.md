@@ -3258,3 +3258,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** ADR-351 left offline_mock beside Router credentials uncensused: run_task, plan run/preview, and chat_ask over MCP, and agent run, plan-preview, and plan-run on the CLI, all discarded a stated credential at success because the offline mock never calls the Router, and an empty MCP credential beside a live call became an empty bearer.
 - **Decision:** The two credential boundaries (`router_auth_from_flags` for the CLI, `mcp_router_auth` for MCP) refuse a stated credential beside offline_mock naming the flag or argument and the mode, never echoing the value; MCP empty credentials refuse -32602; chat_ask resolves auth before creating or appending a conversation.
 - **Consequence:** A stated credential either binds on a call that can use it or refuses by name; dry-run and plan-preview credential parity without offline_mock stands, and role overrides beside offline_mock still bind.
+
+## [ADR-354] Params beside initialize, ping, and tools/list bind or refuse
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 269, unreleased)
+- **Context:** ADR-310 judged `tools/call` params and left the other three methods dropping theirs: a stated `tools/list` pagination cursor received the first (only) catalog page as if it had bound, typo'd params keys vanished beside `initialize` and `ping`, and a mistyped `protocolVersion` negotiated as if honest.
+- **Decision:** `method_params_refusal` in va-agent mcp judges params before `initialize`, `ping`, or `tools/list` answers: unknown params fields, non-object params, a stated `cursor` (the catalog is one complete page), a non-string or empty `protocolVersion`, and non-object `capabilities`/`clientInfo`/`_meta` refuse -32602 with the id echoed and the fix named; absent or null params and any stated protocol version value bind as before.
+- **Consequence:** A stated MCP params field either binds or refuses by name on every method the server answers; nested keys inside `capabilities` and `clientInfo` stay open for protocol growth, notifications keep their silence, and unknown methods keep -32601.

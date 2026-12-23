@@ -1596,6 +1596,15 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
         }
     };
 
+    // ADR-354: params beside the three parameter-light
+    // methods bind or refuse before any of them answers;
+    // `tools/call` params already refuse in
+    // `tools_call_params`, and an unknown method keeps its
+    // method-not-found answer whatever it states.
+    if let Some(message) = method_params_refusal(&req.method, req.params.as_ref()) {
+        return frame_error(id, -32602, message);
+    }
+
     let result = match req.method.as_str() {
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
@@ -1638,6 +1647,91 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
     };
 
     serde_json::to_string(&resp).ok()
+}
+
+/// ADR-354: params beside `initialize`, `ping`, and
+/// `tools/list` bind or refuse. ADR-310 judged `tools/call`
+/// params and left these three dropping theirs: a stated
+/// pagination cursor received the first (only) catalog page
+/// as if it had bound, a typo'd params key vanished, and a
+/// mistyped `protocolVersion` negotiated as if honest.
+/// Absent or null params count as omitted; `_meta` rides as
+/// the MCP extension point but must be an object. A stated
+/// protocol version of any value still negotiates (the
+/// server answers with the version it speaks); only a
+/// version that is not a non-empty string refuses. Nested
+/// keys inside `capabilities` and `clientInfo` stay open:
+/// both objects grow fields across protocol revisions.
+fn method_params_refusal(method: &str, params: Option<&Value>) -> Option<String> {
+    let allowed: &[&str] = match method {
+        "initialize" => &["protocolVersion", "capabilities", "clientInfo", "_meta"],
+        "ping" => &["_meta"],
+        "tools/list" => &["cursor", "_meta"],
+        _ => return None,
+    };
+    let params = match params {
+        None | Some(Value::Null) => return None,
+        Some(params) => params,
+    };
+    let Some(params) = params.as_object() else {
+        return Some(format!(
+            "{method} params must be an object; state only {}",
+            allowed.join(", ")
+        ));
+    };
+    for key in params.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Some(format!(
+                "unknown {method} params field `{key}`; state only {}",
+                allowed.join(", ")
+            ));
+        }
+    }
+    if let Some(meta) = params.get("_meta") {
+        if !meta.is_object() {
+            return Some(format!("{method} params `_meta` must be an object"));
+        }
+    }
+    match method {
+        "tools/list" => {
+            if params.contains_key("cursor") {
+                return Some(
+                    "tools/list `cursor` would be ignored: the catalog is one complete page with no pagination; drop `cursor`"
+                        .to_string(),
+                );
+            }
+        }
+        "initialize" => {
+            if let Some(version) = params.get("protocolVersion") {
+                if version.as_str().is_none_or(|v| v.trim().is_empty()) {
+                    return Some(
+                        "initialize params `protocolVersion` must be a non-empty string naming the protocol version the client speaks"
+                            .to_string(),
+                    );
+                }
+            }
+            for field in ["capabilities", "clientInfo"] {
+                if let Some(value) = params.get(field) {
+                    if !value.is_object() {
+                        return Some(format!("initialize params `{field}` must be an object"));
+                    }
+                }
+            }
+            if let Some(client_info) = params.get("clientInfo").and_then(Value::as_object) {
+                for field in ["name", "version"] {
+                    if let Some(value) = client_info.get(field) {
+                        if !value.is_string() {
+                            return Some(format!(
+                                "initialize params `clientInfo.{field}` must be a string"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 /// ADR-310: `tools/call` params must state the tool they call.
@@ -4885,6 +4979,82 @@ mod tests {
             &bare
         )
         .is_none());
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// ADR-354: params beside `initialize`, `ping`, and
+    /// `tools/list` bind or refuse. The envelope census
+    /// (ADR-310) judged `tools/call` params and left the
+    /// other three methods dropping theirs: a stated
+    /// pagination cursor got the first (only) page back as
+    /// if it had bound, a typo'd params key vanished, and a
+    /// mistyped protocol version negotiated as if honest.
+    #[test]
+    fn mcp_method_params_bind_or_refuse() {
+        let bare = mcp_bare_root("method-params");
+        let refused = [
+            // A stated cursor: the catalog is one complete
+            // page, so honouring it is impossible and dropping
+            // it returns page one under a page-two belief.
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":"page-2"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":null}}"#,
+            // Typo'd / unknown params keys beside each method.
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursors":"page-2"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"timeout_ms":100}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVerison":"2024-11-05"}}"#,
+            // Params that are not an object at all.
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":"now"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":42}"#,
+            // Mistyped initialize fields: negotiation over a
+            // version that was never stated coherently.
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":20241105}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":""}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":"tools"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":"my-client"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":7,"version":"1.0"}}}"#,
+            // _meta is the extension point, but it is an object.
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"_meta":"trace-1"}}"#,
+        ];
+        for raw in refused {
+            let resp_str = handle_mcp_request(raw, &bare)
+                .unwrap_or_else(|| panic!("dropped params must answer: {raw}"));
+            let resp: Value = serde_json::from_str(&resp_str).unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "case {raw}: {resp_str}");
+            assert_eq!(resp["id"], 1, "case {raw}: {resp_str}");
+            assert!(resp.get("result").is_none(), "case {raw}: {resp_str}");
+        }
+        // The cursor refusal names the fix: drop it, the
+        // catalog already arrived whole.
+        let resp_str = handle_mcp_request(refused[0], &bare).unwrap();
+        let resp: Value = serde_json::from_str(&resp_str).unwrap();
+        let message = resp["error"]["message"].as_str().unwrap();
+        assert!(message.contains("cursor"), "{message}");
+        assert!(message.contains("one complete page"), "{message}");
+        // Survivors: absent and null params, an honest
+        // initialize stating a newer protocol version (the
+        // server answers with the version it speaks), _meta
+        // objects, and an unknown method still earning
+        // method-not-found rather than a params refusal.
+        for raw in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"progressToken":7}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{}},"clientInfo":{"name":"my-client","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ] {
+            let resp_str = handle_mcp_request(raw, &bare)
+                .unwrap_or_else(|| panic!("honest params must answer: {raw}"));
+            let resp: Value = serde_json::from_str(&resp_str).unwrap();
+            assert!(resp.get("result").is_some(), "case {raw}: {resp_str}");
+        }
+        let resp_str = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/list","params":{"cursor":"x"}}"#,
+            &bare,
+        )
+        .unwrap();
+        let resp: Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp["error"]["code"], -32601, "{resp_str}");
         let _ = std::fs::remove_dir_all(&bare);
     }
 
