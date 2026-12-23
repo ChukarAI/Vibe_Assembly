@@ -201,3 +201,195 @@ fn agent_models_offline_is_json_error() {
         .contains("--offline-mock"));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn run_cli_full(cwd: &Path, args: &[&str]) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(args)
+        .current_dir(cwd)
+        .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+        .output()
+        .expect("run vibe-assembly");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+#[test]
+fn agent_surface_flags_bind_or_refuse_never_silently_drop() {
+    // ADR-343: the delegated agent surface dropped stated flags
+    // silently and exited 0: roles-set ignored a bogus --role and
+    // any --effort beside a limit-only change while saving the
+    // file, runs --failure-category beside a subcommand filtered
+    // nothing, runs --json show printed the prose story, agent
+    // run --dry-run --stream-jsonl streamed nothing, and
+    // recommend --top 0 asked for an empty ranking (the MCP twin
+    // bounds top_n to 1..=500).
+    let (base, root) = fresh_workspace("flag-bind");
+
+    // Survivors: each flag alone still binds.
+    let (code, _, stderr) = run_cli_full(
+        &root,
+        &[
+            "agent",
+            "roles-set",
+            "--role",
+            "boss",
+            "--model",
+            "gpt-5",
+            "--effort",
+            "high",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let (code, _, stderr) =
+        run_cli_full(&root, &["agent", "roles-set", "--max-steps", "5", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (code, stdout, stderr) = run_cli_full(
+        &root,
+        &[
+            "agent",
+            "run",
+            "--task",
+            "hi",
+            "--offline-mock",
+            "--mode",
+            "chat",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let run_id = json_of(&stdout)["run_id"].as_str().unwrap().to_string();
+    let (code, stdout, _) = run_cli_full(&root, &["agent", "runs", "show", &run_id]);
+    assert_eq!(code, 0, "{stdout}");
+    let (code, stdout, _) = run_cli_full(
+        &root,
+        &["agent", "runs", "--failure-category", "transport", "--json"],
+    );
+    assert_eq!(code, 0, "{stdout}");
+    let (code, stdout, _) = run_cli_full(
+        &root,
+        &[
+            "agent",
+            "run",
+            "--task",
+            "hi",
+            "--offline-mock",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout}");
+
+    // Contradictions refuse naming the dropped flag, and the
+    // role map on disk stays byte-identical.
+    let roles_before = std::fs::read(root.join(".ai").join("agent_roles.json")).unwrap();
+    for (args, needle) in [
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--role",
+                "bogus",
+                "--max-steps",
+                "9",
+                "--json",
+            ],
+            "unknown role",
+        ),
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--role",
+                "code",
+                "--max-steps",
+                "9",
+                "--json",
+            ],
+            "--role",
+        ),
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--effort",
+                "high",
+                "--max-steps",
+                "9",
+                "--json",
+            ],
+            "--effort",
+        ),
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--effort",
+                "bogus",
+                "--max-steps",
+                "9",
+                "--json",
+            ],
+            "effort",
+        ),
+        (
+            vec![
+                "agent",
+                "runs",
+                "--failure-category",
+                "transport",
+                "summary",
+                run_id.as_str(),
+                "--json",
+            ],
+            "--failure-category",
+        ),
+        (
+            vec!["agent", "runs", "--json", "show", run_id.as_str()],
+            "--json",
+        ),
+        (
+            vec![
+                "agent",
+                "run",
+                "--task",
+                "hi",
+                "--offline-mock",
+                "--dry-run",
+                "--stream-jsonl",
+                "--json",
+            ],
+            "--stream-jsonl",
+        ),
+        (
+            vec!["agent", "recommend", "code", "--top", "0", "--json"],
+            "--top",
+        ),
+        (
+            vec!["agent", "recommend", "code", "--top", "501", "--json"],
+            "--top",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&root, &args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains(needle) || stderr.contains(needle),
+            "{args:?} must name {needle}: {stdout} {stderr}"
+        );
+        // A JSON-promised refusal stays JSON.
+        assert!(
+            stdout.contains("\"status\": \"error\"") || stdout.contains("\"status\":\"error\""),
+            "{args:?}: {stdout}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(root.join(".ai").join("agent_roles.json")).unwrap(),
+        roles_before,
+        "a refused roles-set must write nothing"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

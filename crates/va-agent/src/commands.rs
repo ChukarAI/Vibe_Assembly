@@ -1765,7 +1765,7 @@ pub enum AgentCommand {
     Recommend {
         /// Planner role: boss | code | debug | judge | agent | chat | finder
         role: String,
-        /// How many recommendations to show (default 5)
+        /// How many recommendations to show (1..=500, default 5)
         #[arg(long, default_value_t = 5)]
         top: usize,
         /// Emit machine-readable JSON
@@ -2031,6 +2031,40 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             tools,
             json,
         } => {
+            // ADR-343: a stated --role / --effort binds or
+            // refuses. Beside a limit-only change both used to
+            // drop silently (a bogus role, a bogus effort, and
+            // a real effort nobody applied) while the file
+            // saved at exit 0.
+            if let Some(role_name) = role.as_deref() {
+                if Role::parse(role_name).is_none() {
+                    return agent_error(&unknown_role_message(role_name), *json);
+                }
+                let addresses_role = model.is_some()
+                    || *external
+                    || fallbacks.is_some()
+                    || role_cap_micros.is_some()
+                    || max_tokens.is_some()
+                    || call_timeout_ms.is_some()
+                    || tools.is_some();
+                if !addresses_role {
+                    return agent_error(
+                        "--role would be ignored beside limit-only flags; pass --model / --external or a role-scoped flag (--fallbacks, --role-cap-micros, --max-tokens, --call-timeout-ms, --tools), or drop --role",
+                        *json,
+                    );
+                }
+            }
+            if let Some(effort_text) = effort.as_deref() {
+                if let Err(e) = effort_text.parse::<ReasoningEffort>() {
+                    return agent_error(&e, *json);
+                }
+                if model.is_none() && !*external {
+                    return agent_error(
+                        "--effort applies only together with --model / --external and would be ignored here; pass --role with --model, or drop --effort",
+                        *json,
+                    );
+                }
+            }
             let mut roles = match load_agent_roles(root) {
                 Ok(r) => r.unwrap_or_default(),
                 Err(e) => return agent_error(&e, *json),
@@ -2482,6 +2516,15 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             wait_ms,
             json,
         } => {
+            // ADR-343: a preview streams no run events; the
+            // combination used to drop --stream-jsonl and print
+            // the preview document at exit 0.
+            if *dry_run && *stream_jsonl {
+                return agent_error(
+                    "--stream-jsonl would be ignored beside --dry-run (a preview streams no run events); drop --stream-jsonl or drop --dry-run",
+                    *json,
+                );
+            }
             let task_text = match (task.as_deref(), file.as_deref()) {
                 (Some(t), None) => t.to_string(),
                 (None, Some(f)) => {
@@ -2721,6 +2764,28 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             failure_category,
             json,
         } => {
+            // ADR-343: the list filter binds only to the list;
+            // beside summary/show/diff/savings it used to drop
+            // silently, and an outer --json beside the prose
+            // `show` story printed prose at exit 0.
+            if failure_category.is_some() && action.is_some() {
+                let sub_json = match action {
+                    Some(RunsCommand::Summary { json, .. })
+                    | Some(RunsCommand::Diff { json, .. })
+                    | Some(RunsCommand::Savings { json, .. }) => *json,
+                    _ => false,
+                };
+                return agent_error(
+                    "--failure-category filters the runs list only and would be ignored beside `runs summary|show|diff|savings`; drop --failure-category or drop the subcommand",
+                    *json || sub_json,
+                );
+            }
+            if *json && matches!(action, Some(RunsCommand::Show { .. })) {
+                return agent_error(
+                    "`runs show` prints the human story and has no --json shape; use `runs summary <run-id> --json` for the machine-readable digest, or drop --json",
+                    true,
+                );
+            }
             // ADR-157: a filter typo fails closed naming the
             // vocabulary — an empty list would read as "no such
             // failures", which is a different claim.
@@ -3293,6 +3358,17 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
             *json,
         ),
         AgentCommand::Recommend { role, top, json } => {
+            // ADR-343: the stated count binds in the same
+            // 1..=500 range the MCP twin enforces; --top 0
+            // used to return an empty ranking at exit 0.
+            if !(1..=500).contains(top) {
+                return agent_error(
+                    &format!(
+                        "--top must be in 1..=500, got {top}; the bound is refused, not clamped"
+                    ),
+                    *json,
+                );
+            }
             let Some(parsed) = Role::parse(role) else {
                 return agent_error(&unknown_role_message(role), *json);
             };
