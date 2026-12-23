@@ -94,7 +94,8 @@ use crate::agent_runs::{
 use crate::chat_store::{
     append_messages, chats_dir, create_conversation, list_conversations, load_conversation,
     valid_conversation_id, validate_append_fits_cap, validate_conversation_fits_cap,
-    validate_conversation_shape, ChatMessage, Conversation, CONVERSATION_MAX_FILES,
+    validate_conversation_shape, validate_new_conversations_fit_file_cap, ChatMessage,
+    Conversation, CONVERSATION_MAX_FILES,
 };
 
 /// Bundle format identifier written in the header line.
@@ -1688,6 +1689,19 @@ pub fn import_bundle(
             })?;
         }
     }
+    // ADR-365: the new chats are file-count cap-judged
+    // against the target before the first write, the count
+    // twin of the ADR-364 size preflight above. The bundle
+    // header cap bounds the bundle alone; a target already
+    // near the cap landed past it at success and listing
+    // then hid a thread the report called added.
+    let new_chats = local_chats.values().filter(|local| local.is_none()).count();
+    validate_new_conversations_fit_file_cap(root, new_chats).map_err(|e| {
+        invalid(format!(
+            "the bundle's new chats cannot land in this workspace: {e}. \
+             Nothing was imported"
+        ))
+    })?;
     let mut local_runs: BTreeMap<String, Option<String>> = BTreeMap::new();
     for run in &bundle.runs {
         let local = if record_path(root, &run.run_id).exists() {
@@ -2938,6 +2952,96 @@ mod tests {
         let bundle = bundle_with(&[good]);
         let report = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap();
         assert_eq!(report.chats_added, 1);
+        cleanup(&target);
+    }
+
+    #[test]
+    fn import_past_conversation_file_cap_refuses_before_any_write() {
+        // The conversation file-count cap bounded listing and
+        // the bundle header, but nothing judged the target:
+        // importing two new chats into a workspace holding
+        // 999 conversation files landed both at success, and
+        // listing then truncated to the first 1,000 by name,
+        // hiding a thread the import had just reported added.
+        // A direct create past the cap did the same. Both now
+        // refuse before any write, and an import that lands
+        // exactly at the cap still binds.
+        let target = temp_root("file_cap_dst");
+        let dir = chats_dir(&target);
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..CONVERSATION_MAX_FILES - 1 {
+            std::fs::write(dir.join(format!("chat-seed-{index:04}.jsonl")), "").unwrap();
+        }
+        let chat = |id: &str| {
+            let mut chat = Conversation::new(id.to_string(), "Cap".to_string(), None);
+            chat.created_ms = 1_000;
+            chat.messages = vec![message(ChatRole::User, "hi", 1_100)];
+            chat
+        };
+        let chats = vec![chat("chat-new-a"), chat("chat-new-b")];
+        let record = RunRecord::new("run-file-cap", "build the thing", "code");
+        let header = serde_json::json!({
+            "type": "sync_bundle_header",
+            "format": SYNC_BUNDLE_FORMAT,
+            "schema_version": SYNC_SCHEMA_VERSION,
+            "exported_at_ms": 42_000,
+            "origin": "crafted",
+            "includes_contents": false,
+            "counts": {"chats": chats.len(), "runs": 1, "manifest_files": 0},
+        });
+        let mut lines = vec![canonical_json(&header)];
+        for chat in &chats {
+            let payload = chat_payload(chat).unwrap();
+            lines.push(canonical_json(&serde_json::json!({
+                "type": "chat",
+                "id": chat.id,
+                "checksum": entry_checksum(&payload),
+                "payload": payload,
+            })));
+        }
+        let payload = run_payload(&record).unwrap();
+        lines.push(canonical_json(&serde_json::json!({
+            "type": "run",
+            "id": record.run_id,
+            "checksum": entry_checksum(&payload),
+            "payload": payload,
+        })));
+        let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let trailer = serde_json::json!({
+            "type": "sync_bundle_trailer",
+            "entry_count": lines.len() - 1,
+            "bundle_checksum": format!("sha256:{}", sha256_hex(body.as_bytes())),
+        });
+        let bundle = format!("{body}{}\n", canonical_json(&trailer));
+
+        let error = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap_err();
+        assert!(error.message.contains("cap"), "{}", error.message);
+        assert!(
+            error.message.contains("Nothing was imported"),
+            "{}",
+            error.message
+        );
+        assert!(!dir.join("chat-new-a.jsonl").exists());
+        assert!(!dir.join("chat-new-b.jsonl").exists());
+        assert!(!record_path(&target, "run-file-cap").exists());
+
+        // Survivor: one seed fewer and the same bundle lands
+        // exactly at the cap, run included.
+        std::fs::remove_file(dir.join("chat-seed-0000.jsonl")).unwrap();
+        let report = import_bundle(&target, &bundle, &ImportOptions::default()).unwrap();
+        assert_eq!(report.chats_added, 2);
+        assert_eq!(report.runs_added, 1);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            CONVERSATION_MAX_FILES
+        );
+
+        // A direct create at the cap refuses by name instead
+        // of landing a thread listing would hide.
+        let extra = Conversation::new("chat-one-too-many".to_string(), "Cap".to_string(), None);
+        let error = create_conversation(&target, &extra).unwrap_err();
+        assert!(error.contains("cap"), "{error}");
+        assert!(!dir.join("chat-one-too-many.jsonl").exists());
         cleanup(&target);
     }
 }

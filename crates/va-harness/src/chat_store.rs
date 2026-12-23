@@ -639,6 +639,47 @@ pub fn validate_append_fits_cap(
     Ok(())
 }
 
+/// Refuse new conversations that would push the workspace
+/// past the conversation file-count cap, before anything is
+/// written (ADR-365): the cap bounded listing (which
+/// truncates to the first files by name) and the sync bundle
+/// header, but no writer judged the target, so an import or
+/// a direct create past the cap landed at success and
+/// listing then hid a thread just reported added. The count
+/// mirrors listing: every `.jsonl` entry in the chats
+/// directory counts, readable or not. Adding nothing always
+/// binds, so a merge-only import into a workspace already
+/// past the cap still lands.
+pub fn validate_new_conversations_fit_file_cap(
+    root: &Path,
+    new_count: usize,
+) -> Result<(), String> {
+    if new_count == 0 {
+        return Ok(());
+    }
+    refuse_symlinked_state_dirs(root)?;
+    let dir = chats_dir(root);
+    let existing = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .flatten()
+            .filter(|entry| {
+                entry.path().extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+            })
+            .count(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),
+    };
+    if existing + new_count > CONVERSATION_MAX_FILES {
+        return Err(format!(
+            "{} holds {existing} conversation files and adding {new_count} new \
+             conversation(s) would pass the {CONVERSATION_MAX_FILES}-file cap; \
+             refusing, because listing would hide the thread(s) past the cap",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a symlinked `.ai` or `.ai/chats` below the workspace
 /// root (ADR-210): following one reads conversation text from
 /// outside the workspace into prompts and sync exports, and
@@ -764,6 +805,12 @@ pub fn create_conversation(root: &Path, conversation: &Conversation) -> Result<P
     let dir = chats_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     refuse_symlinked_state_dirs(root)?;
+    // ADR-365: a new file past the file-count cap would land
+    // a thread listing truncates away; refuse by name. An
+    // existing id keeps its already-exists refusal below.
+    if !path.exists() {
+        validate_new_conversations_fit_file_cap(root, 1)?;
+    }
     let line = serialized_header_line(conversation)?;
     // create_new, not exists-then-write (ADR-182): two
     // creators racing the same id must not truncate the
