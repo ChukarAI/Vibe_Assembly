@@ -513,12 +513,12 @@ fn tool_catalog() -> Value {
                     },
                     "only_next": { "type": "boolean", "default": false, "description": "For run: execute exactly one step, then pause (default false)" },
                     "stream_events": { "type": "boolean", "default": false, "description": "For run: stream plan events as notifications/message lines while the plan executes (default false)" },
-                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "For run: step cap for each model step (1..=1000; overrides the role-map limit, whose default is 50)" },
-                    "run_timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000, "description": "For run: wall-clock deadline in milliseconds for each model step (1000..=3600000; overrides the role-map limit, whose default is 900000)" },
-                    "max_cost_micros": { "type": "integer", "minimum": 0, "description": "For run: spend cap in micro-dollars for each model step (minimum 0; 0 = no cap; overrides the role-map limit, whose default is 1000000)" },
+                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "For run/preview: step cap for each model step (1..=1000; overrides the role-map limit, whose default is 50)" },
+                    "run_timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000, "description": "For run/preview: wall-clock deadline in milliseconds for each model step (1000..=3600000; overrides the role-map limit, whose default is 900000)" },
+                    "max_cost_micros": { "type": "integer", "minimum": 0, "description": "For run/preview: spend cap in micro-dollars for each model step (minimum 0; 0 = no cap; overrides the role-map limit, whose default is 1000000)" },
                     "max_tokens": { "type": "integer", "minimum": 1, "maximum": 131072, "description": "For run/preview: per-call output cap in tokens for each model step (1..=131072; same precedence as run_task max_tokens)" },
                     "call_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "For run/preview: per-call completion timeout in milliseconds for each model step (10000..=600000; same precedence as run_task call_timeout_ms)" },
-                    "offline_mock": { "type": "boolean", "default": false, "description": "For run: deterministic offline no-op smoke steps (do NOT implement the task); never calls the Router (default false)" },
+                    "offline_mock": { "type": "boolean", "default": false, "description": "For run/preview: deterministic offline no-op smoke steps (do NOT implement the task); never calls the Router (default false)" },
                     "role_models": {
                         "type": "object",
                         "description": "For run/preview: ephemeral per-role model overrides for the plan's model steps: {role: model-id} keyed by boss|code|debug|judge|agent|chat|finder; values are model ids (non-empty, no internal whitespace, surrounding whitespace trimmed) or the literal external (that step pauses as needs-caller); omitted roles keep the role map, and a role given here without a matching role_effort resets its effort to auto for these steps",
@@ -531,9 +531,9 @@ fn tool_catalog() -> Value {
                         "propertyNames": { "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"] },
                         "additionalProperties": { "type": "string", "enum": ["auto", "minimal", "low", "fast", "medium", "balanced", "high", "deep", "xhigh", "x-high", "max"] }
                     },
-                    "router_token": { "type": "string", "description": "For run: Router bearer token for THIS plan's model steps only (same handling as run_task router_token)" },
-                    "router_api_key": { "type": "string", "description": "For run: Router API key for THIS plan's model steps only (same handling as run_task router_api_key)" },
-                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "For run: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
+                    "router_token": { "type": "string", "description": "For run/preview: Router bearer token for THIS plan's model steps only (same handling as run_task router_token)" },
+                    "router_api_key": { "type": "string", "description": "For run/preview: Router API key for THIS plan's model steps only (same handling as run_task router_api_key)" },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "For run/preview: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
                     "status": { "type": "string", "enum": ["ok", "failed"], "default": "ok", "description": "For step: the outcome status (default ok)" },
                     "summary": { "type": "string", "description": "For step: one line saying what the caller did" },
                     "files_touched": { "type": "array", "items": { "type": "string" }, "description": "For step: files the caller touched while performing the step" },
@@ -1828,6 +1828,36 @@ fn mcp_role_overrides(args: &Value) -> Result<BTreeMap<String, RoleModel>, Value
     Ok(overrides)
 }
 
+/// ADR-348: an action-dispatched tool refuses a stated argument
+/// that belongs to another action instead of dropping it at
+/// success. `owners` maps each scoped argument to the actions it
+/// binds on; a null argument counts as omitted (ADR-198). The
+/// refusal names the argument, the action asked for, and the
+/// actions the argument belongs to, so the caller fixes the call
+/// in one retry instead of guessing.
+fn refuse_misplaced_action_args(
+    tool: &str,
+    action: &str,
+    args: &Value,
+    owners: &[(&str, &[&str])],
+) -> Result<(), Value> {
+    for (arg, actions) in owners {
+        if actions.contains(&action) {
+            continue;
+        }
+        if args.get(arg).is_some_and(|v| !v.is_null()) {
+            return Err(json!({
+                "code": -32602,
+                "message": format!(
+                    "`{arg}` does not apply to action `{action}` of {tool} and would be ignored; it belongs to action {} — drop `{arg}` or use that action",
+                    actions.join("|")
+                )
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// Parse the optional per-call `max_tokens` MCP param. The value must
 /// be a JSON integer that fits in u32; a float, a string, or a number
 /// above u32::MAX is a -32602 error, not a silent truncation. The
@@ -2700,6 +2730,12 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             // outside a workspace, so `r` is the workspace there.
             let r = root.unwrap_or(start);
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            refuse_misplaced_action_args(
+                name,
+                action,
+                args,
+                &[("roles", &["set"]), ("limits", &["set"])],
+            )?;
             match action {
                 "get" => {
                     let loaded =
@@ -3144,6 +3180,39 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
         "vibe_assembly_agent_runs" => {
             let r = workspace_root(root, start, name)?;
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            // ADR-348: a bogus action names the vocabulary
+            // before any run_id is demanded, and an argument
+            // scoped to another action refuses instead of
+            // dropping (list beside run_id filtered nothing).
+            if !matches!(
+                action,
+                "list" | "status" | "logs" | "summary" | "diff" | "cancel" | "resume"
+            ) {
+                return Err(
+                    json!({"code": -32602, "message": "Invalid `action` (expected list|status|logs|summary|diff|cancel|resume)"}),
+                );
+            }
+            refuse_misplaced_action_args(
+                name,
+                action,
+                args,
+                &[
+                    (
+                        "run_id",
+                        &["status", "logs", "summary", "diff", "cancel", "resume"],
+                    ),
+                    ("failure_category", &["list"]),
+                    ("tail", &["logs"]),
+                    ("max_steps", &["resume"]),
+                    ("run_timeout_ms", &["resume"]),
+                    ("max_cost_micros", &["resume"]),
+                    ("max_tokens", &["resume"]),
+                    ("call_timeout_ms", &["resume"]),
+                    ("router_token", &["resume"]),
+                    ("router_api_key", &["resume"]),
+                    ("wait_ms", &["resume"]),
+                ],
+            )?;
             if action == "list" {
                 // ADR-157: a filter typo fails closed naming the
                 // vocabulary, never an empty list that reads as
@@ -3317,6 +3386,47 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
         "vibe_assembly_plan" => {
             let r = workspace_root(root, start, name)?;
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            // ADR-348: scoped arguments refuse beside an action
+            // they do not bind on; the run settings bind on
+            // preview too (they shape each step preview), and
+            // preview beside both plan_id and steps refuses
+            // instead of previewing the stored plan while the
+            // stated steps drop.
+            refuse_misplaced_action_args(
+                name,
+                action,
+                args,
+                &[
+                    ("plan_id", &["run", "step", "status", "cancel", "preview"]),
+                    ("steps", &["create", "preview"]),
+                    ("only_next", &["run"]),
+                    ("stream_events", &["run"]),
+                    ("max_steps", &["run", "preview"]),
+                    ("run_timeout_ms", &["run", "preview"]),
+                    ("max_cost_micros", &["run", "preview"]),
+                    ("max_tokens", &["run", "preview"]),
+                    ("call_timeout_ms", &["run", "preview"]),
+                    ("offline_mock", &["run", "preview"]),
+                    ("role_models", &["run", "preview"]),
+                    ("role_effort", &["run", "preview"]),
+                    ("router_token", &["run", "preview"]),
+                    ("router_api_key", &["run", "preview"]),
+                    ("wait_ms", &["run", "preview"]),
+                    ("status", &["step"]),
+                    ("summary", &["step"]),
+                    ("files_touched", &["step"]),
+                    ("cost_micros", &["step"]),
+                    ("reason", &["cancel"]),
+                ],
+            )?;
+            if action == "preview"
+                && args.get("plan_id").is_some_and(|v| !v.is_null())
+                && args.get("steps").is_some_and(|v| !v.is_null())
+            {
+                return Err(
+                    json!({"code": -32602, "message": "`steps` would be ignored beside `plan_id` in preview, which previews the stored plan; drop `steps` to preview the stored plan or drop `plan_id` to preview the stated steps"}),
+                );
+            }
             // The run-wide settings the plan's model steps inherit.
             let plan_base = |args: &Value| -> Result<AgentRunRequest, Value> {
                 Ok(AgentRunRequest {
@@ -5142,6 +5252,105 @@ mod tests {
             assert!(resp.get("error").is_none(), "{resp}");
             assert_eq!(resp["result"]["isError"], false, "{resp}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_action_scoped_arguments_bind_or_refuse_never_drop() {
+        // ADR-348: the action-dispatched tools dropped stated
+        // arguments belonging to another action at success: a
+        // roles get beside a set payload wrote nothing and said
+        // nothing, runs list ignored its run_id, plan preview
+        // beside plan_id ignored the stated steps.
+        let root = mcp_temp_root("action-scoped");
+        for (tool, args) in [
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "get", "roles": {"code": {"model": "m"}}}),
+            ),
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "validate", "limits": {"max_steps": 5}}),
+            ),
+            (
+                "vibe_assembly_agent_runs",
+                json!({"action": "list", "run_id": "run-1"}),
+            ),
+            (
+                "vibe_assembly_agent_runs",
+                json!({"action": "status", "run_id": "run-1", "tail": 3}),
+            ),
+            (
+                "vibe_assembly_agent_runs",
+                json!({"action": "logs", "run_id": "run-1", "failure_category": "gate_failure"}),
+            ),
+            (
+                "vibe_assembly_agent_runs",
+                json!({"action": "cancel", "run_id": "run-1", "max_steps": 5}),
+            ),
+            ("vibe_assembly_agent_runs", json!({"action": "bogus"})),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "create", "plan_id": "plan-1", "steps": [{"role": "code", "task": "t"}]}),
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "status", "plan_id": "plan-1", "only_next": true}),
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "preview", "plan_id": "plan-1", "steps": [{"role": "code", "task": "t"}]}),
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "cancel", "plan_id": "plan-1", "summary": "done"}),
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "step", "plan_id": "plan-1", "reason": "why"}),
+            ),
+        ] {
+            let resp = call_tool(&root, tool, args.clone());
+            assert_eq!(resp["error"]["code"], -32602, "{tool} {args}: {resp}");
+        }
+        // The bogus runs action names the vocabulary, not a
+        // missing run_id the caller would add and retry into
+        // the same refusal (schema enum, handler as defense).
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "bogus"}),
+        );
+        let message = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("list"), "{resp}");
+        // Survivors: each action with only its own arguments,
+        // and a null argument counts as omitted (ADR-198).
+        for (tool, args) in [
+            ("vibe_assembly_agent_roles", json!({"action": "get"})),
+            (
+                "vibe_assembly_agent_roles",
+                json!({"action": "get", "roles": null}),
+            ),
+            ("vibe_assembly_agent_runs", json!({"action": "list"})),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "create", "steps": [{"role": "code", "task": "t"}]}),
+            ),
+        ] {
+            let resp = call_tool(&root, tool, args.clone());
+            assert!(resp.get("error").is_none(), "{tool} {args}: {resp}");
+        }
+        // Nothing was written by the refused create-with-plan_id:
+        // exactly the survivor plan exists.
+        let plans = std::fs::read_dir(root.join(".ai/agent_runs"))
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".plan.json"))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(plans, 1, "refused calls must write nothing");
         let _ = std::fs::remove_dir_all(&root);
     }
 
