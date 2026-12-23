@@ -1024,7 +1024,9 @@ fn header_name_ok(name: &str) -> bool {
 /// three-digit code, token header names with no space before
 /// the colon, no folded or colon-less lines, no controls, and
 /// a duplicate of any header this client interprets
-/// (length/encoding/type) refuses instead of last-wins.
+/// (length/encoding/type, and the telemetry headers whose
+/// values become measured cost/latency/cache state) refuses
+/// instead of last-wins.
 /// Uninterpreted duplicates keep last-wins: `Set-Cookie` and
 /// kin are legitimately repeated and decide nothing here.
 pub(crate) fn parse_response_head(head: &[u8]) -> Result<(u16, BTreeMap<String, String>), String> {
@@ -1079,7 +1081,20 @@ pub(crate) fn parse_response_head(head: &[u8]) -> Result<(u16, BTreeMap<String, 
         let name = name.to_ascii_lowercase();
         if matches!(
             name.as_str(),
-            "content-length" | "transfer-encoding" | "content-type" | "content-encoding"
+            "content-length"
+                | "transfer-encoding"
+                | "content-type"
+                | "content-encoding"
+                | "x-vibe-router-cost-micros"
+                | "x-vr-cost-micros"
+                | "x-vibe-cost-micros"
+                | "x-vibe-router-latency-ms"
+                | "x-vr-latency-ms"
+                | "x-vibe-latency-ms"
+                | "x-vr-cache"
+                | "x-vibe-cache"
+                | "x-vibe-local-tok-per-sec"
+                | "x-vibe-local-backend"
         ) && headers.contains_key(&name)
         {
             return Err(malformed("duplicate framing/content header"));
@@ -2732,11 +2747,19 @@ pub fn streaming_decision(tls: bool, wire: WireFormat) -> StreamingDecision {
     }
 }
 
-/// True when response headers declare an SSE body.
+/// True when response headers declare an SSE body. The media
+/// type itself (before any `;` parameter) must be exactly
+/// `text/event-stream`: a substring in a parameter or a longer
+/// lookalike type is a different body, and feeding a JSON
+/// completion to the SSE decoder loses it.
 pub fn response_is_sse(headers: &BTreeMap<String, String>) -> bool {
-    headers
-        .get("content-type")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+    headers.get("content-type").is_some_and(|v| {
+        v.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("text/event-stream")
+    })
 }
 
 /// Result of [`chat_completion_streaming`]: the completion
@@ -3375,9 +3398,24 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
 }
 
 fn extract_telemetry(headers: &BTreeMap<String, String>) -> RouterTelemetry {
+    // Every stated alias must parse and agree. A disagreement, or
+    // a malformed alias beside a parseable one, is incoherent
+    // telemetry: the value is unknown, never the first or the
+    // cheaper story (a measured zero nobody measured breaks the
+    // cost-honesty rule).
     let pick_u64 = |keys: &[&str]| -> Option<u64> {
-        keys.iter()
-            .find_map(|k| headers.get(*k).and_then(|v| v.parse::<u64>().ok()))
+        let mut stated: Option<u64> = None;
+        for key in keys {
+            if let Some(value) = headers.get(*key) {
+                let parsed = value.parse::<u64>().ok()?;
+                match stated {
+                    None => stated = Some(parsed),
+                    Some(previous) if previous == parsed => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        stated
     };
     let cost_micros = pick_u64(&[
         "x-vibe-router-cost-micros",
@@ -3389,10 +3427,34 @@ fn extract_telemetry(headers: &BTreeMap<String, String>) -> RouterTelemetry {
         "x-vr-latency-ms",
         "x-vibe-latency-ms",
     ]);
-    let cache_hit = headers
-        .get("x-vr-cache")
-        .or_else(|| headers.get("x-vibe-cache"))
-        .map(|v| v.eq_ignore_ascii_case("hit"));
+    // Cache states hit or miss; any other value, or aliases in
+    // disagreement, is unknown rather than a claimed miss.
+    let cache_hit = {
+        let mut stated: Option<bool> = None;
+        let mut coherent = true;
+        for key in ["x-vr-cache", "x-vibe-cache"] {
+            if let Some(value) = headers.get(key) {
+                let parsed = if value.eq_ignore_ascii_case("hit") {
+                    Some(true)
+                } else if value.eq_ignore_ascii_case("miss") {
+                    Some(false)
+                } else {
+                    None
+                };
+                match (stated, parsed) {
+                    (_, None) => coherent = false,
+                    (None, Some(hit)) => stated = Some(hit),
+                    (Some(previous), Some(hit)) if previous == hit => {}
+                    (Some(_), Some(_)) => coherent = false,
+                }
+            }
+        }
+        if coherent {
+            stated
+        } else {
+            None
+        }
+    };
     let tok_per_sec = headers
         .get("x-vibe-local-tok-per-sec")
         .and_then(|v| v.parse::<f32>().ok())
@@ -5655,6 +5717,95 @@ mod tests {
         let t = extract_telemetry(&bad);
         assert_eq!(t.tok_per_sec, None);
         assert_eq!(t.backend, None);
+    }
+
+    #[test]
+    fn telemetry_and_content_type_headers_state_one_coherent_value() {
+        let headers_of = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        // Alias disagreement is incoherence, not a first-wins pick:
+        // a measured cost one alias states and another contradicts
+        // is unknown, never the cheaper story.
+        let t = extract_telemetry(&headers_of(&[
+            ("x-vibe-router-cost-micros", "250"),
+            ("x-vr-cost-micros", "0"),
+        ]));
+        assert_eq!(t.cost_micros, None);
+        // A malformed first alias must not fall through to a second
+        // alias claiming a measured zero.
+        let t = extract_telemetry(&headers_of(&[
+            ("x-vibe-router-cost-micros", "banana"),
+            ("x-vr-cost-micros", "0"),
+        ]));
+        assert_eq!(t.cost_micros, None);
+        let t = extract_telemetry(&headers_of(&[
+            ("x-vibe-router-latency-ms", "180"),
+            ("x-vibe-latency-ms", "5"),
+        ]));
+        assert_eq!(t.latency_ms, None);
+        // Cache states hit or miss; anything else is unknown, and
+        // aliases must agree.
+        for pairs in [
+            vec![("x-vr-cache", "banana")],
+            vec![("x-vr-cache", "hit"), ("x-vibe-cache", "miss")],
+            vec![("x-vr-cache", "")],
+        ] {
+            assert_eq!(extract_telemetry(&headers_of(&pairs)).cache_hit, None);
+        }
+        // Agreeing aliases and honest single headers still measure.
+        let t = extract_telemetry(&headers_of(&[
+            ("x-vibe-router-cost-micros", "250"),
+            ("x-vr-cost-micros", "250"),
+            ("x-vr-cache", "HIT"),
+            ("x-vibe-cache", "hit"),
+        ]));
+        assert_eq!(t.cost_micros, Some(250));
+        assert_eq!(t.cache_hit, Some(true));
+        let t = extract_telemetry(&headers_of(&[("x-vibe-cache", "miss")]));
+        assert_eq!(t.cache_hit, Some(false));
+        // A duplicated telemetry header refuses at the head parser
+        // like a duplicated framing header, instead of last-wins
+        // overwriting the measured value.
+        for head in [
+            &b"HTTP/1.1 200 OK\r\nX-VR-Cost-Micros: 250\r\nX-VR-Cost-Micros: 0"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Vibe-Local-Tok-Per-Sec: 1\r\nx-vibe-local-tok-per-sec: 999"[..],
+            &b"HTTP/1.1 200 OK\r\nX-VR-Cache: miss\r\nX-VR-Cache: hit"[..],
+        ] {
+            assert!(parse_response_head(head).is_err(), "{head:?}");
+        }
+        let (_, headers) = parse_response_head(
+            b"HTTP/1.1 200 OK\r\nX-VR-Cost-Micros: 250\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2",
+        )
+        .unwrap();
+        assert_eq!(extract_telemetry(&headers).cost_micros, Some(250));
+        // The SSE decision binds the media type itself, never a
+        // substring in a parameter or a longer lookalike type: a
+        // JSON body misread as a stream loses the completion.
+        for value in [
+            "application/json; note=text/event-stream",
+            "text/event-stream2",
+            "x-text/event-stream",
+            "text/event-stream-foo",
+        ] {
+            assert!(
+                !response_is_sse(&headers_of(&[("content-type", value)])),
+                "{value} is not an SSE media type"
+            );
+        }
+        for value in [
+            "text/event-stream",
+            "Text/Event-Stream; charset=utf-8",
+            " text/event-stream ; charset=utf-8",
+        ] {
+            assert!(
+                response_is_sse(&headers_of(&[("content-type", value)])),
+                "{value} is an SSE media type"
+            );
+        }
     }
 
     #[test]
