@@ -3946,8 +3946,7 @@ impl LiveRouterPlanner {
                                     }
                                 }
                             }
-                            let retryable =
-                                !e.contains("401") && !e.contains("403") && !e.contains("HTTP 4");
+                            let retryable = completion_failure_is_same_model_retryable(&e);
                             // ADR-091: a timeout with a fallback still
                             // untried goes straight to the fallback.
                             // Retrying the model that just hung would
@@ -11831,45 +11830,197 @@ impl Planner for LiveRouterPlanner {
 /// Used to send a hung primary straight to its fallback instead
 /// of spending the retry budget re-asking it.
 pub fn completion_failure_is_timeout(err: &str) -> bool {
-    err.contains("timed out") || err.contains("Resource temporarily unavailable")
+    // ADR-324: a failure that states an HTTP status got an
+    // answer; timeout words quoted in its body are the
+    // upstream's text, not a read that hung.
+    if !matches!(stated_completion_status(err), StatedStatus::None) {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    contains_phrase(&lower, "timed out")
+        || contains_phrase(&lower, "resource temporarily unavailable")
+}
+
+/// The one HTTP status a completion failure states, if any
+/// (ADR-324). The router client states it in a known head
+/// (`chat completion failed with HTTP {status}:`,
+/// `gateway returned {status}:` / `gateway returned {status} -`,
+/// `provider returned {status} -`), and a provider excerpt can
+/// state it bare (`HTTP {status}:`). The earliest stated head
+/// decides; everything after the digits is quoted body text and
+/// never restates the status, so a 401 whose body mentions
+/// HTTP 500, a timeout, or a reset stays a 401. A head whose
+/// digits are not one whole status (`HTTP 55`, `HTTP 5000`,
+/// `HTTP 999`) is malformed and classifies as nothing.
+enum StatedStatus {
+    None,
+    Malformed,
+    Stated {
+        status: u16,
+        /// Whether this head shape can relay an upstream 403
+        /// (ADR-199): the quoted-excerpt form, never the token
+        /// or API-key prescription forms.
+        relay_capable: bool,
+        /// Byte index just past the status digits; the quoted
+        /// body starts here.
+        rest: usize,
+    },
+}
+
+fn stated_completion_status(err: &str) -> StatedStatus {
+    // (head start, digit start, relay capable before the
+    // separator check). The bare `HTTP ` head only counts when
+    // a digit follows, so `malformed HTTP response` states no
+    // status.
+    let mut earliest: Option<(usize, usize, bool)> = None;
+    let mut consider = |candidate: (usize, usize, bool)| {
+        if earliest.is_none_or(|(start, _, _)| candidate.0 < start) {
+            earliest = Some(candidate);
+        }
+    };
+    if let Some(start) = err.find("failed with HTTP ") {
+        consider((start, start + "failed with HTTP ".len(), true));
+    }
+    if let Some(start) = err.find("gateway returned ") {
+        let mut digits = start + "gateway returned ".len();
+        if err[digits..].starts_with("HTTP ") {
+            digits += "HTTP ".len();
+        }
+        consider((start, digits, true));
+    }
+    if let Some(start) = err.find("provider returned ") {
+        consider((start, start + "provider returned ".len(), false));
+    }
+    let mut search_from = 0;
+    while let Some(offset) = err[search_from..].find("HTTP ") {
+        let start = search_from + offset;
+        let digits = start + "HTTP ".len();
+        if err.as_bytes().get(digits).is_some_and(u8::is_ascii_digit) {
+            consider((start, digits, true));
+            break;
+        }
+        search_from = digits;
+    }
+    let Some((_, digits, relay_capable)) = earliest else {
+        return StatedStatus::None;
+    };
+    let bytes = err.as_bytes();
+    let digit_run = bytes[digits..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digit_run != 3 {
+        return StatedStatus::Malformed;
+    }
+    let status: u16 = err[digits..digits + 3].parse().unwrap_or(0);
+    if !(100..=599).contains(&status) {
+        return StatedStatus::Malformed;
+    }
+    let rest = digits + 3;
+    // The prescription forms state the status, then ` - ` and
+    // the credential fix; only the quoted-excerpt form (a colon
+    // after the digits) relays an upstream body.
+    let relay_capable = relay_capable && bytes.get(rest) == Some(&b':');
+    StatedStatus::Stated {
+        status,
+        relay_capable,
+        rest,
+    }
+}
+
+/// Whether `phrase` stands as its own words in `lower` (already
+/// lowercased), never inside a longer word: `disconnect:` is
+/// not `connect:`, and `timed outside` is not `timed out`.
+fn contains_phrase(lower: &str, phrase: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut search_from = 0;
+    while let Some(offset) = lower[search_from..].find(phrase) {
+        let start = search_from + offset;
+        let end = start + phrase.len();
+        let before_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let after_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = start + 1;
+    }
+    false
 }
 
 pub fn completion_failure_is_fallback_eligible(err: &str) -> bool {
-    if err.contains("HTTP 429")
-        || err.contains("HTTP 5")
-        || err.contains("connect:")
-        || err.contains("timed out")
-        || err.contains("Resource temporarily unavailable")
-        || err.contains("connection reset")
-        || err.contains("Connection reset")
-        || err.contains("broken pipe")
-        || err.contains("Broken pipe")
-        || err.contains("malformed HTTP response")
-        || err.contains("no assistant content")
-    {
-        return true;
+    match stated_completion_status(err) {
+        StatedStatus::Malformed => false,
+        StatedStatus::Stated {
+            status,
+            relay_capable,
+            rest,
+        } => {
+            // ADR-199 per-model/per-provider 4xx shapes, matched
+            // on the evidence in the quoted body after the
+            // stated status, never on the status alone (except
+            // 413, whose meaning is already per-model: this
+            // candidate's size or tokens-per-minute cap refused a
+            // prompt another may admit). Every other stated
+            // status, auth included, never falls back whatever
+            // its body quotes (ADR-324).
+            let body = err[rest..].to_ascii_lowercase();
+            match status {
+                413 | 429 => true,
+                500..=599 => true,
+                404 => {
+                    body.contains("model_not_found")
+                        || body.contains("no endpoints found")
+                        || (body.contains("model") && body.contains("not found"))
+                        || (body.contains("no provider") && body.contains("configured"))
+                }
+                // Upstream-relayed 403 only: `auth_status_error`
+                // quotes an upstream-shaped body after
+                // `gateway returned 403:` and keeps the token
+                // prescription (never eligible) otherwise. The
+                // word stands alone: `notupstream` relays
+                // nothing.
+                403 => {
+                    relay_capable
+                        && body
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|word| word == "upstream")
+                }
+                _ => false,
+            }
+        }
+        StatedStatus::None => {
+            // No status stated: the transport spellings the
+            // client and `std::io::Error` produce, each standing
+            // as its own words (ADR-324).
+            let lower = err.to_ascii_lowercase();
+            [
+                "connect:",
+                "timed out",
+                "resource temporarily unavailable",
+                "connection reset",
+                "broken pipe",
+                "malformed http response",
+                "no assistant content",
+            ]
+            .iter()
+            .any(|phrase| contains_phrase(&lower, phrase))
+        }
     }
-    // ADR-199 per-model/per-provider 4xx shapes, matched on the
-    // evidence in the body, never on the status alone (except 413,
-    // whose meaning is already per-model: this candidate's size or
-    // tokens-per-minute cap refused a prompt another may admit).
-    let lower = err.to_ascii_lowercase();
-    if lower.contains("http 413") {
-        return true;
+}
+
+/// Whether re-asking the same model once can plausibly succeed
+/// (ADR-324): transport failures and stated 5xx retry; a stated
+/// 4xx (auth, rate limit, cap, bad request) does not, and digits
+/// quoted in the body (`request 40123`) never veto a 5xx retry
+/// the way the old `401`/`403`/`HTTP 4` substring scan did.
+fn completion_failure_is_same_model_retryable(err: &str) -> bool {
+    match stated_completion_status(err) {
+        StatedStatus::None => true,
+        StatedStatus::Malformed => false,
+        StatedStatus::Stated { status, .. } => !(400..500).contains(&status),
     }
-    if lower.contains("http 404")
-        && (lower.contains("model_not_found")
-            || lower.contains("no endpoints found")
-            || (lower.contains("model") && lower.contains("not found"))
-            || (lower.contains("no provider") && lower.contains("configured")))
-    {
-        return true;
-    }
-    // Upstream-relayed 403 only: `auth_status_error` quotes an
-    // upstream-shaped body after `gateway returned 403:` and keeps
-    // the token prescription (never eligible) otherwise.
-    (lower.contains("gateway returned 403:") || lower.contains("http 403"))
-        && lower.contains("upstream")
 }
 
 /// The exact patch JSON schema the Code/Debug roles must return. The
@@ -17103,6 +17254,84 @@ mod tests {
         assert!(!completion_failure_is_fallback_eligible(
             "read: permission denied (os error 13)"
         ));
+    }
+
+    #[test]
+    fn fallback_eligibility_binds_the_stated_status_not_the_body() {
+        // ADR-324: the status the client stated decides. Words
+        // quoted in the upstream body after it (another status, a
+        // timeout, a reset, null content) never reclassify an
+        // auth or client refusal into a fallback, a timeout, or
+        // an auto-resume.
+        for err in [
+            "chat completion failed with HTTP 401: HTTP 500 upstream error",
+            "chat completion failed with HTTP 401: request timed out upstream",
+            "chat completion failed with HTTP 400: connection reset by peer",
+            "chat completion failed with HTTP 400: no assistant content",
+            "chat completion failed with HTTP 400: malformed HTTP response",
+            r#"chat completion failed with HTTP 400: {"error":{"code":"model_not_found","message":"http 404 model not found"}}"#,
+            "chat completion failed with HTTP 400: gateway returned 403: upstream blocked",
+            "gateway returned 401: upstream said HTTP 403",
+            "provider returned 403 - check the API key saved for this provider (gateway said: HTTP 503)",
+            "chat completion failed with HTTP 55: overloaded",
+            "chat completion failed with HTTP 5000: overloaded",
+            "disconnect: refused",
+            "read: timed outside the window",
+            "disconnection reset by peer",
+        ] {
+            assert!(
+                !completion_failure_is_fallback_eligible(err),
+                "body words must not reclassify: {err}"
+            );
+            assert!(
+                !completion_failure_is_timeout(err),
+                "body words must not state a timeout: {err}"
+            );
+        }
+        // Honest shapes keep their class: a stated 5xx/429/413,
+        // the ADR-199 model-404 and upstream-403 shapes, a bare
+        // stated status in a provider excerpt, and the transport
+        // spellings with no status stated at all.
+        for err in [
+            "chat completion failed with HTTP 503: request 40123 overloaded",
+            "chat completion failed with HTTP 429: rate limited",
+            "chat completion failed with HTTP 413: tokens per minute cap",
+            r#"chat completion failed with HTTP 404: {"error":{"code":"model_not_found"}}"#,
+            r#"gateway returned 403: {"error":{"code":"upstream_error"}}"#,
+            "chat completion failed: HTTP 429: rate limited",
+            "connect: Connection refused (os error 111)",
+            "read: Connection reset by peer (os error 104)",
+            "chat completion contained no assistant content",
+        ] {
+            assert!(
+                completion_failure_is_fallback_eligible(err),
+                "honest shape must stay eligible: {err}"
+            );
+        }
+        assert!(completion_failure_is_timeout("read: timed out"));
+        assert!(completion_failure_is_timeout(
+            "read: Resource temporarily unavailable (os error 11)"
+        ));
+        // Same-model retry binds the stated status too: body
+        // digits never veto a 5xx retry, and a stated 4xx never
+        // retries however its body reads.
+        assert!(completion_failure_is_same_model_retryable(
+            "chat completion failed with HTTP 503: request 40123 overloaded"
+        ));
+        assert!(completion_failure_is_same_model_retryable(
+            "connect: Connection refused (os error 111)"
+        ));
+        for err in [
+            "chat completion failed with HTTP 401: HTTP 500 upstream error",
+            "chat completion failed with HTTP 429: rate limited",
+            "gateway returned 403 - set VIBE_ROUTER_TOKEN",
+            "chat completion failed with HTTP 5000: overloaded",
+        ] {
+            assert!(
+                !completion_failure_is_same_model_retryable(err),
+                "stated 4xx or malformed status must not retry: {err}"
+            );
+        }
     }
 
     #[test]

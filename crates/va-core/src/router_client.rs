@@ -1367,7 +1367,14 @@ fn http_get(
 /// else keeps the auth hint, with the body excerpt when present.
 fn auth_status_error(status: u16, body: &str, tls: bool) -> String {
     let excerpt: String = body.trim().chars().take(400).collect();
-    if excerpt.to_ascii_lowercase().contains("upstream") {
+    // ADR-324: the word stands alone (`upstream_error` counts,
+    // `notupstream` does not), so a lookalike in the body cannot
+    // drop the credential prescription.
+    if excerpt
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "upstream")
+    {
         return format!("gateway returned {status}: {excerpt}");
     }
     let hint = if tls {
@@ -4993,6 +5000,9 @@ mod tests {
         let said = auth_status_error(403, r#"{"error":"bad key"}"#, false);
         assert!(said.contains("bad key"), "{said}");
         assert!(said.contains("VIBE_ROUTER_TOKEN"), "{said}");
+        // ADR-324: a lookalike word is not an upstream relay.
+        let lookalike = auth_status_error(403, r#"{"error":"notupstream bad key"}"#, false);
+        assert!(lookalike.contains("VIBE_ROUTER_TOKEN"), "{lookalike}");
     }
 
     #[test]

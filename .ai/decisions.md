@@ -3052,3 +3052,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** The ADR-318 reader accepted plain `diff -ruN` roots, plain two-file `diff -u`, and mixed C-quoted git renames, but a mixed-quoted `diff --git` line yielded no git pair to check `+++` against and a differing prefixed `---`/`+++` pair with no git line was believed, so production lines could be attributed to a claimed test path through shapes that look honest.
 - **Decision:** Mixed quoted/plain `diff --git` pairs decode exactly; a differing pair carrying either git side prefix refuses unless a `diff --git` line or an exact rename/copy pair states that move; plain unprefixed differing pairs parse as stated, attributed to the new side; `diff_since` states `--src-prefix=a/ --dst-prefix=b/` explicitly.
 - **Consequence:** The honest plain and mixed-quoted shapes parse with exact paths and their spoof twins refuse; a coherent diff claiming a test path still judges as that path, as provenance of supplied text cannot be verified.
+
+## [ADR-324] A completion failure classifies by its stated status
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 239, unreleased)
+- **Context:** Fallback eligibility, timeout detection, and same-model retry matched substrings anywhere in the failure text, so a 401 quoting HTTP 500 or a timeout in its body fell back and auto-resumed instead of naming the credential fix, `HTTP 55` claimed the 5xx class, `disconnect:` claimed `connect:`, body digits vetoed a 503 retry, and `notupstream` dropped the token prescription.
+- **Decision:** The earliest stated status head decides as one whole 100-599 status or the failure classifies as nothing; ADR-199 body evidence reads only after that status with `upstream` as its own word; transport phrases and timeouts require no stated status and stand as their own words; same-model retry binds the stated status.
+- **Consequence:** Honest 429/413/5xx, model-404, upstream-403 relay, bare-status excerpt, and transport shapes keep their class; a provider excerpt stating a status first still reads as that status, because it is the only evidence read.
