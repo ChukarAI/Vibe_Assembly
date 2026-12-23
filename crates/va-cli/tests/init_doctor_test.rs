@@ -157,3 +157,33 @@ fn first_touch_error_paths_fail_closed() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn diagnose_failure_is_visible_in_exit_code_and_json() {
+    // Wave 251 hostile hunt: `diagnose` discarded the compiler
+    // exit code, so a failing check exited 0 and `--json`
+    // printed a bare `[]`, indistinguishable from a clean run
+    // for the agent or CI job reading it.
+    let base = std::env::temp_dir().join(format!("va-diagnose-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let (code, stdout, _) = run_cli_full(&base, &["diagnose", "--json", "--command", "exit 3"]);
+    assert_eq!(code, 1, "failing diagnose must exit 1: {stdout}");
+    assert!(stdout.contains("\"status\": \"error\""), "{stdout}");
+    assert!(stdout.contains("\"exit_code\": 3"), "{stdout}");
+    assert!(stdout.contains("\"diagnostics\": []"), "{stdout}");
+
+    let (code, stdout, _) = run_cli_full(&base, &["diagnose", "--command", "exit 3"]);
+    assert_eq!(code, 1, "human diagnose must exit 1: {stdout}");
+    assert!(stdout.contains("non-zero exit code"), "{stdout}");
+
+    let (code, stdout, _) = run_cli_full(&base, &["diagnose", "--json", "--command", "exit 0"]);
+    assert_eq!(code, 0, "clean diagnose must exit 0: {stdout}");
+    assert!(stdout.contains("\"status\": \"ok\""), "{stdout}");
+    assert!(stdout.contains("\"exit_code\": 0"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

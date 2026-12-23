@@ -3429,18 +3429,59 @@ fn run_diagnose(root: &Path, command: Option<&str>, json: bool) -> ExitCode {
     let (combined, exit_code) = match va_harness::diagnostics::run_diagnose_command(root, cmd) {
         Ok(pair) => pair,
         Err(e) => {
-            eprintln!("❌ Failed to execute `{cmd}`: {e}");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "command": cmd,
+                        "exit_code": null,
+                        "error_diagnostics": 0,
+                        "diagnostics": [],
+                        "error": format!("failed to execute `{cmd}`: {e}"),
+                        "next_action": "fix_diagnostics",
+                        "next_action_detail": "the diagnose command itself could not run; fix the command, then rerun diagnose",
+                    })
+                );
+            } else {
+                eprintln!("❌ Failed to execute `{cmd}`: {e}");
+            }
             return ExitCode::from(1);
         }
     };
 
-    let pinned = va_harness::diagnostics::DiagnosticPinpointer::pin_from_output(root, &combined);
+    // ADR-336: the exit code and error-level diagnostics
+    // decide failure on both renderings; a failing compiler
+    // used to exit 0 with a bare `[]` under `--json`.
+    let outcome = va_harness::diagnostics::DiagnosticPinpointer::diagnose_outcome(
+        root,
+        &combined,
+        va_harness::diagnostics::DiagnoseExit::Ran(exit_code),
+    );
+    let pinned = &outcome.pinned;
 
     if json {
-        match serde_json::to_string_pretty(&pinned) {
+        let mut payload = serde_json::json!({
+            "status": if outcome.failed { "error" } else { "ok" },
+            "command": cmd,
+            "exit_code": exit_code,
+            "error_diagnostics": outcome.error_diagnostics,
+            "diagnostics": pinned,
+        });
+        if outcome.failed {
+            payload["next_action"] = serde_json::json!("fix_diagnostics");
+            payload["next_action_detail"] = serde_json::json!(
+                "fix the diagnostics above (or the command, when exit_code is non-zero with none pinned), then rerun diagnose"
+            );
+        }
+        match serde_json::to_string_pretty(&payload) {
             Ok(s) => {
                 println!("{s}");
-                ExitCode::SUCCESS
+                if outcome.failed {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                }
             }
             Err(e) => {
                 eprintln!("❌ Serialization error: {e}");
@@ -3456,11 +3497,17 @@ fn run_diagnose(root: &Path, command: Option<&str>, json: bool) -> ExitCode {
         );
         println!();
         if pinned.is_empty() {
-            if exit_code == Some(0) {
+            if !outcome.failed {
                 println!(
                     "   {}✔ Workspace compiles cleanly - 0 block errors found.{}",
                     p.green, p.reset
                 );
+            } else if exit_code == Some(0) {
+                println!(
+                    "   {}⚠ {} error diagnostic(s) stated but none pinned to a workspace block:{}",
+                    p.yellow, outcome.error_diagnostics, p.reset
+                );
+                println!("{combined}");
             } else {
                 println!(
                     "   {}⚠ Compiler returned non-zero exit code ({:?}):{}",
@@ -3469,11 +3516,21 @@ fn run_diagnose(root: &Path, command: Option<&str>, json: bool) -> ExitCode {
                 println!("{combined}");
             }
         } else {
-            let feedback = va_harness::diagnostics::PinnedDiagnostic::format_feedback(&pinned);
+            if exit_code != Some(0) {
+                println!(
+                    "   {}⚠ Compiler returned non-zero exit code ({:?}).{}",
+                    p.yellow, exit_code, p.reset
+                );
+            }
+            let feedback = va_harness::diagnostics::PinnedDiagnostic::format_feedback(pinned);
             println!("{feedback}");
         }
         println!();
-        ExitCode::SUCCESS
+        if outcome.failed {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        }
     }
 }
 

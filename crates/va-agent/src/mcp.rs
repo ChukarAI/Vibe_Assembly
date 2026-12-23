@@ -618,7 +618,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_diagnose_blocks",
-            "description": "Parse compiler errors (JSON or text) and pinpoint exact hash-anchored code blocks and snippets. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Parse compiler errors (JSON or text) and pinpoint exact hash-anchored code blocks and snippets. isError is true when the command exits non-zero or is killed, or the output states an error diagnostic, pinned or not (ADR-336). Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3634,33 +3634,65 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
         }
         "vibe_assembly_diagnose_blocks" => {
             let r = workspace_root(root, start, name)?;
-            let output_text = if let Some(raw) = args.get("output").and_then(|v| v.as_str()) {
-                raw.to_string()
+            let (output_text, exit) = if let Some(raw) = args.get("output").and_then(|v| v.as_str())
+            {
+                (
+                    raw.to_string(),
+                    va_harness::diagnostics::DiagnoseExit::NotRun,
+                )
             } else {
                 let cmd = args
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("cargo check --message-format=json");
                 // ADR-215: scrubbed env, deadline, capped
-                // capture — never a bare shell slurp.
-                va_harness::diagnostics::run_diagnose_command(r, cmd)
-                    .map_err(|e| json!({"code": -32000, "message": e}))?
-                    .0
+                // capture, never a bare shell slurp.
+                let (text, code) = va_harness::diagnostics::run_diagnose_command(r, cmd)
+                    .map_err(|e| json!({"code": -32000, "message": e}))?;
+                (text, va_harness::diagnostics::DiagnoseExit::Ran(code))
             };
 
-            let pinned = DiagnosticPinpointer::pin_from_output(r, &output_text);
-            let feedback = PinnedDiagnostic::format_feedback(&pinned);
+            // ADR-336: a failing command or a stated error
+            // diagnostic is an error result, never a clean
+            // "no diagnostics" beside a discarded exit code.
+            let outcome = DiagnosticPinpointer::diagnose_outcome(r, &output_text, exit);
+            let feedback = PinnedDiagnostic::format_feedback(&outcome.pinned);
+            let text = if !outcome.failed {
+                if feedback.is_empty() {
+                    "No compiler diagnostics found on code blocks.".to_string()
+                } else {
+                    feedback
+                }
+            } else if feedback.is_empty() {
+                let stated = match exit {
+                    va_harness::diagnostics::DiagnoseExit::Ran(Some(code)) => {
+                        format!("diagnose command exited {code}")
+                    }
+                    va_harness::diagnostics::DiagnoseExit::Ran(None) => {
+                        "diagnose command was killed at its deadline".to_string()
+                    }
+                    va_harness::diagnostics::DiagnoseExit::NotRun => {
+                        "supplied output states error diagnostics".to_string()
+                    }
+                };
+                format!(
+                    "{stated}; {} error diagnostic(s), none pinned to a workspace block. Output:\n{}",
+                    outcome.error_diagnostics,
+                    va_harness::diagnostics::truncate_observation(
+                        &output_text,
+                        va_harness::diagnostics::OBSERVATION_MAX_BYTES,
+                    )
+                )
+            } else {
+                feedback
+            };
 
             Ok(json!({
                 "content": [{
                     "type": "text",
-                    "text": if feedback.is_empty() {
-                        "No compiler diagnostics found on code blocks.".to_string()
-                    } else {
-                        feedback
-                    }
+                    "text": text
                 }],
-                "isError": false
+                "isError": outcome.failed
             }))
         }
         "vibe_assembly_tournament_step" => {
@@ -5434,7 +5466,29 @@ mod tests {
         let root = mcp_temp_root("diagnose");
         let resp_str = handle_mcp_request(&req, &root).expect("must produce response");
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
-        assert_eq!(resp["result"]["isError"], false);
+        // ADR-336: the supplied output states an error that
+        // pins nothing here; that is an error result naming
+        // the count, not a clean "no diagnostics".
+        assert_eq!(resp["result"]["isError"], true);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("1 error diagnostic(s)"), "{text}");
+
+        // A command that fails with unparseable output is an
+        // error result carrying its exit code; a clean
+        // command stays a clean result.
+        for (command, is_error, needle) in [
+            ("exit 3", true, "exited 3"),
+            ("exit 0", false, "No compiler diagnostics"),
+        ] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_diagnose_blocks",
+                json!({"command": command}),
+            );
+            assert_eq!(resp["result"]["isError"], is_error, "{command}: {resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(needle), "{command}: {text}");
+        }
     }
 
     /// Parse the JSON document a tool returns as its text content.

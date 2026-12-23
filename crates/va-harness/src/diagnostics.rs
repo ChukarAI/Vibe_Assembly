@@ -260,11 +260,60 @@ pub struct RawDiagnostic {
 
 pub struct DiagnosticPinpointer;
 
+/// How a diagnose run ended, stated by the caller so a
+/// killed command and caller-supplied output never read as
+/// the same thing (ADR-336).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnoseExit {
+    /// A command ran; `None` means the deadline killed it
+    /// before it could state an exit code.
+    Ran(Option<i32>),
+    /// The caller supplied raw output; no command ran, so
+    /// no exit code exists to report.
+    NotRun,
+}
+
+/// The judged result of one diagnose run (ADR-336): the
+/// pinned diagnostics, how many error-level diagnostics the
+/// output stated in total, and whether the run failed. The
+/// CLI and MCP surfaces used to discard the exit code, so a
+/// failing compiler exited 0 and printed a bare `[]`,
+/// indistinguishable from a clean run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnoseOutcome {
+    pub pinned: Vec<PinnedDiagnostic>,
+    pub error_diagnostics: usize,
+    pub failed: bool,
+}
+
 impl DiagnosticPinpointer {
     /// Pin raw compiler output (JSON or text) to code blocks in the repository.
     pub fn pin_from_output(repo_root: &Path, output: &str) -> Vec<PinnedDiagnostic> {
         let raw = Self::parse_output(output);
         Self::pin_diagnostics(repo_root, &raw)
+    }
+
+    /// Judge one diagnose run (ADR-336). It failed when the
+    /// command exited non-zero or was killed, or when the
+    /// output states an error-level diagnostic, pinned or
+    /// not: an error that names a file outside the workspace
+    /// pins nothing and must not vanish. Warnings alone
+    /// never fail a run the command itself passed.
+    pub fn diagnose_outcome(repo_root: &Path, output: &str, exit: DiagnoseExit) -> DiagnoseOutcome {
+        let raw = Self::parse_output(output);
+        let error_diagnostics = raw
+            .iter()
+            .filter(|d| d.level == "error" || d.level == "error: internal compiler error")
+            .count();
+        let command_failed = match exit {
+            DiagnoseExit::Ran(code) => code != Some(0),
+            DiagnoseExit::NotRun => false,
+        };
+        DiagnoseOutcome {
+            pinned: Self::pin_diagnostics(repo_root, &raw),
+            error_diagnostics,
+            failed: command_failed || error_diagnostics > 0,
+        }
     }
 
     /// Parse compiler output (auto-detecting JSON lines or standard text).
@@ -657,6 +706,37 @@ mod tests {
             !text.contains("planted-diagnose-secret"),
             "diagnose child saw the planted secret: {text}"
         );
+    }
+
+    #[test]
+    fn diagnose_outcome_binds_exit_code_and_unpinned_errors() {
+        // ADR-336: the exit code and error-level diagnostics
+        // decide failure, not whether anything pinned.
+        let root = std::env::temp_dir();
+        let clean = DiagnosticPinpointer::diagnose_outcome(
+            &root,
+            "warning: unused variable\n --> src/lib.rs:1:1\n",
+            DiagnoseExit::Ran(Some(0)),
+        );
+        assert!(!clean.failed, "warnings alone never fail: {clean:?}");
+        assert_eq!(clean.error_diagnostics, 0);
+
+        for exit in [DiagnoseExit::Ran(Some(3)), DiagnoseExit::Ran(None)] {
+            let failed = DiagnosticPinpointer::diagnose_outcome(&root, "boom\n", exit);
+            assert!(failed.failed, "{exit:?} must fail: {failed:?}");
+            assert!(failed.pinned.is_empty());
+        }
+
+        // An error naming a file that does not exist here
+        // pins nothing and still fails, even when the command
+        // claimed success or no command ran at all.
+        let output = "error[E0432]: unresolved import `foo`\n --> src/nope.rs:10:5\n";
+        for exit in [DiagnoseExit::Ran(Some(0)), DiagnoseExit::NotRun] {
+            let outcome = DiagnosticPinpointer::diagnose_outcome(&root, output, exit);
+            assert!(outcome.failed, "{exit:?} with an error must fail");
+            assert_eq!(outcome.error_diagnostics, 1);
+            assert!(outcome.pinned.is_empty());
+        }
     }
 
     #[test]
