@@ -706,6 +706,21 @@ fn refuse(json: bool, code: u8, message: &str) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// ADR-347: a stated flag with an empty value refuses
+/// instead of dropping: a pinned `--model ""` fell back to
+/// the combo model and the run proceeded under a model the
+/// caller never named. Returns the first empty flag's name.
+fn empty_stated_flag<'a>(flags: &[(&'a str, &Option<String>)]) -> Option<&'a str> {
+    flags
+        .iter()
+        .find(|(_, value)| value.as_deref().is_some_and(|v| v.trim().is_empty()))
+        .map(|(flag, _)| *flag)
+}
+
+fn empty_model_refusal(flag: &str) -> String {
+    format!("{flag} is empty; pass a non-empty model id, or drop {flag} to use the resolved model")
+}
+
 /// Whether the invoked command asked for machine-readable output,
 /// so a refusal can honour `--json` instead of printing prose a
 /// script cannot parse (ADR-179).
@@ -929,6 +944,15 @@ fn real_main() -> ExitCode {
             return run_graph(&root, cli.json || *json, *resolved, action.as_ref());
         }
         Some(Command::Diagnose { command, json }) => {
+            // ADR-347: an empty --command ran an empty shell
+            // and reported a clean workspace at exit 0.
+            if command.as_deref().is_some_and(|c| c.trim().is_empty()) {
+                return refuse(
+                    cli.json || *json,
+                    2,
+                    "--command is empty; pass a non-empty check command, or drop --command for the default cargo check",
+                );
+            }
             let root = Workspace::discover(&start).unwrap_or(start);
             return run_diagnose(&root, command.as_deref(), cli.json || *json);
         }
@@ -945,6 +969,9 @@ fn real_main() -> ExitCode {
             lang,
             model,
         }) => {
+            if let Some(flag) = empty_stated_flag(&[("--model", model)]) {
+                return refuse(false, 2, &empty_model_refusal(flag));
+            }
             if let Err(code) = validate_profile_arg(profile.as_deref(), false) {
                 return code;
             }
@@ -1065,6 +1092,11 @@ fn real_main() -> ExitCode {
             if *max_steps == 0 {
                 return refuse(*stream_jsonl, 2, "--max-steps must be at least 1");
             }
+            if let Some(flag) =
+                empty_stated_flag(&[("--model", model), ("--judge-model", judge_model)])
+            {
+                return refuse(*stream_jsonl, 2, &empty_model_refusal(flag));
+            }
             // ADR-344: an explicit empty task and execution-only
             // flags in a position where they cannot bind refuse
             // instead of dropping silently at exit 0: the plan
@@ -1174,6 +1206,11 @@ fn real_main() -> ExitCode {
             if max_steps == &Some(0) {
                 return refuse(json, 2, "--max-steps must be at least 1");
             }
+            if let Some(flag) =
+                empty_stated_flag(&[("--model", model), ("--judge-model", judge_model)])
+            {
+                return refuse(json, 2, &empty_model_refusal(flag));
+            }
             // ADR-344: an empty task and flags that cannot bind
             // in the chosen position refuse instead of dropping
             // silently at exit 0 (the agent surface already
@@ -1227,6 +1264,11 @@ fn real_main() -> ExitCode {
                     return no_workspace_error(&start, command_wants_json(&cli));
                 }
             };
+            if let Some(flag) =
+                empty_stated_flag(&[("--model", model), ("--judge-model", judge_model)])
+            {
+                return refuse(command_wants_json(&cli), 2, &empty_model_refusal(flag));
+            }
             // ADR-341: the interactive-chat flags bind only to
             // interactive chat; beside list/show/handoff they
             // used to drop silently while the action ran.

@@ -3209,3 +3209,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** Discovery refused a non-directory start (ADR-179), but the commands that fall back to the start path reinterpreted a stated missing or file --root as an empty project at exit 0 (graph, repomap, harness inspect, up, agent roles), and blocks/patch/sync ignored even a valid stated root, reading or patching the cwd file instead of the file under the root the caller named.
 - **Decision:** Both binaries check one shared `explicit_root_error` before dispatch: a stated --root that is not an existing directory refuses naming the fix (JSON where promised, the agent surface shape and exit code on that surface, prose before MCP stdio), init exempt as the parent it creates under; blocks, patch, and sync resolve a relative file path under a stated root, absolute paths as given.
 - **Consequence:** A typo'd root is a named refusal, never an empty project or a patch to the wrong file; relative path arguments on other commands still resolve from the cwd beside a stated root, and the desktop --root remains uncensused.
+
+## [ADR-347] An empty stated value refuses, never passes or drops
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 262, unreleased)
+- **Context:** Empty stated values passed or dropped silently: diagnose --command "" ran an empty shell and reported a clean workspace at exit 0, a pinned --model "" fell back to the resolved combo model so a live run used a model the caller never named, and an empty --router-token was discarded, leaving environment auth where the caller meant to override it.
+- **Decision:** The CLI dispatch refuses an empty --command and an empty --model/--judge-model at exit 2 naming the flag, `run_diagnose_command` refuses an empty command so the MCP diagnose tool shares the guard, and `router_auth_from_flags` refuses an empty --router-token/--router-api-key on every agent command that takes one.
+- **Consequence:** A stated value either binds or refuses by name; empty free-text reason/summary values remain uncensused, and a credential with surrounding whitespace around a non-empty value stands as given.

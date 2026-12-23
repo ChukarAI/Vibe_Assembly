@@ -48,6 +48,16 @@ pub const DIAGNOSE_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Returns the combined output and the exit code (`None`
 /// when the deadline killed the command).
 pub fn run_diagnose_command(root: &Path, command: &str) -> Result<(String, Option<i32>), String> {
+    // ADR-347: an empty command is not a clean check. The
+    // shell ran it at exit 0 with no output, so diagnose
+    // reported status ok over code nothing had examined;
+    // refuse here so the CLI and the MCP tool share the guard.
+    if command.trim().is_empty() {
+        return Err(
+            "the diagnose command is empty; pass a non-empty check command, or omit --command for the default cargo check"
+                .to_string(),
+        );
+    }
     // ADR-221: the resolved absolute shell, never a bare
     // name a planted `./sh` in the workspace could answer
     // for through a relative PATH entry.
@@ -706,6 +716,17 @@ mod tests {
             !text.contains("planted-diagnose-secret"),
             "diagnose child saw the planted secret: {text}"
         );
+    }
+
+    #[test]
+    fn diagnose_empty_command_refuses_instead_of_passing() {
+        // ADR-347: "" and whitespace ran an empty shell at
+        // exit 0 and read as a clean workspace.
+        for command in ["", "   ", "\t\n"] {
+            let err = run_diagnose_command(&std::env::temp_dir(), command)
+                .expect_err("empty diagnose command must refuse");
+            assert!(err.contains("empty"), "{command:?}: {err}");
+        }
     }
 
     #[test]

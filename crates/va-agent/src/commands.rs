@@ -217,15 +217,27 @@ fn resolved_models_timeout_ms(flag_ms: Option<u64>, json: bool) -> Result<u64, E
 /// Per-call Router credentials from CLI flags: `None` when neither flag
 /// was given (the run then uses the environment-discovered auth). The
 /// values live in process memory only for the run's duration — they are
-/// never written to disk, logs, or the registry.
-fn router_auth_from_flags(token: &Option<String>, api_key: &Option<String>) -> Option<RouterAuth> {
-    match (token, api_key) {
+/// never written to disk, logs, or the registry. ADR-347: a stated
+/// empty credential refuses instead of discarding silently, which
+/// left the run on environment auth the caller meant to override.
+fn router_auth_from_flags(
+    token: &Option<String>,
+    api_key: &Option<String>,
+) -> Result<Option<RouterAuth>, String> {
+    for (flag, value) in [("--router-token", token), ("--router-api-key", api_key)] {
+        if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            return Err(format!(
+                "{flag} is empty; pass a non-empty credential, or drop {flag} to use the environment-discovered auth"
+            ));
+        }
+    }
+    Ok(match (token, api_key) {
         (None, None) => None,
         _ => Some(RouterAuth {
             bearer: token.clone(),
             api_key: api_key.clone(),
         }),
-    }
+    })
 }
 
 /// Parse repeatable `--role-model role=model` flags into overrides.
@@ -2549,6 +2561,10 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 Ok(o) => o,
                 Err(e) => return agent_error(&e, *json),
             };
+            let router_auth = match router_auth_from_flags(router_token, router_api_key) {
+                Ok(auth) => auth,
+                Err(e) => return agent_error(&e, *json),
+            };
             let req = AgentRunRequest {
                 task: task_text,
                 mode,
@@ -2561,7 +2577,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 offline_mock: *offline_mock,
                 effort: ReasoningEffort::Auto,
                 run_id: run_id.clone(),
-                router_auth: router_auth_from_flags(router_token, router_api_key),
+                router_auth,
                 wait_ms: wait_ms.unwrap_or(0),
             };
             if *dry_run {
@@ -2607,6 +2623,10 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 Ok(o) => o,
                 Err(e) => return agent_error(&e, *json),
             };
+            let router_auth = match router_auth_from_flags(router_token, router_api_key) {
+                Ok(auth) => auth,
+                Err(e) => return agent_error(&e, *json),
+            };
             let base = AgentRunRequest {
                 task: String::new(),
                 mode: ExecutionMode::Code,
@@ -2619,7 +2639,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 offline_mock: *offline_mock,
                 effort: ReasoningEffort::Auto,
                 run_id: None,
-                router_auth: router_auth_from_flags(router_token, router_api_key),
+                router_auth,
                 wait_ms: wait_ms.unwrap_or(0),
             };
             match preview_plan_steps(root, &steps, &base) {
@@ -2699,6 +2719,10 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 Ok(o) => o,
                 Err(e) => return agent_error(&e, *json),
             };
+            let router_auth = match router_auth_from_flags(router_token, router_api_key) {
+                Ok(auth) => auth,
+                Err(e) => return agent_error(&e, *json),
+            };
             let base = AgentRunRequest {
                 task: String::new(),
                 mode: ExecutionMode::Code,
@@ -2711,7 +2735,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 offline_mock: *offline_mock,
                 effort: ReasoningEffort::Auto,
                 run_id: None,
-                router_auth: router_auth_from_flags(router_token, router_api_key),
+                router_auth,
                 wait_ms: wait_ms.unwrap_or(0),
             };
             let sink = stream_sink(*stream_jsonl);
@@ -3131,6 +3155,10 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                 },
                 Err(e) => return agent_error_structured(&e, *json),
             };
+            let router_auth = match router_auth_from_flags(router_token, router_api_key) {
+                Ok(auth) => auth,
+                Err(e) => return agent_error(&e, *json),
+            };
             let sink = stream_sink(*stream_jsonl);
             let first = resume_agent_run(
                 root,
@@ -3141,7 +3169,7 @@ pub fn run_agent(root: &Path, action: &AgentCommand, style: &Style) -> ExitCode 
                     max_cost_micros: *max_cost_micros,
                     max_tokens: *max_tokens,
                     call_timeout_ms: *call_timeout_ms,
-                    router_auth: router_auth_from_flags(router_token, router_api_key),
+                    router_auth,
                     wait_ms: wait_ms.unwrap_or(0),
                 },
                 sink,

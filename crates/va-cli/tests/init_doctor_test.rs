@@ -832,3 +832,114 @@ fn explicit_root_binds_or_refuses_never_silently_drops() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn empty_stated_values_refuse_never_silently_pass_or_drop() {
+    // ADR-347: an empty stated value passed or dropped
+    // silently: diagnose --command "" ran an empty shell
+    // command and reported status ok with no diagnostics at
+    // exit 0, a pinned --model "" was dropped for the combo
+    // model and the live run proceeded under a model the
+    // caller never named, and an empty --router-token beside
+    // an offline mock exited 0 with the credential discarded.
+    let base = std::env::temp_dir().join(format!("va-empty-values-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Survivors: stated non-empty values bind as before.
+    for args in [
+        vec!["diagnose", "--json", "--command", "true"],
+        vec!["prompt", "hi", "--offline-mock", "--json"],
+        vec![
+            "agent",
+            "run",
+            "--task",
+            "hi",
+            "--offline-mock",
+            "--router-token",
+            "tok",
+            "--json",
+        ],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+    }
+
+    // Diagnose first: it is the silent-pass case.
+    for (args, want, needle) in [
+        (vec!["diagnose", "--json", "--command", ""], 2, "--command"),
+        (
+            vec!["diagnose", "--json", "--command", "   "],
+            2,
+            "--command",
+        ),
+        (
+            vec![
+                "run",
+                "--live",
+                "--model",
+                "",
+                "--prompt",
+                "hi",
+                "--stream-jsonl",
+            ],
+            2,
+            "--model",
+        ),
+        (
+            vec!["prompt", "hi", "--mode", "chat", "--model", " ", "--json"],
+            2,
+            "--model",
+        ),
+        (
+            vec!["prompt", "hi", "--judge-model", "", "--json"],
+            2,
+            "--judge-model",
+        ),
+        (vec!["chat", "--judge-model", ""], 2, "--judge-model"),
+        (vec!["tui", "--model", ""], 2, "--model"),
+        (
+            vec![
+                "agent",
+                "run",
+                "--task",
+                "hi",
+                "--offline-mock",
+                "--router-token",
+                "",
+                "--json",
+            ],
+            1,
+            "--router-token",
+        ),
+        (
+            vec![
+                "agent",
+                "run",
+                "--task",
+                "hi",
+                "--offline-mock",
+                "--router-api-key",
+                " ",
+                "--json",
+            ],
+            1,
+            "--router-api-key",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, want, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains(needle) || stderr.contains(needle),
+            "{args:?} must name {needle}: {stdout} {stderr}"
+        );
+        assert!(
+            stdout.contains("empty") || stderr.contains("empty"),
+            "{args:?} must state the value is empty: {stdout} {stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
