@@ -1447,3 +1447,95 @@ fn repomap_priority_binds_or_refuses_never_silently_drops() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn run_cli_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"));
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+        .env_remove("VIBE_LOCAL_HOST")
+        .env_remove("VIBE_LOCAL_PORT")
+        .env_remove("VIBE_LOCAL_DISCOVERY_PORT");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().expect("run vibe-assembly");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+#[test]
+fn doctor_fails_stated_local_config_that_cannot_bind() {
+    // Wave 272 hostile hunt: a stated-but-invalid Vibe Local or
+    // LAN discovery value rendered as a passing doctor check
+    // (ok:true, failures:0, exit 0) with "configuration invalid"
+    // buried in the detail, while a malformed Router endpoint
+    // in the same report already failed its check. An absent
+    // optional node stays a pass; a stated value that cannot
+    // bind must fail by name.
+    let base = std::env::temp_dir().join(format!("va-doctor-local-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // Survivor: no stated local config, dead Router. The
+    // optional node is absent, which is a pass, and doctor
+    // still exits 0 with the start_router next action.
+    let (code, stdout, _) = run_cli_env(&base, &["doctor", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+    assert!(stdout.contains("\"failed\": false"), "{stdout}");
+
+    for (env, check_name, var_name) in [
+        (
+            vec![("VIBE_LOCAL_PORT", "2013O")],
+            "Vibe Local inference node",
+            "VIBE_LOCAL_PORT",
+        ),
+        (
+            vec![("VIBE_LOCAL_HOST", "evil.com/path")],
+            "Vibe Local inference node",
+            "VIBE_LOCAL_HOST",
+        ),
+        (
+            vec![("VIBE_LOCAL_DISCOVERY_PORT", "bogus")],
+            "LAN discovery",
+            "VIBE_LOCAL_DISCOVERY_PORT",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_cli_env(&base, &["doctor", "--json"], &env);
+        assert_eq!(code, 2, "{env:?}: {stdout} {stderr}");
+        assert!(stdout.contains("\"failed\": true"), "{env:?}: {stdout}");
+        assert!(stdout.contains("\"failures\": 1"), "{env:?}: {stdout}");
+        assert!(
+            stdout.contains(&format!("\"name\": \"{check_name}\"")),
+            "{env:?}: {stdout}"
+        );
+        assert!(stdout.contains(var_name), "{env:?}: {stdout}");
+        assert!(
+            stdout.contains("\"next_action\": \"fix_doctor_checks\""),
+            "{env:?}: {stdout}"
+        );
+    }
+
+    // Both stated values invalid at once: two failed checks,
+    // and the human report marks them with the failure glyph.
+    let both = [
+        ("VIBE_LOCAL_PORT", "2013O"),
+        ("VIBE_LOCAL_DISCOVERY_PORT", "bogus"),
+    ];
+    let (code, stdout, _) = run_cli_env(&base, &["doctor", "--json"], &both);
+    assert_eq!(code, 2, "{stdout}");
+    assert!(stdout.contains("\"failures\": 2"), "{stdout}");
+    let (code, stdout, _) = run_cli_env(&base, &["doctor"], &both);
+    assert_eq!(code, 2, "{stdout}");
+    assert!(stdout.contains('✘'), "{stdout}");
+    assert!(stdout.contains("2 issue(s) found"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

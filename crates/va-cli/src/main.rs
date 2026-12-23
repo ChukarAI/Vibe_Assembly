@@ -1981,12 +1981,23 @@ fn run_doctor(
         },
         },
     };
-    checks.push((true, "Vibe Local inference node".to_string(), detail));
+    // ADR-357: absence of the optional node is a pass, but a
+    // stated VIBE_LOCAL_* / VIBE_LOCAL_DISCOVERY_PORT value
+    // that cannot bind fails its check, the same verdict a
+    // malformed Router endpoint already earned above. The old
+    // shape passed both with "configuration invalid" buried in
+    // the detail, so failures read 0 and doctor exited 0 over
+    // configuration the operator had stated wrong.
+    checks.push((
+        local_env_error.is_none(),
+        "Vibe Local inference node".to_string(),
+        detail,
+    ));
     let workers = match resolve_discovery_port() {
         Ok(port) => discover_lan_workers(port, 200),
         Err(e) => {
             checks.push((
-                true,
+                false,
                 "LAN discovery".to_string(),
                 format!("configuration invalid: {e} (discovery skipped)"),
             ));
