@@ -373,6 +373,37 @@ fn run_doctor_checks_with(
     run_doctor_checks_with_assignment(root, advertised, &assignment, local)
 }
 
+/// The workspace marker check (ADR-332): a real `.ai`
+/// directory passes; an existing marker of any other shape (a
+/// regular file, a symlink, a dangling link) fails naming the
+/// shape and the fix, because every state surface refuses it
+/// (ADR-212) and `init .` refuses to overwrite it, so the old
+/// `is_dir()` pass for a symlinked `.ai` contradicted the
+/// role-map refusal beside it and prescribed an `init .` that
+/// could only refuse. Absence keeps the init guidance.
+fn workspace_initialised_check(root: &Path) -> DoctorCheck {
+    let ai = root.join(".ai");
+    match std::fs::symlink_metadata(&ai) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => DoctorCheck::pass(
+            "workspace_initialised",
+            format!(".ai/ exists at {}", root.display()),
+        ),
+        Ok(_) => DoctorCheck::fail(
+            "workspace_initialised",
+            format!(
+                ".ai under {} exists but is not a real directory (a file or a symlink); state surfaces refuse it",
+                root.display()
+            ),
+            "move the existing .ai aside and run `vibe-assembly-agent init .` here, or restore a real .ai/ directory; a symlinked .ai is never followed",
+        ),
+        Err(_) => DoctorCheck::fail(
+            "workspace_initialised",
+            format!("no .ai/ directory under {}", root.display()),
+            "run `vibe-assembly-agent init .` here to initialise this directory, or `init <name>` in the parent directory, or start the agent inside a Vibe Assembly workspace",
+        ),
+    }
+}
+
 fn run_doctor_checks_with_assignment(
     root: &Path,
     advertised: &Result<Vec<GatewayModel>, String>,
@@ -382,21 +413,9 @@ fn run_doctor_checks_with_assignment(
     let mut checks = Vec::new();
 
     // 1. Workspace initialised.
-    let ai = root.join(".ai");
-    if ai.is_dir() {
-        checks.push(DoctorCheck::pass(
-            "workspace_initialised",
-            format!(".ai/ exists at {}", root.display()),
-        ));
-    } else {
-        checks.push(DoctorCheck::fail(
-            "workspace_initialised",
-            format!("no .ai/ directory under {}", root.display()),
-            "run `vibe-assembly-agent init .` here to initialise this directory, or `init <name>` in the parent directory, or start the agent inside a Vibe Assembly workspace",
-        ));
-        // Without .ai/ the role-map check reads defaults; the rest still
-        // runs so the operator gets the full picture in one pass.
-    }
+    checks.push(workspace_initialised_check(root));
+    // Without .ai/ the role-map check reads defaults; the rest still
+    // runs so the operator gets the full picture in one pass.
 
     // 2. Role map parses (or is absent, which is a valid default).
     let roles: AgentRoles = match load_agent_roles(root) {
@@ -1579,6 +1598,59 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn workspace_marker_shape_fails_closed_in_doctor() {
+        // ADR-332: doctor judged the marker by `is_dir()`, so a
+        // symlinked `.ai` passed workspace_initialised while
+        // the role-map check beside it refused the same shape,
+        // and a regular-file marker prescribed an `init .`
+        // that refuses any existing `.ai`. The shape itself is
+        // the failure now, with the move-aside fix named.
+        let root = std::env::temp_dir().join(format!("va-adr332-doctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let absent = workspace_initialised_check(&root);
+        assert_eq!(absent.status, "fail");
+        assert!(
+            absent.detail.contains("no .ai/ directory"),
+            "{}",
+            absent.detail
+        );
+        std::fs::write(root.join(".ai"), "not a directory").unwrap();
+        let file = workspace_initialised_check(&root);
+        assert_eq!(file.status, "fail");
+        assert!(
+            file.detail.contains("not a real directory"),
+            "{}",
+            file.detail
+        );
+        assert!(
+            file.fix
+                .as_deref()
+                .unwrap_or("")
+                .contains("move the existing .ai aside"),
+            "{file:?}"
+        );
+        std::fs::remove_file(root.join(".ai")).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside-ai");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join(".ai")).unwrap();
+            let linked = workspace_initialised_check(&root);
+            assert_eq!(linked.status, "fail");
+            assert!(
+                linked.detail.contains("not a real directory"),
+                "{}",
+                linked.detail
+            );
+            std::fs::remove_file(root.join(".ai")).unwrap();
+        }
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        assert_eq!(workspace_initialised_check(&root).status, "pass");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn gate_toolchain_check_states_resolution_or_names_the_fix() {

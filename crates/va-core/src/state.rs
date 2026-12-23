@@ -45,8 +45,23 @@ impl Workspace {
             } else {
                 (dir, dir.parent())
             };
-            if dir.join(".ai").is_dir() {
-                return Some(dir.to_path_buf());
+            // ADR-332: the nearest stated `.ai` marker decides.
+            // A real directory is the workspace; any other
+            // existing shape (a regular file, a dangling link, a
+            // link to a directory) is a broken or refused marker
+            // (ADR-212 refuses a symlinked `.ai` on every state
+            // surface), never an absence to ascend past: the old
+            // `is_dir()` walk claimed a symlinked target as this
+            // workspace, and walked past a file or dangling
+            // marker in a nested project to operate on an
+            // ancestor workspace instead. Only an absent marker
+            // ascends.
+            match std::fs::symlink_metadata(dir.join(".ai")) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                    return Some(dir.to_path_buf());
+                }
+                Ok(_) => return None,
+                Err(_) => {}
             }
             cur = next;
         }
@@ -190,6 +205,46 @@ mod discover_tests {
             Workspace::discover(&root.join("sub/deep")),
             Some(root.clone())
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_broken_marker_stops_ascent_and_symlink_is_no_workspace() {
+        // ADR-332: the nearest stated `.ai` marker decides. A
+        // regular file, a dangling link, or a link to a real
+        // directory is a broken or refused marker (ADR-212), not
+        // an absence: discovery must not ascend past it to an
+        // ancestor workspace and operate on the wrong project,
+        // and must not claim the symlinked target as this
+        // workspace. An absent marker still ascends, and a real
+        // `.ai` directory still discovers.
+        let root = temp_workspace("marker");
+        let nested = root.join("sub");
+        // Absent marker in the nested project: ancestor wins.
+        assert_eq!(
+            Workspace::discover(&nested.join("deep")),
+            Some(root.clone())
+        );
+        // Regular-file marker: ascent stops, no workspace.
+        std::fs::write(nested.join(".ai"), "not a directory").unwrap();
+        assert_eq!(Workspace::discover(&nested.join("deep")), None);
+        std::fs::remove_file(nested.join(".ai")).unwrap();
+        #[cfg(unix)]
+        {
+            // Dangling symlink marker: ascent stops.
+            std::os::unix::fs::symlink(root.join("no-such-target"), nested.join(".ai")).unwrap();
+            assert_eq!(Workspace::discover(&nested.join("deep")), None);
+            std::fs::remove_file(nested.join(".ai")).unwrap();
+            // Symlink to a real `.ai` directory: the target is
+            // not this workspace, and the ancestor is not either.
+            std::os::unix::fs::symlink(root.join(".ai"), nested.join(".ai")).unwrap();
+            assert_eq!(Workspace::discover(&nested.join("deep")), None);
+            assert_eq!(Workspace::discover(&nested), None);
+            std::fs::remove_file(nested.join(".ai")).unwrap();
+        }
+        // Real marker in the nested project discovers itself.
+        std::fs::create_dir_all(nested.join(".ai")).unwrap();
+        assert_eq!(Workspace::discover(&nested.join("deep")), Some(nested));
         let _ = std::fs::remove_dir_all(&root);
     }
 
