@@ -187,3 +187,76 @@ fn diagnose_failure_is_visible_in_exit_code_and_json() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn json_refusals_are_json_and_status_binds_its_verdict() {
+    // Wave 252 hostile hunt: `--json` promised a document and
+    // the dispatch refusals delivered prose, `status --json`
+    // was an unexpected argument while every sibling command
+    // takes it there, status JSON exited 0 on a contract
+    // violation the human rendering exits 2 on, and a corrupt
+    // session file read as an empty session a mutation then
+    // overwrote.
+    let base = std::env::temp_dir().join(format!("va-json-refusal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["status", "--json"]);
+    assert_eq!(code, 0, "status --json: {stdout} {stderr}");
+    assert!(stdout.contains("\"contract_violation\": null"), "{stdout}");
+
+    for args in [
+        vec!["prompt", "x", "--json", "--mode", "bogus"],
+        vec!["prompt", "x", "--json", "--max-steps", "0"],
+        vec!["profile", "--json", "--profile", "bogus"],
+        vec!["run", "--stream-jsonl", "--effort", "bogus"],
+        vec!["chat", "--lang", "bogus", "list", "--json"],
+        vec![
+            "session",
+            "rollback",
+            "--to-verified",
+            "--to",
+            "3",
+            "--json",
+        ],
+        vec!["session", "rollback", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("\"status\": \"error\"") || stdout.contains("\"status\":\"error\""),
+            "{args:?} must refuse in JSON on stdout: {stdout} {stderr}"
+        );
+    }
+
+    // A contract violation exits 2 in JSON exactly as human.
+    let task = base.join(".ai/active_task.md");
+    let original = std::fs::read_to_string(&task).unwrap();
+    std::fs::write(&task, "garbage\n").unwrap();
+    let (code, stdout, _) = run_cli_full(&base, &["status", "--json"]);
+    assert_eq!(code, 2, "violation status --json: {stdout}");
+    assert!(stdout.contains("contract_violation"), "{stdout}");
+    std::fs::write(&task, original).unwrap();
+
+    // A corrupt session file refuses and is never overwritten.
+    let session_file = base.join(".ai/session.jsonl");
+    std::fs::write(&session_file, "not json\n").unwrap();
+    for args in [
+        vec!["session", "status", "--json"],
+        vec!["session", "fork", "0", "--json"],
+        vec!["session", "rollback", "--to-verified", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        assert!(stdout.contains("\"status\""), "{args:?}: {stdout}");
+        assert_eq!(
+            std::fs::read_to_string(&session_file).unwrap(),
+            "not json\n",
+            "{args:?} must not overwrite a corrupt session"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

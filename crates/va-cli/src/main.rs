@@ -260,7 +260,11 @@ enum SyncAction {
 #[derive(Subcommand)]
 enum Command {
     /// Show the ticket queue and resume point (default)
-    Status,
+    Status {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Resolve model allocations for the five model roles (judge is deterministic; finder is agent-surface only)
     Models {
         /// Emit machine-readable JSON
@@ -655,17 +659,33 @@ fn main() -> ExitCode {
 /// Validate a `--profile` value (ADR-179): an unknown profile used
 /// to be silently ignored (`parse().ok()`), so `run --profile bogus`
 /// executed with the detected profile and reported success.
-fn validate_profile_arg(profile: Option<&str>) -> Result<(), ExitCode> {
+fn validate_profile_arg(profile: Option<&str>, json: bool) -> Result<(), ExitCode> {
     match profile {
         None => Ok(()),
         Some(value) => value
             .parse::<va_core::runtime::HardwareProfile>()
             .map(|_| ())
-            .map_err(|e| {
-                eprintln!("❌ {e}");
-                ExitCode::from(2)
-            }),
+            .map_err(|e| refuse(json, 2, &e)),
     }
+}
+
+/// One refusal shape for the CLI dispatch (ADR-337): a caller
+/// that asked for machine-readable output gets a JSON error
+/// document on stdout, everyone else the prose line on
+/// stderr, and the exit code is the same either way. The
+/// dispatch validations used to print prose under `--json`,
+/// so the agent that asked for a document got a parse error
+/// instead of the refusal.
+fn refuse(json: bool, code: u8, message: &str) -> ExitCode {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"status": "error", "error": message})
+        );
+    } else {
+        eprintln!("❌ {message}");
+    }
+    ExitCode::from(code)
 }
 
 /// Whether the invoked command asked for machine-readable output,
@@ -676,7 +696,8 @@ fn command_wants_json(cli: &Cli) -> bool {
         return true;
     }
     match &cli.command {
-        Some(Command::Models { json })
+        Some(Command::Status { json })
+        | Some(Command::Models { json })
         | Some(Command::Doctor { json, .. })
         | Some(Command::Prompt { json, .. }) => *json,
         Some(Command::Run { stream_jsonl, .. }) => *stream_jsonl,
@@ -805,7 +826,7 @@ fn real_main() -> ExitCode {
             lang,
             model,
         }) => {
-            if let Err(code) = validate_profile_arg(profile.as_deref()) {
+            if let Err(code) = validate_profile_arg(profile.as_deref(), false) {
                 return code;
             }
             let root = Workspace::discover(&start).unwrap_or(start);
@@ -828,7 +849,7 @@ fn real_main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some(Command::Profile { profile, json }) => {
-            if let Err(code) = validate_profile_arg(profile.as_deref()) {
+            if let Err(code) = validate_profile_arg(profile.as_deref(), *json) {
                 return code;
             }
             let root = Workspace::discover(&start).unwrap_or(start);
@@ -891,31 +912,21 @@ fn real_main() -> ExitCode {
             };
             let mode = match mode.parse::<ExecutionMode>() {
                 Ok(m) => m,
-                Err(e) => {
-                    eprintln!("❌ {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return refuse(*stream_jsonl, 2, &e),
             };
             let language = match lang.parse::<LanguageLens>() {
                 Ok(l) => l,
-                Err(e) => {
-                    eprintln!("❌ {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return refuse(*stream_jsonl, 2, &e),
             };
             let effort = match effort.parse::<ReasoningEffort>() {
                 Ok(e) => e,
-                Err(e) => {
-                    eprintln!("❌ {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return refuse(*stream_jsonl, 2, &e),
             };
-            if let Err(code) = validate_profile_arg(profile.as_deref()) {
+            if let Err(code) = validate_profile_arg(profile.as_deref(), *stream_jsonl) {
                 return code;
             }
             if *max_steps == 0 {
-                eprintln!("❌ --max-steps must be at least 1");
-                return ExitCode::from(2);
+                return refuse(*stream_jsonl, 2, "--max-steps must be at least 1");
             }
             if *auto_combo {
                 va_agent::commands::seed_model_combo(&root);
@@ -961,28 +972,18 @@ fn real_main() -> ExitCode {
             };
             let mode = match mode.parse::<ExecutionMode>() {
                 Ok(m) => m,
-                Err(e) => {
-                    eprintln!("❌ {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return refuse(*json, 2, &e),
             };
             let language = match lang.parse::<LanguageLens>() {
                 Ok(l) => l,
-                Err(e) => {
-                    eprintln!("❌ {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return refuse(*json, 2, &e),
             };
             let effort = match effort.parse::<ReasoningEffort>() {
                 Ok(e) => e,
-                Err(e) => {
-                    eprintln!("❌ {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return refuse(*json, 2, &e),
             };
             if *max_steps == 0 {
-                eprintln!("❌ --max-steps must be at least 1");
-                return ExitCode::from(2);
+                return refuse(*json, 2, "--max-steps must be at least 1");
             }
             return run_prompt(
                 &root,
@@ -1012,10 +1013,7 @@ fn real_main() -> ExitCode {
             };
             let language = match lang.parse::<LanguageLens>() {
                 Ok(l) => l,
-                Err(e) => {
-                    eprintln!("❌ {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return refuse(command_wants_json(&cli), 2, &e),
             };
             if let Some(action) = action {
                 return run_chat_action(&root, action);
@@ -1096,7 +1094,8 @@ fn real_main() -> ExitCode {
         return run_summary(&root);
     }
 
-    run_status(&root, &p, cli.json)
+    let status_json = cli.json || matches!(&cli.command, Some(Command::Status { json }) if *json);
+    run_status(&root, &p, status_json)
 }
 
 fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
@@ -1121,7 +1120,13 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
-        return ExitCode::SUCCESS;
+        // ADR-337: the JSON verdict exits exactly as the
+        // human rendering does on a contract violation.
+        return if ws.violation.is_some() {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        };
     }
 
     println!();
@@ -2425,12 +2430,37 @@ fn build_planner(
 
 fn persist_session(root: &Path, session: &Session) {
     // ADR-212: bounded, symlink-refusing session write.
+    // ADR-337: never overwrite a session file that does not
+    // parse; it is the only copy of that trajectory.
+    if load_ai_session_checked(root).is_err() {
+        return;
+    }
     let _ = va_core::router::write_ai_text(
         root,
         "session.jsonl",
         &session.to_jsonl(),
         va_core::router::AI_SESSION_MAX_BYTES,
     );
+}
+
+/// Checked session load (ADR-337): a missing file is an
+/// empty session, but an unreadable or corrupt one is an
+/// error naming the file, never an empty session a later
+/// mutation silently overwrites.
+fn load_ai_session_checked(root: &Path) -> Result<Session, String> {
+    let raw = va_core::router::read_ai_text(
+        root,
+        "session.jsonl",
+        va_core::router::AI_SESSION_MAX_BYTES,
+    )?;
+    match raw {
+        None => Ok(Session::default()),
+        Some(raw) => Session::from_jsonl(&raw).map_err(|e| {
+            format!(
+                "corrupt .ai/session.jsonl: {e}; refusing to read or overwrite it, fix it or move it aside and retry"
+            )
+        }),
+    }
 }
 
 /// Load `.ai/session.jsonl` bounded (ADR-212); a refused or
@@ -2995,10 +3025,7 @@ fn run_chat_action(root: &Path, action: &ChatAction) -> ExitCode {
                 }
                 ExitCode::SUCCESS
             }
-            Err(e) => {
-                eprintln!("❌ {e}");
-                ExitCode::from(1)
-            }
+            Err(e) => refuse(*json, 1, &e.to_string()),
         },
         ChatAction::Handoff { id, max_bytes } => match load_conversation(root, id) {
             Ok(conversation) => {
@@ -4157,7 +4184,16 @@ fn run_recursive(root: &Path, k: usize, language: LanguageLens) {
 }
 
 fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
-    let mut session = load_ai_session(root);
+    let json = match command {
+        SessionCommand::Status { json }
+        | SessionCommand::Fork { json, .. }
+        | SessionCommand::Rollback { json, .. }
+        | SessionCommand::Compact { json, .. } => *json,
+    };
+    let mut session = match load_ai_session_checked(root) {
+        Ok(session) => session,
+        Err(e) => return refuse(json, 1, &e),
+    };
 
     match command {
         SessionCommand::Status { json } => {
@@ -4212,12 +4248,14 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
             match session.fork(*node_id, r) {
                 Ok(new_id) => {
                     let jsonl = session.to_jsonl();
-                    let _ = va_core::router::write_ai_text(
+                    if let Err(e) = va_core::router::write_ai_text(
                         root,
                         "session.jsonl",
                         &jsonl,
                         va_core::router::AI_SESSION_MAX_BYTES,
-                    );
+                    ) {
+                        return refuse(*json, 1, &format!("fork not persisted: {e}"));
+                    }
                     if *json {
                         println!(
                             "{}",
@@ -4232,10 +4270,7 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("❌ Fork error: {e}");
-                    ExitCode::from(1)
-                }
+                Err(e) => refuse(*json, 1, &format!("fork error: {e}")),
             }
         }
         SessionCommand::Rollback {
@@ -4243,6 +4278,13 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
             to,
             json,
         } => {
+            if *to_verified && to.is_some() {
+                return refuse(
+                    *json,
+                    2,
+                    "specify either --to-verified or --to <node_id>, not both",
+                );
+            }
             let outcome = if *to_verified {
                 session
                     .rollback_to_last_verified()
@@ -4250,19 +4292,24 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
             } else if let Some(target) = to {
                 session.rollback(*target).map(|_| *target)
             } else {
-                eprintln!("❌ Must specify either --to-verified or --to <node_id>");
-                return ExitCode::from(1);
+                return refuse(
+                    *json,
+                    2,
+                    "must specify either --to-verified or --to <node_id>",
+                );
             };
 
             match outcome {
                 Ok(new_head) => {
                     let jsonl = session.to_jsonl();
-                    let _ = va_core::router::write_ai_text(
+                    if let Err(e) = va_core::router::write_ai_text(
                         root,
                         "session.jsonl",
                         &jsonl,
                         va_core::router::AI_SESSION_MAX_BYTES,
-                    );
+                    ) {
+                        return refuse(*json, 1, &format!("rollback not persisted: {e}"));
+                    }
                     if *json {
                         println!(
                             "{}",
@@ -4276,10 +4323,7 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("❌ Rollback error: {e}");
-                    ExitCode::from(1)
-                }
+                Err(e) => refuse(*json, 1, &format!("rollback error: {e}")),
             }
         }
         SessionCommand::Compact {
@@ -4290,10 +4334,7 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
         } => {
             let mut surface = match session.context_surface() {
                 Ok(s) => s,
-                Err(e) => {
-                    eprintln!("❌ Context surface error: {e}");
-                    return ExitCode::from(1);
-                }
+                Err(e) => return refuse(*json, 1, &format!("context surface error: {e}")),
             };
 
             match surface.compact_range(*from, *to, summary) {
@@ -4303,14 +4344,18 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                         end: *to,
                         summary: summary.clone(),
                     });
-                    let _ = session.commit();
+                    if let Err(e) = session.commit() {
+                        return refuse(*json, 1, &format!("compaction not committed: {e}"));
+                    }
                     let jsonl = session.to_jsonl();
-                    let _ = va_core::router::write_ai_text(
+                    if let Err(e) = va_core::router::write_ai_text(
                         root,
                         "session.jsonl",
                         &jsonl,
                         va_core::router::AI_SESSION_MAX_BYTES,
-                    );
+                    ) {
+                        return refuse(*json, 1, &format!("compaction not persisted: {e}"));
+                    }
 
                     if *json {
                         println!(
@@ -4330,10 +4375,7 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("❌ Compaction error: {e}");
-                    ExitCode::from(1)
-                }
+                Err(e) => refuse(*json, 1, &format!("compaction error: {e}")),
             }
         }
     }
