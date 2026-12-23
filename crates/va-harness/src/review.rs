@@ -23,8 +23,15 @@ pub struct Checkpoint {
 #[derive(Debug)]
 pub enum ReviewError {
     GitUnavailable(String),
-    GitFailed { command: String, stderr: String },
+    GitFailed {
+        command: String,
+        stderr: String,
+    },
     NotARepository,
+    /// The diff's own headers and counts disagree (ADR-318);
+    /// judging a partial reading would pass content the
+    /// parser dropped or misattributed.
+    DiffIncoherent(String),
 }
 
 impl std::fmt::Display for ReviewError {
@@ -35,6 +42,7 @@ impl std::fmt::Display for ReviewError {
                 write!(f, "git {command} failed: {stderr}")
             }
             ReviewError::NotARepository => write!(f, "not inside a git repository"),
+            ReviewError::DiffIncoherent(detail) => write!(f, "{detail}"),
         }
     }
 }
@@ -286,13 +294,30 @@ impl Reviewer {
     /// Hunk headers (`@@ -a,b +c,d @@`) drive the counters, so numbers are
     /// correct across multiple files and non-zero hunk offsets, and content
     /// lines that merely *start with* `++ b/` are never mistaken for headers.
-    pub fn parse_diff(&self, raw: &str) -> (Vec<DiffLine>, Vec<usize>) {
+    ///
+    /// ADR-318: the parse is checked, never guessed. The old
+    /// reader dropped whatever it could not place, so an
+    /// incoherent diff reached the judge as a smaller, cleaner
+    /// change: content with no hunk header vanished, content
+    /// past understated hunk counts vanished, an overstated
+    /// hunk swallowed the next file's headers and attributed
+    /// its lines to the previous file, and a `+++` header
+    /// claiming a test path overrode the `diff --git` line
+    /// naming production. Every shape git itself emits parses
+    /// exactly as before (binary and mode-only sections,
+    /// renames, `/dev/null` sides, quoted paths, plain
+    /// `diff -u` without a git header, timestamps after a tab);
+    /// a shape whose own statements disagree is an error
+    /// naming the disagreement, so no caller can judge a
+    /// partial reading as a pass.
+    pub fn parse_diff(&self, raw: &str) -> Result<(Vec<DiffLine>, Vec<usize>), String> {
         let mut lines = Vec::new();
         let mut numbers = Vec::new();
         let (mut new_no, mut old_no) = (0usize, 0usize);
         let mut old_remaining = 0usize;
         let mut new_remaining = 0usize;
         let mut in_hunk = false;
+        let mut section = DiffSection::default();
         let mut path = String::new();
 
         for raw_line in raw.lines() {
@@ -302,119 +327,413 @@ impl Reviewer {
                 in_hunk = false;
             }
 
-            if !in_hunk {
-                if raw_line.starts_with("@@") {
-                    if let Some((old_start, old_count, new_start, new_count)) =
-                        parse_hunk_header(raw_line)
-                    {
-                        old_no = old_start.saturating_sub(1);
-                        new_no = new_start.saturating_sub(1);
-                        old_remaining = old_count;
-                        new_remaining = new_count;
-                        in_hunk = true;
+            if in_hunk {
+                // Inside a hunk the counts are the only
+                // disambiguator: a header-shaped line is
+                // content while counts remain, and a line
+                // that is no content marker at all means the
+                // hunk was overstated and the next section
+                // is being swallowed.
+                if raw_line.is_empty() {
+                    // Some producers strip the trailing space
+                    // of an empty context line. It still
+                    // consumes one line of each side; skipping
+                    // it desynced every later line number.
+                    if old_remaining == 0 || new_remaining == 0 {
+                        return Err(incoherent(
+                            "empty context line in a hunk with no context left",
+                        ));
                     }
+                    old_remaining -= 1;
+                    new_remaining -= 1;
+                    old_no += 1;
+                    new_no += 1;
+                    numbers.push(new_no);
+                    lines.push(DiffLine {
+                        marker: ' ',
+                        path: path.clone(),
+                        text: String::new(),
+                    });
                     continue;
                 }
-                if raw_line.starts_with("diff --git") {
-                    path.clear();
-                    continue;
-                }
-                if let Some(rest) = raw_line.strip_prefix("+++ ") {
-                    if rest != "/dev/null" {
-                        path = diff_header_path(rest);
+                let mut chars = raw_line.chars();
+                let marker = chars.next().unwrap_or(' ');
+                let text = chars.as_str().to_string();
+                match marker {
+                    '+' => {
+                        if new_remaining == 0 {
+                            return Err(incoherent(
+                                "added line past the hunk header's new-side count",
+                            ));
+                        }
+                        new_no += 1;
+                        new_remaining -= 1;
+                        numbers.push(new_no);
+                        lines.push(DiffLine {
+                            marker,
+                            path: path.clone(),
+                            text,
+                        });
                     }
-                    continue;
-                }
-                if let Some(rest) = raw_line.strip_prefix("--- ") {
-                    if path.is_empty() && rest != "/dev/null" {
-                        path = diff_header_path(rest);
+                    '-' => {
+                        if old_remaining == 0 {
+                            return Err(incoherent(
+                                "removed line past the hunk header's old-side count",
+                            ));
+                        }
+                        old_no += 1;
+                        old_remaining -= 1;
+                        numbers.push(old_no);
+                        lines.push(DiffLine {
+                            marker,
+                            path: path.clone(),
+                            text,
+                        });
                     }
-                    continue;
+                    ' ' => {
+                        if old_remaining == 0 || new_remaining == 0 {
+                            return Err(incoherent("context line past the hunk header's counts"));
+                        }
+                        new_no += 1;
+                        old_no += 1;
+                        new_remaining -= 1;
+                        old_remaining -= 1;
+                        numbers.push(new_no);
+                        lines.push(DiffLine {
+                            marker,
+                            path: path.clone(),
+                            text,
+                        });
+                    }
+                    // "\ No newline at end of file": not a
+                    // content line; the hunk continues if
+                    // counts remain.
+                    '\\' => continue,
+                    _ => {
+                        return Err(incoherent(
+                            "hunk counts overstate the content before the next section",
+                        ));
+                    }
                 }
                 continue;
             }
 
-            let mut chars = raw_line.chars();
-            let Some(marker) = chars.next() else {
+            if let Some(rest) = raw_line.strip_prefix("diff --git ") {
+                section.close()?;
+                section = DiffSection {
+                    git_pairs: parse_git_header_pairs(rest),
+                    ..DiffSection::default()
+                };
                 continue;
-            };
-            let text = chars.as_str().to_string();
-            match marker {
-                '+' => {
-                    new_no += 1;
-                    new_remaining = new_remaining.saturating_sub(1);
-                    numbers.push(new_no);
-                    lines.push(DiffLine {
-                        marker,
-                        path: path.clone(),
-                        text,
-                    });
+            }
+            if raw_line.starts_with("@@") {
+                let Some((old_start, old_count, new_start, new_count)) =
+                    parse_hunk_header(raw_line)
+                else {
+                    return Err(incoherent(
+                        "malformed hunk header; expected `@@ -old[,count] +new[,count] @@`",
+                    ));
+                };
+                path = section.resolve_path()?;
+                section.seen_hunk = true;
+                old_no = old_start.saturating_sub(1);
+                new_no = new_start.saturating_sub(1);
+                old_remaining = old_count;
+                new_remaining = new_count;
+                in_hunk = old_count > 0 || new_count > 0;
+                continue;
+            }
+            if let Some(rest) = raw_line.strip_prefix("--- ") {
+                if section.seen_hunk {
+                    // A plain `diff -u` file boundary: the
+                    // previous section had hunks, this `---`
+                    // opens the next file.
+                    section.close()?;
+                    section = DiffSection::default();
                 }
-                '-' => {
-                    old_no += 1;
-                    old_remaining = old_remaining.saturating_sub(1);
-                    numbers.push(old_no);
-                    lines.push(DiffLine {
-                        marker,
-                        path: path.clone(),
-                        text,
-                    });
+                if section.minus.is_some() {
+                    return Err(incoherent("duplicate `---` header in one file section"));
                 }
-                ' ' => {
-                    new_no += 1;
-                    old_no += 1;
-                    new_remaining = new_remaining.saturating_sub(1);
-                    old_remaining = old_remaining.saturating_sub(1);
-                    numbers.push(new_no);
-                    lines.push(DiffLine {
-                        marker,
-                        path: path.clone(),
-                        text,
-                    });
+                section.minus = Some(diff_header_path(rest, "a/"));
+                continue;
+            }
+            if let Some(rest) = raw_line.strip_prefix("+++ ") {
+                if section.seen_hunk || section.minus.is_none() {
+                    return Err(incoherent(
+                        "`+++` header with no preceding `---` header in its file section",
+                    ));
                 }
-                // "\ No newline at end of file": not a content line; the
-                // hunk continues if counts remain.
-                '\\' => continue,
-                _ => in_hunk = false,
+                if section.plus.is_some() {
+                    return Err(incoherent("duplicate `+++` header in one file section"));
+                }
+                section.plus = Some(diff_header_path(rest, "b/"));
+                continue;
+            }
+            if raw_line.starts_with('+') || raw_line.starts_with('-') {
+                // Content with no hunk to belong to: judging
+                // the rest and dropping this line is exactly
+                // the partial reading ADR-318 refuses.
+                return Err(incoherent(
+                    "added or removed line outside any hunk; the diff states content its headers do not cover",
+                ));
+            }
+            // Between-section metadata (index, mode, rename,
+            // binary, similarity, a `git show` preamble) states
+            // no judged content and is ignored as before.
+        }
+        if in_hunk && (old_remaining > 0 || new_remaining > 0) {
+            return Err(incoherent(
+                "diff ends inside a hunk; the hunk counts overstate the content",
+            ));
+        }
+        section.close()?;
+        Ok((lines, numbers))
+    }
+}
+
+/// One file section's stated identity (ADR-318): every header
+/// that names the file, kept apart so disagreement is visible
+/// instead of last-wins. `minus`/`plus` are `None` when the
+/// header is absent and `Some(None)` for a `/dev/null` side.
+#[derive(Default)]
+struct DiffSection {
+    /// Candidate `(old, new)` pairs from the `diff --git`
+    /// line. More than one only when unquoted paths carry
+    /// spaces and the split is ambiguous; the `---`/`+++`
+    /// pair then has to agree with one candidate.
+    git_pairs: Vec<(String, String)>,
+    minus: Option<Option<String>>,
+    plus: Option<Option<String>>,
+    seen_hunk: bool,
+}
+
+impl DiffSection {
+    /// A section that stated one side of the `---`/`+++` pair
+    /// and never the other is incoherent wherever it ends.
+    fn close(&self) -> Result<(), String> {
+        if self.minus.is_some() != self.plus.is_some() {
+            return Err(incoherent(
+                "file section states only one of the `---`/`+++` header pair",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The path hunk lines are attributed to, proven against
+    /// every header that stated one. A `+++` claiming a
+    /// different file than `diff --git` named is refused, not
+    /// believed: that override is how production lines were
+    /// attributed to a test path the judge allows.
+    fn resolve_path(&self) -> Result<String, String> {
+        self.close()?;
+        let minus = self.minus.as_ref().and_then(|side| side.as_deref());
+        let plus = self.plus.as_ref().and_then(|side| side.as_deref());
+        if self.minus.is_none() && self.git_pairs.is_empty() {
+            return Err(incoherent(
+                "hunk with no file header; the diff does not state which file it changes",
+            ));
+        }
+        if self.minus == Some(None) && self.plus == Some(None) {
+            return Err(incoherent(
+                "both sides of the file header are /dev/null; no file is stated",
+            ));
+        }
+        if !self.git_pairs.is_empty() {
+            let agrees = self.git_pairs.iter().any(|(old, new)| {
+                minus.is_none_or(|stated| stated == old) && plus.is_none_or(|stated| stated == new)
+            });
+            if !agrees {
+                return Err(incoherent(
+                    "`---`/`+++` headers disagree with the `diff --git` line about which file changes",
+                ));
             }
         }
-        (lines, numbers)
+        // New side wins (a rename's lines belong to the new
+        // name), then the old side (a deletion), then the git
+        // header alone (a hunk with no `---`/`+++` pair).
+        if let Some(stated) = plus.or(minus) {
+            return Ok(stated.to_string());
+        }
+        if let Some((old, new)) = self.git_pairs.first() {
+            if self.plus == Some(None) {
+                return Ok(old.clone());
+            }
+            return Ok(new.clone());
+        }
+        Err(incoherent(
+            "both sides of the file header are /dev/null; no file is stated",
+        ))
+    }
+}
+
+fn incoherent(detail: &str) -> String {
+    format!(
+        "incoherent diff: {detail}; refusing to judge a partial reading. next_action: supply the complete unified diff as `git diff` emits it"
+    )
+}
+
+/// Candidate `(old, new)` path pairs from a `diff --git`
+/// line's remainder. Quoted paths decode exactly; unquoted
+/// paths with spaces yield every split at a ` b/` boundary
+/// for the `---`/`+++` pair to agree with one of.
+fn parse_git_header_pairs(rest: &str) -> Vec<(String, String)> {
+    let rest = rest.trim();
+    if let Some(pair) = parse_quoted_pair(rest) {
+        return vec![pair];
+    }
+    let mut pairs = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = rest[from..].find(" b/") {
+        let split = from + rel;
+        if let Some(old) = rest[..split].strip_prefix("a/") {
+            pairs.push((old.to_string(), rest[split + 3..].to_string()));
+        }
+        from = split + 1;
+    }
+    pairs
+}
+
+/// `"a/old path" "b/new path"` with git's C-style quoting.
+fn parse_quoted_pair(rest: &str) -> Option<(String, String)> {
+    let (first, remainder) = take_quoted(rest)?;
+    let (second, tail) = take_quoted(remainder.trim_start())?;
+    if !tail.trim().is_empty() {
+        return None;
+    }
+    let old = first.strip_prefix("a/")?.to_string();
+    let new = second.strip_prefix("b/")?.to_string();
+    Some((old, new))
+}
+
+/// One C-quoted token at the start of `text`: the decoded
+/// string and what follows the closing quote. Octal escapes
+/// are bytes (git quotes non-ASCII path bytes that way), so
+/// decoding is byte-wise and the result is lossy UTF-8, the
+/// same reading the rest of the harness gives git output.
+fn take_quoted(text: &str) -> Option<(String, &str)> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut decoded: Vec<u8> = Vec::new();
+    let mut i = 1usize;
+    loop {
+        match *bytes.get(i)? {
+            b'"' => {
+                return Some((
+                    String::from_utf8_lossy(&decoded).into_owned(),
+                    &text[i + 1..],
+                ));
+            }
+            b'\\' => {
+                i += 1;
+                let escaped = *bytes.get(i)?;
+                let byte = match escaped {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b'f' => 0x0c,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'v' => 0x0b,
+                    b'\\' => b'\\',
+                    b'"' => b'"',
+                    b'0'..=b'7' => {
+                        let mut value = u32::from(escaped - b'0');
+                        for _ in 0..2 {
+                            match bytes.get(i + 1) {
+                                Some(next @ b'0'..=b'7') => {
+                                    value = value * 8 + u32::from(next - b'0');
+                                    i += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        u8::try_from(value).ok()?
+                    }
+                    _ => return None,
+                };
+                decoded.push(byte);
+                i += 1;
+            }
+            byte => {
+                decoded.push(byte);
+                i += 1;
+            }
+        }
     }
 }
 
 /// Parse `@@ -old[,oc] +new[,nc] @@` into
 /// `(old_start, old_count, new_start, new_count)`. Omitted counts default
-/// to 1, per the unified-diff spec.
+/// to 1, per the unified-diff spec. ADR-318: the header is
+/// read as written, so a missing closing `@@`, an extra
+/// comma field, a signed number, or a zero start under a
+/// non-zero count is malformed, never repaired by guessing.
 fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = line.strip_prefix("@@ ")?;
     let (old_part, rest) = rest.split_once(' ')?;
-    let (new_part, _) = rest.split_once(' ')?;
-    let old = old_part.strip_prefix('-')?;
-    let new = new_part.strip_prefix('+')?;
-    let old_start = old.split(',').next()?.parse().ok()?;
-    let old_count = hunk_count(old)?;
-    let new_start = new.split(',').next()?.parse().ok()?;
-    let new_count = hunk_count(new)?;
+    let (new_part, tail) = rest.split_once(' ')?;
+    if tail != "@@" && !tail.starts_with("@@ ") {
+        return None;
+    }
+    let (old_start, old_count) = parse_hunk_side(old_part.strip_prefix('-')?)?;
+    let (new_start, new_count) = parse_hunk_side(new_part.strip_prefix('+')?)?;
     Some((old_start, old_count, new_start, new_count))
 }
 
-fn hunk_count(part: &str) -> Option<usize> {
-    match part.split(',').nth(1) {
-        Some(c) => c.parse().ok(),
-        None => Some(1),
+fn parse_hunk_side(part: &str) -> Option<(usize, usize)> {
+    let mut fields = part.split(',');
+    let start = parse_hunk_number(fields.next()?)?;
+    let count = match fields.next() {
+        Some(field) => parse_hunk_number(field)?,
+        None => 1,
+    };
+    if fields.next().is_some() {
+        return None;
     }
+    if count > 0 && start == 0 {
+        return None;
+    }
+    Some((start, count))
 }
 
-fn diff_header_path(header: &str) -> String {
-    let path = header.split('\t').next().unwrap_or(header).trim();
-    path.strip_prefix("a/")
-        .or_else(|| path.strip_prefix("b/"))
-        .unwrap_or(path)
-        .to_string()
+fn parse_hunk_number(field: &str) -> Option<usize> {
+    if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    field.parse().ok()
 }
 
-/// Standalone parser for unified diff text.
-pub fn parse_unified_diff(raw: &str) -> (Vec<DiffLine>, Vec<usize>) {
+/// The path one `---`/`+++` header states: `None` for
+/// `/dev/null`, else the path with its own side's `a/`/`b/`
+/// prefix stripped when present (plain `diff -u` paths carry
+/// no prefix and stay as written), a tab-separated timestamp
+/// dropped, and git's C-quoting decoded.
+fn diff_header_path(header: &str, side_prefix: &str) -> Option<String> {
+    let stated = header.split('\t').next().unwrap_or(header).trim();
+    if stated == "/dev/null" {
+        return None;
+    }
+    if let Some((decoded, tail)) = take_quoted(stated) {
+        if tail.trim().is_empty() {
+            let path = decoded
+                .strip_prefix(side_prefix)
+                .unwrap_or(&decoded)
+                .to_string();
+            return Some(path);
+        }
+    }
+    Some(
+        stated
+            .strip_prefix(side_prefix)
+            .unwrap_or(stated)
+            .to_string(),
+    )
+}
+
+/// Standalone checked parser for unified diff text (ADR-318).
+pub fn parse_unified_diff(raw: &str) -> Result<(Vec<DiffLine>, Vec<usize>), String> {
     Reviewer::new(Path::new(".")).parse_diff(raw)
 }
 
@@ -422,13 +741,16 @@ impl Reviewer {
     /// Everything changed since the checkpoint - the exact delta of this step.
     pub fn since_checkpoint(&self) -> Result<Vec<DiffLine>, ReviewError> {
         let raw = self.diff_since(self.checkpoint.as_ref())?;
-        Ok(self.parse_diff(&raw).0)
+        Ok(self
+            .parse_diff(&raw)
+            .map_err(ReviewError::DiffIncoherent)?
+            .0)
     }
 
     /// Judge the delta since the checkpoint.
     pub fn review_since_checkpoint(&self, judge: &Judge) -> Result<Verdict, ReviewError> {
         let raw = self.diff_since(self.checkpoint.as_ref())?;
-        let (lines, numbers) = self.parse_diff(&raw);
+        let (lines, numbers) = self.parse_diff(&raw).map_err(ReviewError::DiffIncoherent)?;
         Ok(judge.review(&lines, &numbers))
     }
 
@@ -442,7 +764,7 @@ impl Reviewer {
             id: base.to_string(),
         };
         let raw = self.diff_since(Some(&cp))?;
-        let (lines, numbers) = self.parse_diff(&raw);
+        let (lines, numbers) = self.parse_diff(&raw).map_err(ReviewError::DiffIncoherent)?;
         Ok(judge.review(&lines, &numbers))
     }
 
@@ -504,7 +826,7 @@ mod tests {
     fn parses_unified_diff_with_line_numbers() {
         let r = Reviewer::new(Path::new("."));
         let raw = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n use std::fmt;\n-fn old() {}\n+fn new() {}\n \n";
-        let (lines, nums) = r.parse_diff(raw);
+        let (lines, nums) = r.parse_diff(raw).unwrap();
         let changed: Vec<&DiffLine> = lines.iter().filter(|l| !l.marker.is_whitespace()).collect();
         assert_eq!(changed.len(), 2);
         assert!(changed.iter().all(|l| l.path == "src/lib.rs"));
@@ -519,7 +841,7 @@ mod tests {
     fn hunk_offsets_drive_line_numbers() {
         let r = Reviewer::new(Path::new("."));
         let raw = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -10,2 +20,2 @@\n context\n-old\n+new\n";
-        let (lines, nums) = r.parse_diff(raw);
+        let (lines, nums) = r.parse_diff(raw).unwrap();
         assert_eq!(lines.len(), 3, "context is kept and numbered too");
         assert_eq!(nums[0], 20, "context line is new-file line 20");
         assert_eq!(nums[1], 11, "removed line is old-file line 11");
@@ -530,11 +852,91 @@ mod tests {
     fn added_content_that_looks_like_a_header_stays_content() {
         let r = Reviewer::new(Path::new("."));
         let raw = "diff --git a/t.md b/t.md\n--- a/t.md\n+++ b/t.md\n@@ -1,1 +1,2 @@\n base\n+++ b/not-a-header\n";
-        let (lines, _) = r.parse_diff(raw);
+        let (lines, _) = r.parse_diff(raw).unwrap();
         assert_eq!(lines.len(), 2);
         assert!(lines[1].added(), "inside a hunk, `+++ b/` is content");
         assert_eq!(lines[1].text, "++ b/not-a-header");
         assert_eq!(lines[1].path, "t.md");
+    }
+
+    #[test]
+    fn incoherent_diff_is_refused_never_judged_as_a_partial_pass() {
+        // ADR-318, measured first against the old reader:
+        // every shape below carries a production `unwrap()`
+        // it dropped or attributed to a test path, and the
+        // judge passed the partial reading.
+        for raw in [
+            // No hunk header at all: content vanished.
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n+    let v = x.unwrap();\n",
+            // Hunk counts understated: the unwrap is past them.
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+    let ok = 1;\n+    let v = x.unwrap();\n",
+            // `diff --git` says production, `+++` claims tests.
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/tests/lib_test.rs\n@@ -1,0 +1,1 @@\n+    let v = x.unwrap();\n",
+            // Overstated first hunk swallows the second file's
+            // headers; its unwrap landed on the test path.
+            "diff --git a/tests/lib_test.rs b/tests/lib_test.rs\n--- a/tests/lib_test.rs\n+++ b/tests/lib_test.rs\n@@ -1,3 +1,3 @@\n context\ndiff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+    let v = x.unwrap();\n",
+            // Truncated at end of input.
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n context\n",
+            // Hunk with no file stated.
+            "@@ -1,0 +1,1 @@\n+    let v = x.unwrap();\n",
+            // Malformed hunk headers are not repaired.
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,0 +1,1\n+    let v = x.unwrap();\n",
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,0,9 +1,1 @@\n+    let v = x.unwrap();\n",
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,1 +1,1 @@\n context\n",
+            // One side of the header pair only.
+            "--- a/src/lib.rs\n@@ -1,0 +1,1 @@\n+    let v = x.unwrap();\n",
+            // Duplicate header in one section.
+            "--- a/src/lib.rs\n--- a/tests/lib_test.rs\n+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+    let v = x.unwrap();\n",
+            // Both sides /dev/null state no file.
+            "--- /dev/null\n+++ /dev/null\n@@ -0,0 +1,1 @@\n+    let v = x.unwrap();\n",
+        ] {
+            let err = parse_unified_diff(raw).unwrap_err();
+            assert!(err.contains("incoherent diff"), "{raw:?} -> {err}");
+            assert!(err.contains("next_action"), "{err}");
+        }
+
+        // Honest shapes parse exactly as before: plain
+        // `diff -u` with a tab timestamp, a rename, a new
+        // file, a deletion, a binary section, a quoted path
+        // with a space, and an empty context line whose
+        // trailing space a producer stripped.
+        let (lines, numbers) = parse_unified_diff(
+            "--- src/lib.rs\t2026-12-23 05:00\n+++ src/lib.rs\t2026-12-23 05:01\n@@ -1,3 +1,2 @@\n fn a() {}\n\n-    let v = x.unwrap();\n",
+        )
+        .unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(numbers, vec![1, 2, 3], "empty context still counts");
+        assert!(lines.iter().all(|line| line.path == "src/lib.rs"));
+
+        let (lines, _) = parse_unified_diff(
+            "diff --git a/src/old.rs b/src/new.rs\nsimilarity index 90%\nrename from src/old.rs\nrename to src/new.rs\n--- a/src/old.rs\n+++ b/src/new.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+        )
+        .unwrap();
+        assert!(lines.iter().all(|line| line.path == "src/new.rs"));
+
+        let (lines, _) = parse_unified_diff(
+            "diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1,1 @@\n+new\n",
+        )
+        .unwrap();
+        assert_eq!(lines[0].path, "src/new.rs");
+
+        let (lines, _) = parse_unified_diff(
+            "diff --git a/src/gone.rs b/src/gone.rs\ndeleted file mode 100644\n--- a/src/gone.rs\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-gone\n",
+        )
+        .unwrap();
+        assert_eq!(lines[0].path, "src/gone.rs");
+
+        let (lines, _) = parse_unified_diff(
+            "diff --git a/logo.png b/logo.png\nindex 1234567..89abcde 100644\nBinary files a/logo.png and b/logo.png differ\n",
+        )
+        .unwrap();
+        assert!(lines.is_empty(), "binary section states no judged lines");
+
+        let (lines, _) = parse_unified_diff(
+            "diff --git \"a/my file.rs\" \"b/my file.rs\"\n--- \"a/my file.rs\"\n+++ \"b/my file.rs\"\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+        )
+        .unwrap();
+        assert!(lines.iter().all(|line| line.path == "my file.rs"));
     }
 
     fn git_in(dir: &Path, args: &[&str]) -> String {

@@ -349,7 +349,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_judge_diff",
-            "description": "Evaluate a unified diff against anti-slop and minimalism rules (blocks unwrap in production, comments, churn).",
+            "description": "Evaluate a unified diff against anti-slop and minimalism rules (blocks unwrap in production, comments, churn). A diff whose headers and hunk counts disagree refuses with the disagreement named instead of passing a partial reading.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2502,7 +2502,12 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 || json!({"code": -32602, "message": "Missing required argument `diff`"}),
             )?;
 
-            let (lines, numbers) = parse_unified_diff(diff);
+            // ADR-318: an incoherent diff refuses here
+            // instead of reaching the judge as the partial
+            // reading its headers happen to cover.
+            let (lines, numbers) = parse_unified_diff(diff).map_err(
+                |detail| json!({"code": -32602, "message": format!("Invalid `diff`: {detail}")}),
+            )?;
             let judge = Judge::with_defaults();
             let verdict = judge.review(&lines, &numbers);
 
@@ -5013,7 +5018,7 @@ mod tests {
         let clean_diff = "\
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -1,3 +1,4 @@
+@@ -1,2 +1,3 @@
  fn test() {
 +    let x = 1;
  }

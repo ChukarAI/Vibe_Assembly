@@ -3011,3 +3011,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** The text parser matched `error:` anywhere, took level/code from message substrings, borrowed the next diagnostic's arrow span, and accepted line 0 or a non-numeric column; the JSON parser guessed mistyped `is_primary`/code and a first unprimary span; a text diagnostic beside a JSON one was dropped.
 - **Decision:** Headers start the line with level, code, and message as written; span lookahead stops at the next header; line/column are stated numbers at least 1; the inline boundary is the first whose prefix states a file span; JSON fields must state one coherent diagnostic; JSON and text diagnostics merge with JSON lines blanked from the text pass.
 - **Consequence:** Honest rustc text/JSON diagnostics pin unchanged; merged order is JSON-then-text, not interleaved chronology, and a single span with no `is_primary` still pins.
+
+## [ADR-318] Diffs must state one coherent file and hunk story
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 233, unreleased)
+- **Context:** The diff reader dropped whatever it could not place: content with no hunk header or past understated hunk counts vanished before the judge, an overstated hunk swallowed the next file's headers and misattributed its lines, and a `+++` header claiming a test path overrode the `diff --git` line naming production, so incoherent diffs passed as smaller, cleaner changes.
+- **Decision:** `parse_diff`/`parse_unified_diff` are checked: hunk counts are fulfilled exactly, `---`/`+++` agree with the `diff --git` line (quoted paths decoded), malformed or one-sided headers and stray content refuse with a next_action, and an empty context line counts as context. The MCP judge tool refuses an incoherent diff instead of passing a partial reading; engine review propagates the refusal.
+- **Consequence:** Every git-emitted shape (binary, mode-only, rename, /dev/null sides, quoted paths) and plain `diff -u` parse as before; a coherent diff claiming a test path still judges as that path because supplied text carries no provenance, and combined merge diffs refuse rather than parse.
