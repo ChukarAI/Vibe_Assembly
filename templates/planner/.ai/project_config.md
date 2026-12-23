@@ -9,8 +9,8 @@
 
 ## Environment Parameters
 - Local Base URL: open app/index.html directly, or serve app/ with any static server
-- Repository Host: CHANGE_ME_GIT_REMOTE_URL
+- Repository Host: (not set yet; Boss records it when the repo is published)
 - Source Root: ./app/
 
 > Note: this project was bootstrapped from the standard `planner` template.
-> Replace CHANGE_ME_* values when scoping your first feature with 👑 Boss.
+> Fill in the remaining values when scoping your first feature with 👑 Boss.

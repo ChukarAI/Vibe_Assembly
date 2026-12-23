@@ -1539,3 +1539,58 @@ fn doctor_fails_stated_local_config_that_cannot_bind() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn shipped_template_init_passes_doctor() {
+    // Wave 273 hostile hunt: every shipped template seeded a
+    // project_config.md carrying CHANGE_ME_GIT_REMOTE_URL (and
+    // a note naming CHANGE_ME_*), so `init -t todo` printed
+    // "Next: doctor" and doctor then failed the fresh
+    // workspace at exit 2 for a placeholder the template
+    // itself had written. The bare init path was already
+    // held to passing doctor; the template path was not.
+    let base = std::env::temp_dir().join(format!("va-template-doctor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let templates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../templates")
+        .canonicalize()
+        .expect("shipped templates dir");
+    let templates_dir = templates_dir.to_string_lossy().to_string();
+
+    for template in ["planner", "todo", "website"] {
+        let project = format!("{template}-proj");
+        let (code, stdout, stderr) = run_cli_full(
+            &base,
+            &[
+                "init",
+                &project,
+                "-t",
+                template,
+                "--templates-dir",
+                &templates_dir,
+            ],
+        );
+        assert_eq!(code, 0, "{template}: {stdout} {stderr}");
+        assert!(
+            base.join(&project).join("app/index.html").is_file(),
+            "{template}: starter entry missing"
+        );
+        let config =
+            std::fs::read_to_string(base.join(&project).join(".ai/project_config.md")).unwrap();
+        assert!(
+            !config.contains("CHANGE_ME_"),
+            "{template}: seeded config still carries a placeholder: {config}"
+        );
+        assert!(
+            config.contains(&project),
+            "{template}: project name must bind: {config}"
+        );
+        let (code, stdout, stderr) = run_cli_full(&base, &["--root", &project, "doctor", "--json"]);
+        assert_eq!(code, 0, "{template}: {stdout} {stderr}");
+        assert!(stdout.contains("\"failures\": 0"), "{template}: {stdout}");
+        assert!(stdout.contains("\"failed\": false"), "{template}: {stdout}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

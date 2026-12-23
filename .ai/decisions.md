@@ -3285,3 +3285,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** The human doctor failed a malformed Router endpoint (ADR-057) but passed a malformed `VIBE_LOCAL_HOST`, `VIBE_LOCAL_PORT`, or `VIBE_LOCAL_DISCOVERY_PORT` as ok:true with failures 0 and exit 0, the invalid configuration buried in the check detail.
 - **Decision:** `run_doctor` in va-cli fails the Vibe Local check when the stated local target cannot resolve and fails the LAN discovery check when the stated discovery port cannot resolve; an absent optional node, a remembered decline, and a pending offer stay informational passes.
 - **Consequence:** A stated configuration value either binds or fails doctor by name on the human surface, matching the Router endpoint verdict; the agent doctor still warns on the same values, and no visual surface changed.
+
+## [ADR-358] A shipped template seeds a workspace doctor accepts
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 273, unreleased)
+- **Context:** Bare `init` was held to passing doctor, but every shipped template seeded `.ai/project_config.md` with `CHANGE_ME_GIT_REMOTE_URL` and a note naming `CHANGE_ME_*`, so `init -t todo` pointed at doctor and doctor failed the fresh workspace for a placeholder the template itself had written.
+- **Decision:** The planner, todo, and website template configs state the repository host as not set yet, with Boss recording it when the repo is published, and the seed note carries no placeholder token; init still substitutes the project name, and a custom template seeding a real `CHANGE_ME_` placeholder still fails doctor.
+- **Consequence:** Every shipped first-touch path (bare init and each named template) now reaches a doctor pass with no Router, and the placeholder check keeps its meaning for genuinely unfinished setup.
