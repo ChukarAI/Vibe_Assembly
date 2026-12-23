@@ -311,7 +311,11 @@ enum Command {
         json: bool,
     },
     /// Reset volatile .ai/ state to pristine template defaults
-    Reset,
+    Reset {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Ensure Vibe Router and workspace readiness and report authentication status
     Up {
         /// Override hardware profile (auto|vps|portable|workstation)
@@ -500,11 +504,17 @@ enum Command {
         /// Show the file's block hashes and exit
         #[arg(long)]
         list: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// List the block hashes in a file
     Blocks {
         /// File to inspect
         file: PathBuf,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect the Harness² component surfaces and durable experience
     Harness {
@@ -699,13 +709,35 @@ fn command_wants_json(cli: &Cli) -> bool {
         Some(Command::Status { json })
         | Some(Command::Models { json })
         | Some(Command::Doctor { json, .. })
-        | Some(Command::Prompt { json, .. }) => *json,
+        | Some(Command::Init { json, .. })
+        | Some(Command::Reset { json })
+        | Some(Command::Up { json, .. })
+        | Some(Command::Repomap { json, .. })
+        | Some(Command::Graph { json, .. })
+        | Some(Command::Diagnose { json, .. })
+        | Some(Command::Prompt { json, .. })
+        | Some(Command::Profile { json, .. })
+        | Some(Command::Patch { json, .. })
+        | Some(Command::Blocks { json, .. }) => *json,
         Some(Command::Run { stream_jsonl, .. }) => *stream_jsonl,
         Some(Command::Agent { action }) => va_agent::commands::agent_command_json(action),
         Some(Command::Chat {
             action: Some(ChatAction::List { json } | ChatAction::Show { json, .. }),
             ..
         }) => *json,
+        Some(Command::Sync { action }) => match action {
+            SyncAction::Export { json, .. }
+            | SyncAction::Import { json, .. }
+            | SyncAction::Inspect { json, .. } => *json,
+        },
+        Some(Command::Harness { action }) => match action {
+            HarnessCommand::Inspect { json, .. } => *json,
+        },
+        Some(Command::ComputerUse { action }) => match action {
+            ComputerUseCommand::Policy { json }
+            | ComputerUseCommand::DryRun { json, .. }
+            | ComputerUseCommand::Live { json, .. } => *json,
+        },
         Some(Command::Session { action }) => match action {
             SessionCommand::Status { json }
             | SessionCommand::Fork { json, .. }
@@ -714,6 +746,49 @@ fn command_wants_json(cli: &Cli) -> bool {
         },
         _ => false,
     }
+}
+
+/// ADR-338: the top-level `--json` and `--summary` bind or
+/// refuse, never silently drop. `--summary` is the wave report
+/// alone; combined with a subcommand or `--json` one flag used
+/// to vanish. A global `--json` before a command with no JSON
+/// shape in that position (interactive chat/tui, the MCP
+/// stdio server, `run` whose machine shape is `--stream-jsonl`,
+/// the delegated `agent` surface whose `--json` sits after its
+/// own subcommand, chat handoff task text) refuses naming the
+/// exact fix instead of running in prose.
+fn global_flag_refusal(cli: &Cli) -> Option<ExitCode> {
+    if cli.summary && (cli.json || cli.command.is_some()) {
+        return Some(refuse(
+            cli.json,
+            2,
+            "--summary is the wave report on its own; drop the subcommand and --json, or drop --summary",
+        ));
+    }
+    if !cli.json {
+        return None;
+    }
+    let fix = match &cli.command {
+        Some(Command::Run { .. }) => {
+            Some("run has no --json shape; use `run --stream-jsonl` for machine-readable events")
+        }
+        Some(Command::Tui { .. }) => Some("tui is interactive and has no --json shape; drop --json"),
+        Some(Command::Mcp) => {
+            Some("mcp speaks JSON-RPC on stdio and takes no --json flag; drop --json")
+        }
+        Some(Command::Agent { .. }) => {
+            Some("put --json after the agent subcommand, e.g. `agent roles --json`")
+        }
+        Some(Command::Chat { action: None, .. }) => {
+            Some("interactive chat has no --json shape; use `chat list --json` or `chat show <id> --json`")
+        }
+        Some(Command::Chat {
+            action: Some(ChatAction::Handoff { .. }),
+            ..
+        }) => Some("chat handoff prints task text to pipe into prompt and has no --json shape; drop --json"),
+        _ => None,
+    };
+    fix.map(|message| refuse(true, 2, message))
 }
 
 /// Parse argv, fail-closed on the output side too (ADR-227):
@@ -756,6 +831,9 @@ fn parse_cli() -> Cli {
 
 fn real_main() -> ExitCode {
     let cli = parse_cli();
+    if let Some(code) = global_flag_refusal(&cli) {
+        return code;
+    }
 
     let start = cli
         .root
@@ -778,7 +856,7 @@ fn real_main() -> ExitCode {
             template.as_deref(),
             templates_dir.as_deref(),
             "vibe-assembly doctor",
-            *json,
+            cli.json || *json,
         );
     }
 
@@ -789,7 +867,7 @@ fn real_main() -> ExitCode {
             return va_agent::commands::run_up(
                 &root,
                 profile.as_deref(),
-                *json,
+                cli.json || *json,
                 &agent_style(&Palette::detect()),
             );
         }
@@ -799,7 +877,7 @@ fn real_main() -> ExitCode {
             json,
         }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
-            return run_repomap(&root, *max_tokens, priority, *json);
+            return run_repomap(&root, *max_tokens, priority, cli.json || *json);
         }
         Some(Command::Graph {
             json,
@@ -807,11 +885,11 @@ fn real_main() -> ExitCode {
             action,
         }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
-            return run_graph(&root, *json, *resolved, action.as_ref());
+            return run_graph(&root, cli.json || *json, *resolved, action.as_ref());
         }
         Some(Command::Diagnose { command, json }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
-            return run_diagnose(&root, command.as_deref(), *json);
+            return run_diagnose(&root, command.as_deref(), cli.json || *json);
         }
         Some(Command::Mcp) => {
             if let Err(e) = va_agent::run_mcp_server(&start) {
@@ -849,35 +927,42 @@ fn real_main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some(Command::Profile { profile, json }) => {
-            if let Err(code) = validate_profile_arg(profile.as_deref(), *json) {
+            if let Err(code) = validate_profile_arg(profile.as_deref(), cli.json || *json) {
                 return code;
             }
             let root = Workspace::discover(&start).unwrap_or(start);
-            return run_profile(&root, profile.as_deref(), *json);
+            return run_profile(&root, profile.as_deref(), cli.json || *json);
         }
         Some(Command::Harness { action }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
-            return run_harness(&root, action);
+            return run_harness(&root, action, cli.json);
         }
         Some(Command::ComputerUse { action }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
-            return run_computer_use(&root, action);
+            return run_computer_use(&root, action, cli.json);
         }
-        Some(Command::Blocks { file }) => {
-            return run_blocks(file);
+        Some(Command::Blocks { file, json }) => {
+            return run_blocks(file, cli.json || *json);
         }
         Some(Command::Patch {
             file,
             target,
             replacement,
             list,
+            json,
         }) => {
-            return run_patch(file, target, replacement.as_deref(), *list);
+            return run_patch(
+                file,
+                target,
+                replacement.as_deref(),
+                *list,
+                cli.json || *json,
+            );
         }
         Some(Command::Sync { action }) => {
             // Inspect needs no workspace; export/import do.
             let root = Workspace::discover(&start);
-            return run_sync(root.as_deref(), action);
+            return run_sync(root.as_deref(), action, cli.json);
         }
         Some(Command::Session { action }) => {
             let root = match Workspace::discover(&start) {
@@ -886,7 +971,7 @@ fn real_main() -> ExitCode {
                     return no_workspace_error(&start, command_wants_json(&cli));
                 }
             };
-            return run_session(&root, action);
+            return run_session(&root, action, cli.json);
         }
         Some(Command::Run {
             auto_combo,
@@ -970,20 +1055,21 @@ fn real_main() -> ExitCode {
                     return no_workspace_error(&start, command_wants_json(&cli));
                 }
             };
+            let json = cli.json || *json;
             let mode = match mode.parse::<ExecutionMode>() {
                 Ok(m) => m,
-                Err(e) => return refuse(*json, 2, &e),
+                Err(e) => return refuse(json, 2, &e),
             };
             let language = match lang.parse::<LanguageLens>() {
                 Ok(l) => l,
-                Err(e) => return refuse(*json, 2, &e),
+                Err(e) => return refuse(json, 2, &e),
             };
             let effort = match effort.parse::<ReasoningEffort>() {
                 Ok(e) => e,
-                Err(e) => return refuse(*json, 2, &e),
+                Err(e) => return refuse(json, 2, &e),
             };
             if *max_steps == 0 {
-                return refuse(*json, 2, "--max-steps must be at least 1");
+                return refuse(json, 2, "--max-steps must be at least 1");
             }
             return run_prompt(
                 &root,
@@ -995,7 +1081,7 @@ fn real_main() -> ExitCode {
                 *max_steps,
                 *offline_mock,
                 effort,
-                *json,
+                json,
             );
         }
         Some(Command::Chat {
@@ -1016,7 +1102,7 @@ fn real_main() -> ExitCode {
                 Err(e) => return refuse(command_wants_json(&cli), 2, &e),
             };
             if let Some(action) = action {
-                return run_chat_action(&root, action);
+                return run_chat_action(&root, action, cli.json);
             }
             return run_chat(
                 &root,
@@ -1050,19 +1136,24 @@ fn real_main() -> ExitCode {
     let p = Palette::detect();
 
     match &cli.command {
-        Some(Command::Reset) => {
+        Some(Command::Reset { json }) => {
+            let json = cli.json || *json;
             return match bootstrap::reset_template_state(&root) {
                 Ok(()) => {
-                    println!("✅ Reset .ai/ state in {}", root.display());
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"status": "ok", "root": root.display().to_string()})
+                        );
+                    } else {
+                        println!("✅ Reset .ai/ state in {}", root.display());
+                    }
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("❌ {}", e);
-                    ExitCode::from(1)
-                }
+                Err(e) => refuse(json, 1, &e.to_string()),
             };
         }
-        Some(Command::Models { json }) => return run_models(&root, &p, *json),
+        Some(Command::Models { json }) => return run_models(&root, &p, cli.json || *json),
         Some(Command::Agent { action }) => {
             return va_agent::run_agent(&root, action, &agent_style(&p))
         }
@@ -1075,7 +1166,7 @@ fn real_main() -> ExitCode {
             return run_doctor(
                 &root,
                 &p,
-                *json,
+                cli.json || *json,
                 if *accept_local {
                     Some(va_agent::LocalOfferAction::Accept)
                 } else if *decline_local {
@@ -1853,16 +1944,34 @@ fn run_summary(root: &Path) -> ExitCode {
 
 /// Print every block in a file with its hash and line range - the discovery
 /// step an agent performs before patching.
-fn run_blocks(file: &Path) -> ExitCode {
+fn run_blocks(file: &Path, json: bool) -> ExitCode {
     let source = match va_core::router::read_operator_text(file, va_core::router::SOURCE_MAX_BYTES)
     {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("❌ Could not read {}: {e}", file.display());
-            return ExitCode::from(1);
+            return refuse(json, 1, &format!("Could not read {}: {e}", file.display()));
         }
     };
     let blocks = va_harness::patcher::segment_blocks(&source);
+    if json {
+        let rows: Vec<serde_json::Value> = blocks
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "hash": va_harness::patcher::short_hash(b.hash),
+                    "full_hash": format!("{:016x}", b.hash),
+                    "start_line": b.start_line,
+                    "end_line": b.end_line,
+                    "signature": b.signature,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({"status": "ok", "file": file.display().to_string(), "blocks": rows})
+        );
+        return ExitCode::SUCCESS;
+    }
     if blocks.is_empty() {
         println!("(no blocks - file is empty)");
         return ExitCode::SUCCESS;
@@ -1890,16 +1999,21 @@ fn parse_hash(text: &str) -> Option<u64> {
     u64::from_str_radix(t, 16).ok()
 }
 
-fn run_patch(file: &Path, target: &str, replacement: Option<&str>, list: bool) -> ExitCode {
+fn run_patch(
+    file: &Path,
+    target: &str,
+    replacement: Option<&str>,
+    list: bool,
+    json: bool,
+) -> ExitCode {
     if list {
-        return run_blocks(file);
+        return run_blocks(file, json);
     }
     let source = match va_core::router::read_operator_text(file, va_core::router::SOURCE_MAX_BYTES)
     {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("❌ Could not read {}: {e}", file.display());
-            return ExitCode::from(1);
+            return refuse(json, 1, &format!("Could not read {}: {e}", file.display()));
         }
     };
 
@@ -1912,12 +2026,18 @@ fn run_patch(file: &Path, target: &str, replacement: Option<&str>, list: bool) -
             let mut buf = String::new();
             let cap = va_core::router::SOURCE_MAX_BYTES;
             if let Err(e) = std::io::stdin().take(cap + 1).read_to_string(&mut buf) {
-                eprintln!("❌ Could not read replacement from stdin: {e}");
-                return ExitCode::from(1);
+                return refuse(
+                    json,
+                    1,
+                    &format!("Could not read replacement from stdin: {e}"),
+                );
             }
             if buf.len() as u64 > cap {
-                eprintln!("❌ Replacement from stdin is over the {cap}-byte cap; refusing");
-                return ExitCode::from(1);
+                return refuse(
+                    json,
+                    1,
+                    &format!("Replacement from stdin is over the {cap}-byte cap; refusing"),
+                );
             }
             buf
         }
@@ -1928,8 +2048,11 @@ fn run_patch(file: &Path, target: &str, replacement: Option<&str>, list: bool) -
     let wanted = match parse_hash(target) {
         Some(h) => h,
         None => {
-            eprintln!("❌ --target must be hexadecimal, got {target:?}");
-            return ExitCode::from(1);
+            return refuse(
+                json,
+                1,
+                &format!("--target must be hexadecimal, got {target:?}"),
+            );
         }
     };
     let exact = blocks.iter().find(|b| b.hash == wanted);
@@ -1948,11 +2071,14 @@ fn run_patch(file: &Path, target: &str, replacement: Option<&str>, list: bool) -
                 0 => None,
                 1 => Some(matches[0].clone()),
                 _ => {
-                    eprintln!(
-                        "❌ Short hash {target} is ambiguous - it matches {} blocks. Use the full 64-bit hash.",
-                        matches.len()
+                    return refuse(
+                        json,
+                        2,
+                        &format!(
+                            "Short hash {target} is ambiguous - it matches {} blocks. Use the full 64-bit hash.",
+                            matches.len()
+                        ),
                     );
-                    return ExitCode::from(2);
                 }
             }
         }
@@ -1961,9 +2087,14 @@ fn run_patch(file: &Path, target: &str, replacement: Option<&str>, list: bool) -
     let block = match resolved {
         Some(b) => b,
         None => {
-            eprintln!("❌ No block with hash {target} in {}", file.display());
-            eprintln!("   Run `vibe-assembly blocks <file>` to list valid hashes.");
-            return ExitCode::from(2);
+            if !json {
+                eprintln!("   Run `vibe-assembly blocks <file>` to list valid hashes.");
+            }
+            return refuse(
+                json,
+                2,
+                &format!("No block with hash {target} in {}", file.display()),
+            );
         }
     };
 
@@ -1981,24 +2112,31 @@ fn run_patch(file: &Path, target: &str, replacement: Option<&str>, list: bool) -
                     .map_err(|e| e.to_string())
             }) {
             Ok(()) => {
-                println!(
-                    "✅ Patched {} (lines {}-{} → {} bytes)",
-                    file.display(),
-                    block.start_line,
-                    block.end_line,
-                    updated.len()
-                );
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "ok",
+                            "file": file.display().to_string(),
+                            "start_line": block.start_line,
+                            "end_line": block.end_line,
+                            "bytes": updated.len(),
+                        })
+                    );
+                } else {
+                    println!(
+                        "✅ Patched {} (lines {}-{} → {} bytes)",
+                        file.display(),
+                        block.start_line,
+                        block.end_line,
+                        updated.len()
+                    );
+                }
                 ExitCode::SUCCESS
             }
-            Err(e) => {
-                eprintln!("❌ Could not write {}: {e}", file.display());
-                ExitCode::from(1)
-            }
+            Err(e) => refuse(json, 1, &format!("Could not write {}: {e}", file.display())),
         },
-        Err(e) => {
-            eprintln!("❌ Patch refused: {e}");
-            ExitCode::from(2)
-        }
+        Err(e) => refuse(json, 2, &format!("Patch refused: {e}")),
     }
 }
 
@@ -2741,7 +2879,7 @@ fn read_bundle_file(path: &Path) -> Result<String, SyncError> {
 
 /// `sync export|import|inspect` (ADR-114, beta). Export and
 /// import need a workspace root; inspect works anywhere.
-fn run_sync(root: Option<&Path>, action: &SyncAction) -> ExitCode {
+fn run_sync(root: Option<&Path>, action: &SyncAction, global_json: bool) -> ExitCode {
     match action {
         SyncAction::Export {
             path,
@@ -2756,7 +2894,7 @@ fn run_sync(root: Option<&Path>, action: &SyncAction) -> ExitCode {
                         message: "no .ai/ directory found at or above the current                                   directory; sync export needs a workspace"
                             .to_string(),
                     },
-                    *json,
+                    global_json || *json,
                 );
             };
             if path.exists() && !force {
@@ -2768,7 +2906,7 @@ fn run_sync(root: Option<&Path>, action: &SyncAction) -> ExitCode {
                             path.display()
                         ),
                     },
-                    *json,
+                    global_json || *json,
                 );
             }
             let (bundle, report) = match export_bundle(
@@ -2779,7 +2917,7 @@ fn run_sync(root: Option<&Path>, action: &SyncAction) -> ExitCode {
                 },
             ) {
                 Ok(pair) => pair,
-                Err(error) => return sync_error_exit(&error, *json),
+                Err(error) => return sync_error_exit(&error, global_json || *json),
             };
             if let Err(e) = va_core::router::write_operator_text(path, &bundle) {
                 return sync_error_exit(
@@ -2787,10 +2925,10 @@ fn run_sync(root: Option<&Path>, action: &SyncAction) -> ExitCode {
                         kind: "io".to_string(),
                         message: format!("cannot write bundle {}: {e}", path.display()),
                     },
-                    *json,
+                    global_json || *json,
                 );
             }
-            if *json {
+            if global_json || *json {
                 let mut value = serde_json::to_value(&report).unwrap_or_default();
                 value["bundle_path"] = serde_json::json!(path.display().to_string());
                 return print_json_report(&value);
@@ -2853,12 +2991,12 @@ fn run_sync(root: Option<&Path>, action: &SyncAction) -> ExitCode {
                         message: "no .ai/ directory found at or above the current                                   directory; sync import needs a workspace"
                             .to_string(),
                     },
-                    *json,
+                    global_json || *json,
                 );
             };
             let text = match read_bundle_file(path) {
                 Ok(text) => text,
-                Err(error) => return sync_error_exit(&error, *json),
+                Err(error) => return sync_error_exit(&error, global_json || *json),
             };
             let report = match import_bundle(
                 root,
@@ -2868,9 +3006,9 @@ fn run_sync(root: Option<&Path>, action: &SyncAction) -> ExitCode {
                 },
             ) {
                 Ok(report) => report,
-                Err(error) => return sync_error_exit(&error, *json),
+                Err(error) => return sync_error_exit(&error, global_json || *json),
             };
-            if *json {
+            if global_json || *json {
                 return print_json_report(&report);
             }
             println!(
@@ -2916,13 +3054,13 @@ fn run_sync(root: Option<&Path>, action: &SyncAction) -> ExitCode {
         SyncAction::Inspect { path, json } => {
             let text = match read_bundle_file(path) {
                 Ok(text) => text,
-                Err(error) => return sync_error_exit(&error, *json),
+                Err(error) => return sync_error_exit(&error, global_json || *json),
             };
             let report = match inspect_bundle(&text) {
                 Ok(report) => report,
-                Err(error) => return sync_error_exit(&error, *json),
+                Err(error) => return sync_error_exit(&error, global_json || *json),
             };
-            if *json {
+            if global_json || *json {
                 return print_json_report(&report);
             }
             println!(
@@ -2953,14 +3091,14 @@ fn run_sync(root: Option<&Path>, action: &SyncAction) -> ExitCode {
     }
 }
 
-fn run_chat_action(root: &Path, action: &ChatAction) -> ExitCode {
+fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitCode {
     match action {
         ChatAction::List { json } => {
             let list = list_conversations(root);
             for error in &list.errors {
                 eprintln!("⚠ {error}");
             }
-            if *json {
+            if global_json || *json {
                 let rows: Vec<serde_json::Value> = list
                     .conversations
                     .iter()
@@ -2999,7 +3137,7 @@ fn run_chat_action(root: &Path, action: &ChatAction) -> ExitCode {
         }
         ChatAction::Show { id, json } => match load_conversation(root, id) {
             Ok(conversation) => {
-                if *json {
+                if global_json || *json {
                     match serde_json::to_string_pretty(&serde_json::json!({
                         "id": conversation.id,
                         "title": conversation.display_title(),
@@ -3025,7 +3163,7 @@ fn run_chat_action(root: &Path, action: &ChatAction) -> ExitCode {
                 }
                 ExitCode::SUCCESS
             }
-            Err(e) => refuse(*json, 1, &e.to_string()),
+            Err(e) => refuse(global_json || *json, 1, &e.to_string()),
         },
         ChatAction::Handoff { id, max_bytes } => match load_conversation(root, id) {
             Ok(conversation) => {
@@ -3317,7 +3455,7 @@ fn run_repomap(root: &Path, max_tokens: usize, priority: &[PathBuf], json: bool)
 
 fn run_graph(root: &Path, json: bool, resolved: bool, action: Option<&GraphAction>) -> ExitCode {
     if let Some(GraphAction::ExportDiagram { out, check }) = action {
-        return run_export_diagram(root, out.as_deref(), check.as_deref());
+        return run_export_diagram(root, out.as_deref(), check.as_deref(), json);
     }
     use va_harness::repomap::{
         load_graph_cache, render_graph_text, resolve_rust_analyzer_timeout_ms, rust_analyzer_edges,
@@ -3376,7 +3514,35 @@ fn run_graph(root: &Path, json: bool, resolved: bool, action: Option<&GraphActio
     }
     if let Some(GraphAction::Path { from, to, max_hops }) = action {
         let path = repomap.symbol_path(from, to, *max_hops, &resolved_edges);
-        print!("{}", repomap.render_symbol_path(&path, 8192));
+        if json {
+            let hops: Vec<serde_json::Value> = path
+                .hops
+                .iter()
+                .map(|hop| {
+                    serde_json::json!({
+                        "from_file": hop.from_file.display().to_string(),
+                        "from_symbol": hop.from_symbol,
+                        "to_file": hop.to_file.display().to_string(),
+                        "to_symbol": hop.to_symbol,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": if path.found { "ok" } else { "error" },
+                    "from": path.from,
+                    "to": path.to,
+                    "found": path.found,
+                    "max_hops": path.max_hops,
+                    "hops": hops,
+                    "ambiguous_not_traversed": path.ambiguous_not_traversed,
+                    "note": path.note,
+                })
+            );
+        } else {
+            print!("{}", repomap.render_symbol_path(&path, 8192));
+        }
         return if path.found {
             ExitCode::SUCCESS
         } else {
@@ -3401,12 +3567,16 @@ fn run_graph(root: &Path, json: bool, resolved: bool, action: Option<&GraphActio
     }
 }
 
-fn run_export_diagram(root: &Path, out: Option<&Path>, check: Option<&Path>) -> ExitCode {
+fn run_export_diagram(
+    root: &Path,
+    out: Option<&Path>,
+    check: Option<&Path>,
+    json: bool,
+) -> ExitCode {
     let generated = match va_harness::diagram_export::export_diagram_json(root) {
         Ok(text) => text,
         Err(e) => {
-            eprintln!("❌ diagram export failed: {e}");
-            return ExitCode::from(1);
+            return refuse(json, 1, &format!("diagram export failed: {e}"));
         }
     };
     if let Some(check_path) = check {
@@ -3415,33 +3585,42 @@ fn run_export_diagram(root: &Path, out: Option<&Path>, check: Option<&Path>) -> 
             va_core::router::SOURCE_MAX_BYTES,
         ) {
             Ok(existing) if existing == generated => {
-                println!("diagram spec up to date: {}", check_path.display());
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status": "ok", "up_to_date": true, "path": check_path.display().to_string()})
+                    );
+                } else {
+                    println!("diagram spec up to date: {}", check_path.display());
+                }
                 ExitCode::SUCCESS
             }
-            Ok(_) => {
-                eprintln!(
-                    "❌ diagram spec drift: {} no longer matches the workspace manifests; regenerate with: vibe-assembly graph export-diagram --out {}",
+            Ok(_) => refuse(
+                json,
+                1,
+                &format!(
+                    "diagram spec drift: {} no longer matches the workspace manifests; regenerate with: vibe-assembly graph export-diagram --out {}",
                     check_path.display(),
                     check_path.display()
-                );
-                ExitCode::from(1)
-            }
-            Err(e) => {
-                eprintln!("❌ read {}: {e}", check_path.display());
-                ExitCode::from(1)
-            }
+                ),
+            ),
+            Err(e) => refuse(json, 1, &format!("read {}: {e}", check_path.display())),
         };
     }
     match out {
         Some(out_path) => match va_core::router::write_operator_text(out_path, &generated) {
             Ok(()) => {
-                println!("diagram spec written: {}", out_path.display());
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status": "ok", "written": out_path.display().to_string()})
+                    );
+                } else {
+                    println!("diagram spec written: {}", out_path.display());
+                }
                 ExitCode::SUCCESS
             }
-            Err(e) => {
-                eprintln!("❌ write {}: {e}", out_path.display());
-                ExitCode::from(1)
-            }
+            Err(e) => refuse(json, 1, &format!("write {}: {e}", out_path.display())),
         },
         None => {
             print!("{generated}");
@@ -3640,11 +3819,11 @@ fn run_profile(root: &Path, profile: Option<&str>, json: bool) -> ExitCode {
     }
 }
 
-fn run_computer_use(root: &Path, command: &ComputerUseCommand) -> ExitCode {
+fn run_computer_use(root: &Path, command: &ComputerUseCommand, global_json: bool) -> ExitCode {
     match command {
         ComputerUseCommand::Policy { json } => {
             let policy = SafetyPolicy::default();
-            if *json {
+            if global_json || *json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -3695,7 +3874,9 @@ fn run_computer_use(root: &Path, command: &ComputerUseCommand) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        ComputerUseCommand::DryRun { plan, json } => run_computer_use_dry_run(plan, *json),
+        ComputerUseCommand::DryRun { plan, json } => {
+            run_computer_use_dry_run(plan, global_json || *json)
+        }
         ComputerUseCommand::Live {
             plan,
             enable_live,
@@ -3712,7 +3893,7 @@ fn run_computer_use(root: &Path, command: &ComputerUseCommand) -> ExitCode {
             allow_domain,
             approver,
             stop_file.as_deref(),
-            *json,
+            global_json || *json,
         ),
     }
 }
@@ -4093,7 +4274,7 @@ fn run_computer_use_dry_run(plan_path: &Path, json: bool) -> ExitCode {
     }
 }
 
-fn run_harness(root: &Path, command: &HarnessCommand) -> ExitCode {
+fn run_harness(root: &Path, command: &HarnessCommand, global_json: bool) -> ExitCode {
     match command {
         HarnessCommand::Inspect { task, json } => {
             let experience = va_harness::experience::ExperienceStore::load(root);
@@ -4104,13 +4285,12 @@ fn run_harness(root: &Path, command: &HarnessCommand) -> ExitCode {
                     Err(e) => {
                         // Never report a pristine base when the
                         // stored overlay refused to load.
-                        eprintln!("❌ {e}");
-                        return ExitCode::from(1);
+                        return refuse(global_json || *json, 1, &e.to_string());
                     }
                 },
                 None => va_harness::components::HarnessLayers::base(),
             };
-            if *json {
+            if global_json || *json {
                 let surfaces: Vec<_> = layers
                     .surfaces()
                     .iter()
@@ -4183,26 +4363,27 @@ fn run_recursive(root: &Path, k: usize, language: LanguageLens) {
     );
 }
 
-fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
-    let json = match command {
-        SessionCommand::Status { json }
-        | SessionCommand::Fork { json, .. }
-        | SessionCommand::Rollback { json, .. }
-        | SessionCommand::Compact { json, .. } => *json,
-    };
+fn run_session(root: &Path, command: &SessionCommand, global_json: bool) -> ExitCode {
+    let effective_json = global_json
+        || match command {
+            SessionCommand::Status { json }
+            | SessionCommand::Fork { json, .. }
+            | SessionCommand::Rollback { json, .. }
+            | SessionCommand::Compact { json, .. } => *json,
+        };
     let mut session = match load_ai_session_checked(root) {
         Ok(session) => session,
-        Err(e) => return refuse(json, 1, &e),
+        Err(e) => return refuse(effective_json, 1, &e),
     };
 
     match command {
-        SessionCommand::Status { json } => {
+        SessionCommand::Status { json: _ } => {
             let path = session.current_path().unwrap_or_default();
             let labels = session.kind_labels();
             let cost = session.total_cost_micros();
             let latency = session.total_latency_ms();
 
-            if *json {
+            if effective_json {
                 let status_val = serde_json::json!({
                     "len": session.len(),
                     "head": session.head(),
@@ -4242,7 +4423,7 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
         SessionCommand::Fork {
             node_id,
             reason,
-            json,
+            json: _,
         } => {
             let r = reason.as_deref().unwrap_or("cli fork");
             match session.fork(*node_id, r) {
@@ -4254,9 +4435,9 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                         &jsonl,
                         va_core::router::AI_SESSION_MAX_BYTES,
                     ) {
-                        return refuse(*json, 1, &format!("fork not persisted: {e}"));
+                        return refuse(effective_json, 1, &format!("fork not persisted: {e}"));
                     }
-                    if *json {
+                    if effective_json {
                         println!(
                             "{}",
                             serde_json::json!({
@@ -4270,17 +4451,17 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => refuse(*json, 1, &format!("fork error: {e}")),
+                Err(e) => refuse(effective_json, 1, &format!("fork error: {e}")),
             }
         }
         SessionCommand::Rollback {
             to_verified,
             to,
-            json,
+            json: _,
         } => {
             if *to_verified && to.is_some() {
                 return refuse(
-                    *json,
+                    effective_json,
                     2,
                     "specify either --to-verified or --to <node_id>, not both",
                 );
@@ -4293,7 +4474,7 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                 session.rollback(*target).map(|_| *target)
             } else {
                 return refuse(
-                    *json,
+                    effective_json,
                     2,
                     "must specify either --to-verified or --to <node_id>",
                 );
@@ -4308,9 +4489,9 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                         &jsonl,
                         va_core::router::AI_SESSION_MAX_BYTES,
                     ) {
-                        return refuse(*json, 1, &format!("rollback not persisted: {e}"));
+                        return refuse(effective_json, 1, &format!("rollback not persisted: {e}"));
                     }
-                    if *json {
+                    if effective_json {
                         println!(
                             "{}",
                             serde_json::json!({
@@ -4323,18 +4504,18 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => refuse(*json, 1, &format!("rollback error: {e}")),
+                Err(e) => refuse(effective_json, 1, &format!("rollback error: {e}")),
             }
         }
         SessionCommand::Compact {
             from,
             to,
             summary,
-            json,
+            json: _,
         } => {
             let mut surface = match session.context_surface() {
                 Ok(s) => s,
-                Err(e) => return refuse(*json, 1, &format!("context surface error: {e}")),
+                Err(e) => return refuse(effective_json, 1, &format!("context surface error: {e}")),
             };
 
             match surface.compact_range(*from, *to, summary) {
@@ -4345,7 +4526,7 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                         summary: summary.clone(),
                     });
                     if let Err(e) = session.commit() {
-                        return refuse(*json, 1, &format!("compaction not committed: {e}"));
+                        return refuse(effective_json, 1, &format!("compaction not committed: {e}"));
                     }
                     let jsonl = session.to_jsonl();
                     if let Err(e) = va_core::router::write_ai_text(
@@ -4354,10 +4535,10 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                         &jsonl,
                         va_core::router::AI_SESSION_MAX_BYTES,
                     ) {
-                        return refuse(*json, 1, &format!("compaction not persisted: {e}"));
+                        return refuse(effective_json, 1, &format!("compaction not persisted: {e}"));
                     }
 
-                    if *json {
+                    if effective_json {
                         println!(
                             "{}",
                             serde_json::json!({
@@ -4375,7 +4556,7 @@ fn run_session(root: &Path, command: &SessionCommand) -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                Err(e) => refuse(*json, 1, &format!("compaction error: {e}")),
+                Err(e) => refuse(effective_json, 1, &format!("compaction error: {e}")),
             }
         }
     }

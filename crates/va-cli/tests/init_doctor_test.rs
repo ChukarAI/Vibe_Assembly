@@ -172,7 +172,10 @@ fn diagnose_failure_is_visible_in_exit_code_and_json() {
 
     let (code, stdout, _) = run_cli_full(&base, &["diagnose", "--json", "--command", "exit 3"]);
     assert_eq!(code, 1, "failing diagnose must exit 1: {stdout}");
-    assert!(stdout.contains("\"status\": \"error\""), "{stdout}");
+    assert!(
+        stdout.contains("\"status\": \"error\"") || stdout.contains("\"status\":\"error\""),
+        "{stdout}"
+    );
     assert!(stdout.contains("\"exit_code\": 3"), "{stdout}");
     assert!(stdout.contains("\"diagnostics\": []"), "{stdout}");
 
@@ -257,6 +260,99 @@ fn json_refusals_are_json_and_status_binds_its_verdict() {
             "{args:?} must not overwrite a corrupt session"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn global_json_and_summary_bind_every_command() {
+    // Wave 253 hostile hunt: the top-level `--json` was accepted
+    // before every subcommand and then silently ignored by all
+    // but status, so `--json blocks a.rs`, `--json chat list`
+    // and `--json session status` printed prose to the agent
+    // that asked for a document, `--json run --offline-mock`
+    // executed in prose, and `--summary doctor` / `--json
+    // --summary` silently dropped one of the two flags.
+    let base = std::env::temp_dir().join(format!("va-global-json-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(base.join("a.rs"), "fn main() {}\n").unwrap();
+
+    // Global --json reaches every handler that has a JSON shape.
+    for (args, needle) in [
+        (vec!["--json", "blocks", "a.rs"], "\"blocks\""),
+        (vec!["blocks", "a.rs", "--json"], "\"blocks\""),
+        (vec!["--json", "harness", "inspect"], "\"surfaces\""),
+        (vec!["--json", "computer-use", "policy"], "\"default_mode\""),
+        (vec!["--json", "graph"], "\"nodes\""),
+        (vec!["--json", "repomap"], "\"files\""),
+        (vec!["--json", "chat", "list"], "[]"),
+        (vec!["--json", "session", "status"], "\"len\""),
+        (vec!["--json", "doctor"], "\"checks\""),
+        (vec!["reset", "--json"], "\"status\""),
+        (vec!["--json", "reset"], "\"status\""),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+        assert!(stdout.contains(needle), "{args:?}: {stdout}");
+    }
+
+    // Refusals under global --json are JSON documents too.
+    for (args, want) in [
+        (vec!["--json", "patch", "--target", "FFFF", "a.rs", "x"], 2),
+        (vec!["--json", "sync", "inspect", "missing.bundle"], 1),
+        (vec!["--json", "init", "."], 1),
+        (vec!["--json", "profile", "--profile", "bogus"], 2),
+        (vec!["--json", "prompt", "x", "--mode", "bogus"], 2),
+        (vec!["--json", "graph", "path", "a.rs", "b.rs"], 1),
+        (vec!["graph", "--json", "path", "a.rs", "b.rs"], 1),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, want, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("\"status\": \"error\"")
+                || stdout.contains("\"status\":\"error\"")
+                || stdout.contains("\"found\": false")
+                || stdout.contains("\"error\":"),
+            "{args:?} must refuse in JSON: {stdout} {stderr}"
+        );
+    }
+
+    // Commands with no JSON shape in that position refuse
+    // instead of silently running in prose.
+    for args in [
+        vec!["--json", "run", "--offline-mock"],
+        vec!["--json", "tui"],
+        vec!["--json", "mcp"],
+        vec!["--json", "chat"],
+        vec!["--json", "chat", "handoff", "nope"],
+        vec!["--json", "agent", "roles"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("\"status\": \"error\"")
+                || stdout.contains("\"status\":\"error\""),
+            "{args:?} must refuse in JSON: {stdout} {stderr}"
+        );
+        assert!(!stdout.contains("OFFLINE MOCK"), "{args:?}: {stdout}");
+    }
+
+    // --summary binds only alone; combined it refuses instead
+    // of silently dropping one flag.
+    let (code, stdout, _) = run_cli_full(&base, &["--summary"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("Wave Report"), "{stdout}");
+    let (code, _, stderr) = run_cli_full(&base, &["--summary", "doctor"]);
+    assert_eq!(code, 2, "{stderr}");
+    let (code, stdout, _) = run_cli_full(&base, &["--json", "--summary"]);
+    assert_eq!(code, 2, "{stdout}");
+    assert!(
+        stdout.contains("\"status\": \"error\"") || stdout.contains("\"status\":\"error\""),
+        "{stdout}"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
