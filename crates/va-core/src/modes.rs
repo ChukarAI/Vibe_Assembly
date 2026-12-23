@@ -305,17 +305,22 @@ impl LanguageLens {
         }
     }
 
+    /// Whether `name` at the workspace root is a manifest: a
+    /// regular file, never mere existence (ADR-218, ADR-329).
+    /// A directory, FIFO, or device wearing a manifest name
+    /// declares nothing; a symlink to a regular file still
+    /// counts, matching the source boundary. One rule for
+    /// detection, the canonical gate commands, and the gate
+    /// baseline, so no surface reads a marker another refuses.
+    fn manifest_is_file(root: &Path, name: &str) -> bool {
+        std::fs::metadata(root.join(name))
+            .map(|meta| meta.is_file())
+            .unwrap_or(false)
+    }
+
     /// Infer the dominant language from manifest files, then file extensions.
     pub fn detect(root: &Path) -> LanguageLens {
-        // ADR-218: a manifest counts only as a regular file
-        // (a FIFO/device/dangling shape named Cargo.toml is
-        // not a Rust workspace); a symlink to a regular file
-        // still counts, matching the source boundary.
-        let manifest = |name: &str| {
-            std::fs::metadata(root.join(name))
-                .map(|meta| meta.is_file())
-                .unwrap_or(false)
-        };
+        let manifest = |name: &str| Self::manifest_is_file(root, name);
         if manifest("Cargo.toml") {
             return LanguageLens::Rust;
         }
@@ -412,22 +417,45 @@ impl LanguageLens {
             LanguageLens::Go => "go build ./...".to_string(),
             LanguageLens::Python => "python -m compileall -q .".to_string(),
             LanguageLens::TypeScript => {
-                if root.join("tsconfig.json").exists() {
+                if Self::manifest_is_file(root, "tsconfig.json") {
                     "npx tsc --noEmit".to_string()
                 } else {
                     "node --check .".to_string()
                 }
             }
             LanguageLens::C => {
-                if root.join("CMakeLists.txt").exists() {
+                if Self::manifest_is_file(root, "CMakeLists.txt") {
                     "cmake --build build".to_string()
-                } else if root.join("Makefile").exists() {
+                } else if Self::manifest_is_file(root, "Makefile") {
                     "make".to_string()
                 } else {
                     "cc -fsyntax-only *.c".to_string()
                 }
             }
             LanguageLens::Auto => "cargo check --all-targets".to_string(),
+        }
+    }
+
+    /// Whether the workspace carries the manifest file the
+    /// canonical gate commands need (ADR-329). Without one
+    /// (an empty or scratch directory, or a directory wearing
+    /// a manifest name), the gate tool failing for want of a
+    /// manifest is not a baseline worth excluding anything
+    /// for. Python needs none: compileall and unittest run
+    /// without a manifest.
+    pub fn has_gate_manifest(self, root: &Path) -> bool {
+        match self.resolve(root) {
+            LanguageLens::Rust => Self::manifest_is_file(root, "Cargo.toml"),
+            LanguageLens::Go => Self::manifest_is_file(root, "go.mod"),
+            LanguageLens::TypeScript => {
+                Self::manifest_is_file(root, "package.json")
+                    || Self::manifest_is_file(root, "tsconfig.json")
+            }
+            LanguageLens::C => {
+                Self::manifest_is_file(root, "CMakeLists.txt")
+                    || Self::manifest_is_file(root, "Makefile")
+            }
+            LanguageLens::Python | LanguageLens::Auto => true,
         }
     }
 
@@ -1713,6 +1741,69 @@ mod tests {
         let _ = std::fs::remove_file(dir.join("pyproject.toml"));
         std::fs::write(dir.join("Makefile"), "all:\n").unwrap();
         assert_eq!(LanguageLens::Auto.test_command(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_marker_directories_do_not_choose_the_gate_command() {
+        // A directory (or any non-file) wearing a manifest name
+        // is not a manifest: detect and doctor already require a
+        // regular file (ADR-218), but verification_command read
+        // mere existence, so a tsconfig.json directory chose the
+        // npx tsc gate, a CMakeLists.txt directory shadowed a
+        // real Makefile, and a Makefile directory chose make
+        // over the compiler check.
+        let dir = std::env::temp_dir().join(format!(
+            "va_lens_gate_marker_shape_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tsconfig.json")).unwrap();
+        assert_eq!(
+            LanguageLens::TypeScript.verification_command(&dir),
+            "node --check ."
+        );
+        std::fs::create_dir_all(dir.join("CMakeLists.txt")).unwrap();
+        std::fs::write(dir.join("Makefile"), "all:\n").unwrap();
+        assert_eq!(LanguageLens::C.verification_command(&dir), "make");
+        std::fs::remove_file(dir.join("Makefile")).unwrap();
+        std::fs::create_dir_all(dir.join("Makefile")).unwrap();
+        assert_eq!(
+            LanguageLens::C.verification_command(&dir),
+            "cc -fsyntax-only *.c"
+        );
+        // Honest marker files keep their gates.
+        std::fs::remove_dir_all(dir.join("tsconfig.json")).unwrap();
+        std::fs::write(dir.join("tsconfig.json"), "{}").unwrap();
+        assert_eq!(
+            LanguageLens::TypeScript.verification_command(&dir),
+            "npx tsc --noEmit"
+        );
+        std::fs::remove_dir_all(dir.join("CMakeLists.txt")).unwrap();
+        std::fs::write(dir.join("CMakeLists.txt"), "project(x)\n").unwrap();
+        assert_eq!(
+            LanguageLens::C.verification_command(&dir),
+            "cmake --build build"
+        );
+        // The baseline manifest probe reads the same shape:
+        // directories named Cargo.toml, go.mod, or package.json
+        // earn no baseline, honest files do, and Python needs
+        // no manifest at all.
+        std::fs::create_dir_all(dir.join("Cargo.toml")).unwrap();
+        std::fs::create_dir_all(dir.join("go.mod")).unwrap();
+        std::fs::create_dir_all(dir.join("package.json")).unwrap();
+        assert!(!LanguageLens::Rust.has_gate_manifest(&dir));
+        assert!(!LanguageLens::Go.has_gate_manifest(&dir));
+        assert!(LanguageLens::Python.has_gate_manifest(&dir));
+        // tsconfig.json is an honest file here, so TypeScript
+        // has its manifest even though package.json is a
+        // directory; removing it leaves none.
+        assert!(LanguageLens::TypeScript.has_gate_manifest(&dir));
+        std::fs::remove_file(dir.join("tsconfig.json")).unwrap();
+        assert!(!LanguageLens::TypeScript.has_gate_manifest(&dir));
+        std::fs::remove_dir_all(dir.join("Cargo.toml")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
+        assert!(LanguageLens::Rust.has_gate_manifest(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

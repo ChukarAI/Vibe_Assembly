@@ -1471,18 +1471,10 @@ impl Engine {
     /// not find Cargo.toml" is not a baseline worth excluding
     /// anything for — capture is skipped, stated.
     fn gate_manifest_present(&self) -> bool {
-        match self.language.resolve(&self.repo) {
-            LanguageLens::Rust => self.repo.join("Cargo.toml").exists(),
-            LanguageLens::Go => self.repo.join("go.mod").exists(),
-            LanguageLens::TypeScript => {
-                self.repo.join("package.json").exists() || self.repo.join("tsconfig.json").exists()
-            }
-            LanguageLens::C => {
-                self.repo.join("CMakeLists.txt").exists() || self.repo.join("Makefile").exists()
-            }
-            // compileall/unittest run without a manifest.
-            LanguageLens::Python | LanguageLens::Auto => true,
-        }
+        // One marker rule with detection and the gate commands
+        // (ADR-329): a directory named Cargo.toml is not a
+        // manifest, so its cargo failure earns no baseline.
+        self.language.has_gate_manifest(&self.repo)
     }
 
     /// Resolve the gate baseline before the first planner
