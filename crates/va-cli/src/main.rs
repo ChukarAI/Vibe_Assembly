@@ -3706,7 +3706,7 @@ fn run_repomap(
     // by name; an unmatched one used to drop silently in the
     // render filter and the unprioritised map reported
     // success.
-    let priority = match repomap.bind_priority_files(priority) {
+    let priority = match repomap.bind_priority_files(priority, "--priority") {
         Ok(bound) => bound,
         Err(message) => return refuse(json, 2, &message),
     };

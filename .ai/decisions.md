@@ -3293,6 +3293,12 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Decision:** The planner, todo, and website template configs state the repository host as not set yet, with Boss recording it when the repo is published, and the seed note carries no placeholder token; init still substitutes the project name, and a custom template seeding a real `CHANGE_ME_` placeholder still fails doctor.
 - **Consequence:** Every shipped first-touch path (bare init and each named template) now reaches a doctor pass with no Router, and the placeholder check keeps its meaning for genuinely unfinished setup.
 
+## [ADR-359] A stated MCP repomap priority binds or refuses, never drops
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 274, unreleased; rebased on sibling wave 276/ADR-361 landing first)
+- **Context:** ADR-356 bound the CLI --priority to a scanned file and named the MCP twin as still dropping unmatched values in the render filter, so a typo, an empty entry, a directory, or an escaping path in `vibe_assembly_repomap` priority returned the unprioritised map at success while the agent caller believed the file was emphasized, and spellings that bind on the CLI did not bind over MCP.
+- **Decision:** The MCP repomap handler binds stated priority entries through the same `RepoMap::bind_priority_files` boundary as the CLI, with the argument label passed per surface so each refusal names the fix in the caller's vocabulary; an unmatched entry refuses -32602 naming the stated value, a partial list refuses whole, and the schema description states the binding shapes.
+- **Consequence:** A stated priority either emphasizes the file it names or refuses by name on both repomap surfaces; a null priority still counts as omitted, and the ADR-356 limits (symbol-free files bind without a header, symlinked root spellings refuse) stand on both surfaces.
 ## [ADR-361] A run-executing test takes the run guard, so CI stops refusing itself as nested
 - **Date:** 2026-12-23
 - **Status:** Implemented (wave 276, unreleased; suite on the wave-271 tree, targeted test rerun on the rebased wave-273 tree)

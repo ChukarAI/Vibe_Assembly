@@ -605,7 +605,7 @@ fn tool_catalog() -> Value {
                     "priority": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Priority file paths to render first"
+                        "description": "Priority file paths to render first (text format only; each entry must bind to a scanned file: root-relative as listed by the map, ./-prefixed, lexically normalisable, or absolute under the root; an entry matching no scanned file refuses -32602 naming it instead of dropping silently)"
                     },
                     "format": {
                         "type": "string",
@@ -3869,6 +3869,17 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             }
             let r = workspace_root(root, start, name)?;
             let repomap = RepoMap::scan(r);
+            // ADR-359: a stated priority binds to a scanned
+            // file or refuses by name, the same boundary the
+            // CLI --priority binds at (ADR-356). This twin used
+            // to drop unmatched entries in the render filter
+            // and return the unprioritised map at success.
+            let priority_files = match repomap.bind_priority_files(&priority_files, "`priority`") {
+                Ok(bound) => bound,
+                Err(message) => {
+                    return Err(json!({"code": -32602, "message": message}));
+                }
+            };
             if format == "json" {
                 // Structured map, same shape as `vibe-assembly repomap --json`.
                 return Ok(tool_text(
@@ -5473,6 +5484,81 @@ mod tests {
             assert!(resp.get("error").is_none(), "{resp}");
             assert_eq!(resp["result"]["isError"], false, "{resp}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_repomap_priority_binds_or_refuses_never_silently_drops() {
+        // ADR-356 bound the CLI --priority and left this MCP twin
+        // dropping unmatched values in the render filter: a typo,
+        // an empty entry, a directory, and an escaping path all
+        // returned the unprioritised map at success, and the
+        // ./-prefixed and absolute-under-root spellings that bind
+        // on the CLI did not bind here either.
+        let root = mcp_temp_root("repomap-priority");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("aaa.rs"), "pub fn aaa() {}\n").unwrap();
+        std::fs::write(root.join("zzz.rs"), "pub fn zzz() {}\n").unwrap();
+
+        // Survivors bind: every spelling the CLI binds puts
+        // zzz.rs ahead of the alphabetical aaa.rs, a duplicate
+        // entry binds once, and a null priority counts as
+        // omitted (ADR-198).
+        let absolute = root.join("zzz.rs").to_string_lossy().to_string();
+        for priority in [
+            json!(["zzz.rs"]),
+            json!(["./zzz.rs"]),
+            json!(["sub/../zzz.rs"]),
+            json!([absolute]),
+            json!(["zzz.rs", "zzz.rs"]),
+        ] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_repomap",
+                json!({"priority": priority}),
+            );
+            assert!(resp.get("error").is_none(), "{priority}: {resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            let zzz = text.find("zzz.rs").expect("zzz.rs in map");
+            let aaa = text.find("aaa.rs").expect("aaa.rs in map");
+            assert!(zzz < aaa, "{priority} must bind: {text}");
+        }
+        let resp = call_tool(&root, "vibe_assembly_repomap", json!({"priority": null}));
+        assert!(resp.get("error").is_none(), "{resp}");
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+
+        // Refusals name the stated value; a partial list refuses
+        // whole rather than honouring the good half.
+        let outside = root
+            .parent()
+            .unwrap()
+            .join("va-mcp-priority-outside.rs")
+            .to_string_lossy()
+            .to_string();
+        for priority in [
+            json!(["typo.rs"]),
+            json!([""]),
+            json!(["sub"]),
+            json!(["../zzz.rs"]),
+            json!([outside]),
+            json!(["zzz.rs", "typo.rs"]),
+        ] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_repomap",
+                json!({"priority": priority}),
+            );
+            assert_eq!(resp["error"]["code"], -32602, "{priority}: {resp}");
+            let message = resp["error"]["message"].as_str().unwrap_or("");
+            assert!(message.contains("`priority`"), "{priority}: {message}");
+        }
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_repomap",
+            json!({"priority": ["typo.rs"]}),
+        );
+        let message = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("typo.rs"), "{message}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

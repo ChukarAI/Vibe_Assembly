@@ -511,16 +511,22 @@ impl RepoMap {
     /// do `./` prefixes, lexically normalisable spellings, and
     /// absolute paths under the root; anything else refuses
     /// naming the stated value, and a partial list refuses
-    /// whole rather than honouring the good half.
-    pub fn bind_priority_files(&self, stated: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    /// whole rather than honouring the good half. `label` is
+    /// how the calling surface names the argument (`--priority`
+    /// on the CLI, `priority` over MCP), so the refusal names
+    /// the fix in the caller's own vocabulary.
+    pub fn bind_priority_files(
+        &self,
+        stated: &[PathBuf],
+        label: &str,
+    ) -> Result<Vec<PathBuf>, String> {
         let mut bound: Vec<PathBuf> = Vec::new();
         for path in stated {
             let shown = path.display().to_string();
             if shown.trim().is_empty() {
-                return Err(
-                    "--priority is empty; state a root-relative path as listed by repomap, or drop --priority"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "{label} is empty; state a root-relative path as listed by repomap, or drop {label}"
+                ));
             }
             if self.files.contains_key(path) {
                 if !bound.contains(path) {
@@ -555,7 +561,7 @@ impl RepoMap {
                 }
                 _ => {
                     return Err(format!(
-                        "--priority {shown} matches no scanned file under {}; state a root-relative path as listed by repomap, or drop --priority",
+                        "{label} {shown} matches no scanned file under {}; state a root-relative path as listed by repomap, or drop {label}",
                         self.root.display()
                     ));
                 }
