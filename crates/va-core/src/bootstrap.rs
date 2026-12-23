@@ -402,10 +402,92 @@ pub fn is_safe_project_name(name: &str) -> bool {
 /// refusal is whole. `init_workspace` runs the same plan
 /// before seeding `.ai/`, so a hostile template cannot leave
 /// a half-initialised workspace behind either.
+enum TemplateSource {
+    File(std::path::PathBuf),
+    Embedded(&'static str),
+}
+
 struct TemplatePlan {
-    app_files: Vec<(std::path::PathBuf, std::path::PathBuf)>,
-    seed_files: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    app_files: Vec<(TemplateSource, std::path::PathBuf)>,
+    seed_files: Vec<(TemplateSource, std::path::PathBuf)>,
     target_ai: std::path::PathBuf,
+}
+
+/// The starters shipped in the binary (ADR-362), embedded
+/// from the same `templates/` files a checkout copies, the
+/// way the model-knowledge seed already is: an installed
+/// binary outside a repository checkout used to refuse
+/// `init site --template website` because ./templates was
+/// the only place a shipped name could resolve.
+pub const SHIPPED_TEMPLATE_NAMES: &[&str] = &["planner", "todo", "website"];
+
+fn shipped_template_files(template_name: &str) -> Option<Vec<(&'static str, &'static str)>> {
+    let files: &[(&str, &str)] = match template_name {
+        "planner" => &[
+            (
+                "app/index.html",
+                include_str!("../../../templates/planner/app/index.html"),
+            ),
+            (
+                "app/style.css",
+                include_str!("../../../templates/planner/app/style.css"),
+            ),
+            (
+                "app/app.js",
+                include_str!("../../../templates/planner/app/app.js"),
+            ),
+            (
+                ".ai/project_config.md",
+                include_str!("../../../templates/planner/.ai/project_config.md"),
+            ),
+            (
+                ".ai/project_overview.md",
+                include_str!("../../../templates/planner/.ai/project_overview.md"),
+            ),
+        ],
+        "todo" => &[
+            (
+                "app/index.html",
+                include_str!("../../../templates/todo/app/index.html"),
+            ),
+            (
+                "app/style.css",
+                include_str!("../../../templates/todo/app/style.css"),
+            ),
+            (
+                "app/app.js",
+                include_str!("../../../templates/todo/app/app.js"),
+            ),
+            (
+                ".ai/project_config.md",
+                include_str!("../../../templates/todo/.ai/project_config.md"),
+            ),
+            (
+                ".ai/project_overview.md",
+                include_str!("../../../templates/todo/.ai/project_overview.md"),
+            ),
+        ],
+        "website" => &[
+            (
+                "app/index.html",
+                include_str!("../../../templates/website/app/index.html"),
+            ),
+            (
+                "app/style.css",
+                include_str!("../../../templates/website/app/style.css"),
+            ),
+            (
+                ".ai/project_config.md",
+                include_str!("../../../templates/website/.ai/project_config.md"),
+            ),
+            (
+                ".ai/project_overview.md",
+                include_str!("../../../templates/website/.ai/project_overview.md"),
+            ),
+        ],
+        _ => return None,
+    };
+    Some(files.to_vec())
 }
 
 /// Refuse a path that exists as a symlink or a non-directory
@@ -425,7 +507,81 @@ fn refuse_symlink_or_non_dir(path: &Path, what: &str) -> Result<(), String> {
     }
 }
 
+/// Plan one template (ADR-362): a stated templates dir binds
+/// alone, so a shipped name it does not hold refuses instead
+/// of falling back. With no stated dir, a `./templates`
+/// directory holding the name (a checkout, or the operator's
+/// own starters) binds as before, hostile shapes included;
+/// only its absence reaches the embedded shipped starters,
+/// so an installed binary needs no checkout. An unknown name
+/// refuses naming the shipped set.
 fn plan_project_template(
+    template_name: &str,
+    templates_dir: Option<&Path>,
+    project_dir: &Path,
+) -> Result<TemplatePlan, String> {
+    if let Some(dir) = templates_dir {
+        return plan_filesystem_template(template_name, dir, project_dir);
+    }
+    let default_dir = Path::new("templates");
+    if fs::symlink_metadata(default_dir.join(template_name)).is_ok() {
+        return plan_filesystem_template(template_name, default_dir, project_dir);
+    }
+    plan_embedded_template(template_name, project_dir)
+}
+
+fn plan_embedded_template(template_name: &str, project_dir: &Path) -> Result<TemplatePlan, String> {
+    if !is_safe_project_name(template_name) {
+        return Err(format!(
+            "Template '{template_name}' is not a plain template name. next_action: retry without --template, or name a directory inside the templates dir; nothing was written."
+        ));
+    }
+    let Some(files) = shipped_template_files(template_name) else {
+        return Err(format!(
+            "Template '{template_name}' not found. Shipped templates: {}. next_action: retry with a shipped name, without --template, or point --templates-dir at the directory holding it; nothing was written.",
+            SHIPPED_TEMPLATE_NAMES.join(", ")
+        ));
+    };
+    // The same destination preflight as a filesystem
+    // template: an in-place init must never clobber the
+    // user's app/, and a seeded app/ or .ai/ symlink must
+    // not redirect a write out of the workspace.
+    let app_dst = project_dir.join("app");
+    let target_ai = project_dir.join(".ai");
+    refuse_symlink_or_non_dir(&app_dst, "Destination app directory")?;
+    refuse_symlink_or_non_dir(&target_ai, "Destination .ai directory")?;
+    let mut app_files = Vec::new();
+    let mut seed_files = Vec::new();
+    for (relative, content) in files {
+        let dst = project_dir.join(relative);
+        if relative.starts_with("app/") {
+            if fs::symlink_metadata(&dst).is_ok() {
+                return Err(format!(
+                    "Template file {relative} would overwrite the existing {}; refusing to clobber it, nothing was written. next_action: move the existing file aside or retry without --template.",
+                    dst.display()
+                ));
+            }
+            app_files.push((TemplateSource::Embedded(content), dst));
+        } else {
+            if let Ok(meta) = fs::symlink_metadata(&dst) {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "Template seed destination {} is a symlink or not a regular file; refusing the whole template, nothing was written.",
+                        dst.display()
+                    ));
+                }
+            }
+            seed_files.push((TemplateSource::Embedded(content), dst));
+        }
+    }
+    Ok(TemplatePlan {
+        app_files,
+        seed_files,
+        target_ai,
+    })
+}
+
+fn plan_filesystem_template(
     template_name: &str,
     templates_dir: &Path,
     project_dir: &Path,
@@ -456,7 +612,7 @@ fn plan_project_template(
     let app_src = src.join("app");
     let app_dst = project_dir.join("app");
     refuse_symlink_or_non_dir(&app_src, "Template app directory")?;
-    let mut app_files: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut app_files: Vec<(TemplateSource, std::path::PathBuf)> = Vec::new();
     if app_src.is_dir() {
         refuse_symlink_or_non_dir(&app_dst, "Destination app directory")?;
         let mut examined = 0usize;
@@ -469,7 +625,7 @@ fn plan_project_template(
     let seed_ai = src.join(".ai");
     let target_ai = project_dir.join(".ai");
     refuse_symlink_or_non_dir(&seed_ai, "Template .ai directory")?;
-    let mut seed_files: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut seed_files: Vec<(TemplateSource, std::path::PathBuf)> = Vec::new();
     if seed_ai.is_dir() {
         refuse_symlink_or_non_dir(&target_ai, "Destination .ai directory")?;
         let entries = fs::read_dir(&seed_ai)
@@ -492,7 +648,7 @@ fn plan_project_template(
                     ));
                 }
             }
-            seed_files.push((entry.path(), dst));
+            seed_files.push((TemplateSource::File(entry.path()), dst));
         }
     }
     Ok(TemplatePlan {
@@ -504,23 +660,31 @@ fn plan_project_template(
 
 pub fn apply_project_template(
     template_name: &str,
-    templates_dir: &Path,
+    templates_dir: Option<&Path>,
     project_dir: &Path,
 ) -> Result<(), String> {
     let plan = plan_project_template(template_name, templates_dir, project_dir)?;
+    let write_one = |from: &TemplateSource, to: &Path| -> Result<(), String> {
+        match from {
+            TemplateSource::File(path) => fs::copy(path, to)
+                .map(|_| ())
+                .map_err(|e| format!("Failed to copy file {}: {}", path.display(), e)),
+            TemplateSource::Embedded(content) => fs::write(to, content)
+                .map_err(|e| format!("Failed to write file {}: {}", to.display(), e)),
+        }
+    };
     for (from, to) in &plan.app_files {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create dir {}: {}", parent.display(), e))?;
         }
-        fs::copy(from, to).map_err(|e| format!("Failed to copy file {}: {}", from.display(), e))?;
+        write_one(from, to)?;
     }
     if !plan.seed_files.is_empty() {
         fs::create_dir_all(&plan.target_ai)
             .map_err(|e| format!("Failed to create dir {}: {}", plan.target_ai.display(), e))?;
         for (from, to) in &plan.seed_files {
-            fs::copy(from, to)
-                .map_err(|e| format!("Failed to copy file {}: {}", from.display(), e))?;
+            write_one(from, to)?;
         }
     }
     Ok(())
@@ -538,7 +702,7 @@ fn collect_template_copy(
     dst: &Path,
     depth: usize,
     examined: &mut usize,
-    plan: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    plan: &mut Vec<(TemplateSource, std::path::PathBuf)>,
 ) -> Result<(), String> {
     if depth > MAX_TEMPLATE_DEPTH {
         return Err(format!(
@@ -585,7 +749,7 @@ fn collect_template_copy(
                     dst_path.display()
                 ));
             }
-            plan.push((src_path, dst_path));
+            plan.push((TemplateSource::File(src_path), dst_path));
         } else {
             return Err(format!(
                 "Template entry {} is not a regular file or directory; refusing the whole template, nothing was written.",
@@ -670,8 +834,11 @@ pub fn init_workspace(
     // — leaving a partial workspace whose retry refused as
     // "already exists"; a hostile destination shape (seeded
     // `app/`/`.ai/` symlink) must refuse just as early.
-    if let (Some(t_name), Some(t_dir)) = (template, templates_dir) {
-        plan_project_template(t_name, t_dir, project_dir)?;
+    // ADR-362: a stated template binds whether or not a
+    // templates dir was stated; with no dir the shipped
+    // starters resolve from the binary, never drop silently.
+    if let Some(t_name) = template {
+        plan_project_template(t_name, templates_dir, project_dir)?;
     }
 
     if in_place {
@@ -730,8 +897,8 @@ pub fn init_workspace(
             .map_err(|e| format!("Failed to write seed {}: {e}", p.display()))?;
     }
 
-    if let (Some(t_name), Some(t_dir)) = (template, templates_dir) {
-        apply_project_template(t_name, t_dir, project_dir)?;
+    if let Some(t_name) = template {
+        apply_project_template(t_name, templates_dir, project_dir)?;
     }
 
     let effective_name = if in_place {
@@ -1027,10 +1194,10 @@ mod tests {
         fs::write(project.join("app").join("main.txt"), "mine\n").unwrap();
 
         // Traversal name refuses even for a direct caller.
-        let err = apply_project_template("../tpl", &templates, &project).unwrap_err();
+        let err = apply_project_template("../tpl", Some(&templates), &project).unwrap_err();
         assert!(err.contains("nothing was written"), "{err}");
         // Existing app file: refuse, keep the user's bytes.
-        let err = apply_project_template("tpl", &templates, &project).unwrap_err();
+        let err = apply_project_template("tpl", Some(&templates), &project).unwrap_err();
         assert!(err.contains("refusing to clobber"), "{err}");
         assert_eq!(
             fs::read_to_string(project.join("app").join("main.txt")).unwrap(),
@@ -1045,7 +1212,7 @@ mod tests {
             std::os::unix::fs::symlink(&outside, tpl_app.join("link.txt")).unwrap();
             let fresh = temp_dir.join("fresh");
             fs::create_dir_all(&fresh).unwrap();
-            let err = apply_project_template("tpl", &templates, &fresh).unwrap_err();
+            let err = apply_project_template("tpl", Some(&templates), &fresh).unwrap_err();
             assert!(err.contains("symlink"), "{err}");
             assert!(!fresh.join("app").exists(), "partial copy landed");
 
@@ -1099,7 +1266,7 @@ mod tests {
         let project = temp_dir.join("project");
         fs::create_dir_all(&project).unwrap();
         std::os::unix::fs::symlink(&outside, project.join("app")).unwrap();
-        let err = apply_project_template("tpl", &templates, &project).unwrap_err();
+        let err = apply_project_template("tpl", Some(&templates), &project).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
         assert!(!outside.join("main.txt").exists(), "copy escaped via app/");
 
@@ -1108,7 +1275,7 @@ mod tests {
         let project2 = temp_dir.join("project2");
         fs::create_dir_all(&project2).unwrap();
         std::os::unix::fs::symlink(&outside, project2.join(".ai")).unwrap();
-        let err = apply_project_template("tpl", &templates, &project2).unwrap_err();
+        let err = apply_project_template("tpl", Some(&templates), &project2).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
         assert!(!outside.join("seed.md").exists(), "seed escaped via .ai/");
         assert!(
@@ -1125,7 +1292,7 @@ mod tests {
             project3.join(".ai").join("seed.md"),
         )
         .unwrap();
-        let err = apply_project_template("tpl", &templates, &project3).unwrap_err();
+        let err = apply_project_template("tpl", Some(&templates), &project3).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
         assert_eq!(
             fs::read_to_string(outside.join("victim.md")).unwrap(),
@@ -1139,7 +1306,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, templates2.join("tpl").join("app")).unwrap();
         let project4 = temp_dir.join("project4");
         fs::create_dir_all(&project4).unwrap();
-        let err = apply_project_template("tpl", &templates2, &project4).unwrap_err();
+        let err = apply_project_template("tpl", Some(&templates2), &project4).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
         assert!(!project4.join("app").exists());
 
@@ -1151,6 +1318,73 @@ mod tests {
         let err = init_workspace(&project5, ".", None, None).unwrap_err();
         assert!(err.contains("already has a .ai/"), "{err}");
         assert!(!ghost.exists(), "init seeded through a dangling .ai link");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn shipped_template_init_needs_no_checkout_templates_dir() {
+        // ADR-362: the shipped starters resolved only from
+        // ./templates, so an installed binary outside a
+        // repository checkout refused `init site --template
+        // website` and wrote nothing, and a direct caller
+        // stating a template with no templates dir had it
+        // silently dropped. The shipped names now bind from
+        // the embedded starters when no templates dir is
+        // stated; an explicitly stated dir still binds alone,
+        // an unknown name refuses naming the shipped set, and
+        // a destination clash refuses whole before seeding.
+        let temp_dir =
+            std::env::temp_dir().join(format!("va-bootstrap-test-shipped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        for template in ["planner", "todo", "website"] {
+            let project = temp_dir.join(format!("{template}-proj"));
+            init_workspace(&project, &format!("{template}-proj"), Some(template), None)
+                .unwrap_or_else(|e| panic!("{template} must init without a checkout: {e}"));
+            assert!(
+                project.join("app/index.html").is_file(),
+                "{template}: starter entry missing"
+            );
+            let config = fs::read_to_string(project.join(".ai/project_config.md")).unwrap();
+            assert!(
+                config.contains(&format!("{template}-proj")) && !config.contains("CHANGE_ME_"),
+                "{template}: seeded config must bind the project name: {config}"
+            );
+        }
+
+        // A stated templates dir binds alone: a shipped name
+        // it does not hold refuses instead of falling back.
+        let explicit = temp_dir.join("explicit");
+        fs::create_dir_all(&explicit).unwrap();
+        let refused = temp_dir.join("refused-proj");
+        let err =
+            init_workspace(&refused, "refused-proj", Some("website"), Some(&explicit)).unwrap_err();
+        assert!(err.contains("nothing was written"), "{err}");
+        assert!(!refused.exists(), "refused init created the project");
+
+        // An unknown name with no stated dir names the
+        // shipped set a stranger can actually choose from.
+        let unknown = temp_dir.join("unknown-proj");
+        let err = init_workspace(&unknown, "unknown-proj", Some("bogus"), None).unwrap_err();
+        for shipped in ["planner", "todo", "website"] {
+            assert!(err.contains(shipped), "{err}");
+        }
+        assert!(!unknown.exists(), "refused init created the project");
+
+        // In-place over an existing starter file refuses
+        // whole: the user's file stands and no .ai/ is seeded.
+        let in_place = temp_dir.join("in-place");
+        fs::create_dir_all(in_place.join("app")).unwrap();
+        fs::write(in_place.join("app/index.html"), "mine\n").unwrap();
+        let err = init_workspace(&in_place, ".", Some("website"), None).unwrap_err();
+        assert!(err.contains("refusing to clobber"), "{err}");
+        assert_eq!(
+            fs::read_to_string(in_place.join("app/index.html")).unwrap(),
+            "mine\n"
+        );
+        assert!(!in_place.join(".ai").exists(), "partial init seeded .ai/");
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -1022,21 +1022,21 @@ pub fn run_init(
                         "status": "error",
                         "error": message,
                         "next_action": "inspect",
-                        "next_action_detail": "point --templates-dir at the directory holding your templates, or omit it to use ./templates; nothing was written",
+                        "next_action_detail": "point --templates-dir at the directory holding your templates, or omit it to use ./templates or the shipped starters (planner, todo, website); nothing was written",
                     })
                 );
             } else {
                 eprintln!(
-                    "❌ {message}. next_action: point it at the directory holding your templates, or omit it to use ./templates; nothing was written."
+                    "❌ {message}. next_action: point it at the directory holding your templates, or omit it to use ./templates or the shipped starters (planner, todo, website); nothing was written."
                 );
             }
             return ExitCode::from(1);
         }
     }
-    let tdir = templates_dir
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("templates"));
-    match bootstrap::init_workspace(target, name, template, Some(&tdir)) {
+    // ADR-362: no stated dir stays unstated, so the shipped
+    // starters resolve from the binary when ./templates does
+    // not hold the name; a stated dir binds alone.
+    match bootstrap::init_workspace(target, name, template, templates_dir) {
         Ok(()) => {
             seed_model_combo(target);
             if json {

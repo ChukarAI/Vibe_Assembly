@@ -1552,25 +1552,12 @@ fn shipped_template_init_passes_doctor() {
     let base = std::env::temp_dir().join(format!("va-template-doctor-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    let templates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../templates")
-        .canonicalize()
-        .expect("shipped templates dir");
-    let templates_dir = templates_dir.to_string_lossy().to_string();
-
+    // ADR-362: no --templates-dir and no ./templates under
+    // the temp base, the installed-binary shape: the shipped
+    // starters resolve from the binary itself.
     for template in ["planner", "todo", "website"] {
         let project = format!("{template}-proj");
-        let (code, stdout, stderr) = run_cli_full(
-            &base,
-            &[
-                "init",
-                &project,
-                "-t",
-                template,
-                "--templates-dir",
-                &templates_dir,
-            ],
-        );
+        let (code, stdout, stderr) = run_cli_full(&base, &["init", &project, "-t", template]);
         assert_eq!(code, 0, "{template}: {stdout} {stderr}");
         assert!(
             base.join(&project).join("app/index.html").is_file(),

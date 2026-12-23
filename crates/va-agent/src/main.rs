@@ -48,10 +48,10 @@ enum Command {
         /// Directory name for the new project, or `.` to initialise
         /// the current directory in place (refuses if .ai/ exists)
         name: String,
-        /// Standard project template to apply
+        /// Project template to apply (shipped: planner, todo, website; or a name under --templates-dir)
         #[arg(short, long)]
         template: Option<String>,
-        /// Directory holding templates (defaults to ./templates)
+        /// Directory holding templates (default: ./templates when it holds the template, else the shipped starters)
         #[arg(long)]
         templates_dir: Option<PathBuf>,
         /// Emit machine-readable JSON
