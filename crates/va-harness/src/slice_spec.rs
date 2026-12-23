@@ -21,10 +21,13 @@
 //! but a mismatched echo is a structured denial, so a plan
 //! can never claim a contract the harness will not apply.
 //! Parsing is fail-closed: unknown keys, an empty/overlong/
-//! control-bearing success check, an unknown retry policy, or
-//! a `spec.success` that disagrees with the legacy `verify`
-//! field are denials with the sanctioned shape named, never
-//! silently ignored. `verify` is legacy: still accepted alone
+//! control- or spoof-bearing success check (either spelling:
+//! `spec.success` and legacy `verify` declare the same gate
+//! command under one rule, ADR-318), an unknown retry
+//! policy, or a `spec.success` that disagrees with the legacy
+//! `verify` field are denials with the sanctioned shape
+//! named, never silently ignored. `verify` is legacy: still
+//! accepted alone
 //! (back-compat), deprecated in every presentation surface
 //! (ADR-155 — the Boss schema defaults it to null and the
 //! disagreement denial shows the corrected plan with it
@@ -213,14 +216,32 @@ pub fn resolve_slice_spec(
 ) -> Result<SliceSpec, String> {
     let wire_ref = wire_contract_ref(code_model);
     let shape = "\"spec\":{\"success\":\"command-or-null\",\"retry\":\"standard|escalate_early|persist|abort_on_failure\"} or \"spec\":null";
+    // ADR-318: both spellings declare the same gate command,
+    // coder-prompt criterion, and persisted config, so both
+    // read under one rule. The legacy spelling once bypassed
+    // the bound and control check the spec spelling enforces,
+    // and neither refused the ADR-309 spoofing set, so the
+    // check the coder read could differ from the check the
+    // gate ran.
+    let declared_check = |cmd: &str, field: &str| -> Result<String, String> {
+        let cmd = cmd.trim();
+        if cmd.is_empty()
+            || cmd.len() > MAX_SUCCESS_CHECK_BYTES
+            || cmd.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{2028}' | '\u{2029}')
+                    || crate::recipes::prompt_text_spoof(c)
+            })
+        {
+            return Err(format!(
+                "{field} must be one non-empty command of at most {MAX_SUCCESS_CHECK_BYTES} bytes with no control or spoofing characters, or null; {shape}"
+            ));
+        }
+        Ok(cmd.to_string())
+    };
     let legacy_verify = match value.get("verify") {
         None | Some(Value::Null) => None,
-        Some(Value::String(cmd)) if !cmd.trim().is_empty() => Some(cmd.trim().to_string()),
-        Some(Value::String(_)) => {
-            return Err(format!(
-                "verify must be a non-empty command or omitted; {shape}"
-            ))
-        }
+        Some(Value::String(cmd)) => Some(declared_check(cmd, "verify")?),
         Some(_) => return Err(format!("verify must be a command string; {shape}")),
     };
     let Some(spec) = value.get("spec").filter(|spec| !spec.is_null()) else {
@@ -249,18 +270,7 @@ pub fn resolve_slice_spec(
     }
     let declared_success = match obj.get("success") {
         None | Some(Value::Null) => None,
-        Some(Value::String(cmd)) => {
-            let cmd = cmd.trim();
-            if cmd.is_empty()
-                || cmd.len() > MAX_SUCCESS_CHECK_BYTES
-                || cmd.chars().any(|c| c.is_control())
-            {
-                return Err(format!(
-                    "spec.success must be one non-empty command of at most {MAX_SUCCESS_CHECK_BYTES} bytes with no control characters, or null; {shape}"
-                ));
-            }
-            Some(cmd.to_string())
-        }
+        Some(Value::String(cmd)) => Some(declared_check(cmd, "spec.success")?),
         Some(_) => {
             return Err(format!(
                 "spec.success must be a command string or null; {shape}"
@@ -387,7 +397,7 @@ mod tests {
                 json!({"verify":"cargo test","spec":{"success":"cargo check"}}),
                 "disagrees with legacy verify",
             ),
-            (json!({"verify":""}), "verify must be a non-empty"),
+            (json!({"verify":""}), "verify must be one non-empty"),
             (
                 json!({"spec":{"wire":"adr141:measured:temperature-0.2"}}),
                 "does not match the wire contract",
@@ -419,6 +429,43 @@ mod tests {
         assert_eq!(spec.retry, RetryPolicy::Persist);
         assert_eq!(spec.retry.escalation_at(), 4);
         assert_eq!(spec.retry.cap(), 7);
+    }
+
+    #[test]
+    fn declared_success_check_reads_as_written_in_both_spellings() {
+        // The legacy spelling must not bypass the bounds the
+        // spec spelling enforces: it becomes the same gate
+        // command, coder-prompt criterion, and persisted
+        // config. Spoofing characters (ADR-309 set) refuse in
+        // both spellings, so the check the coder reads is the
+        // check the gate runs.
+        let overlong = "x".repeat(MAX_SUCCESS_CHECK_BYTES + 1);
+        for plan in [
+            json!({"verify": overlong}),
+            json!({"verify": "cargo test\nrm -rf target"}),
+            json!({"verify": "cargo test \u{202e}gnikcehc"}),
+            json!({"verify": "cargo\u{200b} test"}),
+            json!({"spec": {"success": "cargo test \u{202e}gnikcehc"}}),
+            json!({"spec": {"success": "cargo\u{feff} test"}}),
+            json!({"spec": {"success": "cargo test\u{2066} --all"}}),
+        ] {
+            let err = resolve_slice_spec(&plan, "cargo check", "qwen/qwen4-35b-a3b")
+                .expect_err("unreadable declared check is denied");
+            assert!(err.contains("\"spec\""), "{err} should name the shape");
+        }
+        // Honest declarations in both spellings still resolve,
+        // including ZWNJ in a path argument (ADR-309 keeps it
+        // legal for Persian text).
+        for plan in [
+            json!({"verify": "cargo test slugify"}),
+            json!({"spec": {"success": "cargo test -- --exact slugify"}}),
+            json!({"verify": "cargo test \u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}"}),
+        ] {
+            assert!(
+                resolve_slice_spec(&plan, "cargo check", "qwen/qwen4-35b-a3b").is_ok(),
+                "{plan} should resolve"
+            );
+        }
     }
 
     #[test]
