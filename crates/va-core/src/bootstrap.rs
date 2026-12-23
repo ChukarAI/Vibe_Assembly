@@ -373,6 +373,26 @@ pub fn is_safe_project_name(name: &str) -> bool {
     if name.contains('/') || name.contains('\\') {
         return false;
     }
+    // ADR-334: a name Windows cannot create as stated is not
+    // safe on the launch platform. A trailing dot is stripped
+    // by Windows, so `init foo.` created `foo` while the
+    // printed next command said `cd foo.`; a reserved device
+    // stem (`con`, `aux.txt`, `com1`) and a name past the
+    // 255-byte component limit failed inside create_dir_all
+    // with a raw OS error and no next_action. The stem binds
+    // with any extension and any case; ordinary dotted names
+    // (`app.test`, `console`) survive.
+    if name.len() > 255 || name.ends_with('.') {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return false;
+    }
     name.chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
@@ -639,7 +659,7 @@ pub fn init_workspace(
     let in_place = is_current_dir_init(project_name);
     if !in_place && !is_safe_project_name(project_name) {
         return Err(format!(
-            "Invalid project name '{}'. Allowed: letters, numbers, dots, underscores, hyphens (not '..'). next_action: retry as `init <name>` with a new directory name like `my-project`, or `init .` to initialise the current directory in place.",
+            "Invalid project name '{}'. Allowed: letters, numbers, dots, underscores, hyphens (not '..', not a reserved device name like `con`/`aux`/`nul`/`com1`, no trailing dot, at most 255 bytes). next_action: retry as `init <name>` with a new directory name like `my-project`, or `init .` to initialise the current directory in place.",
             project_name
         ));
     }
@@ -758,6 +778,34 @@ mod tests {
         assert!(is_current_dir_init("."));
         assert!(is_current_dir_init("./"));
         assert!(!is_current_dir_init(".."));
+    }
+
+    #[test]
+    fn reserved_and_uncreatable_project_names_fail_closed() {
+        // ADR-334: the safe-name alphabet alone accepted names
+        // Windows cannot create as stated, so a first-touch
+        // `init con` or `init aux.txt` on the launch platform
+        // failed inside create_dir_all with a raw OS error and
+        // no next_action, `init foo.` created `foo` while the
+        // printed next command said `cd foo.`, and a name past
+        // the 255-byte component limit did the same. Reserved
+        // device stems bind with any extension and any case,
+        // a trailing dot refuses, and the length cap is named
+        // by the same refusal. Ordinary dotted names survive.
+        for name in [
+            "con", "CON", "aux.txt", "Nul.md", "prn", "com1", "LPT9.log", "com0", "lpt0", "foo.",
+            "...", "con.",
+        ] {
+            assert!(!is_safe_project_name(name), "{name} accepted");
+        }
+        assert!(!is_safe_project_name(&"a".repeat(256)));
+        for name in ["console", "auxiliary", "com10", "lpt", "my-app", "app.test"] {
+            assert!(is_safe_project_name(name), "{name} refused");
+        }
+        assert!(is_safe_project_name(&"a".repeat(255)));
+        // The refusal carries the next step, before any write.
+        let err = init_workspace(Path::new("no-such-dir-xyz"), "con", None, None).unwrap_err();
+        assert!(err.contains("next_action: retry as `init <name>`"), "{err}");
     }
 
     #[test]
