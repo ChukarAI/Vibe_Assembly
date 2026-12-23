@@ -192,8 +192,10 @@ const SLOP_PHRASES: &[&str] = &[
     "quick fix",
 ];
 
-/// Stub bodies that signal an unfinished implementation.
-const PLACEHOLDER_MARKERS: &[&str] = &["unimplemented!", "todo!()", "panic!(\"not implemented\")"];
+/// Stub macros that signal an unfinished implementation,
+/// with any arguments (ADR-316: `todo!("later")` is the
+/// same stub as `todo!()`).
+const PLACEHOLDER_MACROS: &[&str] = &["unimplemented", "todo"];
 
 pub struct Judge {
     config: JudgeConfig,
@@ -295,13 +297,20 @@ impl Judge {
         // never ran. Track per file: once a diff line (context
         // or added) opens a test module or a `#[test]` fn, later
         // added lines in that file are test code for the
-        // unsafe/placeholder checks. A production `unwrap()`
-        // after a test in the same diff can slip this heuristic;
-        // the verification gate, not the judge, is the safety
+        // unsafe/placeholder checks. ADR-316: a column-0 `}`
+        // (context or added) closes that module/fn, so
+        // production code after it is production again instead
+        // of latched test code for the rest of the file. A
+        // production `unwrap()` after a test with no closing
+        // brace in the diff can still slip this heuristic; the
+        // verification gate, not the judge, is the safety
         // boundary.
         let mut in_test_module: BTreeMap<&str, bool> = BTreeMap::new();
         for (i, line) in diff.iter().enumerate() {
             let trimmed = line.text.trim_start();
+            if !line.removed() && line.text.starts_with('}') {
+                in_test_module.insert(line.path.as_str(), false);
+            }
             if trimmed.starts_with("#[cfg(test)]")
                 || trimmed.starts_with("#[test]")
                 || trimmed.starts_with("mod tests")
@@ -391,22 +400,43 @@ impl Judge {
             });
         }
 
-        // Placeholders.
-        for marker in PLACEHOLDER_MARKERS {
-            if text.contains(marker) && !in_test_module && !self.is_unsafe_allowed(&line.path) {
+        // Placeholders (ADR-316: any arguments, any macro
+        // delimiter spacing; a `panic!` stating the work is
+        // not implemented is the same stub).
+        if !in_test_module && !self.is_unsafe_allowed(&line.path) {
+            for name in PLACEHOLDER_MACROS {
+                if contains_macro_call(text, name) {
+                    return Some(Finding {
+                        kind: FindingKind::Placeholder,
+                        path: line.path.clone(),
+                        line: lineno,
+                        detail: format!("unfinished stub: `{name}!`"),
+                    });
+                }
+            }
+            if contains_macro_call(text, "panic") && text.to_lowercase().contains("not implemented")
+            {
                 return Some(Finding {
                     kind: FindingKind::Placeholder,
                     path: line.path.clone(),
                     line: lineno,
-                    detail: format!("unfinished stub: `{marker}`"),
+                    detail: "unfinished stub: `panic!(\"not implemented\")`".to_string(),
                 });
             }
         }
 
-        // Unsafe primitives outside test paths.
+        // Unsafe primitives outside test paths (ADR-316: the
+        // call as Rust spells it, not one substring --
+        // `unwrap ()`, `Option::unwrap(x)`, and
+        // `panic !("boom")` are the same primitives, while
+        // `unwrap_or`/`expect_err`/`my_unwrap` are not).
         if !in_test_module && !self.is_unsafe_allowed(&line.path) {
-            for token in ["unwrap()", "panic!(", ".expect("] {
-                if text.contains(token) {
+            for (token, found) in [
+                ("unwrap()", contains_method_call(text, "unwrap")),
+                ("panic!(", contains_macro_call(text, "panic")),
+                (".expect(", contains_method_call(text, "expect")),
+            ] {
+                if found {
                     return Some(Finding {
                         kind: FindingKind::UnsafeInProduction,
                         path: line.path.clone(),
@@ -479,6 +509,55 @@ impl Judge {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+/// Whether `text` calls `name` as a method or qualified
+/// function (ADR-316): `.name(`, `::name(`, with optional
+/// whitespace before the parenthesis. The name must be a
+/// whole identifier, so `unwrap_or`, `expect_err`, and
+/// `my_unwrap` never match, and a bare `unwrap(x)` (not a
+/// std spelling) is left alone.
+fn contains_method_call(text: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(name) {
+        let at = start + pos;
+        let before_ok =
+            at >= 1 && (bytes[at - 1] == b'.' || (at >= 2 && &bytes[at - 2..at] == b"::"));
+        let after = text[at + name.len()..].trim_start_matches([' ', '\t']);
+        if before_ok && after.starts_with('(') {
+            return true;
+        }
+        start = at + name.len();
+    }
+    false
+}
+
+/// Whether `text` invokes the macro `name!` (ADR-316),
+/// with optional whitespace around the `!` and any
+/// delimiter. The name must be a whole identifier, so
+/// `my_todo!` and `todo_list!` never match.
+fn contains_macro_call(text: &str, name: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(name) {
+        let at = start + pos;
+        let before_ok = at == 0
+            || !text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let after = text[at + name.len()..].trim_start_matches([' ', '\t']);
+        if before_ok {
+            if let Some(rest) = after.strip_prefix('!') {
+                let rest = rest.trim_start_matches([' ', '\t']);
+                if rest.starts_with(['(', '[', '{']) {
+                    return true;
+                }
+            }
+        }
+        start = at + name.len();
+    }
+    false
 }
 
 /// Whether a path is test code by location/name (ADR-142).
@@ -1044,6 +1123,64 @@ mod tests {
         match Judge::with_defaults().review(&diff, &[7]) {
             Verdict::Reject(f) => assert_eq!(f[0].kind, FindingKind::Placeholder),
             other => panic!("expected reject, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unsafe_gate_reads_call_spellings_as_written() {
+        // ADR-316: the token check matched one spelling, so
+        // `unwrap ()`, `Option::unwrap(x)`, `expect ("v")`,
+        // `panic !("boom")`, `todo!("later")`, and
+        // `unimplemented!("later")` all passed the production
+        // gate ADR-315 had just bound to real paths. The
+        // inline-test latch also never cleared, exempting
+        // production code added after the test module closed.
+        let judge = Judge::with_defaults();
+        for text in [
+            "    let v = x.unwrap ();",
+            "    let v = Option::unwrap(x);",
+            "    let v = x.expect (\"v\");",
+            "    let v = Result::expect(x, \"v\");",
+            "    panic !(\"boom\");",
+            "    todo!(\"wire this later\");",
+            "    unimplemented!(\"later\");",
+            "    todo ! ();",
+        ] {
+            assert!(
+                matches!(
+                    judge.review(&[added("src/service.rs", text)], &[5]),
+                    Verdict::Reject(_)
+                ),
+                "{text} must reject"
+            );
+        }
+        // Production code after a closed inline test module is
+        // production again, not latched test code.
+        let after_tests = vec![
+            added("src/lib.rs", "#[cfg(test)]"),
+            added("src/lib.rs", "mod tests {"),
+            added("src/lib.rs", "    #[test]"),
+            added("src/lib.rs", "    fn checks() { let v = x.unwrap(); }"),
+            added("src/lib.rs", "}"),
+            added("src/lib.rs", "pub fn prod() { let v = y.unwrap(); }"),
+        ];
+        assert!(matches!(
+            judge.review(&after_tests, &[1, 2, 3, 4, 5, 6]),
+            Verdict::Reject(_)
+        ));
+        // Lookalike identifiers and honest test code pass.
+        for (path, text) in [
+            ("tests/it.rs", "    let v = x.unwrap ();"),
+            ("src/service.rs", "    let v = x.unwrap_or(0);"),
+            ("src/service.rs", "    let v = my_unwrap(x);"),
+            ("src/service.rs", "    let v = x.expect_err(\"no\");"),
+            ("src/service.rs", "    let v = todo_list();"),
+        ] {
+            assert_eq!(
+                judge.review(&[added(path, text)], &[5]),
+                Verdict::Pass,
+                "{path}: {text} must pass"
+            );
         }
     }
 

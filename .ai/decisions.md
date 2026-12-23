@@ -2997,3 +2997,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** The deterministic judge's unsafe allowance was a raw substring scan over `test`/`tests`/`bench`/`benches`/`examples`, so a production `src/latest.rs` (likewise `contest`, `attestation`, `benchmark`, `examples_loader`) contained an allowed word and the unwrap/panic/expect, placeholder, and guardrail checks never ran there; a blank entry allowed everywhere, while an honest `Tests/` directory was refused on case.
 - **Decision:** An allowance entry binds a whole directory segment (`tests/`, `__tests__/`) or a test-shaped file stem (`tests.rs`, `foo_test.rs`, `foo.test.ts`, `test_foo.py`), case- and separator-blind, the segment shape `is_test_path` (ADR-142) already enforces; a multi-segment entry binds that exact segment sequence, a blank entry allows nothing, and the `test_` prefix binds only test entries.
 - **Consequence:** Honest test, bench, and example locations pass as before, including `Tests/` and Windows separators; a `test-helpers/` or `testdata/` tree is judged as production (fail-closed), and the token checks themselves stay spelling-based. Not live-model-proven: no Router completion was run for this wave.
+
+## [ADR-316] Judge unsafe gate must read calls as written
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 231, unreleased)
+- **Context:** After ADR-315 bound the allowance to real path segments, the token check still matched one spelling: `unwrap ()`, `Option::unwrap(x)`, `panic !("boom")`, and argued placeholders `todo!("later")` passed in production, and the inline-test latch never cleared after a closed test module.
+- **Decision:** Unsafe/placeholder detection reads whole-identifier method, qualified, and macro calls with optional whitespace and any arguments, while `unwrap_or`/`expect_err`/`my_unwrap` stay clean; a column-0 `}` closes the inline-test latch.
+- **Consequence:** Honest test code and lookalike identifiers pass unchanged; a production unwrap after a test with no closing brace in the diff can still slip the latch heuristic, tokens in strings/comments still flag, and `unreachable!` stays allowed.
