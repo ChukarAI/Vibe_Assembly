@@ -759,10 +759,15 @@ impl ExperienceStore {
         };
         for line in raw.lines() {
             if let Some(rest) = line.strip_prefix("### ") {
+                // ADR-368: finish the open entry before judging
+                // the cap. Checking first let exactly one entry
+                // past the cap through: the open entry was not
+                // counted yet, so the next heading opened one
+                // more and the end-of-file finish pushed it.
+                finish(&mut current, &mut seen, &mut incoherent, &mut entries);
                 if entries.len() >= EXPERIENCE_MAX_ENTRIES {
                     break;
                 }
-                finish(&mut current, &mut seen, &mut incoherent, &mut entries);
                 let (date, scope) = rest.split_once(" - ").unwrap_or((rest, ""));
                 let (language, domain) = scope.split_once(" / ").unwrap_or((scope, ""));
                 current = Some(ExperienceEntry {
@@ -838,12 +843,29 @@ impl ExperienceStore {
         // ADR-306: never persist an entry parse would drop or
         // read back as a different (forged) entry.
         validate_experience_entry_shape(&entry)?;
-        self.entries.insert(0, entry.clone());
-        self.write()
+        // ADR-368: the entry cap binds the writer too.
+        // Recording past it landed at success, the next load
+        // dropped the oldest lesson, and the record after
+        // that rewrote the file without it for good.
+        if self.entries.len() >= EXPERIENCE_MAX_ENTRIES {
+            return Err(format!(
+                "experience store already holds {} entries, at the \
+                 {EXPERIENCE_MAX_ENTRIES}-entry cap; refusing to record \
+                 a lesson the next load would drop the oldest for",
+                self.entries.len()
+            ));
+        }
+        // ADR-368: write first, remember second. Inserting
+        // before the write left a lesson in memory teaching
+        // the next prompt after its write had failed.
+        self.write_with_newest(&entry)?;
+        self.entries.insert(0, entry);
+        Ok(())
     }
 
-    fn write(&self) -> Result<(), String> {
+    fn write_with_newest(&self, newest: &ExperienceEntry) -> Result<(), String> {
         let mut body = String::from(EXPERIENCE_HEADER);
+        body.push_str(&newest.render_markdown());
         for entry in &self.entries {
             body.push_str(&entry.render_markdown());
         }
@@ -2080,6 +2102,79 @@ mod tests {
         );
         assert!(out.contains("lesson-7"), "newest first: {out}");
         assert!(!out.contains("lesson-0"), "oldest dropped: {out}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn experience_entry_cap_binds_parse_and_record() {
+        // ADR-368: the entry cap bounded parse, but parse let
+        // exactly one entry past it through (the cap was
+        // checked before the open entry was finished), and
+        // record never judged the cap at all: recording into a
+        // store already at the cap landed at success, the next
+        // load dropped the oldest lesson, and the record after
+        // that rewrote the file without it for good. A failed
+        // write also left the entry in memory as if recorded.
+        let entry = |i: usize| ExperienceEntry {
+            date: "2026-12-24".into(),
+            language: "rust".into(),
+            domain: "workspace".into(),
+            signature: format!("sig-{i}"),
+            kind: "invariant".into(),
+            lesson: format!("lesson {i}"),
+            evidence: vec![],
+            rationale: "test".into(),
+        };
+        let mut raw = String::from("# EXPERIENCE\n\n");
+        for i in 0..=EXPERIENCE_MAX_ENTRIES {
+            raw.push_str(&entry(i).render_markdown());
+        }
+        let parsed = ExperienceStore::parse(&raw);
+        assert_eq!(parsed.len(), EXPERIENCE_MAX_ENTRIES);
+        assert_eq!(parsed[0].signature, "sig-0");
+        assert_eq!(
+            parsed[EXPERIENCE_MAX_ENTRIES - 1].signature,
+            format!("sig-{}", EXPERIENCE_MAX_ENTRIES - 1)
+        );
+
+        // Recording into a store at the cap refuses by name,
+        // with the file and the in-memory entries unchanged.
+        let root = temp_root("experience-cap");
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        std::fs::write(ExperienceStore::path_for(&root), &raw).unwrap();
+        let mut store = ExperienceStore::load(&root);
+        assert_eq!(store.entries().len(), EXPERIENCE_MAX_ENTRIES);
+        let error = store.record(entry(usize::MAX)).unwrap_err();
+        assert!(error.contains("entry cap"), "{error}");
+        assert_eq!(store.entries().len(), EXPERIENCE_MAX_ENTRIES);
+        assert_eq!(
+            std::fs::read_to_string(ExperienceStore::path_for(&root)).unwrap(),
+            raw
+        );
+
+        // One below the cap still records and lands exactly
+        // at it, round-tripping whole.
+        let mut raw_below = String::from("# EXPERIENCE\n\n");
+        for i in 0..EXPERIENCE_MAX_ENTRIES - 1 {
+            raw_below.push_str(&entry(i).render_markdown());
+        }
+        std::fs::write(ExperienceStore::path_for(&root), &raw_below).unwrap();
+        let mut store = ExperienceStore::load(&root);
+        store.record(entry(usize::MAX)).unwrap();
+        assert_eq!(store.entries().len(), EXPERIENCE_MAX_ENTRIES);
+        assert_eq!(
+            ExperienceStore::load(&root).entries().len(),
+            EXPERIENCE_MAX_ENTRIES
+        );
+
+        // A write that fails leaves no entry behind in
+        // memory: the lesson was not recorded, so the store
+        // must not teach it to the next prompt.
+        let file_root = root.join("not-a-directory");
+        std::fs::write(&file_root, "x").unwrap();
+        let mut store = ExperienceStore::load(&file_root);
+        assert!(store.record(entry(1)).is_err());
+        assert!(store.entries().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
