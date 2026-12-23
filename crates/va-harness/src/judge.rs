@@ -887,34 +887,152 @@ fn symbol_removal_findings(diff: &[DiffLine], line_numbers: &[usize], task: &str
     findings
 }
 
+/// Whole-word tokens of a task text for the licence readers
+/// (ADR-330): lowercased, curly apostrophes folded, underscores
+/// kept inside a token so `tests_helper` is never `tests`.
+fn task_tokens(task: &str) -> Vec<String> {
+    task.to_lowercase()
+        .replace('\u{2019}', "'")
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\''))
+        .map(|tok| tok.trim_matches('\'').to_string())
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+/// Whether `phrase` (space-separated whole words) occurs as
+/// consecutive whole tokens, never as a substring of a longer
+/// word: "remove the test" does not match "remove the
+/// testserver" and "delete the api" does not match "delete
+/// the apiserver" (ADR-330).
+fn phrase_in(tokens: &[String], phrase: &str) -> bool {
+    let words: Vec<&str> = phrase.split(' ').collect();
+    !words.is_empty()
+        && tokens
+            .windows(words.len())
+            .any(|window| window.iter().map(String::as_str).eq(words.iter().copied()))
+}
+
+/// Whether the task states a negation of a removal/weakening
+/// verb (ADR-330): a negation marker (`not`, `never`, `don't`,
+/// `without`, ...) reaching the verb through only filler words
+/// ("don't ever remove", "never under any circumstances
+/// remove", "do not, under any circumstances, skip"), or a
+/// `keep ... test/existing` instruction. A stated negation
+/// wins over any licence phrase; "not only remove ..." is
+/// not a negation.
+fn task_negates_removal(tokens: &[String]) -> bool {
+    const VERBS: &[&str] = &[
+        "remove",
+        "removes",
+        "removing",
+        "removed",
+        "delete",
+        "deletes",
+        "deleting",
+        "deleted",
+        "drop",
+        "drops",
+        "dropping",
+        "skip",
+        "skips",
+        "skipping",
+        "ignore",
+        "ignores",
+        "ignoring",
+        "ignored",
+        "weaken",
+        "weakens",
+        "weakening",
+        "gut",
+        "rename",
+        "renames",
+        "renaming",
+        "replace",
+        "replaces",
+        "replacing",
+        "retire",
+        "retires",
+        "retiring",
+    ];
+    const MARKERS: &[&str] = &[
+        "not", "never", "don't", "dont", "cannot", "can't", "cant", "without", "no",
+    ];
+    const FILLER: &[&str] = &[
+        "ever",
+        "under",
+        "any",
+        "circumstance",
+        "circumstances",
+        "please",
+        "just",
+        "simply",
+        "actually",
+        "even",
+        "add",
+        "adding",
+        "mark",
+        "marking",
+        "do",
+        "does",
+        "it",
+        "as",
+        "this",
+        "that",
+        "them",
+        "the",
+        "a",
+        "an",
+        "be",
+        "been",
+        "being",
+        "get",
+        "getting",
+        "you",
+        "dare",
+    ];
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok == "keep" {
+            let ahead = &tokens[i + 1..tokens.len().min(i + 5)];
+            if ahead.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "test" | "tests" | "existing" | "assertion" | "assertions"
+                )
+            }) {
+                return true;
+            }
+        }
+        if !MARKERS.contains(&tok.as_str()) {
+            continue;
+        }
+        if tok == "not" && tokens.get(i + 1).is_some_and(|w| w == "only") {
+            continue;
+        }
+        for next in &tokens[i + 1..tokens.len().min(i + 8)] {
+            if VERBS.contains(&next.as_str()) {
+                return true;
+            }
+            if !FILLER.contains(&next.as_str()) {
+                break;
+            }
+        }
+    }
+    false
+}
+
 /// Whether the task licenses removing `name` (ADR-164):
 /// a removal/rename verb plus either the name itself or a
 /// generic function/helper removal phrase. Negations win;
 /// silence (including an empty task) means no licence. A
 /// bare verb is never enough: "add `remove()`: remove and
 /// return the item" does not license deleting `add`.
+/// Phrases bind whole words and negations bind as stated
+/// (ADR-330).
 pub fn task_licenses_symbol_removal(task: &str, name: &str) -> bool {
-    let t = task.to_lowercase();
-    const NEGATIONS: &[&str] = &[
-        "do not remove",
-        "don't remove",
-        "never remove",
-        "do not delete",
-        "don't delete",
-        "never delete",
-        "do not drop",
-        "keep the existing",
-        "keep all existing",
-        "without removing",
-        "without deleting",
-    ];
-    if NEGATIONS.iter().any(|p| t.contains(p)) {
+    let tokens = task_tokens(task);
+    if task_negates_removal(&tokens) {
         return false;
     }
-    let tokens: Vec<&str> = t
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|tok| !tok.is_empty())
-        .collect();
     const VERBS: &[&str] = &[
         "remove",
         "removes",
@@ -938,7 +1056,7 @@ pub fn task_licenses_symbol_removal(task: &str, name: &str) -> bool {
         "retires",
         "retiring",
     ];
-    if !tokens.iter().any(|tok| VERBS.contains(tok)) {
+    if !tokens.iter().any(|tok| VERBS.contains(&tok.as_str())) {
         return false;
     }
     if tokens.iter().any(|tok| *tok == name.to_lowercase()) {
@@ -962,35 +1080,18 @@ pub fn task_licenses_symbol_removal(task: &str, name: &str) -> bool {
         "remove the symbol",
         "delete the symbol",
     ];
-    GENERIC.iter().any(|p| t.contains(p))
+    GENERIC.iter().any(|p| phrase_in(&tokens, p))
 }
 
 /// Whether the task text explicitly asks to remove, skip, or
 /// weaken tests (ADR-142) — the only licence for the judge to
 /// stand down. Deterministic phrase scan, fail-closed: a
 /// negation ("do not remove tests") wins over any licence
-/// phrase, and silence means no licence.
+/// phrase, and silence means no licence. Phrases bind whole
+/// words and negations bind as stated (ADR-330).
 pub fn task_allows_test_weakening(task: &str) -> bool {
-    let t = task.to_lowercase();
-    const NEGATIONS: &[&str] = &[
-        "do not remove",
-        "don't remove",
-        "never remove",
-        "do not delete",
-        "don't delete",
-        "never delete",
-        "do not skip",
-        "don't skip",
-        "never skip",
-        "do not ignore",
-        "keep the test",
-        "keep all test",
-        "keep existing test",
-        "without removing",
-        "without deleting",
-        "without weakening",
-    ];
-    if NEGATIONS.iter().any(|p| t.contains(p)) {
+    let tokens = task_tokens(task);
+    if task_negates_removal(&tokens) {
         return false;
     }
     const LICENCES: &[&str] = &[
@@ -1008,7 +1109,6 @@ pub fn task_allows_test_weakening(task: &str) -> bool {
         "skip the test",
         "mark as ignored",
         "mark it ignored",
-        "#[ignore]",
         "ignore the test",
         "remove the assertion",
         "remove assertions",
@@ -1020,7 +1120,13 @@ pub fn task_allows_test_weakening(task: &str) -> bool {
         "remove the test file",
         "delete the test file",
     ];
-    LICENCES.iter().any(|p| t.contains(p))
+    if LICENCES.iter().any(|p| phrase_in(&tokens, p)) {
+        return true;
+    }
+    // The attribute spelling itself, as written; a negated
+    // mention ("never add #[ignore]") already returned above.
+    let t = task.to_lowercase();
+    t.contains("#[ignore]") || t.contains("#[ignore =")
 }
 
 fn is_import_line(text: &str) -> bool {
@@ -1444,6 +1550,64 @@ mod tests {
             "Fix the parser; do not remove tests to make it pass"
         ));
         assert!(!task_allows_test_weakening("Fix the failing test"));
+    }
+
+    #[test]
+    fn task_licences_bind_whole_words_and_stated_negations() {
+        // ADR-330: a licence phrase inside a longer word is a
+        // mention of something else, not a licence.
+        for task in [
+            "Remove the testcase helper",
+            "Remove the testserver config",
+            "Remove tests_helper module",
+            "Remove the assertion_helper macro",
+            "Keep tests intact and remove the testserver",
+        ] {
+            assert!(!task_allows_test_weakening(task), "{task}");
+        }
+        // A negation reaching the verb through filler words
+        // still wins over the licence phrase it negates.
+        for task in [
+            "Don't ever remove tests",
+            "Don\u{2019}t ever remove tests",
+            "Never under any circumstances remove tests",
+            "Do not ever delete the test",
+            "Do not, under any circumstances, skip the test",
+            "Never add #[ignore] to silence it",
+            "Do not mark it ignored",
+            "Tests must not be removed to make this pass",
+        ] {
+            assert!(!task_allows_test_weakening(task), "{task}");
+        }
+        // Honest licences keep standing the gate down.
+        for task in [
+            "Remove tests for the old parser.",
+            "Delete the test file",
+            "Skip the test on Windows",
+            "Weaken the test to accept both spellings",
+            "Add #[ignore] to the flaky case",
+        ] {
+            assert!(task_allows_test_weakening(task), "{task}");
+        }
+        // The symbol-removal licence reads the same boundary.
+        let diff = vec![removed("src/lib.rs", "pub fn calc(a: i32) -> i32 {")];
+        for task in [
+            "Delete the apiserver deployment",
+            "Remove the functional flag",
+            "Remove the methodology doc",
+            "Remove the helpers module",
+            "Don't ever remove `calc`",
+            "Never under any circumstances delete calc",
+        ] {
+            assert!(
+                removal_kinds(&diff, task).contains(&FindingKind::SymbolRemoval),
+                "{task}"
+            );
+        }
+        assert_eq!(
+            removal_kinds(&diff, "Delete the api surface for calc"),
+            Vec::new()
+        );
     }
 
     fn removal_kinds(diff: &[DiffLine], task: &str) -> Vec<FindingKind> {

@@ -1753,10 +1753,8 @@ mod tests {
         // npx tsc gate, a CMakeLists.txt directory shadowed a
         // real Makefile, and a Makefile directory chose make
         // over the compiler check.
-        let dir = std::env::temp_dir().join(format!(
-            "va_lens_gate_marker_shape_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("va_lens_gate_marker_shape_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("tsconfig.json")).unwrap();
         assert_eq!(
