@@ -3605,22 +3605,35 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 })
                 .unwrap_or_default();
 
-            let r = workspace_root(root, start, name)?;
-            let repomap = RepoMap::scan(r);
             let format = args
                 .get("format")
                 .and_then(|v| v.as_str())
                 .unwrap_or("text");
+            // ADR-342: the structured map is unbounded, so a
+            // stated budget or priority beside format json
+            // refuses instead of dropping silently.
+            if format == "json" && args.get("max_tokens").is_some() {
+                return Err(
+                    json!({"code": -32602, "message": "`max_tokens` bounds the text rendering only and would be ignored with format json, which returns the full structured map; drop `max_tokens` or use format text"}),
+                );
+            }
+            if format == "json" && !priority_files.is_empty() {
+                return Err(
+                    json!({"code": -32602, "message": "`priority` orders the text rendering only and would be ignored with format json, which returns the full structured map; drop `priority` or use format text"}),
+                );
+            }
+            if format != "text" && format != "json" {
+                return Err(
+                    json!({"code": -32602, "message": "Invalid `format` (expected text|json)"}),
+                );
+            }
+            let r = workspace_root(root, start, name)?;
+            let repomap = RepoMap::scan(r);
             if format == "json" {
                 // Structured map, same shape as `vibe-assembly repomap --json`.
                 return Ok(tool_text(
                     &serde_json::to_value(&repomap).unwrap_or(Value::Null),
                 ));
-            }
-            if format != "text" {
-                return Err(
-                    json!({"code": -32602, "message": "Invalid `format` (expected text|json)"}),
-                );
             }
             let rendered = repomap.render_within_budget(budget, &priority_files);
 
@@ -5106,6 +5119,33 @@ mod tests {
     }
 
     #[test]
+    fn mcp_repomap_bounds_bind_or_refuse_never_reinterpret() {
+        // ADR-342: format json returned the full structured map
+        // while max_tokens and priority dropped silently, and a
+        // huge max_tokens overflowed the render char limit.
+        let root = mcp_temp_root("repomap-bounds");
+        for args in [
+            json!({"format": "json", "max_tokens": 10}),
+            json!({"format": "json", "priority": ["lib.rs"]}),
+        ] {
+            let resp = call_tool(&root, "vibe_assembly_repomap", args);
+            assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        }
+        // Survivors: plain json, budgeted text, and a huge
+        // budget saturates instead of panicking or wrapping.
+        for args in [
+            json!({"format": "json"}),
+            json!({"max_tokens": 64}),
+            json!({"max_tokens": 18446744073709551615u64}),
+        ] {
+            let resp = call_tool(&root, "vibe_assembly_repomap", args);
+            assert!(resp.get("error").is_none(), "{resp}");
+            assert_eq!(resp["result"]["isError"], false, "{resp}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn mcp_unknown_or_mistyped_arguments_refuse_instead_of_defaulting() {
         // ADR-179: a typo'd `offline_mok` used to be ignored and
         // the run went live; `max_steps: "5"` silently defaulted.
@@ -6195,11 +6235,7 @@ mod tests {
     #[test]
     fn mcp_repomap_json_format_is_structured() {
         let root = mcp_temp_root("repomap-json");
-        let resp = call_tool(
-            &root,
-            "vibe_assembly_repomap",
-            json!({"max_tokens": 512, "format": "json"}),
-        );
+        let resp = call_tool(&root, "vibe_assembly_repomap", json!({"format": "json"}));
         assert_eq!(resp["result"]["isError"], false);
         let doc = tool_doc(&resp);
         assert!(doc.get("files").is_some(), "json repomap must carry files");

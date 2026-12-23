@@ -327,9 +327,10 @@ enum Command {
     },
     /// Output the hash-anchored repository symbol map
     Repomap {
-        /// Maximum token budget for the map output
-        #[arg(long, default_value_t = 2048)]
-        max_tokens: usize,
+        /// Maximum token budget for the map output (default
+        /// 2048; text rendering only, refused beside --json)
+        #[arg(long)]
+        max_tokens: Option<usize>,
         /// Priority file paths to emphasize at the top
         #[arg(long)]
         priority: Vec<PathBuf>,
@@ -3209,6 +3210,13 @@ fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitC
             }
             Err(e) => refuse(global_json || *json, 1, &e.to_string()),
         },
+        // ADR-342: a zero byte bound printed nothing at exit
+        // 0, an empty task for the pipe; refuse it by name.
+        ChatAction::Handoff { max_bytes, .. } if *max_bytes == 0 => refuse(
+            false,
+            2,
+            "--max-bytes must be at least 1; a zero bound would print an empty handoff",
+        ),
         ChatAction::Handoff { id, max_bytes } => match load_conversation(root, id) {
             Ok(conversation) => {
                 // Task text only, so it pipes into `prompt`.
@@ -3468,7 +3476,24 @@ fn run_chat(
     ExitCode::SUCCESS
 }
 
-fn run_repomap(root: &Path, max_tokens: usize, priority: &[PathBuf], json: bool) -> ExitCode {
+fn run_repomap(
+    root: &Path,
+    max_tokens: Option<usize>,
+    priority: &[PathBuf],
+    json: bool,
+) -> ExitCode {
+    // ADR-342: a stated bound binds or refuses. Zero used to
+    // render at the 2048 default, and the JSON map ignored a
+    // stated budget and priority while returning everything.
+    if max_tokens == Some(0) {
+        return refuse(json, 2, "--max-tokens must be at least 1 (default 2048); a zero budget is refused, not defaulted");
+    }
+    if json && max_tokens.is_some() {
+        return refuse(json, 2, "--max-tokens bounds the text rendering only and would be ignored beside --json, which returns the full structured map; drop --max-tokens or drop --json");
+    }
+    if json && !priority.is_empty() {
+        return refuse(json, 2, "--priority orders the text rendering only and would be ignored beside --json, which returns the full structured map; drop --priority or drop --json");
+    }
     let repomap = va_harness::repomap::RepoMap::scan(root);
     if json {
         match serde_json::to_string_pretty(&repomap) {
@@ -3482,7 +3507,7 @@ fn run_repomap(root: &Path, max_tokens: usize, priority: &[PathBuf], json: bool)
             }
         }
     } else {
-        let rendered = repomap.render_within_budget(max_tokens, priority);
+        let rendered = repomap.render_within_budget(max_tokens.unwrap_or(2048), priority);
         print!("{rendered}");
         let p = Palette::detect();
         println!(
@@ -3498,6 +3523,17 @@ fn run_repomap(root: &Path, max_tokens: usize, priority: &[PathBuf], json: bool)
 }
 
 fn run_graph(root: &Path, json: bool, resolved: bool, action: Option<&GraphAction>) -> ExitCode {
+    // ADR-342: the stated hop bound binds or refuses; values
+    // outside 1..=8 used to clamp silently.
+    if let Some(GraphAction::Path { max_hops, .. }) = action {
+        if !(1..=8).contains(max_hops) {
+            return refuse(
+                json,
+                2,
+                &format!("--max-hops must be in 1..=8, got {max_hops}; the bound is refused, not clamped"),
+            );
+        }
+    }
     if let Some(GraphAction::ExportDiagram { out, check }) = action {
         // ADR-341: --resolved resolves graph edges; the diagram
         // export reads manifests only, so the flag used to drop

@@ -526,8 +526,12 @@ impl RepoMap {
         task: Option<&str>,
         resolved: &[RepoEdge],
     ) -> String {
+        // ADR-342: external boundaries refuse a stated zero
+        // budget; the internal zero keeps the 2048 default.
+        // A huge stated budget saturates the char limit instead
+        // of overflowing (panic in debug, wrap in release).
         let token_budget = if max_tokens == 0 { 2048 } else { max_tokens };
-        let char_limit = token_budget * 4;
+        let char_limit = token_budget.saturating_mul(4);
 
         struct Item {
             file: PathBuf,

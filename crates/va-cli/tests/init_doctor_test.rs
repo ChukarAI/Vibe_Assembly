@@ -471,3 +471,99 @@ fn subcommand_flags_bind_or_refuse_never_silently_drop() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn numeric_bounds_bind_or_refuse_never_reinterpret() {
+    // ADR-342: stated bounds used to reinterpret silently:
+    // repomap --max-tokens 0 rendered at the 2048 default, the
+    // JSON map ignored --max-tokens and --priority entirely, a
+    // huge budget overflowed the char-limit multiply, graph
+    // path clamped --max-hops into 1..=8, and chat handoff
+    // --max-bytes 0 printed nothing at exit 0.
+    let base = std::env::temp_dir().join(format!("va-numeric-bounds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(
+        base.join("code.rs"),
+        "pub fn alpha() {}\npub fn beta() { alpha(); }\n",
+    )
+    .unwrap();
+
+    // Survivors: in-range bounds bind, a huge budget is a
+    // budget (saturating), not a panic or a wrapped small one.
+    for args in [
+        vec!["repomap", "--max-tokens", "64"],
+        vec!["repomap", "--max-tokens", "18446744073709551615"],
+        vec!["repomap", "--json"],
+        vec![
+            "graph",
+            "--json",
+            "path",
+            "alpha",
+            "alpha",
+            "--max-hops",
+            "8",
+        ],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+    }
+
+    for (args, needle) in [
+        (vec!["repomap", "--max-tokens", "0"], "--max-tokens"),
+        (
+            vec!["repomap", "--json", "--max-tokens", "10"],
+            "--max-tokens",
+        ),
+        (
+            vec!["repomap", "--json", "--priority", "code.rs"],
+            "--priority",
+        ),
+        (
+            vec![
+                "graph",
+                "--json",
+                "path",
+                "beta",
+                "alpha",
+                "--max-hops",
+                "0",
+            ],
+            "--max-hops",
+        ),
+        (
+            vec![
+                "graph",
+                "--json",
+                "path",
+                "beta",
+                "alpha",
+                "--max-hops",
+                "99",
+            ],
+            "--max-hops",
+        ),
+        (
+            vec!["chat", "handoff", "nope", "--max-bytes", "0"],
+            "--max-bytes",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains(needle) || stderr.contains(needle),
+            "{args:?} must name {needle}: {stdout} {stderr}"
+        );
+    }
+    // JSON-promised bound refusals stay JSON.
+    let (code, stdout, _) = run_cli_full(&base, &["repomap", "--json", "--max-tokens", "0"]);
+    assert_eq!(code, 2, "{stdout}");
+    assert!(
+        stdout.contains("\"status\": \"error\"") || stdout.contains("\"status\":\"error\""),
+        "{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
