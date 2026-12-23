@@ -27,9 +27,9 @@ use va_core::agent_roles::{
 };
 use va_core::local_node::{
     clear_local_offer, load_local_offer, local_health_label, local_model_id, local_offer_decision,
-    local_tier_statement, local_token, probe_vibe_local, resolve_local_offer_target,
-    save_local_offer, LocalNodeStatus, LocalOfferDecision, LocalOfferRecord, LocalOfferState,
-    DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT,
+    local_tier_statement, local_token, probe_vibe_local, resolve_discovery_port,
+    resolve_local_offer_target, save_local_offer, LocalNodeStatus, LocalOfferDecision,
+    LocalOfferRecord, LocalOfferState, DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT,
 };
 use va_core::modes::{LanguageLens, ReasoningEffort};
 use va_core::router_client::{
@@ -97,9 +97,16 @@ pub struct LocalDoctorState {
     pub port: u16,
     /// Why the environment-resolved endpoint cannot be used
     /// (ADR-205), when no recorded answer supplied the target.
-    /// Doctor warns naming the variable instead of probing the
-    /// default endpoint a typo pointed away from.
+    /// Doctor fails naming the variable instead of probing the
+    /// default endpoint a typo pointed away from (ADR-360).
     pub endpoint_error: Option<String>,
+    /// Why the stated LAN discovery port cannot be used
+    /// (ADR-360), when `VIBE_LOCAL_DISCOVERY_PORT` is set but
+    /// malformed. Discovery is consulted whether or not a
+    /// local offer was recorded, so this is gathered always;
+    /// the human doctor already fails the same value
+    /// (ADR-357) and this surface never checked it at all.
+    pub discovery_error: Option<String>,
 }
 
 impl LocalDoctorState {
@@ -124,6 +131,7 @@ impl LocalDoctorState {
             host,
             port,
             endpoint_error,
+            discovery_error: resolve_discovery_port().err(),
         }
     }
 
@@ -135,6 +143,7 @@ impl LocalDoctorState {
             host: DEFAULT_LOCAL_HOST.to_string(),
             port: DEFAULT_LOCAL_PORT,
             endpoint_error: None,
+            discovery_error: None,
         }
     }
 }
@@ -604,8 +613,13 @@ fn run_doctor_checks_with_assignment(
     // pass; an accepted node that stopped answering warns, because
     // local roles now depend on it.
     let health = local_health_label(local.node.as_ref());
+    // ADR-360: a stated local configuration that cannot bind
+    // fails, the verdict the human doctor gives the same
+    // values (ADR-357). The old warning left failed:false and
+    // next_action run_task over a typo the operator stated,
+    // while absence of the optional node stays a pass below.
     if let Some(e) = &local.endpoint_error {
-        checks.push(DoctorCheck::warn(
+        checks.push(DoctorCheck::fail(
             "vibe_local_reachable",
             format!("local endpoint configuration is invalid: {e} (no probe was made)"),
             "fix or unset VIBE_LOCAL_HOST / VIBE_LOCAL_PORT, then re-run `vibe-assembly-agent doctor --json`",
@@ -657,6 +671,20 @@ fn run_doctor_checks_with_assignment(
             }
         }
         }
+    }
+
+    // 7b. LAN discovery configuration (ADR-360): a stated
+    // VIBE_LOCAL_DISCOVERY_PORT that cannot bind fails by
+    // name, mirroring the human doctor (ADR-357). The check
+    // appears only on that failure, like local_models_resolvable
+    // below: a usable or unset port states nothing extra, and
+    // discovery itself stays optional.
+    if let Some(e) = &local.discovery_error {
+        checks.push(DoctorCheck::fail(
+            "lan_discovery",
+            format!("LAN discovery configuration is invalid: {e} (discovery skipped)"),
+            "fix or unset VIBE_LOCAL_DISCOVERY_PORT, then re-run `vibe-assembly-agent doctor --json`",
+        ));
     }
 
     // 8. Local role targets resolve against the accepted catalogue
@@ -2383,6 +2411,7 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: 20129,
             endpoint_error: None,
+            discovery_error: None,
         }
     }
 
@@ -2415,9 +2444,13 @@ mod tests {
     }
 
     #[test]
-    fn doctor_local_env_error_warns_and_names_the_variable() {
-        // ADR-205: malformed VIBE_LOCAL_* is a warning naming
-        // the variable, with no probe and no invented endpoint.
+    fn doctor_local_env_error_fails_and_names_the_variable() {
+        // ADR-205 named the variable with no probe and no
+        // invented endpoint, but only as a warning: doctor
+        // exited 0 and said run_task over configuration the
+        // operator had stated wrong, while the human doctor
+        // fails the same values (ADR-357). A stated local
+        // configuration that cannot bind fails this check too.
         let root = doctor_root(
             "local-env-error",
             r#"{"version":3,"roles":{"code":{"model":"healthy-model"}}}"#,
@@ -2436,9 +2469,78 @@ mod tests {
             .iter()
             .find(|c| c.name == "vibe_local_reachable")
             .unwrap();
-        assert_eq!(local.status, "warn", "{checks:?}");
+        assert_eq!(local.status, "fail", "{checks:?}");
         assert!(local.detail.contains("VIBE_LOCAL_PORT"), "{}", local.detail);
         assert!(local.detail.contains("no probe"), "{}", local.detail);
+    }
+
+    #[test]
+    fn doctor_discovery_env_error_fails_and_names_the_variable() {
+        // ADR-360: the agent doctor never checked
+        // VIBE_LOCAL_DISCOVERY_PORT at all, so a malformed
+        // stated value silently disabled discovery (the
+        // sentinel port 0) while doctor reported no failure;
+        // the human doctor fails the same value (ADR-357).
+        let root = doctor_root(
+            "discovery-env-error",
+            r#"{"version":3,"roles":{"code":{"model":"healthy-model"}}}"#,
+        );
+        let advertised = Ok(vec![GatewayModel {
+            id: "healthy-model".to_string(),
+            ..Default::default()
+        }]);
+
+        // Discovery error alone: its own failed check naming
+        // the variable, the optional local node still a pass.
+        let mut state = local_state(None, Ok(None));
+        state.discovery_error =
+            Some("invalid VIBE_LOCAL_DISCOVERY_PORT `bogus`: expected a port number".to_string());
+        let checks = run_doctor_checks_with(&root, &advertised, &state);
+        let discovery = checks.iter().find(|c| c.name == "lan_discovery").unwrap();
+        assert_eq!(discovery.status, "fail", "{checks:?}");
+        assert!(
+            discovery.detail.contains("VIBE_LOCAL_DISCOVERY_PORT"),
+            "{}",
+            discovery.detail
+        );
+        assert!(
+            discovery
+                .fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("VIBE_LOCAL_DISCOVERY_PORT")),
+            "{discovery:?}"
+        );
+        let local = checks
+            .iter()
+            .find(|c| c.name == "vibe_local_reachable")
+            .unwrap();
+        assert_eq!(local.status, "pass", "{checks:?}");
+
+        // Both stated values wrong: both checks fail, neither
+        // masks the other.
+        state.host = String::new();
+        state.port = 0;
+        state.endpoint_error =
+            Some("invalid VIBE_LOCAL_PORT `2013O`: expected a port number".to_string());
+        let checks = run_doctor_checks_with(&root, &advertised, &state);
+        for name in ["vibe_local_reachable", "lan_discovery"] {
+            let check = checks.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(check.status, "fail", "{name}: {checks:?}");
+        }
+
+        // Survivor: no stated error, no discovery check at
+        // all, absence of the optional node stays a pass.
+        let checks = run_doctor_checks_with(&root, &advertised, &LocalDoctorState::absent());
+        assert!(
+            checks.iter().all(|c| c.name != "lan_discovery"),
+            "usable discovery states nothing extra: {checks:?}"
+        );
+        let local = checks
+            .iter()
+            .find(|c| c.name == "vibe_local_reachable")
+            .unwrap();
+        assert_eq!(local.status, "pass", "{checks:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

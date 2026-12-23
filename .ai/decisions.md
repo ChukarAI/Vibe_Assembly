@@ -3299,6 +3299,13 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** ADR-356 bound the CLI --priority to a scanned file and named the MCP twin as still dropping unmatched values in the render filter, so a typo, an empty entry, a directory, or an escaping path in `vibe_assembly_repomap` priority returned the unprioritised map at success while the agent caller believed the file was emphasized, and spellings that bind on the CLI did not bind over MCP.
 - **Decision:** The MCP repomap handler binds stated priority entries through the same `RepoMap::bind_priority_files` boundary as the CLI, with the argument label passed per surface so each refusal names the fix in the caller's vocabulary; an unmatched entry refuses -32602 naming the stated value, a partial list refuses whole, and the schema description states the binding shapes.
 - **Consequence:** A stated priority either emphasizes the file it names or refuses by name on both repomap surfaces; a null priority still counts as omitted, and the ADR-356 limits (symbol-free files bind without a header, symlinked root spellings refuse) stand on both surfaces.
+## [ADR-360] A stated local configuration that cannot bind fails the agent doctor
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 275, unreleased; rebased on sibling wave 276/ADR-361 landing first)
+- **Context:** ADR-357 failed a stated malformed VIBE_LOCAL_HOST, VIBE_LOCAL_PORT, or VIBE_LOCAL_DISCOVERY_PORT on the human doctor and named the agent doctor as still warning on the same values; in fact the agent surface warned on the endpoint (failed:false, exit 0, next_action run_task with every other check passing) and never checked the discovery port at all, so a malformed stated value silently disabled discovery.
+- **Decision:** In va-agent doctor, shared by the CLI and MCP surfaces, a stated local endpoint that cannot bind fails `vibe_local_reachable` and a stated discovery port that cannot bind fails a new conditional `lan_discovery` check naming the variable, gathered whether or not a local offer was recorded; absence of the optional node stays a pass, and the MCP description and README Doctor paragraph name the new check.
+- **Consequence:** A stated local configuration value either binds or fails doctor by name on both doctor surfaces; a recorded offer still wins over the environment endpoint by design (ADR-205), and an unreadable offer record or an accepted node that stopped answering stays a warning.
+
 ## [ADR-361] A run-executing test takes the run guard, so CI stops refusing itself as nested
 - **Date:** 2026-12-23
 - **Status:** Implemented (wave 276, unreleased; suite on the wave-271 tree, targeted test rerun on the rebased wave-273 tree)

@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1520 tests in the workspace (1518 passing locally; the 2
+**Current status:** 1521 tests in the workspace (1519 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -999,8 +999,10 @@ workspace members the canonical gate covers), `gate_toolchain` (the
 gate tools resolve on the gate child's PATH and answer their version
 probe), `router_reachable`, `router_assignment` (assigned
 roles/classes, warning when a `ready` role has never been observed
-completing), `models_resolvable`, `vibe_local_reachable`, and
-`local_models_resolvable` (when a local node is in play) — each check
+completing), `models_resolvable`, `vibe_local_reachable` (absence
+passes, a stated malformed local endpoint fails), `lan_discovery`
+(only when a stated VIBE_LOCAL_DISCOVERY_PORT cannot bind, which
+fails), and `local_models_resolvable` (when a local node is in play) — each check
 `{name, status pass|warn|fail, detail, fix}`. Exit 0 unless any check fails or a `--probe` completion proof fails.
 
 **`next_action` vocabulary.** Every agent surface names its next move
@@ -1115,7 +1117,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1520 tests (1518 passing locally; 2 pre-existing sandbox
+Current workspace: **1521 tests (1519 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
