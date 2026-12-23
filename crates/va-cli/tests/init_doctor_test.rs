@@ -567,3 +567,140 @@ fn numeric_bounds_bind_or_refuse_never_reinterpret() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn run_prompt_flags_bind_or_refuse_never_silently_drop() {
+    // ADR-344: run/prompt dropped stated flags and empty tasks
+    // silently at exit 0: prompt "" and run --prompt "" executed
+    // the mock (the agent surface refuses an empty task), the
+    // run plan preview ignored --model/--judge-model/--prompt
+    // and an explicit --mode/--lang/--effort while reporting
+    // ready, --offline-mock ignored a pinned model/judge/effort
+    // (and prompt JSON still reported the pinned judge), and
+    // prompt --mode chat ignored --judge-model and an explicit
+    // --max-steps on its single read-only ask.
+    let base = std::env::temp_dir().join(format!("va-run-prompt-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Survivors: each flag in a binding position still binds.
+    for args in [
+        vec!["run", "--stream-jsonl"],
+        vec!["run", "--offline-mock", "--prompt", "hi", "--stream-jsonl"],
+        vec!["prompt", "hi", "--offline-mock", "--json"],
+        vec!["prompt", "hi", "--mode", "chat", "--offline-mock", "--json"],
+        vec![
+            "prompt",
+            "hi",
+            "--offline-mock",
+            "--max-steps",
+            "1",
+            "--json",
+        ],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+    }
+
+    for (args, needle) in [
+        (vec!["prompt", "", "--offline-mock", "--json"], "empty"),
+        (vec!["prompt", "   ", "--offline-mock", "--json"], "empty"),
+        (
+            vec!["run", "--offline-mock", "--prompt", "", "--stream-jsonl"],
+            "--prompt",
+        ),
+        (
+            vec!["run", "--model", "pinned", "--stream-jsonl"],
+            "--model",
+        ),
+        (
+            vec!["run", "--judge-model", "pinned", "--stream-jsonl"],
+            "--judge-model",
+        ),
+        (
+            vec!["run", "--prompt", "do it", "--stream-jsonl"],
+            "--prompt",
+        ),
+        (vec!["run", "--mode", "chat", "--stream-jsonl"], "--mode"),
+        (vec!["run", "--lang", "rust", "--stream-jsonl"], "--lang"),
+        (
+            vec!["run", "--effort", "high", "--stream-jsonl"],
+            "--effort",
+        ),
+        (
+            vec![
+                "run",
+                "--offline-mock",
+                "--model",
+                "pinned",
+                "--prompt",
+                "hi",
+                "--stream-jsonl",
+            ],
+            "--model",
+        ),
+        (
+            vec![
+                "prompt",
+                "hi",
+                "--offline-mock",
+                "--judge-model",
+                "pinned",
+                "--json",
+            ],
+            "--judge-model",
+        ),
+        (
+            vec![
+                "prompt",
+                "hi",
+                "--offline-mock",
+                "--effort",
+                "high",
+                "--json",
+            ],
+            "--effort",
+        ),
+        (
+            vec![
+                "prompt",
+                "hi",
+                "--mode",
+                "chat",
+                "--judge-model",
+                "pinned",
+                "--json",
+            ],
+            "--judge-model",
+        ),
+        (
+            vec![
+                "prompt",
+                "hi",
+                "--mode",
+                "chat",
+                "--offline-mock",
+                "--max-steps",
+                "1",
+                "--json",
+            ],
+            "--max-steps",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains(needle) || stderr.contains(needle),
+            "{args:?} must name {needle}: {stdout} {stderr}"
+        );
+        // A JSON-promised refusal stays JSON.
+        assert!(
+            stdout.contains("\"status\": \"error\"") || stdout.contains("\"status\":\"error\""),
+            "{args:?}: {stdout}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

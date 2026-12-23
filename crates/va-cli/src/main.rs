@@ -381,12 +381,14 @@ enum Command {
         /// Run live against Vibe Router with live planner
         #[arg(long, conflicts_with = "offline_mock")]
         live: bool,
-        /// Execution mode: code | web | chat | debug
-        #[arg(long, default_value = "code")]
-        mode: String,
+        /// Execution mode: code | web | chat | debug (default code;
+        /// refused in the plan preview, where nothing executes)
+        #[arg(long)]
+        mode: Option<String>,
         /// Language lens: auto | rust | c | python | ts | go
-        #[arg(long, default_value = "auto")]
-        lang: String,
+        /// (default auto; refused in the plan preview)
+        #[arg(long)]
+        lang: Option<String>,
         /// Pin a router model/alias for every role (default: auto-combo)
         #[arg(long)]
         model: Option<String>,
@@ -403,8 +405,10 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         recursive_k: usize,
         /// Reasoning effort: auto | low | medium | high | xhigh
-        #[arg(long, default_value = "auto")]
-        effort: String,
+        /// (default auto; refused in the plan preview and beside
+        /// --offline-mock, where no model is called)
+        #[arg(long)]
+        effort: Option<String>,
     },
     /// Run one task in a chosen execution mode and print the result
     Prompt {
@@ -422,15 +426,17 @@ enum Command {
         /// Independent judge model
         #[arg(long)]
         judge_model: Option<String>,
-        /// Maximum engine steps
-        #[arg(long, default_value_t = 50)]
-        max_steps: u32,
+        /// Maximum engine steps (default 50; refused in chat
+        /// mode, a single read-only ask)
+        #[arg(long)]
+        max_steps: Option<u32>,
         /// Deterministic offline no-op smoke run (does NOT implement the task); never calls the router
         #[arg(long)]
         offline_mock: bool,
         /// Reasoning effort: auto | low | medium | high | xhigh
-        #[arg(long, default_value = "auto")]
-        effort: String,
+        /// (default auto; refused beside --offline-mock)
+        #[arg(long)]
+        effort: Option<String>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -997,15 +1003,24 @@ fn real_main() -> ExitCode {
                     return no_workspace_error(&start, command_wants_json(&cli));
                 }
             };
-            let mode = match mode.parse::<ExecutionMode>() {
+            // ADR-344: explicitness is captured before the
+            // defaults are applied, so a stated flag in a
+            // position where it cannot bind can refuse.
+            let mode_explicit = mode.is_some();
+            let effort_explicit = effort.is_some();
+            let mode = match mode.as_deref().unwrap_or("code").parse::<ExecutionMode>() {
                 Ok(m) => m,
                 Err(e) => return refuse(*stream_jsonl, 2, &e),
             };
-            let language = match lang.parse::<LanguageLens>() {
+            let language = match lang.as_deref().unwrap_or("auto").parse::<LanguageLens>() {
                 Ok(l) => l,
                 Err(e) => return refuse(*stream_jsonl, 2, &e),
             };
-            let effort = match effort.parse::<ReasoningEffort>() {
+            let effort = match effort
+                .as_deref()
+                .unwrap_or("auto")
+                .parse::<ReasoningEffort>()
+            {
                 Ok(e) => e,
                 Err(e) => return refuse(*stream_jsonl, 2, &e),
             };
@@ -1014,6 +1029,52 @@ fn real_main() -> ExitCode {
             }
             if *max_steps == 0 {
                 return refuse(*stream_jsonl, 2, "--max-steps must be at least 1");
+            }
+            // ADR-344: an explicit empty task and execution-only
+            // flags in a position where they cannot bind refuse
+            // instead of dropping silently at exit 0: the plan
+            // preview executes nothing, the offline mock calls
+            // no model, and chat mode has no judge.
+            if prompt.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                return refuse(
+                    *stream_jsonl,
+                    2,
+                    "--prompt must name a non-empty task; an empty task is refused, not executed",
+                );
+            }
+            let dropped = if *offline_mock {
+                if model.is_some() {
+                    Some(("--model", "beside --offline-mock (the mock calls no model); drop --model or drop --offline-mock"))
+                } else if judge_model.is_some() {
+                    Some(("--judge-model", "beside --offline-mock (the mock calls no model); drop --judge-model or drop --offline-mock"))
+                } else if effort_explicit {
+                    Some(("--effort", "beside --offline-mock (the mock calls no model); drop --effort or drop --offline-mock"))
+                } else {
+                    None
+                }
+            } else if !*live {
+                if model.is_some() {
+                    Some(("--model", "in the plan preview (nothing executes); add --live to execute with it, or drop --model"))
+                } else if judge_model.is_some() {
+                    Some(("--judge-model", "in the plan preview (nothing executes); add --live to execute with it, or drop --judge-model"))
+                } else if prompt.is_some() {
+                    Some(("--prompt", "in the plan preview (nothing executes); add --live or --offline-mock to execute it, or drop --prompt"))
+                } else if mode_explicit {
+                    Some(("--mode", "in the plan preview (nothing executes); add --live or --offline-mock to execute in it, or drop --mode"))
+                } else if lang.is_some() {
+                    Some(("--lang", "in the plan preview (nothing executes); add --live or --offline-mock to execute with it, or drop --lang"))
+                } else if effort_explicit {
+                    Some(("--effort", "in the plan preview (nothing executes); add --live to execute with it, or drop --effort"))
+                } else {
+                    None
+                }
+            } else if mode == ExecutionMode::Chat && judge_model.is_some() {
+                Some(("--judge-model", "in chat mode (a single read-only ask, no judge); drop --judge-model or choose a write mode"))
+            } else {
+                None
+            };
+            if let Some((flag, fix)) = dropped {
+                return refuse(*stream_jsonl, 2, &format!("{flag} would be ignored {fix}"));
             }
             if *auto_combo {
                 va_agent::commands::seed_model_combo(&root);
@@ -1066,12 +1127,44 @@ fn real_main() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return refuse(json, 2, &e),
             };
-            let effort = match effort.parse::<ReasoningEffort>() {
+            let effort_explicit = effort.is_some();
+            let effort = match effort
+                .as_deref()
+                .unwrap_or("auto")
+                .parse::<ReasoningEffort>()
+            {
                 Ok(e) => e,
                 Err(e) => return refuse(json, 2, &e),
             };
-            if *max_steps == 0 {
+            if max_steps == &Some(0) {
                 return refuse(json, 2, "--max-steps must be at least 1");
+            }
+            // ADR-344: an empty task and flags that cannot bind
+            // in the chosen position refuse instead of dropping
+            // silently at exit 0 (the agent surface already
+            // refuses an empty task).
+            if text.trim().is_empty() {
+                return refuse(
+                    json,
+                    2,
+                    "the task text is empty; pass a non-empty task, an empty task is refused, not executed",
+                );
+            }
+            let dropped = if *offline_mock && model.is_some() {
+                Some(("--model", "beside --offline-mock (the mock calls no model); drop --model or drop --offline-mock"))
+            } else if *offline_mock && judge_model.is_some() {
+                Some(("--judge-model", "beside --offline-mock (the mock calls no model); drop --judge-model or drop --offline-mock"))
+            } else if *offline_mock && effort_explicit {
+                Some(("--effort", "beside --offline-mock (the mock calls no model); drop --effort or drop --offline-mock"))
+            } else if mode == ExecutionMode::Chat && judge_model.is_some() {
+                Some(("--judge-model", "in chat mode (a single read-only ask, no judge); drop --judge-model or choose a write mode"))
+            } else if mode == ExecutionMode::Chat && max_steps.is_some() {
+                Some(("--max-steps", "in chat mode (a single read-only ask, no engine steps); drop --max-steps or choose a write mode"))
+            } else {
+                None
+            };
+            if let Some((flag, fix)) = dropped {
+                return refuse(json, 2, &format!("{flag} would be ignored {fix}"));
             }
             return run_prompt(
                 &root,
@@ -1080,7 +1173,7 @@ fn real_main() -> ExitCode {
                 language,
                 model.clone(),
                 judge_model.clone(),
-                *max_steps,
+                max_steps.unwrap_or(50),
                 *offline_mock,
                 effort,
                 json,
