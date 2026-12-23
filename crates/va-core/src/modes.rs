@@ -747,8 +747,53 @@ impl ReasoningEffort {
     /// `High`.
     const XHIGH_CAPABLE: [&str; 5] = ["gpt-5", "codex", "o3", "o4", "opus"];
 
+    /// Whether a model id states one of `classes` as a whole
+    /// segment of the model component (after the last `/`, so a
+    /// provider prefix naming a class claims nothing). Segments
+    /// split on `-`, `_`, `:` and space with dots kept inside, so
+    /// `gemini` and `minimax` are never the `mini` class,
+    /// `breakfast` is never `fast`, and `notopus` never unlocks
+    /// `xhigh`. Family names may carry a version digit (`llama3.1`,
+    /// `opus4`), tier words must stand alone, the o-series must
+    /// stand alone or carry a dotted version (`o3`, never `o30`),
+    /// and `gpt-5` binds the `gpt` segment beside a `5` or `5.x`
+    /// segment (never `gpt-55` or `gpt-5x`).
     fn in_class(id: &str, classes: &[&str]) -> bool {
-        classes.iter().any(|class| id.contains(class))
+        let model = id.rsplit('/').next().unwrap_or(id);
+        let segments: Vec<&str> = model
+            .split(['-', '_', ':', ' '])
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        classes.iter().any(|class| match *class {
+            "gpt-5" => {
+                segments.iter().any(|segment| {
+                    *segment == "gpt5"
+                        || segment
+                            .strip_prefix("gpt5.")
+                            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                }) || segments.windows(2).any(|pair| {
+                    pair[0] == "gpt"
+                        && (pair[1] == "5"
+                            || pair[1]
+                                .strip_prefix("5.")
+                                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())))
+                })
+            }
+            "o3" | "o4" => segments.iter().any(|segment| {
+                *segment == *class
+                    || segment
+                        .strip_prefix(class)
+                        .and_then(|rest| rest.strip_prefix('.'))
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            }),
+            "llama" | "mistral" | "haiku" | "opus" | "codex" => segments.iter().any(|segment| {
+                *segment == *class
+                    || segment
+                        .strip_prefix(class)
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            }),
+            _ => segments.iter().any(|segment| segment == class),
+        })
     }
 
     pub fn as_str(self) -> &'static str {
@@ -1438,6 +1483,110 @@ mod tests {
             ReasoningEffort::Medium.resolve_for_model("gpt-5.2", true),
             (None, None),
             "tools + explicit effort must fail closed"
+        );
+    }
+
+    #[test]
+    fn effort_classes_bind_whole_segments_not_substrings() {
+        use ReasoningEffort::{High, Low, Medium, Minimal, XHigh};
+        // A class name buried inside a longer word is not the class:
+        // gemini and minimax merely contain "mini", breakfast contains
+        // "fast", satellite contains "lite", and a provider prefix
+        // naming a class says nothing about the model after the slash.
+        // These keep the conservative trio and honour explicit effort.
+        for model in [
+            "gemini-2.5-pro",
+            "minimax-m2",
+            "breakfast-1",
+            "satellite-1",
+            "flashlight-1",
+            "smalltalk-1",
+            "notllama-1",
+            "mini/strong-model",
+            "opus/strong-model",
+            "gpt-5/strong-model",
+        ] {
+            assert_eq!(
+                ReasoningEffort::supported_ladder(model),
+                vec![Low, Medium, High],
+                "{model} must not claim a class by substring"
+            );
+            assert_eq!(
+                High.resolve_for_model(model, false),
+                (Some("high"), Some(High)),
+                "{model} must honour explicit effort"
+            );
+        }
+        // Capable-family lookalikes never unlock minimal or xhigh:
+        // the wire would carry a level the model never advertised.
+        for model in [
+            "notopus-1",
+            "mycodexclone",
+            "notgpt-5clone",
+            "gpt-55",
+            "gpt-5x",
+            "foo3bar",
+            "o30",
+            "codexclone-1",
+        ] {
+            assert_eq!(
+                ReasoningEffort::supported_ladder(model),
+                vec![Low, Medium, High],
+                "{model} must not claim a capable family by substring"
+            );
+            assert_eq!(
+                XHigh.resolve_for_model(model, false),
+                (Some("high"), Some(High)),
+                "{model} xhigh must coerce down"
+            );
+            assert_eq!(
+                Minimal.resolve_for_model(model, false),
+                (Some("low"), Some(Low)),
+                "{model} minimal must coerce up"
+            );
+        }
+        // Honest spellings keep their classes: routed ids, versioned
+        // families, underscore separators, and the o-series.
+        for model in [
+            "openai/gpt-4o-mini",
+            "google/gemini-2.5-flash",
+            "meta-llama/llama-3.3-70b",
+            "llama3.1-8b",
+            "mistral_large",
+            "claude_haiku_4.5",
+            "gpt-5-mini",
+            "o3-mini",
+            "o4-mini",
+        ] {
+            assert!(
+                ReasoningEffort::supported_ladder(model).is_empty(),
+                "{model} is fast-tier and must offer no explicit levels"
+            );
+        }
+        assert_eq!(
+            ReasoningEffort::supported_ladder("openai/gpt-5.2"),
+            vec![Minimal, Low, Medium, High, XHigh]
+        );
+        assert_eq!(
+            ReasoningEffort::supported_ladder("gpt-5.2-codex"),
+            vec![Minimal, Low, Medium, High, XHigh]
+        );
+        assert_eq!(
+            ReasoningEffort::supported_ladder("codex-mini-latest"),
+            Vec::<ReasoningEffort>::new(),
+            "the mini class still wins over the codex family"
+        );
+        assert_eq!(
+            ReasoningEffort::supported_ladder("anthropic/claude-opus-4.6"),
+            vec![Low, Medium, High, XHigh]
+        );
+        assert_eq!(
+            ReasoningEffort::supported_ladder("o3"),
+            vec![Low, Medium, High, XHigh]
+        );
+        assert_eq!(
+            ReasoningEffort::supported_ladder("o4"),
+            vec![Low, Medium, High, XHigh]
         );
     }
 }

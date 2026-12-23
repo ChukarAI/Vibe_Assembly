@@ -3025,3 +3025,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** The registry matched family names by substring over the whole model id, so `notqwen4-35b`, `qwen40-35b`, `qwen4.5-35b`, a clone naming qwen4 mid-id, and any model under a `qwen4/` provider prefix claimed the measured Qwen4 row: temperature omitted and labelled measured for a model never measured.
 - **Decision:** Matching binds the family segment the model component (after the last `/`) starts with; segments keep dots inside so `qwen4.5` is never `qwen4`, and the Qwen reasoning shape binds `qwen` alone or `qwen` plus a version as written. Everything else is the labelled unmeasured legacy contract.
 - **Consequence:** Routed, local, underscore, and free-tagged honest spellings keep their rows; a distill named family-last falls back to unmeasured until an operator pin or a measured row says otherwise, and an id genuinely starting with the qwen4 segment still claims the row because the id is the only evidence read.
+
+## [ADR-320] Reasoning-effort classes bind whole model segments
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 235, unreleased)
+- **Context:** `in_class` matched effort class names by substring over the whole model id, so `gemini-2.5-pro` and `minimax-m2` claimed the `mini` class and lost explicit `reasoning_effort` entirely, a `mini/` or `opus/` provider prefix classified the model after it, and `notopus`, `gpt-55`, `foo3bar`, and `o30` unlocked `minimal` or `xhigh` levels never advertised.
+- **Decision:** Class matching binds whole segments of the model component after the last `/` (dash, underscore, colon, and space split; dots stay inside). Family names may carry a version digit, tier words stand alone, the o-series stands alone or carries a dotted version, and `gpt-5` binds `gpt` beside a `5` or `5.x` segment. `resolve_for_model` and `supported_ladder` share the one boundary.
+- **Consequence:** Honest routed, versioned, and underscore spellings keep their ladders and `codex-mini` stays empty; an id genuinely stating a tier word as a segment still reads as that tier, because the id is the only evidence the ladder reads.
