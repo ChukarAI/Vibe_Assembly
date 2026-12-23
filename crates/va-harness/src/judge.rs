@@ -400,12 +400,22 @@ impl Judge {
             });
         }
 
+        // ADR-335: the placeholder, unsafe, and guardrail
+        // readers read the code the line states, never the
+        // raw line: a comment or string naming `.unwrap()`,
+        // `todo!()`, or a guardrail token is a mention, not
+        // the primitive, and refusing it spent the one retry
+        // on honest code (10/11 measured mentions refused).
+        let code = code_text(text);
+
         // Placeholders (ADR-316: any arguments, any macro
         // delimiter spacing; a `panic!` stating the work is
-        // not implemented is the same stub).
+        // not implemented is the same stub). The phrase is
+        // read on the raw line because code_text removes the
+        // string stating it; the macro itself must be code.
         if !in_test_module && !self.is_unsafe_allowed(&line.path) {
             for name in PLACEHOLDER_MACROS {
-                if contains_macro_call(text, name) {
+                if contains_macro_call(&code, name) {
                     return Some(Finding {
                         kind: FindingKind::Placeholder,
                         path: line.path.clone(),
@@ -414,7 +424,8 @@ impl Judge {
                     });
                 }
             }
-            if contains_macro_call(text, "panic") && text.to_lowercase().contains("not implemented")
+            if contains_macro_call(&code, "panic")
+                && text.to_lowercase().contains("not implemented")
             {
                 return Some(Finding {
                     kind: FindingKind::Placeholder,
@@ -432,9 +443,9 @@ impl Judge {
         // `unwrap_or`/`expect_err`/`my_unwrap` are not).
         if !in_test_module && !self.is_unsafe_allowed(&line.path) {
             for (token, found) in [
-                ("unwrap()", contains_method_call(text, "unwrap")),
-                ("panic!(", contains_macro_call(text, "panic")),
-                (".expect(", contains_method_call(text, "expect")),
+                ("unwrap()", contains_method_call(&code, "unwrap")),
+                ("panic!(", contains_macro_call(&code, "panic")),
+                (".expect(", contains_method_call(&code, "expect")),
             ] {
                 if found {
                     return Some(Finding {
@@ -445,9 +456,19 @@ impl Judge {
                     });
                 }
             }
-            // Language-lens and mode guardrails.
+            // Language-lens and mode guardrails (ADR-335: the
+            // token binds its whole shape in code, so
+            // `retrieval(` and `: anything` are other names,
+            // while a comment-directive token such as
+            // `@ts-ignore` binds in a line comment, where it
+            // acts, and nowhere else).
             for (token, message) in &self.config.extra_guardrails {
-                if text.contains(token.as_str()) {
+                let found = if token.starts_with('@') {
+                    trimmed.starts_with("//") && guardrail_token_in(trimmed, token)
+                } else {
+                    guardrail_token_in(&code, token)
+                };
+                if found {
                     return Some(Finding {
                         kind: FindingKind::LanguageGuardrail,
                         path: line.path.clone(),
@@ -590,11 +611,48 @@ fn contains_macro_call(text: &str, name: &str) -> bool {
     false
 }
 
+/// Whether `token` occurs in `text` as its whole shape
+/// (ADR-335): a guardrail token starting or ending with an
+/// identifier character must not continue into a longer
+/// name (`retrieval(` is not `eval(`, `: anything` is not
+/// `: any`, `@ts-ignored` is not `@ts-ignore`), and a
+/// token starting with a name must not be the tail of a
+/// hyphenated attribute (`data-onclick=`) or HTML text
+/// (`>onclick=`). A blank token binds nothing.
+fn guardrail_token_in(text: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let first_ident = token.chars().next().is_some_and(ident);
+    let last_ident = token.chars().next_back().is_some_and(ident);
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(token) {
+        let at = start + pos;
+        let before_ok = !first_ident
+            || text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !ident(c) && c != '-' && c != '>');
+        let after_ok = !last_ident
+            || text[at + token.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !ident(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + token.len();
+    }
+    false
+}
+
 /// The code a diff line states, with comments and string
 /// contents removed (ADR-333): a marker mentioned in a
 /// comment or a string is not a marker, so the
-/// test-weakening counters and the symbol-removal reader
-/// read this, never the raw line. A double-quoted span
+/// test-weakening counters, the symbol-removal reader,
+/// and the added-line placeholder/unsafe/guardrail
+/// checks (ADR-335) read this, never the raw line. A double-quoted span
 /// keeps its quotes (`pub extern "C" fn` still parses);
 /// a quote with no closing quote on the line (a Rust
 /// lifetime, an apostrophe) is left as written.
@@ -1527,6 +1585,80 @@ mod tests {
                 "{path}: {text} must pass"
             );
         }
+    }
+
+    #[test]
+    fn added_line_checks_bind_code_not_mentions() {
+        // ADR-335: the placeholder, unsafe, and guardrail
+        // readers matched the raw added line, so a comment or
+        // string merely naming `unwrap()`, `todo!()`, or a
+        // guardrail token refused honest production code and
+        // spent the one retry, and a guardrail substring
+        // inside a longer name (`retrieval(`, `: anything`)
+        // refused it too. The readers now read the code the
+        // line states (ADR-333's code_text) and a guardrail
+        // token binds its whole shape; a comment-directive
+        // token (`@ts-ignore`) still binds in a comment,
+        // where it acts.
+        let judge = Judge::new(JudgeConfig::default().with_guardrails([
+            (".unwrap()".to_string(), "avoid unwrap".to_string()),
+            ("eval(".to_string(), "eval banned".to_string()),
+            ("strcpy(".to_string(), "strcpy banned".to_string()),
+            (": any".to_string(), "any banned".to_string()),
+            ("@ts-ignore".to_string(), "ts-ignore banned".to_string()),
+            ("onclick=".to_string(), "inline handler banned".to_string()),
+        ]));
+        let mut mention_failures = Vec::new();
+        for (path, text) in [
+            (
+                "src/service.rs",
+                "    // never .unwrap() here; return the error",
+            ),
+            ("src/service.rs", "    let msg = \"todo!() is a stub\";"),
+            ("src/service.rs", "    let msg = \"panic!(boom)\";"),
+            (
+                "src/service.rs",
+                "    let v = parse()?; // expect( would crash",
+            ),
+            ("src/service.rs", "    /* unimplemented!() */ let x = 1;"),
+            ("src/app.py", "    # eval( is banned here"),
+            ("src/app.c", "    // strcpy( is banned here"),
+            ("src/app.ts", "    const label = \"@ts-ignore\";"),
+            ("src/app.ts", "    type Anything = { value: anything };"),
+            ("src/app.py", "    value = retrieval(key)"),
+            ("src/app.html", "    <p>onclick= is banned</p>"),
+        ] {
+            if judge.review(&[added(path, text)], &[5]) != Verdict::Pass {
+                mention_failures.push(text);
+            }
+        }
+        assert!(
+            mention_failures.is_empty(),
+            "mentions refused: {mention_failures:?}"
+        );
+        let mut real_failures = Vec::new();
+        for (path, text) in [
+            ("src/service.rs", "    let v = x.unwrap(); // checked above"),
+            ("src/service.rs", "    todo!(\"later\");"),
+            ("src/service.rs", "    panic!(\"not implemented\");"),
+            (
+                "src/service.rs",
+                "    let s = \"x\"; let v = y.expect(\"v\");",
+            ),
+            ("src/app.py", "    value = eval(key)"),
+            ("src/app.c", "    strcpy(dst, src);"),
+            ("src/app.ts", "    // @ts-ignore"),
+            ("src/app.ts", "    const value: any = load();"),
+            ("src/app.html", "    <button onclick=\"go()\">Go</button>"),
+        ] {
+            if !matches!(judge.review(&[added(path, text)], &[5]), Verdict::Reject(_)) {
+                real_failures.push(text);
+            }
+        }
+        assert!(
+            real_failures.is_empty(),
+            "real shapes passed: {real_failures:?}"
+        );
     }
 
     #[test]
