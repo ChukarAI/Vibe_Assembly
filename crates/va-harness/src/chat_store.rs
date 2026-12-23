@@ -662,9 +662,7 @@ pub fn validate_new_conversations_fit_file_cap(
     let existing = match std::fs::read_dir(&dir) {
         Ok(entries) => entries
             .flatten()
-            .filter(|entry| {
-                entry.path().extension().and_then(|ext| ext.to_str()) == Some("jsonl")
-            })
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
             .count(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),

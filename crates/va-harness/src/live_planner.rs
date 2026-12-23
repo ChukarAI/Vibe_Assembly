@@ -16934,6 +16934,63 @@ mod tests {
         dir
     }
 
+    fn refused_port_candidate(seed: u64) -> u16 {
+        // Below the ephemeral range (Linux 32768+, Windows
+        // 49152+), so a parallel test binding port 0 can never
+        // be assigned the candidate and answer in the dead
+        // gateway's place. Seeded by process id and a per-call
+        // counter, so concurrent test processes walk different
+        // candidates instead of colliding on one fixed port.
+        let offset = seed
+            .wrapping_mul(997)
+            .wrapping_add(u64::from(std::process::id()).wrapping_mul(131))
+            % 10_000;
+        21_000 + offset as u16
+    }
+
+    fn refused_port_from(seed: u64) -> u16 {
+        // Proven free by binding once, then dropped; a
+        // candidate another process or a stale listener holds
+        // is skipped, never a panic and never reused.
+        for step in 0..1_000u64 {
+            let port = refused_port_candidate(seed.wrapping_add(step));
+            if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                drop(listener);
+                return port;
+            }
+        }
+        panic!("no free refused-test port below the ephemeral range");
+    }
+
+    fn refused_port() -> u16 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        refused_port_from(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[test]
+    fn refused_port_skips_a_candidate_another_listener_holds() {
+        // A fixed refused-test port is shared by every
+        // concurrent test process on the machine: holding
+        // 20917-20919 made the refused-wait test panic before
+        // its first assertion. The candidate walk must skip a
+        // held port, stay below the ephemeral range, and hand
+        // back a port that is actually free.
+        let (seed, held) = (7u64..1_007)
+            .find_map(|seed| {
+                std::net::TcpListener::bind(("127.0.0.1", refused_port_candidate(seed)))
+                    .ok()
+                    .map(|held| (seed, held))
+            })
+            .expect("hold one candidate");
+        let port = refused_port_from(seed);
+        assert_ne!(port, held.local_addr().unwrap().port());
+        assert!(port < 32_768, "below the ephemeral range: {port}");
+        let probe = std::net::TcpListener::bind(("127.0.0.1", port))
+            .expect("the returned refused port is free");
+        drop(probe);
+        drop(held);
+    }
+
     #[test]
     fn temp_root_same_tag_twice_never_shares_a_directory() {
         // A fixed tag-only root is shared by every concurrent test
@@ -18052,17 +18109,13 @@ mod tests {
         // itself takes seconds on Windows: that latency is
         // charged to the step budget (wave 82), and a share
         // must remain after it or no wait is bought at all.
-        // Refused ports are fixed below the ephemeral range, so
-        // a parallel test binding port 0 can never be assigned
+        // Refused ports sit below the ephemeral range, so a
+        // parallel test binding port 0 can never be assigned
         // one and answer in the dead gateway's place (the
-        // bind-drop-a-port-0 shape races exactly that on CI).
-        // Each is proven free by binding it once, then dropped.
-        fn refused_port(port: u16) -> u16 {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", port))
-                .expect("fixed refused-test port is free");
-            drop(listener);
-            port
-        }
+        // bind-drop-a-port-0 shape races exactly that on CI),
+        // and each call walks pid-seeded candidates, skipping
+        // any a concurrent process or stale listener holds,
+        // instead of colliding on one fixed port (ADR-366).
 
         // Recovery: nothing listens when the completion starts.
         // The fake gateway binds the same port only after the
@@ -18074,7 +18127,7 @@ mod tests {
         // connect and drop without a request, so the server
         // skips empty accepts.
         let root = temp_root("refused-wait-recovery");
-        let port = refused_port(20_917);
+        let port = refused_port();
         let (restart_tx, restart_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             use std::io::{Read, Write};
@@ -18195,7 +18248,7 @@ mod tests {
         // ends upstream_unavailable with the wait stated and
         // the resume next action, inside about one budget.
         let root = temp_root("refused-wait-dead");
-        let port = refused_port(20_918);
+        let port = refused_port();
         let mut config = LivePlannerConfig::default_for(&root);
         config.router_host = "127.0.0.1".to_string();
         config.router_port = port;
@@ -18237,7 +18290,7 @@ mod tests {
         // waits only its share, then the Router fallback on a
         // different endpoint answers inside the same budget.
         let root = temp_root("refused-wait-fair-share");
-        let local_port = refused_port(20_919);
+        let local_port = refused_port();
         let (router_port, router_server, router_bodies) =
             run_fake_router_capturing(vec![(200, chat_body("cloud answer"))]);
         let mut config = LivePlannerConfig::default_for(&root);
