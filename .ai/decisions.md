@@ -3251,3 +3251,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** ADR-350 routed the empty-approver refusal through the shared JSON refusal shape and left its neighbours behind: dry-run and live computer-use refusals (missing enable, blank allowlist entry, unreadable or broken plan, typo'd plan field, dry-run-only live field) still printed prose on stderr under --json with empty stdout, so a machine caller got a parse error instead of the refusal.
 - **Decision:** Every refusal in `run_computer_use_live` and `run_computer_use_dry_run` goes through the shared `refuse` shape: a JSON error document on stdout when --json was promised (subcommand or global), the same prose on stderr otherwise, exit code unchanged.
 - **Consequence:** A computer-use refusal is machine-readable exactly when a document was promised; the live driver and batch-error paths share the shape but are not driven in tests, and clap usage errors stay prose.
+
+## [ADR-353] A stated credential beside the offline mock refuses, never drops
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 268, unreleased)
+- **Context:** ADR-351 left offline_mock beside Router credentials uncensused: run_task, plan run/preview, and chat_ask over MCP, and agent run, plan-preview, and plan-run on the CLI, all discarded a stated credential at success because the offline mock never calls the Router, and an empty MCP credential beside a live call became an empty bearer.
+- **Decision:** The two credential boundaries (`router_auth_from_flags` for the CLI, `mcp_router_auth` for MCP) refuse a stated credential beside offline_mock naming the flag or argument and the mode, never echoing the value; MCP empty credentials refuse -32602; chat_ask resolves auth before creating or appending a conversation.
+- **Consequence:** A stated credential either binds on a call that can use it or refuses by name; dry-run and plan-preview credential parity without offline_mock stands, and role overrides beside offline_mock still bind.

@@ -393,3 +393,136 @@ fn agent_surface_flags_bind_or_refuse_never_silently_drop() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn agent_offline_mock_refuses_stated_router_credentials() {
+    // ADR-353: a stated credential beside --offline-mock was
+    // discarded at exit 0, so the caller believed an auth
+    // override had bound on a run that never calls the Router.
+    let (base, root) = fresh_workspace("offline-cred");
+    let (code, stdout, stderr) = run_cli_full(
+        &root,
+        &[
+            "agent",
+            "plan-create",
+            "--steps",
+            "[{\"role\":\"code\",\"task\":\"t\"}]",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let plan_id = json_of(&stdout)["plan_id"].as_str().unwrap().to_string();
+
+    for (args, needle) in [
+        (
+            vec![
+                "agent",
+                "run",
+                "--task",
+                "hi",
+                "--mode",
+                "chat",
+                "--offline-mock",
+                "--router-token",
+                "secret-token",
+                "--json",
+            ],
+            "--router-token",
+        ),
+        (
+            vec![
+                "agent",
+                "run",
+                "--task",
+                "hi",
+                "--mode",
+                "chat",
+                "--offline-mock",
+                "--router-api-key",
+                "secret-key",
+                "--json",
+            ],
+            "--router-api-key",
+        ),
+        (
+            vec![
+                "agent",
+                "plan-preview",
+                "--steps",
+                "[{\"role\":\"code\",\"task\":\"t\"}]",
+                "--offline-mock",
+                "--router-token",
+                "secret-token",
+                "--json",
+            ],
+            "--router-token",
+        ),
+        (
+            vec![
+                "agent",
+                "plan-run",
+                plan_id.as_str(),
+                "--offline-mock",
+                "--router-api-key",
+                "secret-key",
+                "--json",
+            ],
+            "--router-api-key",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&root, &args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains(needle) && stdout.contains("--offline-mock"),
+            "{args:?} must name the dropped flag and the mode: {stdout} {stderr}"
+        );
+        assert!(
+            !stdout.contains("secret-") && !stderr.contains("secret-"),
+            "a refused credential must never echo: {stdout} {stderr}"
+        );
+    }
+    // The refused plan-run executed nothing: still pending.
+    let (code, stdout, stderr) = run_cli_full(&root, &["agent", "plan-status", &plan_id, "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(json_of(&stdout)["status"], "pending", "{stdout}");
+
+    // Survivors: offline alone, and a credential beside a
+    // dry-run preview (flag parity with the live run it
+    // previews) still bind as before.
+    let (code, stdout, stderr) = run_cli_full(
+        &root,
+        &[
+            "agent",
+            "run",
+            "--task",
+            "hi",
+            "--mode",
+            "chat",
+            "--offline-mock",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let (code, stdout, stderr) = run_cli_full(
+        &root,
+        &[
+            "agent",
+            "run",
+            "--task",
+            "hi",
+            "--mode",
+            "chat",
+            "--dry-run",
+            "--router-token",
+            "secret-token",
+            "--json",
+        ],
+    );
+    // Exit 3 is the preview refusing the live run (no Router
+    // here), not the credential refusal: parity stands.
+    assert_eq!(code, 3, "{stdout} {stderr}");
+    assert!(!stdout.contains("would be ignored"), "{stdout}");
+    assert!(!stdout.contains("secret-"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

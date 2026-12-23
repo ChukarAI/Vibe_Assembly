@@ -479,7 +479,7 @@ fn tool_catalog() -> Value {
                     "run_id": { "type": "string", "description": "Caller-supplied run id: 1..=80 letters, digits, `-` or `_` (refused when invalid or already exists; otherwise one is assigned and returned)" },
                     "stream_events": { "type": "boolean", "default": false, "description": "Stream run events as notifications/message lines while the run executes (default false; without it the full event log is returned in the result)" },
                     "dry_run": { "type": "boolean", "default": false, "description": "Preview only: return what the run WOULD do (roles, models incl. fallbacks, cost estimate, files) without executing anything, writing anything, or calling any model (default false)" },
-                    "router_token": { "type": "string", "description": "Router bearer token for THIS call only (sent as Authorization: Bearer). Overrides the environment-discovered auth; never written to disk, logs, or the registry" },
+                    "router_token": { "type": "string", "description": "Router bearer token for THIS call only (sent as Authorization: Bearer). Overrides the environment-discovered auth; never written to disk, logs, or the registry; refuses beside offline_mock, which never calls the Router" },
                     "router_api_key": { "type": "string", "description": "Router API key for THIS call only (sent as X-API-Key). Same handling as router_token" },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "How long to wait in milliseconds (0..=3600000) for the workspace run lock when another agent run is active, before refusing with workspace_busy (default 0: refuse at once)" }
                 },
@@ -531,7 +531,7 @@ fn tool_catalog() -> Value {
                         "propertyNames": { "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"] },
                         "additionalProperties": { "type": "string", "enum": ["auto", "minimal", "low", "fast", "medium", "balanced", "high", "deep", "xhigh", "x-high", "max"] }
                     },
-                    "router_token": { "type": "string", "description": "For run/preview: Router bearer token for THIS plan's model steps only (same handling as run_task router_token)" },
+                    "router_token": { "type": "string", "description": "For run/preview: Router bearer token for THIS plan's model steps only (same handling as run_task router_token; refuses beside offline_mock)" },
                     "router_api_key": { "type": "string", "description": "For run/preview: Router API key for THIS plan's model steps only (same handling as run_task router_api_key)" },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "For run/preview: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
                     "status": { "type": "string", "enum": ["ok", "failed"], "default": "ok", "description": "For step: the outcome status (default ok)" },
@@ -1738,22 +1738,41 @@ fn mcp_event_notification(event: &AgentEvent) -> String {
 /// auth). The values live in process memory only for the run's
 /// duration — they are never written to disk, logs, or the registry,
 /// and never echoed back in any output.
-fn mcp_router_auth(args: &Value) -> Option<RouterAuth> {
-    let token = args
-        .get("router_token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let api_key = args
-        .get("router_api_key")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    match (token, api_key) {
+fn mcp_router_auth(args: &Value, offline_mock: bool) -> Result<Option<RouterAuth>, Value> {
+    let mut stated: Vec<(&str, Option<String>)> = Vec::new();
+    for arg in ["router_token", "router_api_key"] {
+        let value = args
+            .get(arg)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            // ADR-353: an empty stated credential became an
+            // empty bearer instead of refusing (ADR-347 twin).
+            return Err(json!({
+                "code": -32602,
+                "message": format!("`{arg}` is empty; pass a non-empty credential, or drop `{arg}` to use the environment-discovered auth")
+            }));
+        }
+        // ADR-353: the offline mock never calls the Router, so
+        // a stated credential beside it was discarded at
+        // success. The value itself is never echoed.
+        if offline_mock && value.is_some() {
+            return Err(json!({
+                "code": -32602,
+                "message": format!("`{arg}` would be ignored beside `offline_mock` (the offline mock never calls the Router); drop `{arg}` or drop `offline_mock`")
+            }));
+        }
+        stated.push((arg, value));
+    }
+    let token = stated[0].1.clone();
+    let api_key = stated[1].1.clone();
+    Ok(match (token, api_key) {
         (None, None) => None,
         (t, k) => Some(RouterAuth {
             bearer: t,
             api_key: k,
         }),
-    }
+    })
 }
 
 /// Parse `role_models` / `role_effort` MCP params into per-call role
@@ -3127,6 +3146,10 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 .get("stream_events")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let offline_mock = args
+                .get("offline_mock")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let req = AgentRunRequest {
                 task,
                 mode,
@@ -3136,13 +3159,10 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
                 max_tokens: mcp_max_tokens(args)?,
                 call_timeout_ms: mcp_call_timeout_ms(args)?,
-                offline_mock: args
-                    .get("offline_mock")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                offline_mock,
                 effort: ReasoningEffort::Auto,
                 run_id,
-                router_auth: mcp_router_auth(args),
+                router_auth: mcp_router_auth(args, offline_mock)?,
                 wait_ms: args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0),
             };
             // A dry-run preview is the answer, not a run: no lock, no
@@ -3378,7 +3398,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                             max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
                             max_tokens: mcp_max_tokens(args)?,
                             call_timeout_ms: mcp_call_timeout_ms(args)?,
-                            router_auth: mcp_router_auth(args),
+                            router_auth: mcp_router_auth(args, false)?,
                             wait_ms: args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0),
                         },
                         None,
@@ -3444,6 +3464,10 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             }
             // The run-wide settings the plan's model steps inherit.
             let plan_base = |args: &Value| -> Result<AgentRunRequest, Value> {
+                let offline_mock = args
+                    .get("offline_mock")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 Ok(AgentRunRequest {
                     task: String::new(),
                     mode: ExecutionMode::Code,
@@ -3453,13 +3477,10 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     max_cost_micros: args.get("max_cost_micros").and_then(|v| v.as_u64()),
                     max_tokens: mcp_max_tokens(args)?,
                     call_timeout_ms: mcp_call_timeout_ms(args)?,
-                    offline_mock: args
-                        .get("offline_mock")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
+                    offline_mock,
                     effort: ReasoningEffort::Auto,
                     run_id: None,
-                    router_auth: mcp_router_auth(args),
+                    router_auth: mcp_router_auth(args, offline_mock)?,
                     wait_ms: args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0),
                 })
             };
@@ -4287,6 +4308,10 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 })?
                 .to_string();
             let offline_mock = mcp_bool_arg(args, "offline_mock")?;
+            // ADR-353: refuse a stated credential the offline
+            // mock would discard (or an empty one) before any
+            // conversation is created or appended to.
+            let router_auth = mcp_router_auth(args, offline_mock)?;
             let max_tokens = mcp_max_tokens(args)?;
             if let Some(n) = max_tokens {
                 if n == 0 || n > 131_072 {
@@ -4374,7 +4399,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             config.mode = ExecutionMode::Chat;
             config.language = LanguageLens::Auto;
             config.offline_mock = offline_mock;
-            config.auth = mcp_router_auth(args).unwrap_or_else(|| RouterAuth::discover(Some(r)));
+            config.auth = router_auth.unwrap_or_else(|| RouterAuth::discover(Some(r)));
             config.max_tokens = max_tokens;
             config.call_timeout_ms = call_timeout_ms;
             if let Some(roles) = &roles {
@@ -5377,6 +5402,111 @@ mod tests {
             })
             .unwrap_or(0);
         assert_eq!(plans, 1, "refused calls must write nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_offline_mock_refuses_stated_router_credentials() {
+        // ADR-353: offline_mock beside a stated credential
+        // discarded it at success on run_task, plan, and
+        // chat_ask, and an empty credential beside a live call
+        // became an empty bearer instead of refusing (the MCP
+        // twin of ADR-347).
+        let root = mcp_temp_root("offline-cred");
+        let created = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "create", "steps": [{"role": "code", "task": "t"}]}),
+        );
+        assert!(created.get("error").is_none(), "{created}");
+        let plan_text = created["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        let plan_doc: Value = serde_json::from_str(plan_text).unwrap();
+        let plan_id = plan_doc["plan_id"].as_str().unwrap().to_string();
+
+        for (tool, args, needle) in [
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "mode": "chat", "offline_mock": true, "router_token": "secret-token"}),
+                "router_token",
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "mode": "chat", "offline_mock": true, "router_api_key": "secret-key"}),
+                "router_api_key",
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "preview", "steps": [{"role": "code", "task": "t"}], "offline_mock": true, "router_token": "secret-token"}),
+                "router_token",
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "run", "plan_id": plan_id, "offline_mock": true, "router_api_key": "secret-key"}),
+                "router_api_key",
+            ),
+            (
+                "vibe_assembly_chat_ask",
+                json!({"question": "hi", "offline_mock": true, "router_token": "secret-token"}),
+                "router_token",
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "mode": "chat", "router_token": ""}),
+                "router_token",
+            ),
+            (
+                "vibe_assembly_chat_ask",
+                json!({"question": "hi", "router_api_key": "  "}),
+                "router_api_key",
+            ),
+        ] {
+            let resp = call_tool(&root, tool, args.clone());
+            assert_eq!(resp["error"]["code"], -32602, "{tool} {args}: {resp}");
+            let message = resp["error"]["message"].as_str().unwrap_or("");
+            assert!(message.contains(needle), "{tool} {args}: {resp}");
+            assert!(
+                !message.contains("secret-"),
+                "a refused credential must never echo: {resp}"
+            );
+        }
+        // Nothing executed or appended: the plan is still
+        // pending and no conversation exists.
+        let status = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "status", "plan_id": plan_id}),
+        );
+        let status_text = status["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(status_text.contains("\"pending\""), "{status}");
+        let chats = std::fs::read_dir(root.join(".ai/chats"))
+            .map(|entries| entries.filter_map(|e| e.ok()).count())
+            .unwrap_or(0);
+        assert_eq!(chats, 0, "a refused chat_ask must create nothing");
+
+        // Survivors: offline alone, a null credential counts
+        // as omitted (ADR-198), chat_ask offline alone.
+        for (tool, args) in [
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "mode": "chat", "offline_mock": true}),
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "mode": "chat", "offline_mock": true, "router_token": null}),
+            ),
+            (
+                "vibe_assembly_chat_ask",
+                json!({"question": "hi", "offline_mock": true}),
+            ),
+        ] {
+            let resp = call_tool(&root, tool, args.clone());
+            assert!(resp.get("error").is_none(), "{tool} {args}: {resp}");
+            assert_eq!(resp["result"]["isError"], false, "{tool} {args}: {resp}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

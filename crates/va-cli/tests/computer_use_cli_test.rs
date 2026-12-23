@@ -366,15 +366,23 @@ fn computer_use_refusals_bind_the_promised_json_document() {
     ];
     for (args, needle) in &cases {
         let (code, stdout, stderr) = run_cli_full(args);
-        assert_eq!(code, Some(1), "args {args:?} stdout {stdout} stderr {stderr}");
-        let value: serde_json::Value = serde_json::from_str(&stdout)
-            .unwrap_or_else(|e| panic!("args {args:?} stdout not JSON ({e}): {stdout} stderr {stderr}"));
+        assert_eq!(
+            code,
+            Some(1),
+            "args {args:?} stdout {stdout} stderr {stderr}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!("args {args:?} stdout not JSON ({e}): {stdout} stderr {stderr}")
+        });
         assert_eq!(value["status"], "error", "args {args:?}: {value}");
         assert!(
             value["error"].as_str().is_some_and(|m| m.contains(needle)),
             "args {args:?} error must name {needle:?}: {value}"
         );
-        assert!(stderr.is_empty(), "args {args:?} stderr must stay empty: {stderr}");
+        assert!(
+            stderr.is_empty(),
+            "args {args:?} stderr must stay empty: {stderr}"
+        );
     }
 
     // Survivors: without --json the same refusals stay prose on

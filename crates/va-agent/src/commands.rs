@@ -223,11 +223,21 @@ fn resolved_models_timeout_ms(flag_ms: Option<u64>, json: bool) -> Result<u64, E
 fn router_auth_from_flags(
     token: &Option<String>,
     api_key: &Option<String>,
+    offline_mock: bool,
 ) -> Result<Option<RouterAuth>, String> {
     for (flag, value) in [("--router-token", token), ("--router-api-key", api_key)] {
         if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
             return Err(format!(
                 "{flag} is empty; pass a non-empty credential, or drop {flag} to use the environment-discovered auth"
+            ));
+        }
+        // ADR-353: the offline mock never calls the Router, so
+        // a stated credential beside it was discarded at exit 0
+        // while the caller believed the override had bound.
+        // The value itself is never echoed.
+        if offline_mock && value.is_some() {
+            return Err(format!(
+                "{flag} would be ignored beside --offline-mock (the offline mock never calls the Router); drop {flag} or drop --offline-mock"
             ));
         }
     }
@@ -2602,10 +2612,11 @@ pub fn run_agent(
                 Ok(o) => o,
                 Err(e) => return agent_error(&e, *json),
             };
-            let router_auth = match router_auth_from_flags(router_token, router_api_key) {
-                Ok(auth) => auth,
-                Err(e) => return agent_error(&e, *json),
-            };
+            let router_auth =
+                match router_auth_from_flags(router_token, router_api_key, *offline_mock) {
+                    Ok(auth) => auth,
+                    Err(e) => return agent_error(&e, *json),
+                };
             let req = AgentRunRequest {
                 task: task_text,
                 mode,
@@ -2666,10 +2677,11 @@ pub fn run_agent(
                 Ok(o) => o,
                 Err(e) => return agent_error(&e, *json),
             };
-            let router_auth = match router_auth_from_flags(router_token, router_api_key) {
-                Ok(auth) => auth,
-                Err(e) => return agent_error(&e, *json),
-            };
+            let router_auth =
+                match router_auth_from_flags(router_token, router_api_key, *offline_mock) {
+                    Ok(auth) => auth,
+                    Err(e) => return agent_error(&e, *json),
+                };
             let base = AgentRunRequest {
                 task: String::new(),
                 mode: ExecutionMode::Code,
@@ -2762,10 +2774,11 @@ pub fn run_agent(
                 Ok(o) => o,
                 Err(e) => return agent_error(&e, *json),
             };
-            let router_auth = match router_auth_from_flags(router_token, router_api_key) {
-                Ok(auth) => auth,
-                Err(e) => return agent_error(&e, *json),
-            };
+            let router_auth =
+                match router_auth_from_flags(router_token, router_api_key, *offline_mock) {
+                    Ok(auth) => auth,
+                    Err(e) => return agent_error(&e, *json),
+                };
             let base = AgentRunRequest {
                 task: String::new(),
                 mode: ExecutionMode::Code,
@@ -3217,7 +3230,7 @@ pub fn run_agent(
                 },
                 Err(e) => return agent_error_structured(&e, *json),
             };
-            let router_auth = match router_auth_from_flags(router_token, router_api_key) {
+            let router_auth = match router_auth_from_flags(router_token, router_api_key, false) {
                 Ok(auth) => auth,
                 Err(e) => return agent_error(&e, *json),
             };

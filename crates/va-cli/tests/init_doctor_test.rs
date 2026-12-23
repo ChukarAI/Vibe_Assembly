@@ -849,19 +849,12 @@ fn empty_stated_values_refuse_never_silently_pass_or_drop() {
     assert_eq!(code, 0, "{stderr}");
 
     // Survivors: stated non-empty values bind as before.
+    // (A non-empty credential beside --offline-mock is no
+    // longer a survivor: ADR-353 refuses the discarded
+    // credential, covered in agent_cli_test.)
     for args in [
         vec!["diagnose", "--json", "--command", "true"],
         vec!["prompt", "hi", "--offline-mock", "--json"],
-        vec![
-            "agent",
-            "run",
-            "--task",
-            "hi",
-            "--offline-mock",
-            "--router-token",
-            "tok",
-            "--json",
-        ],
     ] {
         let (code, stdout, stderr) = run_cli_full(&base, &args);
         assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
