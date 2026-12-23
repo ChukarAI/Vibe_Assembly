@@ -647,6 +647,14 @@ pub enum EngineError {
     ReadOnlyMode {
         mode: String,
     },
+    /// A step needs a caller-supplied (`external`) role (ADR-326):
+    /// the variant is what lets the run layer report
+    /// `role_external` without reading the message text, so a
+    /// plain abort that merely mentions an external role stays a
+    /// generic error.
+    RoleExternal {
+        role: String,
+    },
     /// The same (file, block, failure) repeated - the loop is spinning.
     StagnationDetected {
         signature: String,
@@ -772,6 +780,10 @@ impl std::fmt::Display for EngineError {
                 f,
                 "mode `{mode}` is read-only - patches are forbidden; switch to code, web or debug"
             ),
+            EngineError::RoleExternal { role } => write!(
+                f,
+                "aborted: role `{role}` is external: planning/execution for this role is done by the calling agent, not by a model call inside Assembly — set a model for `{role}` in .ai/agent_roles.json, or have the caller perform this step"
+            ),
             EngineError::StagnationDetected {
                 signature,
                 attempts,
@@ -840,6 +852,7 @@ impl EngineError {
             EngineError::Io(_)
             | EngineError::Patch(_)
             | EngineError::Review(_)
+            | EngineError::RoleExternal { .. }
             | EngineError::Aborted(_) => (StopReason::Other, None),
         }
     }

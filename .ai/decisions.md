@@ -3066,3 +3066,10 @@ per pass with the same transport stop present; n=1, no claim either way.
 - **Context:** `judge_gate` earned the baseline exclusion from a `cargo test` substring, so `echo cargo test`, a grep for the phrase, `cargo testament`, and `mycargo test` passed a failing gate by exclusion, honest `cargo +nightly test` earned none, and the planner cleared its excluded-failure record on a mentioned `cargo test` or `pytest`.
 - **Decision:** The gate command splits into shell words as a shell reads them and invoked commands read through environment assignments, an `env` wrapper, and a shell `-c` script; the exclusion binds the cargo program in command position with an optional `+toolchain` and the `test` subcommand as its own word, and the planner record clears only on an invoked test gate (`cargo test`, pytest, or `python -m pytest`).
 - **Consequence:** Honest spellings keep the exclusion and clear the record; wrappers beyond `env` and shell `-c` fail closed with no exclusion, and a genuinely invoked `cargo test` still judges by its output names.
+
+## [ADR-326] An error kind binds the typed variant, not the message text
+- **Date:** 2026-12-23
+- **Status:** Implemented (wave 241, unreleased)
+- **Context:** `error_kind_for` matched substrings anywhere in the rendered engine error, so a plain abort mentioning a budget, a deadline, a cancellation, a scope denial, or an external role claimed that kind, gating auto-resume and driving next-action advice from model-written or quoted text.
+- **Decision:** The kind is a pure match on the typed `EngineError` variant; the external-role refusal is a typed `RoleExternal` variant with the same rendered message, and a read-only mode refusal states `scope_denied` beside its stop reason.
+- **Consequence:** Mentioned kinds stay the generic `error` kind and honest typed failures keep theirs; records written before this wave keep their stored kind, and the unclassified-abort auto-resume text classifier is unchanged.

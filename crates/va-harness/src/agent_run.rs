@@ -280,9 +280,10 @@ fn is_zero(n: &u32) -> bool {
 }
 
 /// Decide whether a finished resume is worth retrying automatically
-/// (ADR-038). `error_kind` alone cannot decide: `error_kind_for`
-/// maps every transport/timeout/5xx/null-content failure and every
-/// genuine non-retryable failure to the same generic `"error"` kind,
+/// (ADR-038). `error_kind` alone cannot decide: every
+/// transport/timeout/5xx/null-content failure and every genuine
+/// non-retryable failure carries the same generic `"error"` kind
+/// (ADR-326: the kind comes from the typed variant, never the text),
 /// so retryability is decided from the final error TEXT against the
 /// fallback-eligible classes — the same classifier the planner's
 /// fallback chain uses
@@ -2993,7 +2994,7 @@ fn execute_run(
                 r.cost_micros = planner.total_cost_micros();
                 r.duration_ms = base.duration_ms + started.elapsed().as_millis() as u64;
                 r.error = Some(e.to_string());
-                r.error_kind = Some(error_kind_for(&e));
+                r.error_kind = Some(error_kind_for(&e).to_string());
                 let (stop_reason, budget_kind) = e.stop_reason();
                 r.stop_reason = stop_reason;
                 r.budget_kind = budget_kind;
@@ -3149,56 +3150,41 @@ fn apply_terminal_error(r: &mut AgentRunResult, e: &EngineError) {
             ));
             r.error_kind = Some("deadline_exceeded".to_string());
         }
-        // The ADR-061 typed variants keep the generic shape —
-        // message verbatim, kind `"error"` — set explicitly, not
-        // via the text mapping: an upstream body or a verification
-        // stderr that happens to contain "cancelled" must not
-        // reclassify the kind (or trip the auto-resume gate).
-        EngineError::RefusalExhausted(_)
-        | EngineError::UpstreamUnavailable(_)
-        | EngineError::UnparseableOutput(_)
-        | EngineError::FormatBudgetExhausted(_)
-        | EngineError::EnvelopeRejected(_)
-        | EngineError::TransportRetryBudgetExhausted(_)
-        | EngineError::ContextBudgetExceeded(_)
-        | EngineError::ProtocolTermination(_)
-        | EngineError::ReviewRejected(_)
-        | EngineError::StepCapExceeded { .. }
-        | EngineError::Verify { .. }
-        | EngineError::Rejected(_) => {
-            r.status = "error".to_string();
-            r.error = Some(e.to_string());
-            r.error_kind = Some("error".to_string());
-        }
+        // Every other variant keeps the generic shape: message
+        // verbatim, kind from the typed variant alone
+        // (`error_kind_for`, ADR-326). An upstream body, a model
+        // abort reason, or a verification stderr that happens to
+        // mention "cancelled" or a budget must not reclassify the
+        // kind or trip the auto-resume gate.
         _ => {
             r.status = "error".to_string();
             r.error = Some(e.to_string());
-            r.error_kind = Some(error_kind_for(e));
+            r.error_kind = Some(error_kind_for(e).to_string());
         }
     }
 }
 
-/// The error kind for an engine error that has no dedicated mapping:
-/// derived from its message so the result stays machine-readable.
-fn error_kind_for(e: &EngineError) -> String {
-    let text = e.to_string();
-    if text.contains("cost cap exceeded") {
-        "cost_cap_exceeded".to_string()
-    } else if text.contains("deadline exceeded") {
-        "deadline_exceeded".to_string()
-    } else if text.contains("stopped before starting new work") {
-        // ADR-036 reserve message: same kind as a fired deadline.
-        "deadline_exceeded".to_string()
-    } else if text.contains("may not use tool") {
-        "scope_denied".to_string()
-    } else if text.contains("cancelled") {
-        "cancelled".to_string()
-    } else if text.contains("is external") {
-        // The planner refused a step that needs a caller-supplied role
-        // (see `LiveRouterPlanner::complete`).
-        "role_external".to_string()
-    } else {
-        "error".to_string()
+/// The machine-readable error kind for an engine error
+/// (ADR-326): a pure match on the typed variant, never a
+/// substring read of the rendered message. The message can
+/// carry model-written abort reasons, quoted provider bodies,
+/// and verification stderr, so a mentioned budget, deadline,
+/// cancellation, scope denial, or external role must not claim
+/// that kind: the kind gates auto-resume (ADR-038) and drives
+/// the next-action advice. Only the variants that state the
+/// failure themselves earn a specific kind; everything else is
+/// the generic `"error"`.
+fn error_kind_for(e: &EngineError) -> &'static str {
+    match e {
+        EngineError::Cancelled { .. } => "cancelled",
+        EngineError::CostCapExceeded { .. } => "cost_cap_exceeded",
+        // ADR-036 reserve: same kind as a fired deadline.
+        EngineError::DeadlineExceeded { .. } | EngineError::DeadlineReserve { .. } => {
+            "deadline_exceeded"
+        }
+        EngineError::ScopeDenied { .. } | EngineError::ReadOnlyMode { .. } => "scope_denied",
+        EngineError::RoleExternal { .. } => "role_external",
+        _ => "error",
     }
 }
 
@@ -4791,6 +4777,82 @@ mod tests {
         // No error means nothing to retry.
         assert!(!should_auto_resume(None, Some("error")));
         assert!(!should_auto_resume(None, None));
+    }
+
+    #[test]
+    fn error_kind_binds_the_typed_variant_not_the_message_text() {
+        // ADR-326: error_kind_for read substrings anywhere in the
+        // rendered message, so a plain abort whose reason merely
+        // mentioned a budget, a cancellation, a scope denial, or an
+        // external role was reclassified as that kind. The kind
+        // gates auto-resume and drives the next-action advice, so
+        // quoted or model-written text must never claim it: only
+        // the typed variant states the kind.
+        for reason in [
+            "the ticket says the cost cap exceeded last week",
+            "the deadline exceeded note in the README is stale",
+            "run stopped before starting new work is quoted in the task",
+            "the role may not use tool verify, per the ticket",
+            "the previous run was cancelled by the operator",
+            "the config file is external to this workspace",
+        ] {
+            assert_eq!(
+                error_kind_for(&EngineError::Aborted(reason.to_string())),
+                "error",
+                "mentioned kind must not classify: {reason}"
+            );
+        }
+        // An io error carrying the same words is still generic.
+        assert_eq!(
+            error_kind_for(&EngineError::Io(std::io::Error::other(
+                "cancelled: cost cap exceeded"
+            ))),
+            "error"
+        );
+        // The honest typed variants keep their kinds.
+        assert_eq!(
+            error_kind_for(&EngineError::Cancelled { steps: 1 }),
+            "cancelled"
+        );
+        assert_eq!(
+            error_kind_for(&EngineError::CostCapExceeded {
+                role: None,
+                spent: 2,
+                cap: 1,
+            }),
+            "cost_cap_exceeded"
+        );
+        assert_eq!(
+            error_kind_for(&EngineError::DeadlineExceeded { steps: 1 }),
+            "deadline_exceeded"
+        );
+        assert_eq!(
+            error_kind_for(&EngineError::DeadlineReserve {
+                steps: 1,
+                remaining_ms: 1,
+            }),
+            "deadline_exceeded"
+        );
+        assert_eq!(
+            error_kind_for(&EngineError::ScopeDenied {
+                role: "code".to_string(),
+                tool: "patch".to_string(),
+                reason: "read-only scope".to_string(),
+            }),
+            "scope_denied"
+        );
+        assert_eq!(
+            error_kind_for(&EngineError::ReadOnlyMode {
+                mode: "chat".to_string(),
+            }),
+            "scope_denied"
+        );
+        assert_eq!(
+            error_kind_for(&EngineError::RoleExternal {
+                role: "boss".to_string(),
+            }),
+            "role_external"
+        );
     }
 
     #[test]

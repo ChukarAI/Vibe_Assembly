@@ -3263,9 +3263,9 @@ impl LiveRouterPlanner {
         if self.config.role_models.get(role).map(String::as_str)
             == Some(va_core::agent_roles::EXTERNAL_MODEL)
         {
-            return Err(EngineError::Aborted(format!(
-                "role `{role}` is external: planning/execution for this role is done by the calling agent, not by a model call inside Assembly — set a model for `{role}` in .ai/agent_roles.json, or have the caller perform this step"
-            )));
+            return Err(EngineError::RoleExternal {
+                role: role.to_string(),
+            });
         }
         // Malformed Router endpoint override (ADR-057): refuse before
         // any network call — including the assignment fetch inside
@@ -17348,11 +17348,12 @@ mod tests {
         // No Router is running in this test: if the guard did not fire,
         // the error would be a connect failure, not `role_external`.
         match planner.complete("boss", "plan this", &session) {
-            Err(EngineError::Aborted(msg)) => {
+            Err(err @ EngineError::RoleExternal { .. }) => {
+                let msg = err.to_string();
                 assert!(msg.contains("is external"), "message: {msg}");
                 assert!(msg.contains("calling agent"), "message: {msg}");
             }
-            other => panic!("expected Aborted(role_external), got {other:?}"),
+            other => panic!("expected RoleExternal, got {other:?}"),
         }
         // The guard is per role: a mapped model role is unaffected.
         let mut config = LivePlannerConfig::default_for(&root);
