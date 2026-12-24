@@ -385,6 +385,18 @@ pub fn is_safe_project_name(name: &str) -> bool {
     if name.len() > 255 || name.ends_with('.') {
         return false;
     }
+    // ADR-375: a leading hyphen creates a directory the
+    // printed next command cannot enter as stated (`cd -`
+    // goes to the previous directory, `cd --` goes home,
+    // `cd -foo` is an option error), and the name `.ai`
+    // plants the workspace marker in the parent directory,
+    // so the parent then reads as a broken workspace. The
+    // marker name binds in any case, as on the
+    // case-insensitive launch platform. Ordinary hyphenated
+    // and dotted names (`my-app`, `.hidden`) survive.
+    if name.starts_with('-') || name.eq_ignore_ascii_case(".ai") {
+        return false;
+    }
     let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
     let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
         || ((stem.starts_with("com") || stem.starts_with("lpt"))
@@ -823,7 +835,7 @@ pub fn init_workspace(
     let in_place = is_current_dir_init(project_name);
     if !in_place && !is_safe_project_name(project_name) {
         return Err(format!(
-            "Invalid project name '{}'. Allowed: letters, numbers, dots, underscores, hyphens (not '..', not a reserved device name like `con`/`aux`/`nul`/`com1`, no trailing dot, at most 255 bytes). next_action: retry as `init <name>` with a new directory name like `my-project`, or `init .` to initialise the current directory in place.",
+            "Invalid project name '{}'. Allowed: letters, numbers, dots, underscores, hyphens (not '..', not '.ai', no leading hyphen, not a reserved device name like `con`/`aux`/`nul`/`com1`, no trailing dot, at most 255 bytes). next_action: retry as `init <name>` with a new directory name like `my-project`, or `init .` to initialise the current directory in place.",
             project_name
         ));
     }
@@ -972,6 +984,27 @@ mod tests {
         assert!(is_safe_project_name(&"a".repeat(255)));
         // The refusal carries the next step, before any write.
         let err = init_workspace(Path::new("no-such-dir-xyz"), "con", None, None).unwrap_err();
+        assert!(err.contains("next_action: retry as `init <name>`"), "{err}");
+    }
+
+    #[test]
+    fn unenterable_and_marker_project_names_fail_closed() {
+        // ADR-375: a leading hyphen creates a directory the
+        // printed next command cannot enter as stated (`cd -`
+        // goes to the previous directory, `cd --` goes home,
+        // `cd -foo` is an option error), and the name `.ai`
+        // plants the workspace marker in the parent, so the
+        // parent then reads as a broken workspace. Both refuse
+        // before any write; ordinary hyphenated and dotted
+        // names survive.
+        for name in ["-", "--", "-foo", "-.x", ".ai", ".AI", ".Ai"] {
+            assert!(!is_safe_project_name(name), "{name} accepted");
+        }
+        for name in ["my-app", "app.test", ".hidden", "ai", "a-i"] {
+            assert!(is_safe_project_name(name), "{name} refused");
+        }
+        let err = init_workspace(Path::new("no-such-dir-xyz"), "-foo", None, None).unwrap_err();
+        assert!(err.contains("no leading hyphen"), "{err}");
         assert!(err.contains("next_action: retry as `init <name>`"), "{err}");
     }
 
