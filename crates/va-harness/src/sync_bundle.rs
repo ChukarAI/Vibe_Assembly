@@ -95,9 +95,10 @@ use crate::agent_runs::{
 };
 use crate::chat_store::{
     append_messages, chats_dir, create_conversation, list_conversations, load_conversation,
-    valid_conversation_id, validate_append_fits_cap, validate_conversation_fits_cap,
-    validate_conversation_shape, validate_new_conversations_fit_file_cap, ChatMessage,
-    Conversation, CONVERSATION_MAX_FILES,
+    refuse_unknown_chat_fields, refuse_unknown_chat_message_fields, valid_conversation_id,
+    validate_append_fits_cap, validate_conversation_fits_cap, validate_conversation_shape,
+    validate_new_conversations_fit_file_cap, ChatMessage, Conversation, CHAT_PAYLOAD_FIELDS,
+    CONVERSATION_MAX_FILES,
 };
 
 /// Bundle format identifier written in the header line.
@@ -1108,6 +1109,11 @@ fn parse_chat_payload(id: &str, payload: &Value) -> Result<Conversation, SyncErr
         )));
     }
     let context = format!("chat {id}");
+    // ADR-398: the payload shape is closed like the store
+    // lines it lands in; a stated field no reader binds
+    // refuses at parse instead of being dropped on import.
+    refuse_unknown_chat_fields(payload, &CHAT_PAYLOAD_FIELDS, &format!("{context} payload"))
+        .map_err(invalid)?;
     if field_str(payload, "id", &context)? != id {
         return Err(invalid(format!(
             "{context} payload id does not match its entry id"
@@ -1125,6 +1131,16 @@ fn parse_chat_payload(id: &str, payload: &Value) -> Result<Conversation, SyncErr
         }
     };
     let messages_value = field(payload, "messages", &context)?;
+    if let Some(items) = messages_value.as_array() {
+        for (index, item) in items.iter().enumerate() {
+            refuse_unknown_chat_message_fields(
+                item,
+                false,
+                &format!("{context} message {}", index + 1),
+            )
+            .map_err(invalid)?;
+        }
+    }
     let messages: Vec<ChatMessage> = serde_json::from_value(messages_value.clone())
         .map_err(|e| invalid(format!("{context} messages do not parse: {e}")))?;
     let conversation = Conversation {
@@ -2277,6 +2293,68 @@ mod tests {
         let error = parse_bundle(&forged).unwrap_err();
         assert_eq!(error.kind, "checksum_mismatch");
         assert!(error.message.contains("chat-alpha"));
+        cleanup(&source);
+    }
+
+    #[test]
+    fn unknown_fields_in_sync_chat_payload_fail_closed() {
+        // ADR-398: the bundle twin of the chat-store shape. A
+        // checksummed bundle whose chat payload or message
+        // states a field no reader binds used to import with
+        // the field silently dropped, so the receiving store
+        // erased stated history. Parse refuses before any
+        // write, naming the field.
+        let source = temp_root("unknown_chat_src");
+        seed_workspace(&source);
+        let (bundle, _) = export_at(&source, false);
+        // Survivor: the honest bundle parses.
+        parse_bundle(&bundle).unwrap();
+        for mutate in [
+            // Unknown payload field.
+            "payload", // Unknown message field.
+            "message", // Unknown call-record field.
+            "call",
+        ] {
+            let mut lines: Vec<String> = bundle.lines().map(str::to_string).collect();
+            let mut entry: Value = serde_json::from_str(&lines[1]).unwrap();
+            assert_eq!(entry["type"], "chat", "{entry}");
+            match mutate {
+                "payload" => entry["payload"]["bogus"] = serde_json::json!(1),
+                "message" => {
+                    entry["payload"]["messages"][0]["bogus_field"] = serde_json::json!(123)
+                }
+                _ => {
+                    entry["payload"]["messages"][1]["call"] = serde_json::json!({
+                        "role": "chat",
+                        "model": "m1",
+                        "system_bytes": 1,
+                        "user_bytes": 1,
+                        "completion_bytes": 1,
+                        "latency_ms": 1,
+                        "succeeded": true,
+                        "cost": 5,
+                    });
+                }
+            }
+            entry["checksum"] = Value::String(entry_checksum(&entry["payload"]));
+            lines[1] = canonical_json(&entry);
+            let body: String = lines[..lines.len() - 1]
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let trailer = serde_json::json!({
+                "type": "sync_bundle_trailer",
+                "entry_count": lines.len() - 2,
+                "bundle_checksum": format!("sha256:{}", sha256_hex(body.as_bytes())),
+            });
+            let forged = format!("{body}{}\n", canonical_json(&trailer));
+            let error = parse_bundle(&forged).unwrap_err();
+            assert!(
+                error.message.contains("unknown field"),
+                "{mutate}: {}",
+                error.message
+            );
+        }
         cleanup(&source);
     }
 

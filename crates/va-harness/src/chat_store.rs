@@ -10,7 +10,9 @@
 //! a message appends one line; nothing is ever rewritten, so
 //! a crash mid-write can lose at most the last line, and a
 //! corrupt line fails closed with its file and line number
-//! instead of silently dropping history.
+//! instead of silently dropping history. The line shapes are
+//! closed (ADR-398): a stated field no reader binds refuses
+//! naming the field, in the header, message, and call record.
 //!
 //! Why not the session DAG? The DAG is the agent trajectory
 //! (prompts, patches, verifications, compaction, rollback);
@@ -929,6 +931,74 @@ pub fn load_conversation(root: &Path, id: &str) -> Result<Conversation, String> 
     parse_conversation(&raw, &path)
 }
 
+/// The exact field sets a chat line may state (ADR-398).
+/// Serde's flatten lines cannot carry `deny_unknown_fields`,
+/// so the key sets are judged explicitly at the parse
+/// boundary, shared with the sync-bundle chat payload.
+pub(crate) const CHAT_HEADER_FIELDS: [&str; 5] =
+    ["type", "id", "title", "created_ms", "workspace_id"];
+pub(crate) const CHAT_PAYLOAD_FIELDS: [&str; 5] =
+    ["id", "title", "created_ms", "workspace_id", "messages"];
+pub(crate) const CHAT_MESSAGE_LINE_FIELDS: [&str; 5] = ["type", "role", "text", "at_ms", "call"];
+pub(crate) const CHAT_MESSAGE_FIELDS: [&str; 4] = ["role", "text", "at_ms", "call"];
+pub(crate) const CHAT_CALL_FIELDS: [&str; 7] = [
+    "role",
+    "model",
+    "system_bytes",
+    "user_bytes",
+    "completion_bytes",
+    "latency_ms",
+    "succeeded",
+];
+
+/// Refuse any stated field outside `allowed`, naming the
+/// first unknown field in sorted order. A non-object value
+/// is left to the typed parse beside this check, which
+/// refuses it with its own shape error.
+pub(crate) fn refuse_unknown_chat_fields(
+    value: &serde_json::Value,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    let mut unknown: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect();
+    unknown.sort_unstable();
+    match unknown.first() {
+        Some(field) => Err(format!(
+            "{context} carries unknown field `{field}`; refusing to drop stated history"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Judge one message value and its nested call record
+/// against the exact field sets for its shape: a store line
+/// carries `type`, a sync payload message does not.
+pub(crate) fn refuse_unknown_chat_message_fields(
+    value: &serde_json::Value,
+    line_fields: bool,
+    context: &str,
+) -> Result<(), String> {
+    let allowed: &[&str] = if line_fields {
+        &CHAT_MESSAGE_LINE_FIELDS
+    } else {
+        &CHAT_MESSAGE_FIELDS
+    };
+    refuse_unknown_chat_fields(value, allowed, context)?;
+    if let Some(call) = value.get("call") {
+        if !call.is_null() {
+            refuse_unknown_chat_fields(call, &CHAT_CALL_FIELDS, &format!("{context} call record"))?;
+        }
+    }
+    Ok(())
+}
+
 fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
     let mut lines = raw.lines().enumerate();
     let (_, first) = lines.next().ok_or_else(|| {
@@ -947,6 +1017,16 @@ fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
             "{} line 1 carries duplicate object keys; the conversation is corrupt",
             path.display()
         ));
+    }
+    // ADR-398: a stated field no reader binds (a typo, a
+    // hand edit) was dropped silently and sync export then
+    // erased it; the header shape is closed.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(first) {
+        refuse_unknown_chat_fields(
+            &value,
+            &CHAT_HEADER_FIELDS,
+            &format!("{} line 1", path.display()),
+        )?;
     }
     let header: HeaderLine = serde_json::from_str(first).map_err(|e| {
         format!(
@@ -994,6 +1074,15 @@ fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
                 path.display(),
                 index + 1
             ));
+        }
+        // ADR-398: the message and call-record shapes are
+        // closed the same way as the header.
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+            refuse_unknown_chat_message_fields(
+                &value,
+                true,
+                &format!("{} line {}", path.display(), index + 1),
+            )?;
         }
         let parsed: MessageLine = serde_json::from_str(line).map_err(|e| {
             format!(
@@ -1455,6 +1544,62 @@ mod tests {
             load_conversation(&root, "chat-dup").unwrap().messages.len(),
             1
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unknown_fields_in_chat_lines_fail_closed() {
+        // ADR-398: a field no reader binds was dropped
+        // silently, so a typo'd `at_mss` beside a valid line
+        // stated a timestamp that never landed and sync export
+        // then erased the evidence. Every stated field must
+        // bind, in the header, the message, and the nested
+        // call record, like the receipt shape (ADR-305).
+        let root = temp_root("unknown_fields");
+        let conversation = Conversation::new("chat-unknown".to_string(), "T".to_string(), None);
+        create_conversation(&root, &conversation).unwrap();
+        let path = conversation_path(&root, "chat-unknown").unwrap();
+        let header = r#"{"type":"conversation","id":"chat-unknown","title":"T","created_ms":1,"workspace_id":"ws-1"}"#;
+        let message = r#"{"type":"message","role":"assistant","text":"hi","at_ms":2,"call":{"role":"chat","model":"m1","system_bytes":1,"user_bytes":1,"completion_bytes":1,"latency_ms":1,"succeeded":true}}"#;
+        // Survivor: the honest full shape loads whole.
+        std::fs::write(&path, format!("{header}\n{message}\n")).unwrap();
+        let loaded = load_conversation(&root, "chat-unknown").unwrap();
+        assert_eq!(loaded.workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(loaded.messages.len(), 1);
+        let cases = [
+            // Unknown header field.
+            format!(
+                "{}\n{message}\n",
+                r#"{"type":"conversation","id":"chat-unknown","title":"T","created_ms":1,"bogus":1}"#
+            ),
+            // Unknown message field.
+            format!(
+                "{header}\n{}\n",
+                r#"{"type":"message","role":"user","text":"hi","at_ms":2,"bogus_field":123}"#
+            ),
+            // Typo'd timestamp beside the valid one: the stated
+            // value must not vanish.
+            format!(
+                "{header}\n{}\n",
+                r#"{"type":"message","role":"user","text":"hi","at_ms":2,"at_mss":999}"#
+            ),
+            // Unknown call-record field.
+            format!(
+                "{header}\n{}\n",
+                r#"{"type":"message","role":"assistant","text":"hi","at_ms":2,"call":{"role":"chat","model":"m1","system_bytes":1,"user_bytes":1,"completion_bytes":1,"latency_ms":1,"succeeded":true,"cost":5}}"#
+            ),
+        ];
+        for case in &cases {
+            std::fs::write(&path, case).unwrap();
+            let error = load_conversation(&root, "chat-unknown").unwrap_err();
+            assert!(error.contains("unknown field"), "case {case}: {error}");
+            // The list states the same refusal instead of
+            // listing a partial conversation.
+            let list = list_conversations(&root);
+            assert!(list.conversations.is_empty(), "case {case}");
+            assert_eq!(list.errors.len(), 1, "case {case}");
+            assert!(list.errors[0].contains("unknown field"), "case {case}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -187,7 +187,8 @@ enum ChatAction {
         #[arg(long)]
         json: bool,
     },
-    /// Show one conversation with per-reply model/latency/prompt bytes
+    /// Show one conversation with per-reply model/latency/prompt bytes;
+    /// a stated field no reader binds refuses instead of being dropped
     Show {
         /// Conversation id (see `chat list`)
         id: String,
