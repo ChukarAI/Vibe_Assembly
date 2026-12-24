@@ -402,18 +402,24 @@ pub fn allocate(
     locked: &BTreeMap<String, String>,
 ) -> AllocationResult {
     let mut warnings = Vec::new();
-    // Blank, control-character, oversize, and duplicate combo
-    // entries are not models: never assigned, and a duplicate
-    // never counts as a second distinct model.
+    // Blank, whitespace-bearing (ADR-378), control-character,
+    // oversize, and duplicate combo entries are not models:
+    // never assigned, and a duplicate never counts as a second
+    // distinct model.
     let mut seen_combo: Vec<&str> = Vec::new();
     let classified: Vec<ClassifiedModel> = combo
         .iter()
         .filter(|m| {
             let id = m.trim();
-            !id.is_empty() && id.len() <= 512 && !has_control(id) && !seen_combo.contains(&id) && {
-                seen_combo.push(id);
-                true
-            }
+            !id.is_empty()
+                && id.len() <= 512
+                && !has_control(id)
+                && !id.chars().any(char::is_whitespace)
+                && !seen_combo.contains(&id)
+                && {
+                    seen_combo.push(id);
+                    true
+                }
         })
         .map(|m| classify_model(m.trim(), knowledge))
         .collect();
@@ -789,6 +795,9 @@ mod tests {
         let kb = sample_knowledge();
         let combo = vec![
             "".to_string(),
+            // ADR-378: a whitespace-bearing id is not a model
+            // and is never assigned.
+            "hello world".to_string(),
             "llama-4-scout".to_string(),
             "llama-4-scout".to_string(),
         ];

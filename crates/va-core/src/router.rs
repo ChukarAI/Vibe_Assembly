@@ -51,7 +51,12 @@ pub const MAX_COMBO_BYTES: u64 = 256 * 1024;
 const MAX_COMBO_ENTRIES: usize = 512;
 
 fn usable_model_id(model: &str) -> bool {
-    !model.trim().is_empty() && model.len() <= 512 && !model.chars().any(|c| c.is_control())
+    // ADR-378: one token, like every other model-id boundary
+    // (agent_roles, desktop --model): a whitespace-bearing
+    // line is a stated mistake, never a model name.
+    !model.trim().is_empty()
+        && model.len() <= 512
+        && !model.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 fn usable_label(text: &str) -> bool {
@@ -601,7 +606,8 @@ pub fn write_operator_text(path: &Path, text: &str) -> Result<(), String> {
 
 /// Parse `.ai/model_combo.txt`: plain model ids plus
 /// `mode=model` locks. Fail-closed (ADR-192): a blank lock
-/// model, an unknown lock mode, a duplicate lock (including
+/// model, a whitespace-bearing model id (ADR-378), an unknown
+/// lock mode, a duplicate lock (including
 /// `hermes` beside `agent`), or an unusable model id makes the
 /// whole file invalid instead of applying the readable half —
 /// the old parser silently dropped or overwrote those lines.
@@ -638,7 +644,7 @@ pub fn parse_combo(text: &str) -> Result<(Vec<String>, BTreeMap<String, String>)
             }
             if !usable_model_id(model) {
                 return Err(format!(
-                    "line {}: lock for {mode} has no usable model id",
+                    "line {}: lock for {mode} has no usable model id (one token, no whitespace)",
                     index + 1
                 ));
             }
@@ -647,7 +653,10 @@ pub fn parse_combo(text: &str) -> Result<(Vec<String>, BTreeMap<String, String>)
             }
         } else {
             if !usable_model_id(clean) {
-                return Err(format!("line {}: no usable model id", index + 1));
+                return Err(format!(
+                    "line {}: no usable model id (one token, no whitespace; locks are `mode=model`)",
+                    index + 1
+                ));
             }
             if !combo.iter().any(|m| m == clean) {
                 combo.push(clean.to_string());
@@ -1084,6 +1093,35 @@ mod tests {
                 .expect("valid combo");
         assert_eq!(combo, vec!["plain-model".to_string()]);
         assert_eq!(locks.get("boss").map(String::as_str), Some("locked-model"));
+    }
+
+    #[test]
+    fn combo_model_ids_are_one_token_never_whitespace() {
+        // ADR-378: every other model-id boundary refuses
+        // whitespace (agent_roles, desktop --model), but the
+        // combo parser accepted it, so a stranger's YAML-style
+        // `boss: some-model` line became a model literally
+        // named "boss: some-model" assigned to every role at
+        // success. A whitespace-bearing id refuses the whole
+        // file by line, plain and lock alike; ordinary ids
+        // with slashes and colons survive.
+        for text in [
+            "hello world\n",
+            "boss: some-model\n",
+            "boss=hello world\n",
+            "real-model\ntwo words\n",
+            "tab\tseparated\n",
+        ] {
+            let err = parse_combo(text).unwrap_err();
+            assert!(err.contains("whitespace"), "{text:?}: {err}");
+        }
+        let (combo, locks) =
+            parse_combo("vendor/model:free\nboss=vendor/model:free\n").expect("valid combo");
+        assert_eq!(combo, vec!["vendor/model:free".to_string()]);
+        assert_eq!(
+            locks.get("boss").map(String::as_str),
+            Some("vendor/model:free")
+        );
     }
 
     #[test]

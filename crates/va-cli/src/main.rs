@@ -2443,40 +2443,42 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
     if models.is_empty() {
         // ADR-214: bounded symlink-refusing .ai reads; a
         // symlinked combo/example contributes no models.
-        let combo_text = va_core::router::read_ai_text(
+        // ADR-378: the one strict combo parser, never a loose
+        // re-parse: an invalid combo contributes nothing and
+        // the source names it instead of reading as missing,
+        // and the example file is only the absent-combo
+        // fallback, never a mask for an invalid one.
+        let combo_read = va_core::router::read_ai_text(
             root,
             "model_combo.txt",
             va_core::router::MAX_COMBO_BYTES,
-        )
-        .ok()
-        .flatten();
-        let text = match combo_text {
-            Some(text) => {
-                source = ".ai/model_combo.txt".to_string();
-                Some(text)
-            }
-            None => {
-                source = ".ai/model_combo.example.txt".to_string();
+        );
+        let (name, read) = match combo_read {
+            Ok(None) => (
+                "model_combo.example.txt",
                 va_core::router::read_ai_text(
                     root,
                     "model_combo.example.txt",
                     va_core::router::MAX_COMBO_BYTES,
-                )
-                .ok()
-                .flatten()
-            }
+                ),
+            ),
+            other => ("model_combo.txt", other),
         };
-        if let Some(text) = text {
-            for line in text.lines() {
-                let l = line.trim();
-                if l.is_empty() || l.starts_with('#') {
-                    continue;
+        match read {
+            Ok(Some(text)) => match va_core::router::parse_combo(&text) {
+                Ok((combo, _locks)) => {
+                    models = combo;
+                    if !models.is_empty() {
+                        source = format!(".ai/{name}");
+                    }
                 }
-                let clean = l.split('#').next().unwrap_or(l).trim();
-                if clean.is_empty() || clean.contains('=') {
-                    continue;
+                Err(reason) => {
+                    source = format!("invalid .ai/{name}: {reason}");
                 }
-                models.push(clean.to_string());
+            },
+            Ok(None) => {}
+            Err(reason) => {
+                source = format!("invalid .ai/{name}: {reason}");
             }
         }
     }
@@ -2503,23 +2505,44 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
     }
 
     if models.is_empty() {
+        // ADR-378: an invalid combo names itself instead of
+        // reading as a missing file.
+        let message = if source.starts_with("invalid ") {
+            format!("No models available - {source}; fix the combo file (one model id per line, locks are `mode=model`) or start Vibe Router")
+        } else {
+            "No models available - Vibe Router and Vibe Local are offline and .ai/model_combo.txt is missing".to_string()
+        };
         if stream_jsonl {
             println!(
                 "{}",
                 serde_json::json!({
                     "event": "error",
-                    "message": "No models available - Vibe Router and Vibe Local are offline and .ai/model_combo.txt is missing"
+                    "message": message
                 })
             );
         } else {
-            eprintln!(
-                "❌ No models available - Vibe Router and Vibe Local are offline and .ai/model_combo.txt is missing."
-            );
+            eprintln!("❌ {message}.");
         }
         return ExitCode::from(1);
     }
 
     let assignments = plan(&models, 0.5);
+    if assignments.is_empty() {
+        // ADR-378: every pooled id was unusable (blank,
+        // whitespace-bearing, control, oversize); a preview
+        // reporting ready with zero roles assigned would read
+        // as an allocation.
+        let message = "No usable model id in the available pool - a model id is one token with no whitespace; fix .ai/model_combo.txt or the Router catalogue";
+        if stream_jsonl {
+            println!(
+                "{}",
+                serde_json::json!({"event": "error", "message": message})
+            );
+        } else {
+            eprintln!("❌ {message}.");
+        }
+        return ExitCode::from(1);
+    }
 
     if stream_jsonl {
         let p_parsed = profile.and_then(|s| s.parse().ok());

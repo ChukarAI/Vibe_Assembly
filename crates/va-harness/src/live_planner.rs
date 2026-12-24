@@ -16246,10 +16246,12 @@ fn first_line(text: &str) -> String {
 
 /// First non-comment, non-`role=model` model id in a combo file.
 fn first_model_line(raw: &str) -> Option<String> {
-    raw.lines()
-        .map(|line| line.split('#').next().unwrap_or("").trim())
-        .find(|line| !line.is_empty() && !line.contains('='))
-        .map(str::to_string)
+    // ADR-378: the one strict combo parser; a whitespace-
+    // bearing line is not a model id and an invalid file
+    // contributes nothing instead of its first readable line.
+    va_core::router::parse_combo(raw)
+        .ok()
+        .and_then(|(combo, _locks)| combo.into_iter().next())
 }
 
 /// Resolve a short (4-hex) or full 64-bit hash against a file on disk.

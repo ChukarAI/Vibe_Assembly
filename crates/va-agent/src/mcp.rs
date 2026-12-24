@@ -2825,12 +2825,26 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 available_model_pool(root.unwrap_or(start))
             };
             if models.is_empty() {
-                return Err(
-                    json!({"code": -32000, "message": "No models available - Vibe Router is offline, .ai/model_combo.txt is missing, and no Vibe Local node answered"}),
-                );
+                // ADR-378: an invalid combo names itself here
+                // instead of reading as a missing file.
+                let message = if source.starts_with("invalid ") {
+                    format!("No models available - {source}; fix the combo file (one model id per line, locks are `mode=model`) or start Vibe Router")
+                } else {
+                    "No models available - Vibe Router is offline, .ai/model_combo.txt is missing, and no Vibe Local node answered".to_string()
+                };
+                return Err(json!({"code": -32000, "message": message}));
             }
 
             let assignments = auto_combo(&models, 0.5);
+            if assignments.is_empty() {
+                // ADR-378: every stated id was unusable (blank,
+                // whitespace-bearing, control, oversize); an
+                // empty assignment map at success would read as
+                // an allocation.
+                return Err(
+                    json!({"code": -32000, "message": "No usable model id in the stated models - a model id is one token with no whitespace; pass real model ids from the Router catalogue"}),
+                );
+            }
             let mut out_map = serde_json::Map::new();
             for a in assignments {
                 out_map.insert(

@@ -444,9 +444,10 @@ pub struct Assignment {
 /// Each model is used at most once; a second pass reuses the best remaining
 /// model for any role left unfilled, so the result always covers every role.
 pub fn auto_combo(models: &[String], baseline: f32) -> Vec<Assignment> {
-    // Blank, control-character, oversize, and duplicate ids from a
-    // hostile catalogue are not models: they never fill a role,
-    // and a duplicate never counts as a distinct model.
+    // Blank, whitespace-bearing (ADR-378), control-character,
+    // oversize, and duplicate ids from a hostile catalogue are
+    // not models: they never fill a role, and a duplicate
+    // never counts as a distinct model.
     let mut seen: Vec<&str> = Vec::new();
     let fitness: Vec<Fitness> = models
         .iter()
@@ -454,7 +455,7 @@ pub fn auto_combo(models: &[String], baseline: f32) -> Vec<Assignment> {
             let id = m.trim();
             !id.is_empty()
                 && id.len() <= 512
-                && !id.chars().any(char::is_control)
+                && !id.chars().any(|c| c.is_control() || c.is_whitespace())
                 && !seen.contains(&id)
                 && {
                     seen.push(id);
@@ -652,6 +653,9 @@ mod tests {
 
     #[test]
     fn auto_combo_covers_every_role_exactly_once() {
+        // ADR-378: a whitespace-bearing id is not a model and
+        // never fills a role.
+        assert!(auto_combo(&["hello world".to_string()], 0.5).is_empty());
         let models = vec![
             "gemini-2.0-flash".to_string(),
             "deepseek-r1".to_string(),

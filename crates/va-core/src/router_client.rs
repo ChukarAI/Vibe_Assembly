@@ -3705,22 +3705,27 @@ pub fn available_model_pool(root: &Path) -> (Vec<String>, String) {
     } else {
         let mut models: Vec<String> = Vec::new();
         let mut source = String::new();
-        if let Ok(Some(text)) =
-            crate::router::read_ai_text(root, "model_combo.txt", crate::router::MAX_COMBO_BYTES)
-        {
-            for line in text.lines() {
-                let l = line.trim();
-                if l.is_empty() || l.starts_with('#') {
-                    continue;
+        // ADR-378: the one strict combo parser, never a loose
+        // re-parse: this twin used to hand the allocator ids
+        // the strict parser refuses (whitespace-bearing lines,
+        // duplicates, entries past the cap) and silently skip
+        // invalid locks. An invalid file contributes nothing
+        // and the source names it.
+        match crate::router::read_ai_text(root, "model_combo.txt", crate::router::MAX_COMBO_BYTES) {
+            Ok(Some(text)) => match crate::router::parse_combo(&text) {
+                Ok((combo, _locks)) => {
+                    models = combo;
+                    if !models.is_empty() {
+                        source = ".ai/model_combo.txt".to_string();
+                    }
                 }
-                let clean = l.split('#').next().unwrap_or(l).trim();
-                if clean.is_empty() || clean.contains('=') {
-                    continue;
+                Err(reason) => {
+                    source = format!("invalid .ai/model_combo.txt: {reason}");
                 }
-                models.push(clean.to_string());
-            }
-            if !models.is_empty() {
-                source = ".ai/model_combo.txt".to_string();
+            },
+            Ok(None) => {}
+            Err(reason) => {
+                source = format!("invalid .ai/model_combo.txt: {reason}");
             }
         }
         (models, source)
@@ -6019,6 +6024,19 @@ mod tests {
                 .all(|m| !m.contains("fallback") && !m.contains("default-")),
             "pool must never invent ids: {models:?}"
         );
+
+        // ADR-378: an invalid combo (a whitespace-bearing id)
+        // contributes nothing and the source names it, instead
+        // of the pool re-parsing loosely and handing the
+        // allocator a model named "boss: some-model".
+        std::fs::write(
+            dir.join(".ai").join("model_combo.txt"),
+            "real-one\nboss: some-model\n",
+        )
+        .unwrap();
+        let (models, source) = available_model_pool(&dir);
+        assert!(models.is_empty(), "{models:?}");
+        assert!(source.contains("invalid .ai/model_combo.txt"), "{source}");
 
         // Empty combo, no Router: the pool is empty, honestly.
         let bare = std::env::temp_dir().join(format!("va-pool-test-bare-{}", std::process::id()));
