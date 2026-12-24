@@ -181,9 +181,9 @@ enum GraphAction {
 
 #[derive(Subcommand)]
 enum ChatAction {
-    /// List persisted conversations (.ai/chats/), newest first
+    /// List persisted conversations (.ai/chats/), newest first; a conversation file that cannot be read is stated, never dropped
     List {
-        /// Emit machine-readable JSON
+        /// Emit machine-readable JSON (a bare array when every file reads, or an object stating conversations and errors beside unreadable files)
         #[arg(long)]
         json: bool,
     },
@@ -3536,18 +3536,44 @@ fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitC
                         })
                     })
                     .collect();
-                match serde_json::to_string_pretty(&rows) {
+                // ADR-393: a corrupt conversation used to
+                // vanish from this document. The errors rode
+                // only on stderr beside exit 1, so stdout read
+                // as a fresh registry, while the MCP chat list
+                // states its errors in the document. Clean
+                // registries keep the bare array; beside
+                // unreadable files the document states the
+                // readable rows and the errors under the MCP
+                // field names.
+                let document = if list.errors.is_empty() {
+                    serde_json::Value::Array(rows)
+                } else {
+                    serde_json::json!({
+                        "conversations": rows,
+                        "errors": list.errors,
+                    })
+                };
+                match serde_json::to_string_pretty(&document) {
                     Ok(text) => println!("{text}"),
                     Err(e) => {
                         eprintln!("❌ Serialization error: {e}");
                         return ExitCode::from(1);
                     }
                 }
-            } else if list.conversations.is_empty() {
+            } else if list.conversations.is_empty() && list.errors.is_empty() {
                 println!("No persisted conversations yet (.ai/chats/). Start one with `chat`.");
             } else {
                 for conversation in &list.conversations {
                     println!("{}", conversation.summary_line());
+                }
+                if !list.errors.is_empty() {
+                    // ADR-393: never claim an empty registry
+                    // beside a file that could not be read;
+                    // the stderr warnings name each one.
+                    println!(
+                        "{} conversation file(s) in .ai/chats/ could not be read (named above).",
+                        list.errors.len()
+                    );
                 }
             }
             // Corrupt files are reported, not hidden: a

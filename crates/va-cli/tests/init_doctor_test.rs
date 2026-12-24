@@ -2321,3 +2321,81 @@ fn graph_resolved_json_states_the_resolved_outcome() {
     assert_eq!(doc["found"], false, "{stdout}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn chat_list_states_unreadable_conversations() {
+    // ADR-393: a corrupt conversation vanished from the CLI
+    // chat list document. The MCP chat list states its errors
+    // in the document and the CLI exits 1 with the error on
+    // stderr, but `chat list --json` printed a bare empty
+    // array indistinguishable from a fresh workspace to a
+    // caller capturing stdout, and the human shape claimed
+    // no persisted conversations yet beside the corrupt file.
+    let base = std::env::temp_dir().join(format!("va-chat-list-unreadable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    // Clean registry: the bare array, unchanged.
+    let (code, stdout, stderr) = run_cli_full(&base, &["chat", "list", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(stdout.trim(), "[]", "{stdout}");
+    // One readable conversation beside one corrupt file.
+    let chats = base.join(".ai").join("chats");
+    std::fs::create_dir_all(&chats).unwrap();
+    std::fs::write(
+        chats.join("chat-good.jsonl"),
+        "{\"type\":\"conversation\",\"id\":\"chat-good\",\"title\":\"Good\",\"created_ms\":1}\n",
+    )
+    .unwrap();
+    std::fs::write(chats.join("chat-bad.jsonl"), "not json at all\n").unwrap();
+    // JSON states the omission beside the readable row, and
+    // the exit code still binds the failure.
+    let (code, stdout, stderr) = run_cli_full(&base, &["chat", "list", "--json"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let rows = doc["conversations"]
+        .as_array()
+        .expect("conversations stated beside errors");
+    assert_eq!(rows.len(), 1, "{stdout}");
+    assert_eq!(rows[0]["id"], "chat-good", "{stdout}");
+    let errors = doc["errors"].as_array().expect("errors stated");
+    assert_eq!(errors.len(), 1, "{stdout}");
+    assert!(
+        errors[0]
+            .as_str()
+            .is_some_and(|error| error.contains("chat-bad.jsonl")),
+        "error names the file: {stdout}"
+    );
+    // The global --json position states it too.
+    let (code, stdout, _) = run_cli_full(&base, &["--json", "chat", "list"]);
+    assert_eq!(code, 1, "{stdout}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["errors"].as_array().map(|errors| errors.len()), Some(1));
+    // The human shape names the omission instead of claiming
+    // an empty registry, and still lists the readable row.
+    let (code, stdout, stderr) = run_cli_full(&base, &["chat", "list"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("chat-good"), "{stdout}");
+    assert!(
+        !stdout.contains("No persisted conversations yet"),
+        "human list must not claim an empty registry: {stdout}"
+    );
+    assert!(
+        stdout.contains("could not be read"),
+        "human list states the omission: {stdout}"
+    );
+    // Corrupt only: still no empty-registry claim.
+    std::fs::remove_file(chats.join("chat-good.jsonl")).unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["chat", "list"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(
+        !stdout.contains("No persisted conversations yet"),
+        "human list must not claim an empty registry: {stdout}"
+    );
+    assert!(
+        stdout.contains("could not be read"),
+        "human list states the omission: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
