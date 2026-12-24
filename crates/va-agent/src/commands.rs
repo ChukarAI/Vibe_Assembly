@@ -3673,7 +3673,7 @@ pub fn runs_list_next_action(
         return (
             "inspect_run",
             format!(
-                "{unreadable} run record(s) could not be read and are stated in unreadable_runs; `vibe-assembly-agent status <run-id> --json` names the refusal for each: fix the record or move it aside, then list again"
+                "{unreadable} run record(s) could not be read and are stated in unreadable_runs with the refusal for each (a misplaced record file names the path that cannot bind): fix the record or move it aside, then list again"
             ),
         );
     }

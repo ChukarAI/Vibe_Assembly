@@ -89,7 +89,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::agent_runs::{
-    list_run_ids, load_record, now_ms, record_path, run_registry_error, save_record,
+    list_run_ids, load_record, misplaced_run_registry_files, now_ms, record_path,
+    run_registry_error, runs_dir, save_record,
     validate_new_run_records_fit_registry_cap, validate_record_shape, RunRecord,
     RUN_REGISTRY_MAX_ENTRIES_SCANNED,
 };
@@ -753,6 +754,24 @@ pub fn export_bundle(
             format!(
                 "run registry cannot be exported: {error}. \
                  Fix or remove it before exporting"
+            ),
+        ));
+    }
+    // ADR-411: a stated record file that cannot bind where
+    // it sits exports zero of itself only by hiding it;
+    // refuse like a misplaced conversation, naming the
+    // stated path, before any bundle exists.
+    let misplaced = misplaced_run_registry_files(root);
+    if let Some(first) = misplaced.first() {
+        return Err(SyncError::new(
+            "corrupt_workspace",
+            format!(
+                "{} misplaced run registry file(s) under {}; first: `{first}` \
+                 cannot bind: run records live directly in .ai/agent_runs/ as \
+                 `<id>.json`. Fix or remove it before exporting - an incomplete \
+                 bundle is never produced silently",
+                misplaced.len(),
+                runs_dir(root).display()
             ),
         ));
     }

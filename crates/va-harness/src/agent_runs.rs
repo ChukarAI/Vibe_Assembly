@@ -1376,6 +1376,160 @@ pub fn run_registry_error(root: &Path) -> Option<String> {
     }
 }
 
+/// Whether a name in the run registry binds where it sits
+/// (ADR-411). Directly in `.ai/agent_runs/` a regular
+/// `<id>.json` record binds, beside the registry's own
+/// `gate-baseline.json` and `graph-cache.json` caches and a
+/// `<plan-id>.plan.json` plan; directly in `snapshots/` a
+/// regular `<id>.json` before-image binds. Every other
+/// `.json`-shaped name states a record no listing binds: a
+/// case-variant or backup suffix, an id no caller may
+/// address, or a record one folder down. An unrelated stray
+/// (events, session, cancel, lock, notes) states no record.
+fn run_record_name_binds(name: &str, top_level: bool, in_snapshots: bool) -> bool {
+    let Some(stem) = name.strip_suffix(".json") else {
+        return false;
+    };
+    if in_snapshots {
+        return valid_run_id(stem);
+    }
+    if !top_level {
+        return false;
+    }
+    valid_run_id(stem)
+        || matches!(stem, "gate-baseline" | "graph-cache")
+        || stem
+            .strip_suffix(".plan")
+            .is_some_and(valid_run_id)
+}
+
+fn run_record_file_cannot_bind(name: &str, top_level: bool, in_snapshots: bool) -> bool {
+    if run_record_name_binds(name, top_level, in_snapshots) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".json") || lower.contains(".json.")
+}
+
+/// Stated run-registry files that cannot bind where they sit
+/// (ADR-411), as paths relative to `.ai/agent_runs/`, sorted.
+/// The scan covers the whole registry (bounded at the
+/// registry entry cap and 8 folders deep, symlinked folders
+/// stated rather than followed, an unreadable folder stated
+/// instead of reading as empty), because listing judged only
+/// top-level regular `<id>.json` files and filtered every
+/// other entry out before any error could name it: a record
+/// one folder down, under a case-variant or backup suffix,
+/// under an unaddressable id, or wearing a folder or symlink
+/// shape read as a smaller or empty registry on the runs
+/// list, the savings meter, and a sync bundle alike. A
+/// missing registry states nothing; a registry directory
+/// that cannot be listed is `run_registry_error`'s shape,
+/// stated there, not repeated here.
+pub fn misplaced_run_registry_files(root: &Path) -> Vec<String> {
+    if refuse_symlinked_registry_dirs(root, None).is_err() {
+        return Vec::new();
+    }
+    const REGISTRY_MAX_DEPTH: usize = 8;
+    let dir = runs_dir(root);
+    let mut misplaced: Vec<String> = Vec::new();
+    let mut scanned = 0usize;
+    // (directory, its path relative to the registry, depth)
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(dir.clone(), String::new(), 0)];
+    'scan: while let Some((current, rel_dir, depth)) = stack.pop() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(e) if depth == 0 && e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) if depth == 0 => {
+                // The registry-level refusal is stated by
+                // run_registry_error beside this scan.
+                let _ = e;
+                break;
+            }
+            Err(e) => {
+                let _ = e;
+                misplaced.push(rel_dir);
+                continue;
+            }
+        };
+        for entry in entries {
+            scanned += 1;
+            if scanned > RUN_REGISTRY_MAX_ENTRIES_SCANNED {
+                misplaced.push(format!(
+                    "(registry holds more than {RUN_REGISTRY_MAX_ENTRIES_SCANNED} entries)"
+                ));
+                break 'scan;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    misplaced.push(if rel_dir.is_empty() {
+                        "(unreadable registry entry)".to_string()
+                    } else {
+                        rel_dir.clone()
+                    });
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => {
+                    misplaced.push(rel);
+                    continue;
+                }
+            };
+            let top_level = depth == 0;
+            let in_snapshots = rel_dir == "snapshots";
+            if file_type.is_dir() {
+                if run_record_name_binds(&name, top_level, in_snapshots)
+                    || run_record_file_cannot_bind(&name, top_level, in_snapshots)
+                {
+                    // A folder named like a record file states
+                    // a record no listing binds.
+                    misplaced.push(rel);
+                } else if depth >= REGISTRY_MAX_DEPTH {
+                    misplaced.push(rel);
+                } else {
+                    stack.push((entry.path(), rel, depth + 1));
+                }
+                continue;
+            }
+            if file_type.is_symlink() && entry.path().is_dir() {
+                // A linked folder could hide stated records
+                // this scan must never follow outside the
+                // workspace.
+                misplaced.push(rel);
+                continue;
+            }
+            if top_level && name == "snapshots" {
+                // The before-image store is a folder; a plain
+                // file or link wearing its name binds no
+                // snapshot and blocks every later one.
+                misplaced.push(rel);
+            } else if run_record_name_binds(&name, top_level, in_snapshots) {
+                if !file_type.is_file() {
+                    // A symlink, FIFO, or device wearing a
+                    // record name binds nothing: the loader
+                    // refuses it by id, and listing must not
+                    // drop it by shape first.
+                    misplaced.push(rel);
+                }
+            } else if run_record_file_cannot_bind(&name, top_level, in_snapshots) {
+                misplaced.push(rel);
+            }
+        }
+    }
+    misplaced.sort();
+    misplaced.dedup();
+    misplaced
+}
+
 /// One registry scan (ADR-391, ADR-395): the readable
 /// records, the listed records the loader refused, and the
 /// registry-level refusal when the directory itself cannot
@@ -1408,6 +1562,25 @@ pub fn scan_run_records(root: &Path) -> RunRegistryScan {
             }),
         }
     }
+    // ADR-411: a stated record file that cannot bind where
+    // it sits rides the same unreadable shape, so the CLI
+    // list, the MCP list, the list next_action, and the
+    // savings meter state it instead of reading as a smaller
+    // or empty registry.
+    for rel in misplaced_run_registry_files(root) {
+        scan.unreadable.push(UnreadableRunRecord {
+            message: format!(
+                "run registry file `{rel}` in {} cannot bind: run records live \
+                 directly in .ai/agent_runs/ as `<id>.json`; rename or move it \
+                 there, or remove it",
+                runs_dir(root).display()
+            ),
+            run_id: rel,
+            code: "run_record_misplaced".to_string(),
+        });
+    }
+    scan.unreadable
+        .sort_by(|a, b| a.run_id.cmp(&b.run_id).then_with(|| a.code.cmp(&b.code)));
     scan
 }
 
@@ -5820,6 +5993,97 @@ mod tests {
             meter.label().contains("not a directory"),
             "{}",
             meter.label()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn misplaced_run_record_files_are_stated_never_dropped() {
+        // ADR-411: ADR-391 stated a listed record the loader
+        // refuses and ADR-395 stated a registry directory that
+        // cannot be listed, but listing judged only top-level
+        // regular `<id>.json` files and filtered every other
+        // entry out before any error could name it, so a record
+        // stated one folder down, with a case-variant or backup
+        // suffix, under an id no caller may address, or as a
+        // folder or symlink wearing a record name never entered
+        // the runs list, the savings meter, or a sync bundle,
+        // and each surface read as a smaller or empty registry
+        // at success. The chats registry closed the same shape
+        // in ADR-408.
+        let root = temp_root("misplaced-records");
+        let dir = runs_dir(&root);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("snapshots")).unwrap();
+        std::fs::create_dir_all(dir.join("folder.json")).unwrap();
+        save_record(&root, &RunRecord::new("run-good", "task", "code")).unwrap();
+        for rel in [
+            "sub/nested.json",
+            "run-upper.JSON",
+            "run-backup.json.bak",
+            "my.run.json",
+            "snapshots/run-good.json",
+            "gate-baseline.json",
+            "graph-cache.json",
+            "run-good.plan.json",
+            "run-good.events.jsonl",
+            "run-good.session.jsonl",
+            "run-good.cancel",
+            ".lock",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.join(rel), "{}\n").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        let scan = scan_run_records(&root);
+        assert_eq!(scan.records.len(), 1, "the readable record still binds");
+        assert_eq!(scan.records[0].run_id, "run-good");
+        assert!(scan.registry_error.is_none(), "{:?}", scan.registry_error);
+        let misplaced: Vec<&str> = scan
+            .unreadable
+            .iter()
+            .map(|record| record.run_id.as_str())
+            .collect();
+        assert_eq!(
+            misplaced,
+            vec![
+                "folder.json",
+                "my.run.json",
+                "run-backup.json.bak",
+                "run-upper.JSON",
+                "sub/nested.json",
+            ],
+            "every stated record that cannot bind is named, and the              caches, plan, events, session, cancel marker, lock,              snapshot, stray, and empty folder state no record"
+        );
+        for record in &scan.unreadable {
+            assert_eq!(record.code, "run_record_misplaced");
+            assert!(
+                record.message.contains("cannot bind"),
+                "{}",
+                record.message
+            );
+            assert!(
+                record.message.contains(".ai/agent_runs/"),
+                "{}",
+                record.message
+            );
+        }
+        // The savings meter excludes them by count, never by
+        // silence.
+        let meter = savings_meter(&root, None, now_ms());
+        assert_eq!(meter.excluded_unreadable_records, 5);
+        // The before-image store wearing a plain-file shape
+        // states itself the same way.
+        std::fs::remove_dir_all(dir.join("snapshots")).unwrap();
+        std::fs::write(dir.join("snapshots"), "not a folder\n").unwrap();
+        let scan = scan_run_records(&root);
+        assert!(
+            scan.unreadable
+                .iter()
+                .any(|record| record.run_id == "snapshots"
+                    && record.code == "run_record_misplaced"),
+            "{:?}",
+            scan.unreadable
         );
         let _ = std::fs::remove_dir_all(&root);
     }
