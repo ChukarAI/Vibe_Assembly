@@ -25,8 +25,10 @@
 //! frontmatter, an unknown frontmatter key, an over-long
 //! description, an over-large body, a non-slug name, or two
 //! workspace files claiming one name refuse the catalog naming
-//! the file — a broken recipe is an operator error to fix, not
-//! text to silently skip or truncate into the prompt.
+//! the file, and a stated recipe file that cannot bind where
+//! it sits refuses the same way (ADR-410): a broken or
+//! misplaced recipe is an operator error to fix, not text to
+//! silently skip or truncate into the prompt.
 
 use std::path::{Path, PathBuf};
 
@@ -97,7 +99,7 @@ pub(crate) fn prompt_text_spoof(ch: char) -> bool {
 /// or a plain file is stated state that cannot bind, never
 /// an empty registry: reading it as absent would drop the
 /// guidance the operator placed there without a word
-/// (ADR-409).
+/// (ADR-409/410).
 pub(crate) fn stated_markdown_dir(
     repo_root: &Path,
     leaf: &str,
@@ -154,7 +156,7 @@ fn markdown_cannot_bind(name: &str, top_level: bool) -> bool {
 /// Scan one stated markdown registry directory whole and
 /// return its top-level exact `.md` files, refusing any
 /// stated markdown that cannot bind where it sits
-/// (ADR-409). The scan is bounded like the other registry
+/// (ADR-409/410). The scan is bounded like the other registry
 /// scans: a dedicated directory holding more entries than
 /// this, or nested deeper than this, is not state this
 /// loader can judge whole. Symlinked folders are refused
@@ -371,7 +373,13 @@ fn is_recipe_name(name: &str) -> bool {
 /// `.ai/recipes/*.md` (workspace shadows built-in by name),
 /// sorted by name. A missing recipes directory is the built-ins
 /// alone; a present-but-malformed recipe refuses the whole
-/// catalog naming the file. The rendered catalog must fit
+/// catalog naming the file. A stated recipe that cannot bind
+/// where it sits (nested, a case-variant or long markdown
+/// suffix, a backup suffix, a folder named like a recipe file,
+/// or `.ai/recipes` itself as a plain file) refuses the same
+/// way instead of reading as the built-ins alone (ADR-410);
+/// an unrelated non-markdown stray and an empty folder state
+/// no recipe. The rendered catalog must fit
 /// [`RECIPE_CATALOG_MAX_BYTES`].
 pub fn discover_recipes(repo_root: &Path) -> Result<Vec<Recipe>, String> {
     let mut recipes: Vec<Recipe> = Vec::new();
@@ -380,31 +388,12 @@ pub fn discover_recipes(repo_root: &Path) -> Result<Vec<Recipe>, String> {
         debug_assert_eq!(recipe.name, *name);
         recipes.push(recipe);
     }
-    let dir = repo_root.join(".ai").join("recipes");
-    if dir.is_dir() {
-        // A symlinked .ai or recipes dir would read recipe text
-        // from outside the workspace into the Boss prompt.
-        for part in [repo_root.join(".ai"), dir.clone()] {
-            if std::fs::symlink_metadata(&part)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                return Err(format!(
-                    "{} is a symlink; recipes must live inside the workspace - replace it with a real directory",
-                    part.display()
-                ));
-            }
-        }
-        let mut files: Vec<std::path::PathBuf> = Vec::new();
-        let entries =
-            std::fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "md") {
-                files.push(path);
-            }
-        }
+    // A symlinked .ai or recipes dir would read recipe text
+    // from outside the workspace into the Boss prompt, and a
+    // plain file at either path is stated state that cannot
+    // bind.
+    if let Some(dir) = stated_markdown_dir(repo_root, "recipes", "recipe")? {
+        let mut files = scan_stated_markdown_dir(&dir, "recipe")?;
         files.sort();
         if files.len() > RECIPE_MAX_FILES {
             return Err(format!(
@@ -717,6 +706,70 @@ mod tests {
         }
         let err = discover_recipes(&root).unwrap_err();
         assert!(err.contains("recipe files"), "error: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn misplaced_recipe_files_refuse_instead_of_builtins_only() {
+        // ADR-410: discovery judged only top-level exact
+        // `.md` files, so a stated workspace recipe one
+        // folder down, with a case-variant or long markdown
+        // suffix, or under a backup suffix never entered
+        // the catalog and no surface said so; the Boss
+        // planned from the built-ins alone. A `.ai/recipes`
+        // that is a plain file read as built-ins only the
+        // same way.
+        let valid = "---\nname: custom-recipe\ndescription: A custom one.\n---\nCustom body.\n";
+        let root = temp_root("misplaced-survivors");
+        let dir = root.join(".ai/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("custom.md"), valid).unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a recipe\n").unwrap();
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        let recipes = discover_recipes(&root).expect("stated recipe binds beside a stray");
+        assert_eq!(recipes.len(), 5);
+        let _ = std::fs::remove_dir_all(&root);
+
+        for (tag, rel) in [
+            ("nested", "sub/nested.md"),
+            ("deep", "sub/deep/long.markdown"),
+            ("upper", "UPPER.MD"),
+            ("long", "long.markdown"),
+            ("backup", "custom.md.bak"),
+        ] {
+            let root = temp_root(tag);
+            let dir = root.join(".ai/recipes");
+            let stated = dir.join(rel);
+            std::fs::create_dir_all(stated.parent().unwrap()).unwrap();
+            std::fs::write(&stated, valid).unwrap();
+            let err = discover_recipes(&root).unwrap_err();
+            assert!(
+                err.contains(rel) && err.contains("cannot bind"),
+                "{rel} must refuse naming itself: {err}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // A folder named like a recipe file states a recipe
+        // that cannot bind where it sits.
+        let root = temp_root("folder");
+        std::fs::create_dir_all(root.join(".ai/recipes/folder.md")).unwrap();
+        let err = discover_recipes(&root).unwrap_err();
+        assert!(
+            err.contains("folder.md") && err.contains("cannot bind"),
+            "folder.md must refuse naming itself: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // `.ai/recipes` as a plain file is stated recipe
+        // state that cannot bind, not the built-ins alone.
+        let root = temp_root("plain-file");
+        std::fs::write(root.join(".ai/recipes"), valid).unwrap();
+        let err = discover_recipes(&root).unwrap_err();
+        assert!(
+            err.contains("not a directory"),
+            "plain-file recipes path must refuse: {err}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
