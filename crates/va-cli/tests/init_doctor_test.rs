@@ -1653,3 +1653,104 @@ fn init_next_command_binds_the_stated_root() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn doctor_fails_stated_model_config_that_cannot_bind() {
+    // Wave 294 hostile hunt: doctor judged the ticket contract
+    // and stated environment values, but never the stated model
+    // configuration files a run binds. Measured on the shipped
+    // binary: a garbage .ai/agent_roles.json, a YAML-style
+    // `boss: some-model` combo line, and a garbage
+    // .ai/model_knowledge.json each left the human doctor at
+    // "Workspace files are healthy" exit 0, and the agent
+    // doctor passed the combo and knowledge shapes beside its
+    // role-map check, while `models` and `agent roles` refused
+    // the same files. A stated file that cannot bind must fail
+    // doctor by name on both surfaces; an absent file keeps the
+    // default pass.
+    let base = std::env::temp_dir().join(format!("va-doctor-model-config-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let ai = base.join(".ai");
+    let seeded_combo = std::fs::read_to_string(ai.join("model_combo.txt")).unwrap();
+    let seeded_knowledge = std::fs::read_to_string(ai.join("model_knowledge.json")).unwrap();
+
+    // Survivor: the seeded workspace passes both doctors on
+    // every model-config check.
+    let (code, stdout, _) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+    let (_, stdout, _) = run_cli_full(&base, &["agent", "doctor", "--json"]);
+    for check in ["model_combo_valid", "model_knowledge_valid"] {
+        assert!(
+            stdout.contains(&format!("\"name\":\"{check}\",\"status\":\"pass\"")),
+            "{check}: {stdout}"
+        );
+    }
+
+    // Each stated file broken in turn fails the human doctor
+    // with exactly one failure naming the file, and the agent
+    // doctor fails its matching check.
+    for (file, body, human_name, agent_check) in [
+        (
+            "agent_roles.json",
+            "not json",
+            ".ai/agent_roles.json valid",
+            "role_map_valid",
+        ),
+        (
+            "model_combo.txt",
+            "boss: some-model\n",
+            ".ai/model_combo.txt valid",
+            "model_combo_valid",
+        ),
+        (
+            "model_combo.txt",
+            "# only a comment\n",
+            ".ai/model_combo.txt valid",
+            "model_combo_valid",
+        ),
+        (
+            "model_knowledge.json",
+            "garbage",
+            ".ai/model_knowledge.json valid",
+            "model_knowledge_valid",
+        ),
+    ] {
+        std::fs::write(ai.join(file), body).unwrap();
+        let (code, stdout, stderr) = run_cli_full(&base, &["doctor", "--json"]);
+        assert_eq!(code, 2, "{file}: {stdout} {stderr}");
+        assert!(stdout.contains("\"failures\": 1"), "{file}: {stdout}");
+        assert!(
+            stdout.contains(&format!("\"name\": \"{human_name}\"")),
+            "{file}: {stdout}"
+        );
+        let (_, stdout, _) = run_cli_full(&base, &["agent", "doctor", "--json"]);
+        assert!(
+            stdout.contains(&format!("\"name\":\"{agent_check}\",\"status\":\"fail\"")),
+            "{file}: {stdout}"
+        );
+        std::fs::write(ai.join("model_combo.txt"), &seeded_combo).unwrap();
+        std::fs::write(ai.join("model_knowledge.json"), &seeded_knowledge).unwrap();
+        let _ = std::fs::remove_file(ai.join("agent_roles.json"));
+    }
+
+    // Absent stated files keep the default pass on both
+    // surfaces: absence is not a stated mistake.
+    std::fs::remove_file(ai.join("model_combo.txt")).unwrap();
+    std::fs::remove_file(ai.join("model_knowledge.json")).unwrap();
+    let (code, stdout, _) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+    let (_, stdout, _) = run_cli_full(&base, &["agent", "doctor", "--json"]);
+    for check in ["model_combo_valid", "model_knowledge_valid"] {
+        assert!(
+            stdout.contains(&format!("\"name\":\"{check}\",\"status\":\"pass\"")),
+            "{check}: {stdout}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

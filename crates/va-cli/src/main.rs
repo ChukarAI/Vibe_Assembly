@@ -2061,6 +2061,41 @@ fn run_doctor(
         )),
     }
 
+    // Stated model configuration binds (ADR-379): the role
+    // map, combo, and knowledge table a run binds are judged
+    // by their strict loaders. The human doctor passed all
+    // three broken shapes as "Workspace files are healthy"
+    // while `models` and `agent roles` refused the same
+    // files; an absent file keeps the default pass.
+    match va_core::agent_roles::load_agent_roles(root) {
+        Ok(Some(roles)) => checks.push((
+            true,
+            ".ai/agent_roles.json valid".to_string(),
+            format!("parses ({} role(s) mapped)", roles.roles.len()),
+        )),
+        Ok(None) => checks.push((
+            true,
+            ".ai/agent_roles.json valid".to_string(),
+            "absent; defaults apply".to_string(),
+        )),
+        Err(e) => checks.push((
+            false,
+            ".ai/agent_roles.json valid".to_string(),
+            format!("{e}; edit .ai/agent_roles.json or delete it to use defaults"),
+        )),
+    }
+    for check in va_core::router::model_file_checks(root) {
+        checks.push((
+            check.ok,
+            format!(".ai/{} valid", check.file),
+            if check.ok {
+                check.detail
+            } else {
+                format!("{}; {}", check.detail, check.fix)
+            },
+        ));
+    }
+
     if json {
         // ADR-163: same checks, machine-readable, exit code unchanged.
         let failures = checks.iter().filter(|(ok, _, _)| !ok).count();

@@ -666,6 +666,105 @@ pub fn parse_combo(text: &str) -> Result<(Vec<String>, BTreeMap<String, String>)
     Ok((combo, locks))
 }
 
+/// One stated model-configuration file judged for doctor
+/// (ADR-379): the check name the agent doctor reports, the
+/// file under `.ai/`, whether the stated file binds, the
+/// detail naming the verdict, and the fix when it does not.
+pub struct ModelFileCheck {
+    pub name: &'static str,
+    pub file: &'static str,
+    pub ok: bool,
+    pub detail: String,
+    pub fix: &'static str,
+}
+
+/// Judge the stated offline model files a run binds:
+/// `.ai/model_combo.txt` through the strict combo parser and
+/// `.ai/model_knowledge.json` through the validated knowledge
+/// loader. Doctor never judged either (ADR-379): a YAML-style
+/// combo line or a garbage knowledge table left both doctors
+/// passing a workspace `models` then refused. An absent file
+/// is the default pass (the Router assignment decides); a
+/// stated file that cannot bind, or a combo stating no model
+/// at all, fails by name.
+pub fn model_file_checks(root: &Path) -> Vec<ModelFileCheck> {
+    let combo = match read_ai_text(root, "model_combo.txt", MAX_COMBO_BYTES) {
+        Ok(None) => ModelFileCheck {
+            name: "model_combo_valid",
+            file: "model_combo.txt",
+            ok: true,
+            detail: "no .ai/model_combo.txt; the Router assignment decides".to_string(),
+            fix: "",
+        },
+        Ok(Some(text)) => match parse_combo(&text) {
+            Ok((models, locks)) if models.is_empty() && locks.is_empty() => ModelFileCheck {
+                name: "model_combo_valid",
+                file: "model_combo.txt",
+                ok: false,
+                detail: ".ai/model_combo.txt states no model id or lock; the offline pool is empty"
+                    .to_string(),
+                fix: "add one model id per line (locks are `mode=model`), or delete .ai/model_combo.txt to use the Router assignment alone",
+            },
+            Ok((models, locks)) => ModelFileCheck {
+                name: "model_combo_valid",
+                file: "model_combo.txt",
+                ok: true,
+                detail: format!(
+                    ".ai/model_combo.txt parses ({} model(s), {} lock(s))",
+                    models.len(),
+                    locks.len()
+                ),
+                fix: "",
+            },
+            Err(reason) => ModelFileCheck {
+                name: "model_combo_valid",
+                file: "model_combo.txt",
+                ok: false,
+                detail: format!(".ai/model_combo.txt does not parse: {reason}"),
+                fix: "fix .ai/model_combo.txt (one model id per line; locks are `mode=model`), or delete it to use the Router assignment alone",
+            },
+        },
+        Err(reason) => ModelFileCheck {
+            name: "model_combo_valid",
+            file: "model_combo.txt",
+            ok: false,
+            detail: format!(".ai/model_combo.txt cannot be read: {reason}"),
+            fix: "replace .ai/model_combo.txt with a regular file, or delete it to use the Router assignment alone",
+        },
+    };
+    let knowledge_path = root.join(".ai").join("model_knowledge.json");
+    let knowledge = if fs::symlink_metadata(&knowledge_path).is_err() {
+        ModelFileCheck {
+            name: "model_knowledge_valid",
+            file: "model_knowledge.json",
+            ok: true,
+            detail: "no .ai/model_knowledge.json; no offline knowledge table".to_string(),
+            fix: "",
+        }
+    } else {
+        match crate::allocator::load_knowledge(root) {
+            Ok(kb) => ModelFileCheck {
+                name: "model_knowledge_valid",
+                file: "model_knowledge.json",
+                ok: true,
+                detail: format!(
+                    ".ai/model_knowledge.json parses ({} model(s) classified)",
+                    kb.models.len()
+                ),
+                fix: "",
+            },
+            Err(reason) => ModelFileCheck {
+                name: "model_knowledge_valid",
+                file: "model_knowledge.json",
+                ok: false,
+                detail: format!(".ai/model_knowledge.json does not bind: {reason}"),
+                fix: "fix .ai/model_knowledge.json, or delete it to drop the offline knowledge table",
+            },
+        }
+    };
+    vec![combo, knowledge]
+}
+
 /// Resolve role allocations, first querying Vibe Router, and gracefully falling
 /// back to .ai/model_knowledge.json and .ai/model_combo.txt on failure.
 /// An invalid combo or knowledge file is named in the source and

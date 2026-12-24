@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1537 tests in the workspace (1535 passing locally; the 2
+**Current status:** 1538 tests in the workspace (1536 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -993,7 +993,10 @@ invented). `runs summary <id>` returns it for the next run to read.
 
 **Doctor.** `vibe-assembly-agent doctor --json` pre-flights the workspace
 with these checks, by exact `name`: `workspace_initialised`,
-`role_map_valid`, `caps_set`, `depth_sane`, `gate_scope` (which
+`role_map_valid`, `model_combo_valid`, `model_knowledge_valid`
+(the stated offline model files judged by their strict loaders;
+absent passes, a stated file that cannot bind fails), `caps_set`,
+`depth_sane`, `gate_scope` (which
 workspace members the canonical gate covers), `gate_toolchain` (the
 gate tools resolve on the gate child's PATH and answer their version
 probe), `router_reachable`, `router_assignment` (assigned
@@ -1116,7 +1119,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1537 tests (1535 passing locally; 2 pre-existing sandbox
+Current workspace: **1538 tests (1536 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

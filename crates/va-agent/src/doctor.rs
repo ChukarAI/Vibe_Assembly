@@ -456,6 +456,26 @@ fn run_doctor_checks_with_assignment(
         }
     };
 
+    // 2b. Stated offline model files bind (ADR-379): the
+    // combo and knowledge table a run resolves through are
+    // judged by their strict loaders, the way the role map
+    // above already was. An absent file passes; a stated file
+    // that cannot bind fails by name instead of leaving
+    // doctor green over a workspace `models` refuses.
+    for check in va_core::router::model_file_checks(root) {
+        let judged = match (check.name, check.ok) {
+            ("model_combo_valid", true) => DoctorCheck::pass("model_combo_valid", check.detail),
+            ("model_combo_valid", false) => {
+                DoctorCheck::fail("model_combo_valid", check.detail, check.fix)
+            }
+            ("model_knowledge_valid", true) => {
+                DoctorCheck::pass("model_knowledge_valid", check.detail)
+            }
+            _ => DoctorCheck::fail("model_knowledge_valid", check.detail, check.fix),
+        };
+        checks.push(judged);
+    }
+
     // 3. Caps set. The default run-wide cap is $1.00; an explicit 0
     // means unlimited spend, which is worth a warning, not silence.
     if roles.limits.max_cost_micros == 0 {
