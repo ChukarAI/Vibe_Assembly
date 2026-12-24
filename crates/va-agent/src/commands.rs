@@ -3691,6 +3691,7 @@ pub fn up_next_action(
     tcp_answering_unusable: bool,
     local_live: bool,
     local_config_invalid: bool,
+    run_config_invalid: bool,
 ) -> (&'static str, &'static str) {
     // ADR-382: a stated VIBE_LOCAL_* value that cannot bind is
     // the first fix, ahead of every endpoint verdict. Both
@@ -3699,7 +3700,18 @@ pub fn up_next_action(
     // and found nothing, and a malformed local port left the
     // next action naming only the Router. The variable itself
     // is named in the vibe_local / lan_discovery detail.
-    if local_config_invalid {
+    // ADR-388: a stated run-environment value that cannot
+    // bind is the first fix, ahead of every endpoint
+    // verdict; execution refuses it by name (ADR-387), so
+    // `up` must not certify readiness over it. The
+    // variable itself is named in the run_environment
+    // detail.
+    if run_config_invalid {
+        (
+            "fix_run_configuration",
+            "a stated run-environment value cannot bind (named in the run_environment detail): fix or unset that variable, then re-run `up`; a run refuses it by name until then",
+        )
+    } else if local_config_invalid {
         (
             "fix_local_configuration",
             "a stated VIBE_LOCAL_* value cannot bind (named in the vibe_local / lan_discovery detail): fix or unset that variable, then re-run `up`; `run --offline-mock` works now with no endpoint",
@@ -3889,11 +3901,17 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         Err(e) => (Vec::new(), Some(e)),
     };
     let local_config_invalid = local_config_error.is_some() || discovery_error.is_some();
+    // ADR-388: judge the stated run environment the same
+    // way, through the one census both doctors use.
+    let run_env_errors = crate::doctor::stated_run_env_errors(true);
+    let run_config_invalid = !run_env_errors.is_empty();
+    let config_invalid = local_config_invalid || run_config_invalid;
     let (next_action, next_action_detail) = up_next_action(
         router_live,
         tcp_unusable,
         local_node.is_some(),
         local_config_invalid,
+        run_config_invalid,
     );
 
     if json {
@@ -3962,11 +3980,20 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
                 "detail": error,
             });
         }
+        // ADR-388: the run-environment verdict rides only
+        // when a stated value cannot bind, the lan_discovery
+        // shape; a clean report keeps its exact payload.
+        if run_config_invalid {
+            payload["run_environment"] = serde_json::json!({
+                "status": "invalid_configuration",
+                "detail": run_env_errors.join("; "),
+            });
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
-        return if local_config_invalid {
+        return if config_invalid {
             ExitCode::from(1)
         } else {
             ExitCode::SUCCESS
@@ -3977,11 +4004,7 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     println!(
         " {}⚡ VIBE ASSEMBLY {}{}  {}·  {}{}",
         style.bold,
-        if local_config_invalid {
-            "NOT READY"
-        } else {
-            "READY"
-        },
+        if config_invalid { "NOT READY" } else { "READY" },
         style.reset,
         style.dim,
         root.display(),
@@ -4066,14 +4089,24 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             style.dim, style.reset, style.yellow, style.reset
         );
     }
-    if !router_live || local_config_invalid {
+    if run_config_invalid {
+        println!(
+            "   {}Run environment:{} {}⚠ configuration invalid: {}{}",
+            style.dim,
+            style.reset,
+            style.yellow,
+            run_env_errors.join("; "),
+            style.reset
+        );
+    }
+    if !router_live || config_invalid {
         println!(
             "   {}Next:{}       {}{}{}",
             style.dim, style.reset, style.yellow, next_action_detail, style.reset
         );
     }
     println!();
-    if local_config_invalid {
+    if config_invalid {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -5172,29 +5205,39 @@ mod tests {
             ),
             "cd \"../c\" && vibe-assembly-agent doctor --json"
         );
-        assert_eq!(up_next_action(true, false, false, false).0, "none_live");
         assert_eq!(
-            up_next_action(false, false, true, false).0,
+            up_next_action(true, false, false, false, false).0,
+            "none_live"
+        );
+        assert_eq!(
+            up_next_action(false, false, true, false, false).0,
             "accept_local_or_start_router"
         );
         // ADR-181: a TCP listener that is not a Router is its own
         // named fix, never none_live.
         assert_eq!(
-            up_next_action(false, true, false, false).0,
+            up_next_action(false, true, false, false, false).0,
             "fix_router_endpoint"
         );
         // ADR-382: a stated local value that cannot bind is the
         // first fix, ahead of a live Router and of every
         // endpoint verdict.
         assert_eq!(
-            up_next_action(true, false, true, true).0,
+            up_next_action(true, false, true, true, false).0,
             "fix_local_configuration"
         );
         assert_eq!(
-            up_next_action(false, true, false, true).0,
+            up_next_action(false, true, false, true, false).0,
             "fix_local_configuration"
         );
-        let (action, detail) = up_next_action(false, false, false, false);
+        // ADR-388: a stated run-environment value that cannot
+        // bind is the first fix, ahead of a live Router and
+        // of the local-configuration verdict.
+        assert_eq!(
+            up_next_action(true, false, true, true, true).0,
+            "fix_run_configuration"
+        );
+        let (action, detail) = up_next_action(false, false, false, false, false);
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
         assert!(detail.contains("only probes"), "{detail}");

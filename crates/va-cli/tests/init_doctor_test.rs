@@ -2164,3 +2164,92 @@ fn stated_run_environment_binds_cli_execution() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn doctors_and_up_judge_stated_run_environment() {
+    // ADR-388: both doctors and `up` certified readiness
+    // over a malformed stated run environment the execution
+    // surfaces refuse (ADR-387): the human doctor reported
+    // failures 0 and `up` ready at exit 0 while
+    // VIBE_ASSEMBLY_EDIT_FORMAT, VIBE_ASSEMBLY_PROFILE, or
+    // VIBE_ROUTER_MODELS_TIMEOUT_MS held a value no run can
+    // bind.
+    let base = std::env::temp_dir().join(format!("va-doctor-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Clean survivors keep their exact shapes.
+    let (code, stdout, stderr) = run_cli_env(&base, &["doctor", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+    assert!(!stdout.contains("stated run environment"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(!stdout.contains("run_environment"), "{stdout}");
+    let (_, stdout, _) = run_cli_env(&base, &["agent", "doctor", "--json"], &[]);
+    assert!(!stdout.contains("stated_run_environment"), "{stdout}");
+
+    for var in [
+        "VIBE_ASSEMBLY_EDIT_FORMAT",
+        "VIBE_ASSEMBLY_PROFILE",
+        "VIBE_ROUTER_MODELS_TIMEOUT_MS",
+    ] {
+        let env = [(var, "bogus")];
+        let (code, stdout, stderr) = run_cli_env(&base, &["doctor", "--json"], &env);
+        assert_eq!(code, 2, "{var}: {stdout} {stderr}");
+        assert!(stdout.contains(var), "{var} named by doctor: {stdout}");
+        assert!(!stdout.contains("\"failures\": 0"), "{var}: {stdout}");
+
+        let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &env);
+        assert_eq!(code, 1, "{var}: {stdout} {stderr}");
+        assert!(stdout.contains(var), "{var} named by up: {stdout}");
+        assert!(
+            stdout.contains("\"next_action\": \"fix_run_configuration\""),
+            "{var}: {stdout}"
+        );
+        assert!(stdout.contains("run_environment"), "{var}: {stdout}");
+
+        let (_, stdout, stderr) = run_cli_env(&base, &["agent", "doctor", "--json"], &env);
+        assert!(
+            stdout.contains(var) || stderr.contains(var),
+            "{var} named by agent doctor: {stdout} {stderr}"
+        );
+    }
+
+    // All three wrong name all three, human shapes included.
+    let all = [
+        ("VIBE_ASSEMBLY_EDIT_FORMAT", "bogus"),
+        ("VIBE_ASSEMBLY_PROFILE", "bogus"),
+        ("VIBE_ROUTER_MODELS_TIMEOUT_MS", "bogus"),
+    ];
+    let (code, stdout, stderr) = run_cli_env(&base, &["doctor"], &all);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    for var in [
+        "VIBE_ASSEMBLY_EDIT_FORMAT",
+        "VIBE_ASSEMBLY_PROFILE",
+        "VIBE_ROUTER_MODELS_TIMEOUT_MS",
+    ] {
+        assert!(stdout.contains(var), "{var}: {stdout}");
+    }
+    let (code, stdout, stderr) = run_cli_env(&base, &["up"], &all);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("NOT READY"), "{stdout}");
+    assert!(stdout.contains("VIBE_ASSEMBLY_EDIT_FORMAT"), "{stdout}");
+
+    // Stated valid values pass exactly as clean.
+    let valid = [
+        ("VIBE_ASSEMBLY_EDIT_FORMAT", "hashline"),
+        ("VIBE_ASSEMBLY_PROFILE", "vps"),
+        ("VIBE_ROUTER_MODELS_TIMEOUT_MS", "5000"),
+    ];
+    let (code, stdout, stderr) = run_cli_env(&base, &["doctor", "--json"], &valid);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &valid);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(!stdout.contains("run_environment"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

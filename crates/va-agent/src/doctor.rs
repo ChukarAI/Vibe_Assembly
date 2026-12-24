@@ -43,6 +43,34 @@ use va_core::wire_contract::{
 use va_harness::baseline::resolve_gate_scope;
 use va_harness::live_planner::completion_failure_is_fallback_eligible;
 
+/// ADR-388: the stated run environment a run binds,
+/// judged where readiness is certified. The execution
+/// surfaces refuse a malformed VIBE_ASSEMBLY_PROFILE,
+/// VIBE_ASSEMBLY_EDIT_FORMAT, or
+/// VIBE_ROUTER_MODELS_TIMEOUT_MS by name (ADR-207/387),
+/// but both doctors and `up` reported healthy over the
+/// same values. Returns one named error per malformed
+/// variable, empty when every stated value binds (absent
+/// and blank count as unset, each resolver's own rule).
+/// The agent doctor passes `include_models_timeout`
+/// false: its router check already fails that variable,
+/// and one verdict per variable is enough.
+pub fn stated_run_env_errors(include_models_timeout: bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    if let Err(e) = va_core::runtime::resolve_profile_env() {
+        errors.push(e);
+    }
+    if let Err(e) = va_harness::edit_format::validate_edit_format_env() {
+        errors.push(e);
+    }
+    if include_models_timeout {
+        if let Err(e) = resolve_models_timeout_ms(None) {
+            errors.push(e);
+        }
+    }
+    errors
+}
+
 /// One pre-flight check.
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheck {
@@ -474,6 +502,21 @@ fn run_doctor_checks_with_assignment(
             _ => DoctorCheck::fail("model_knowledge_valid", check.detail, check.fix),
         };
         checks.push(judged);
+    }
+
+    // 2c. Stated run environment binds (ADR-388): a
+    // malformed profile or edit-format value fails here
+    // by name, the way the run itself refuses it; the
+    // models timeout already fails the router check
+    // below. The check rides only when a stated value
+    // cannot bind, so a clean report keeps its shape.
+    let run_env_errors = stated_run_env_errors(false);
+    if !run_env_errors.is_empty() {
+        checks.push(DoctorCheck::fail(
+            "stated_run_environment",
+            run_env_errors.join("; "),
+            "fix or unset the named variable, then re-run `vibe-assembly-agent doctor --json`",
+        ));
     }
 
     // 3. Caps set. The default run-wide cap is $1.00; an explicit 0

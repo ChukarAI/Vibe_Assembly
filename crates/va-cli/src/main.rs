@@ -2181,6 +2181,23 @@ fn run_doctor(
         ));
     }
 
+    // Stated run environment binds (ADR-388): a malformed
+    // profile, edit-format, or models-timeout value fails
+    // by name, the way execution refuses it (ADR-387);
+    // the check rides only when a stated value cannot
+    // bind, so a clean report keeps its exact shape.
+    let run_env_errors = va_agent::doctor::stated_run_env_errors(true);
+    if !run_env_errors.is_empty() {
+        checks.push((
+            false,
+            "stated run environment".to_string(),
+            format!(
+                "{}; fix or unset the named variable, then re-run `vibe-assembly doctor --json`",
+                run_env_errors.join("; ")
+            ),
+        ));
+    }
+
     if json {
         // ADR-163: same checks, machine-readable, exit code unchanged.
         let failures = checks.iter().filter(|(ok, _, _)| !ok).count();
