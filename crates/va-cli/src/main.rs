@@ -248,7 +248,8 @@ enum SyncAction {
         json: bool,
     },
     /// Verify a sync bundle (schema + every checksum) and
-    /// summarize it without importing anything
+    /// summarize it without importing anything; a stated
+    /// field no reader binds refuses instead of being dropped
     Inspect {
         /// Bundle file to inspect
         path: PathBuf,

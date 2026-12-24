@@ -1006,6 +1006,113 @@ fn field_usize(value: &Value, key: &str, context: &str) -> Result<usize, SyncErr
     })
 }
 
+/// The exact field sets a bundle line may state (ADR-399).
+/// The header, counts, entry envelope, trailer, and manifest
+/// payload are read field by field, so their key sets are
+/// judged explicitly at the parse boundary, the way ADR-398
+/// closed the chat payload. The run payload closes the same
+/// way here and only here: a recorded run file stays lenient
+/// toward fields from another build (ADR-085), but a schema
+/// v1 bundle is versioned, so a field outside the v1 shape
+/// is stated data no reader binds, not future history.
+const BUNDLE_HEADER_FIELDS: [&str; 7] = [
+    "type",
+    "format",
+    "schema_version",
+    "exported_at_ms",
+    "origin",
+    "includes_contents",
+    "counts",
+];
+const BUNDLE_COUNTS_FIELDS: [&str; 3] = ["chats", "runs", "manifest_files"];
+const BUNDLE_ENTRY_FIELDS: [&str; 4] = ["type", "id", "checksum", "payload"];
+const BUNDLE_TRAILER_FIELDS: [&str; 3] = ["type", "entry_count", "bundle_checksum"];
+const MANIFEST_PAYLOAD_FIELDS: [&str; 5] = [
+    "path",
+    "size",
+    "sha256",
+    "content_base64",
+    "content_omitted",
+];
+/// Every RunRecord field except the owner process pair,
+/// which parse_run_payload already refuses by name.
+const RUN_PAYLOAD_FIELDS: [&str; 39] = [
+    "run_id",
+    "task",
+    "mode",
+    "status",
+    "created_at_ms",
+    "started_at_ms",
+    "finished_at_ms",
+    "last_heartbeat_ms",
+    "steps",
+    "patches",
+    "verifications",
+    "judge_rejections",
+    "cost_micros",
+    "cost_state",
+    "measured_cost_micros",
+    "unknown_cost_calls",
+    "cost_by_role",
+    "duration_ms",
+    "models_used",
+    "fallback_models",
+    "files_touched",
+    "current_step",
+    "current_action",
+    "error",
+    "error_kind",
+    "stop_reason",
+    "budget_kind",
+    "failure_category",
+    "estimated_cost_micros",
+    "cost_estimate_basis",
+    "checkpoints",
+    "max_steps",
+    "max_cost_micros",
+    "run_timeout_ms",
+    "max_depth",
+    "offline_mock",
+    "resumes",
+    "usage_by_role",
+    "gate_baseline",
+];
+const RUN_CHECKPOINT_FIELDS: [&str; 3] = ["step", "session_head", "at_ms"];
+const RUN_USAGE_FIELDS: [&str; 6] = [
+    "calls",
+    "system_bytes",
+    "user_bytes",
+    "completion_bytes",
+    "latency_ms_total",
+    "latency_ms_max",
+];
+
+/// Refuse any stated field outside `allowed`, naming the
+/// first unknown field in sorted order. A non-object value
+/// is left to the field reads beside this check, which
+/// refuse it with their own shape error.
+fn refuse_unknown_bundle_fields(
+    value: &Value,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), SyncError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    let mut unknown: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect();
+    unknown.sort_unstable();
+    match unknown.first() {
+        Some(field) => Err(corrupt(format!(
+            "{context} carries unknown field `{field}`; refusing to drop stated sync data"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// A manifest path is safe to state and (with contents +
 /// explicit flag) to write: relative, forward-slash, no
 /// empty/`.`/`..` component, never inside an excluded or
@@ -1170,6 +1277,28 @@ fn parse_run_payload(id: &str, payload: &Value) -> Result<RunRecord, SyncError> 
             "{context} carries owner process fields; schema v1 strips them on export"
         )));
     }
+    refuse_unknown_bundle_fields(payload, &RUN_PAYLOAD_FIELDS, &format!("{context} payload"))
+        .map_err(|e| invalid(e.message))?;
+    if let Some(checkpoints) = payload.get("checkpoints").and_then(Value::as_array) {
+        for (index, checkpoint) in checkpoints.iter().enumerate() {
+            refuse_unknown_bundle_fields(
+                checkpoint,
+                &RUN_CHECKPOINT_FIELDS,
+                &format!("{context} checkpoint {}", index + 1),
+            )
+            .map_err(|e| invalid(e.message))?;
+        }
+    }
+    if let Some(usage) = payload.get("usage_by_role").and_then(Value::as_object) {
+        for (role, entry) in usage {
+            refuse_unknown_bundle_fields(
+                entry,
+                &RUN_USAGE_FIELDS,
+                &format!("{context} usage for role {role}"),
+            )
+            .map_err(|e| invalid(e.message))?;
+        }
+    }
     let record: RunRecord = serde_json::from_value(payload.clone())
         .map_err(|e| invalid(format!("{context} record does not parse: {e}")))?;
     if record.run_id != id {
@@ -1199,6 +1328,12 @@ fn parse_manifest_payload(
     content_total: &mut u64,
 ) -> Result<BundleManifestFile, SyncError> {
     let context = format!("manifest file {id}");
+    refuse_unknown_bundle_fields(
+        payload,
+        &MANIFEST_PAYLOAD_FIELDS,
+        &format!("{context} payload"),
+    )
+    .map_err(|e| invalid(e.message))?;
     let path = field_str(payload, "path", &context)?.to_string();
     if path != id {
         return Err(invalid(format!(
@@ -1344,6 +1479,7 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
         ));
     }
     let header = parse_line(lines[0], 1)?;
+    refuse_unknown_bundle_fields(&header, &BUNDLE_HEADER_FIELDS, "bundle header")?;
     if field_str(&header, "type", "bundle header")? != "sync_bundle_header" {
         return Err(corrupt(
             "line 1 is not a sync_bundle_header; this is not a sync bundle",
@@ -1371,6 +1507,7 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
         .as_bool()
         .ok_or_else(|| corrupt("bundle header field `includes_contents` is not a boolean"))?;
     let counts = field(&header, "counts", "bundle header")?.clone();
+    refuse_unknown_bundle_fields(&counts, &BUNDLE_COUNTS_FIELDS, "bundle header counts")?;
     let expected_chats = field_usize(&counts, "chats", "bundle header counts")?;
     if expected_chats > CONVERSATION_MAX_FILES {
         return Err(invalid(format!(
@@ -1398,6 +1535,7 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
 
     // Trailer last; everything before it is checksummed.
     let trailer = parse_line(lines[lines.len() - 1], lines.len())?;
+    refuse_unknown_bundle_fields(&trailer, &BUNDLE_TRAILER_FIELDS, "bundle trailer")?;
     if trailer.get("type").and_then(Value::as_str) != Some("sync_bundle_trailer") {
         return Err(corrupt(
             "last line is not a sync_bundle_trailer; the bundle is truncated",
@@ -1435,6 +1573,7 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
         let line_number = index + 2;
         let entry = parse_line(line, line_number)?;
         let context = format!("bundle line {line_number}");
+        refuse_unknown_bundle_fields(&entry, &BUNDLE_ENTRY_FIELDS, &context)?;
         let kind = field_str(&entry, "type", &context)?.to_string();
         let id = field_str(&entry, "id", &context)?.to_string();
         let checksum = field_str(&entry, "checksum", &context)?.to_string();
@@ -2348,6 +2487,115 @@ mod tests {
                 "bundle_checksum": format!("sha256:{}", sha256_hex(body.as_bytes())),
             });
             let forged = format!("{body}{}\n", canonical_json(&trailer));
+            let error = parse_bundle(&forged).unwrap_err();
+            assert!(
+                error.message.contains("unknown field"),
+                "{mutate}: {}",
+                error.message
+            );
+        }
+        cleanup(&source);
+    }
+
+    #[test]
+    fn unknown_fields_in_sync_bundle_shapes_fail_closed() {
+        // ADR-399: ADR-398 closed the chat payload and left
+        // every other bundle shape dropping stated fields. A
+        // checksummed bundle whose header, counts, entry
+        // envelope, trailer, manifest payload, or run payload
+        // (nested checkpoint and usage records included)
+        // states a field no reader binds used to import with
+        // the field silently dropped, so the receiving
+        // workspace erased stated sync data while inspect
+        // claimed the bundle verified whole. Parse refuses
+        // before any write, naming the field.
+        let source = temp_root("unknown_bundle_src");
+        seed_workspace(&source);
+        let (bundle, _) = export_at(&source, false);
+        // Survivor: the honest bundle parses.
+        parse_bundle(&bundle).unwrap();
+        for mutate in [
+            "header",
+            "counts",
+            "entry",
+            "trailer",
+            "manifest",
+            "run",
+            "checkpoint",
+            "usage",
+            "gate_baseline",
+        ] {
+            let mut lines: Vec<Value> = bundle
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let last = lines.len() - 1;
+            match mutate {
+                "header" => lines[0]["bogus"] = serde_json::json!(1),
+                "counts" => lines[0]["counts"]["bogus_sessions"] = serde_json::json!(1),
+                "entry" => lines[1]["bogus"] = serde_json::json!(1),
+                "trailer" => lines[last]["bogus"] = serde_json::json!(1),
+                "manifest" => {
+                    let entry = lines
+                        .iter_mut()
+                        .find(|entry| entry["type"] == "manifest_file")
+                        .unwrap();
+                    entry["payload"]["bogus_mode"] = serde_json::json!("executable");
+                    entry["checksum"] = Value::String(entry_checksum(&entry["payload"]));
+                }
+                "run" | "checkpoint" | "usage" | "gate_baseline" => {
+                    let entry = lines
+                        .iter_mut()
+                        .find(|entry| entry["type"] == "run")
+                        .unwrap();
+                    match mutate {
+                        "run" => entry["payload"]["bogus"] = serde_json::json!(1),
+                        "checkpoint" => {
+                            entry["payload"]["checkpoints"] = serde_json::json!([{
+                                "step": 1,
+                                "session_head": null,
+                                "at_ms": 2_500,
+                                "bogus": 1,
+                            }])
+                        }
+                        "usage" => {
+                            entry["payload"]["usage_by_role"] = serde_json::json!({
+                                "coder": {
+                                    "calls": 1,
+                                    "system_bytes": 1,
+                                    "user_bytes": 1,
+                                    "completion_bytes": 1,
+                                    "bogus": 1,
+                                }
+                            })
+                        }
+                        _ => {
+                            entry["payload"]["gate_baseline"] = serde_json::json!({
+                                "source": "skipped",
+                                "commands": [],
+                                "failing_tests": [],
+                                "duration_ms": 0,
+                                "detail": "skipped for test",
+                                "bogus": 1,
+                            })
+                        }
+                    }
+                    entry["checksum"] = Value::String(entry_checksum(&entry["payload"]));
+                }
+                _ => unreachable!(),
+            }
+            if mutate != "trailer" {
+                let body: String = lines[..last]
+                    .iter()
+                    .map(|line| format!("{}\n", canonical_json(line)))
+                    .collect();
+                lines[last]["bundle_checksum"] =
+                    Value::String(format!("sha256:{}", sha256_hex(body.as_bytes())));
+            }
+            let forged: String = lines
+                .iter()
+                .map(|line| format!("{}\n", canonical_json(line)))
+                .collect();
             let error = parse_bundle(&forged).unwrap_err();
             assert!(
                 error.message.contains("unknown field"),
