@@ -756,8 +756,9 @@ pub fn export_bundle(
             ),
         ));
     }
-    // ADR-411: a stated record file that cannot bind where
-    // it sits exports zero of itself only by hiding it;
+    // ADR-411/413: a stated record or sidecar file that
+    // cannot bind where it sits exports zero of itself only
+    // by hiding it;
     // refuse like a misplaced conversation, naming the
     // stated path, before any bundle exists.
     let misplaced = misplaced_run_registry_files(root);
@@ -766,8 +767,10 @@ pub fn export_bundle(
             "corrupt_workspace",
             format!(
                 "{} misplaced run registry file(s) under {}; first: `{first}` \
-                 cannot bind: run records live directly in .ai/agent_runs/ as \
-                 `<id>.json`. Fix or remove it before exporting - an incomplete \
+                 cannot bind: run state lives directly in .ai/agent_runs/ as \
+                 `<id>.json`, `<id>.events.jsonl`, `<id>.session.jsonl`, and \
+                 `<id>.cancel`. Fix or remove it before exporting - an \
+                 incomplete \
                  bundle is never produced silently",
                 misplaced.len(),
                 runs_dir(root).display()

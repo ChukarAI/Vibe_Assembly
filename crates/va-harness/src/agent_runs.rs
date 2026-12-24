@@ -1377,16 +1377,25 @@ pub fn run_registry_error(root: &Path) -> Option<String> {
 }
 
 /// Whether a name in the run registry binds where it sits
-/// (ADR-411). Directly in `.ai/agent_runs/` a regular
-/// `<id>.json` record binds, beside the registry's own
-/// `gate-baseline.json` and `graph-cache.json` caches and a
-/// `<plan-id>.plan.json` plan; directly in `snapshots/` a
-/// regular `<id>.json` before-image binds. Every other
-/// `.json`-shaped name states a record no listing binds: a
+/// (ADR-411, ADR-413). Directly in `.ai/agent_runs/` a
+/// regular `<id>.json` record binds, beside the registry's
+/// own `gate-baseline.json` and `graph-cache.json` caches, a
+/// `<plan-id>.plan.json` plan, and the run's own sidecars
+/// (`<id>.events.jsonl`, `<id>.session.jsonl`, and
+/// `<id>.cancel`); directly in `snapshots/` a regular
+/// `<id>.json` before-image binds. Every other record- or
+/// sidecar-shaped name states run state no loader binds: a
 /// case-variant or backup suffix, an id no caller may
-/// address, or a record one folder down. An unrelated stray
-/// (events, session, cancel, lock, notes) states no record.
+/// address, or a file one folder down. An unrelated stray
+/// (lock, notes) states no run state.
 fn run_record_name_binds(name: &str, top_level: bool, in_snapshots: bool) -> bool {
+    if top_level && !in_snapshots {
+        for suffix in [".events.jsonl", ".session.jsonl", ".cancel"] {
+            if let Some(stem) = name.strip_suffix(suffix) {
+                return valid_run_id(stem);
+            }
+        }
+    }
     let Some(stem) = name.strip_suffix(".json") else {
         return false;
     };
@@ -1406,11 +1415,19 @@ fn run_record_file_cannot_bind(name: &str, top_level: bool, in_snapshots: bool) 
         return false;
     }
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".json") || lower.contains(".json.")
+    lower.ends_with(".json")
+        || lower.contains(".json.")
+        || lower.ends_with(".events")
+        || lower.contains(".events.")
+        || lower.ends_with(".session")
+        || lower.contains(".session.")
+        || lower.ends_with(".cancel")
+        || lower.contains(".cancel.")
 }
 
 /// Stated run-registry files that cannot bind where they sit
-/// (ADR-411), as paths relative to `.ai/agent_runs/`, sorted.
+/// (ADR-411, ADR-413), as paths relative to
+/// `.ai/agent_runs/`, sorted.
 /// The scan covers the whole registry (bounded at the
 /// registry entry cap and 8 folders deep, symlinked folders
 /// stated rather than followed, an unreadable folder stated
@@ -1568,9 +1585,10 @@ pub fn scan_run_records(root: &Path) -> RunRegistryScan {
     for rel in misplaced_run_registry_files(root) {
         scan.unreadable.push(UnreadableRunRecord {
             message: format!(
-                "run registry file `{rel}` in {} cannot bind: run records live \
-                 directly in .ai/agent_runs/ as `<id>.json`; rename or move it \
-                 there, or remove it",
+                "run registry file `{rel}` in {} cannot bind: run state lives \
+                 directly in .ai/agent_runs/ as `<id>.json`, \
+                 `<id>.events.jsonl`, `<id>.session.jsonl`, and \
+                 `<id>.cancel`; rename or move it there, or remove it",
                 runs_dir(root).display()
             ),
             run_id: rel,
@@ -6079,6 +6097,83 @@ mod tests {
             "{:?}",
             scan.unreadable
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn misplaced_run_sidecar_files_are_stated_never_dropped() {
+        // ADR-413: ADR-411 judged stated record files, but a
+        // stated event log, checkpoint session, or cancel
+        // marker in a shape no loader probes was still filtered
+        // out, so the runs list and savings meter read as a
+        // complete registry and sync export carried a bundle
+        // without the stated sidecar, all at success.
+        let root = temp_root("misplaced-sidecars");
+        let dir = runs_dir(&root);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("snapshots")).unwrap();
+        std::fs::create_dir_all(dir.join("folder.events.jsonl")).unwrap();
+        save_record(&root, &RunRecord::new("run-good", "task", "code")).unwrap();
+        for rel in [
+            "run-good.events.jsonl",
+            "run-good.session.jsonl",
+            "run-good.cancel",
+            "run-good.plan.json",
+            "gate-baseline.json",
+            "snapshots/run-good.json",
+            "notes.txt",
+            "sub/run-nested.events.jsonl",
+            "run-upper.events.JSONL",
+            "run-backup.session.jsonl.bak",
+            "my.run.cancel",
+            "run-good.cancel.bak",
+            "snapshots/run-good.cancel",
+        ] {
+            std::fs::write(dir.join(rel), "{}\n").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        let scan = scan_run_records(&root);
+        assert_eq!(scan.records.len(), 1, "the readable record still binds");
+        assert!(scan.registry_error.is_none(), "{:?}", scan.registry_error);
+        let misplaced: Vec<&str> = scan
+            .unreadable
+            .iter()
+            .map(|record| record.run_id.as_str())
+            .collect();
+        assert_eq!(
+            misplaced,
+            vec![
+                "folder.events.jsonl",
+                "my.run.cancel",
+                "run-backup.session.jsonl.bak",
+                "run-good.cancel.bak",
+                "run-upper.events.JSONL",
+                "snapshots/run-good.cancel",
+                "sub/run-nested.events.jsonl",
+            ],
+            "every stated sidecar that cannot bind is named, and the              binding sidecars, plan, cache, snapshot, stray, and              empty folder state no misplaced file"
+        );
+        for record in &scan.unreadable {
+            assert_eq!(record.code, "run_record_misplaced");
+            assert!(record.message.contains("cannot bind"), "{}", record.message);
+            assert!(
+                record.message.contains("<id>.events.jsonl"),
+                "{}",
+                record.message
+            );
+            assert!(
+                record.message.contains("<id>.session.jsonl"),
+                "{}",
+                record.message
+            );
+            assert!(
+                record.message.contains("<id>.cancel"),
+                "{}",
+                record.message
+            );
+        }
+        let meter = savings_meter(&root, None, now_ms());
+        assert_eq!(meter.excluded_unreadable_records, 7);
         let _ = std::fs::remove_dir_all(&root);
     }
 
