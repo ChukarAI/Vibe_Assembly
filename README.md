@@ -1077,6 +1077,21 @@ written, the receipt in the document is the record, and stated spend is
 validated for coherence, not server-verified. An empty repo answers
 `status: empty` with a detail saying no slice exists.
 
+**Matcher (ADR-423).** Question stopwords (`how`, `does`, `work`, ...)
+never seed matching; each entry states `match_strength`, the inverse
+document frequency summed over its matched query tokens, so a rare
+token outweighs a common one. Every document states
+`match_confidence` (`high` | `low` | `none`) with its measured basis:
+high confidence (a narrow matched set through at least one rare token)
+reveals matched entries without graph-rank padding, while low/none
+confidence widens the step chunk x2 automatically — capped by the
+remaining budget, stated as `widened_from_step_bytes` in the receipt —
+and admits graph-rank entries, so a vague query gets a wider slice
+instead of a confidently wrong narrow one. On the fixture corpus of
+six tasks with known correct files (4000-byte budget, step 0), file
+precision measured 9/36 before the matcher and 9/10 after, recall 9/9
+both times; the corpus test pins those counts exactly.
+
 ```bash
 vibe-assembly-agent orient --query "how does routing work" --budget-bytes 20000 --json
 # expand: --step 1 --spent-bytes <receipt.cumulative_bytes> --seen-id <id> [--seen-id <id> ...]

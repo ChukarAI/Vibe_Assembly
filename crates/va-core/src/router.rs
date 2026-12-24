@@ -944,7 +944,10 @@ fn per_mode_model_errors_scoped(root: &Path, only_mode: Option<&str>) -> Vec<Str
             let shown = format!("{shown_prefix}{name}");
             let lower = name.to_ascii_lowercase();
             if in_models {
-                if PER_MODE_MODES.iter().any(|mode| name == format!("{mode}.txt")) {
+                if PER_MODE_MODES
+                    .iter()
+                    .any(|mode| name == format!("{mode}.txt"))
+                {
                     continue;
                 }
                 if let Some(mode) = modes.iter().find(|mode| {
@@ -1699,7 +1702,9 @@ mod tests {
             fs::write(dir.join(stated), "other-model\n").unwrap();
             let errors = per_mode_model_errors(&dir);
             assert!(
-                errors.iter().any(|error| error.contains(&format!("`{stated}`"))),
+                errors
+                    .iter()
+                    .any(|error| error.contains(&format!("`{stated}`"))),
                 "{stated} -> {errors:?}"
             );
             let checks = model_file_checks(&dir);

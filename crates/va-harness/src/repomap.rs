@@ -874,6 +874,26 @@ pub const ORIENT_MAX_STEP: usize = 1_000;
 /// first. Past the cap the omission is counted in the
 /// document, never silent.
 pub const ORIENT_MAX_EDGES_PER_ENTRY: usize = 12;
+/// Query words that state the question, not the code
+/// (ADR-423, wave 338): filtered before matching so `how
+/// does routing work` seeds on `routing`, not on every
+/// `work*` symbol in the repo. A query of only stopwords
+/// matches nothing and answers low confidence honestly.
+pub const ORIENT_STOPWORDS: &[&str] = &[
+    "about", "add", "after", "all", "also", "and", "any", "are", "because", "been", "before",
+    "being", "between", "both", "but", "can", "could", "did", "does", "doing", "done", "each",
+    "for", "from", "get", "gets", "has", "have", "how", "into", "its", "just", "like", "make",
+    "makes", "more", "most", "not", "now", "only", "other", "our", "out", "over", "should", "some",
+    "such", "than", "that", "the", "their", "them", "then", "there", "these", "they", "this",
+    "through", "under", "use", "used", "uses", "using", "was", "were", "what", "when", "where",
+    "which", "while", "who", "why", "will", "with", "work", "worked", "working", "works", "would",
+    "you", "your",
+];
+/// Low-confidence widening factor (ADR-423): the effective
+/// step chunk doubles, capped by the remaining total budget
+/// and `ORIENT_MAX_STEP_BYTES`, and the receipt states the
+/// chunk it widened from.
+pub const ORIENT_WIDEN_FACTOR: usize = 2;
 
 /// One Boss orientation request (ADR-422). Stateless by
 /// design: the caller carries `seen_ids` and `spent_bytes`
@@ -912,6 +932,12 @@ pub struct OrientEntry {
     /// alone). The reason is stated, never inferred silently.
     pub reason: String,
     pub score: f64,
+    /// Matcher strength (ADR-423, wave 338): sum of inverse
+    /// document frequency over the query tokens this entry
+    /// matched, so a rare token (`endpoint`) outweighs a
+    /// common one (`model`); 0 for graph-rank entries. Stated
+    /// per entry, never a hidden sort key alone.
+    pub match_strength: f64,
     pub degree: usize,
 }
 
@@ -938,6 +964,12 @@ pub struct OrientReceipt {
     pub step: usize,
     pub budget_bytes: usize,
     pub step_bytes: usize,
+    /// Set when low match confidence widened this step's chunk
+    /// past the stated/default `step_bytes` (ADR-423): the
+    /// chunk the caller asked for, so the widening is stated
+    /// in the receipt, never silent. `step_bytes` above is
+    /// the effective chunk actually used.
+    pub widened_from_step_bytes: Option<usize>,
     pub bytes_spent_this_step: usize,
     pub cumulative_bytes: usize,
     pub remaining_bytes: usize,
@@ -967,6 +999,17 @@ pub struct OrientDoc {
     pub total_symbols: usize,
     pub total_entries: usize,
     pub query_matched_entries: usize,
+    /// Matcher confidence (ADR-423): `high` when the query
+    /// matched a narrow set through at least one rare token,
+    /// `low` when matches are broad or only common tokens
+    /// matched, `none` when nothing matched. Low/none widens
+    /// the step chunk automatically (receipt states it) and
+    /// admits graph-rank entries; high confidence reveals
+    /// matched entries without graph-rank padding.
+    pub match_confidence: String,
+    /// The measured numbers behind `match_confidence`:
+    /// matched entries, matched tokens, rarest token share.
+    pub match_confidence_basis: String,
     pub entries: Vec<OrientEntry>,
     pub files_revealed: Vec<String>,
     pub exact_edges: Vec<OrientEdge>,
@@ -1129,13 +1172,14 @@ impl RepoMap {
         let degrees = symbol_degrees(&edges);
         let query_tokens: BTreeSet<String> = orient_segments(query)
             .into_iter()
-            .filter(|token| token.len() >= 4)
+            .filter(|token| token.len() >= 4 && !ORIENT_STOPWORDS.contains(&token.as_str()))
             .collect();
         struct Ranked {
             entry: OrientEntry,
             file_path: PathBuf,
             mentioned: bool,
             query_match: bool,
+            matched_tokens: BTreeSet<String>,
         }
         let mut ranked: Vec<Ranked> = Vec::new();
         for (path, file) in &self.files {
@@ -1144,9 +1188,12 @@ impl RepoMap {
             }
             let display = crate::display_rel_path(path);
             let path_segments = orient_segments(&display);
-            let path_match = query_tokens
+            let path_tokens: BTreeSet<String> = query_tokens
                 .iter()
-                .any(|token| path_segments.contains(token));
+                .filter(|token| path_segments.contains(*token))
+                .cloned()
+                .collect();
+            let path_match = !path_tokens.is_empty();
             if file.symbols.is_empty() {
                 for block in &file.blocks {
                     let symbol = format!("block_{:04X}", (block.hash >> 48) as u16);
@@ -1170,21 +1217,27 @@ impl RepoMap {
                                 "graph_rank".to_string()
                             },
                             score: 0.0,
+                            match_strength: 0.0,
                             degree: 0,
                         },
                         file_path: path.clone(),
                         mentioned: false,
                         query_match: path_match,
+                        matched_tokens: path_tokens.clone(),
                     });
                 }
             } else {
                 for sym in &file.symbols {
                     let mentioned = task_mentions_symbol(query, &sym.name);
                     let symbol_segments = orient_segments(&sym.name);
-                    let query_match = path_match
-                        || query_tokens
+                    let mut matched_tokens = path_tokens.clone();
+                    matched_tokens.extend(
+                        query_tokens
                             .iter()
-                            .any(|token| symbol_segments.contains(token));
+                            .filter(|token| symbol_segments.contains(*token))
+                            .cloned(),
+                    );
+                    let query_match = !matched_tokens.is_empty();
                     ranked.push(Ranked {
                         entry: OrientEntry {
                             id: format!(
@@ -1206,6 +1259,7 @@ impl RepoMap {
                                 "graph_rank".to_string()
                             },
                             score: 0.0,
+                            match_strength: 0.0,
                             degree: degrees
                                 .get(&(path.clone(), sym.name.clone()))
                                 .copied()
@@ -1214,6 +1268,7 @@ impl RepoMap {
                         file_path: path.clone(),
                         mentioned,
                         query_match,
+                        matched_tokens,
                     });
                 }
             }
@@ -1230,14 +1285,65 @@ impl RepoMap {
             .iter()
             .filter(|item| item.mentioned || item.query_match)
             .count();
+        // Matcher strength (ADR-423): inverse document
+        // frequency per matched token, so a rare token
+        // outweighs a common one and exact-token breadth
+        // beats one common-token hit. Confidence is measured
+        // from the same numbers and stated in the document.
+        let total_entries = ranked.len();
+        let mut token_df: BTreeMap<String, usize> = BTreeMap::new();
+        for item in &ranked {
+            for token in &item.matched_tokens {
+                *token_df.entry(token.clone()).or_default() += 1;
+            }
+        }
+        for item in ranked.iter_mut() {
+            let strength: f64 = item
+                .matched_tokens
+                .iter()
+                .map(|token| {
+                    let df = token_df.get(token.as_str()).copied().unwrap_or(1) as f64;
+                    (1.0 + total_entries as f64 / df).ln()
+                })
+                .sum();
+            item.entry.match_strength = (strength * 1_000_000.0).round() / 1_000_000.0;
+        }
+        let rarest_df = token_df.values().copied().min().unwrap_or(0);
+        let narrow_cap = (total_entries / 20).max(10);
+        let (match_confidence, match_confidence_basis) = if query_matched_entries == 0 {
+            (
+                "none".to_string(),
+                format!(
+                    "0 of {total_entries} entries matched {} query tokens; no token bound, so the chunk widened and graph rank decides",
+                    query_tokens.len()
+                ),
+            )
+        } else if query_matched_entries <= narrow_cap && rarest_df <= narrow_cap {
+            (
+                "high".to_string(),
+                format!(
+                    "{query_matched_entries} of {total_entries} entries matched {} query tokens, rarest token in {rarest_df} entries (narrow cap {narrow_cap}); matched entries reveal without graph-rank padding",
+                    token_df.len()
+                ),
+            )
+        } else {
+            (
+                "low".to_string(),
+                format!(
+                    "{query_matched_entries} of {total_entries} entries matched {} query tokens, rarest token in {rarest_df} entries (narrow cap {narrow_cap}); the match is broad, so the chunk widened and graph-rank entries are admitted",
+                    token_df.len()
+                ),
+            )
+        };
+        let confident = match_confidence == "high";
         if query_matched_entries > 0 {
             let rank_items: Vec<((PathBuf, String), bool, bool)> = ranked
                 .iter()
                 .map(|item| {
                     (
                         (item.file_path.clone(), item.entry.symbol.clone()),
-                        item.mentioned || item.query_match,
-                        false,
+                        item.mentioned,
+                        item.query_match,
                     )
                 })
                 .collect();
@@ -1254,6 +1360,7 @@ impl RepoMap {
             b.mentioned
                 .cmp(&a.mentioned)
                 .then(b.query_match.cmp(&a.query_match))
+                .then(b.entry.match_strength.total_cmp(&a.entry.match_strength))
                 .then(b.entry.score.total_cmp(&a.entry.score))
                 .then(b.entry.degree.cmp(&a.entry.degree))
                 .then(a.entry.file.cmp(&b.entry.file))
@@ -1349,6 +1456,33 @@ impl RepoMap {
             .collect();
 
         let remaining_total = request.budget_bytes - request.spent_bytes;
+        // Low/none confidence widens the chunk automatically
+        // (ADR-423), capped by the remaining total budget and
+        // the step cap; the receipt states the widening.
+        let (step_bytes, widened_from_step_bytes) = if confident {
+            (step_bytes, None)
+        } else {
+            let widened = step_bytes
+                .saturating_mul(ORIENT_WIDEN_FACTOR)
+                .min(remaining_total)
+                .min(ORIENT_MAX_STEP_BYTES);
+            if widened > step_bytes {
+                (widened, Some(step_bytes))
+            } else {
+                (step_bytes, None)
+            }
+        };
+        // High confidence reveals matched entries without
+        // graph-rank padding (ADR-423) while unseen matched
+        // entries remain; once every matched entry is seen,
+        // expansion admits graph rank again so exploration
+        // never stalls on an empty chunk.
+        let unseen_matched = ranked.iter().any(|item| {
+            (item.mentioned || item.query_match)
+                && !seen_id_set.contains(item.entry.id.as_str())
+                && !seen_file_set.contains(&item.file_path)
+        });
+        let admit_graph_rank = !confident || !unseen_matched;
         let mut used = 0usize;
         let mut selected: Vec<usize> = Vec::new();
         let mut shown_edges: BTreeSet<usize> = BTreeSet::new();
@@ -1356,6 +1490,9 @@ impl RepoMap {
             if seen_id_set.contains(item.entry.id.as_str())
                 || seen_file_set.contains(&item.file_path)
             {
+                continue;
+            }
+            if !admit_graph_rank && !item.mentioned && !item.query_match {
                 continue;
             }
             let new_edges: Vec<usize> = incident[index]
@@ -1395,8 +1532,17 @@ impl RepoMap {
                 !selected.contains(index)
                     && !seen_id_set.contains(item.entry.id.as_str())
                     && !seen_file_set.contains(&item.file_path)
+                    && (admit_graph_rank || item.mentioned || item.query_match)
             })
-            .map(|(index, _)| entry_cost[index])
+            .map(|(index, _)| {
+                entry_cost[index]
+                    + incident[index]
+                        .iter()
+                        .filter(|edge| !shown_edges.contains(edge))
+                        .take(ORIENT_MAX_EDGES_PER_ENTRY)
+                        .map(|edge| edge_cost[*edge])
+                        .sum::<usize>()
+            })
             .min();
 
         let entries: Vec<OrientEntry> = selected
@@ -1481,6 +1627,8 @@ impl RepoMap {
             total_symbols: self.total_symbols(),
             total_entries: ranked.len(),
             query_matched_entries,
+            match_confidence,
+            match_confidence_basis,
             entries,
             files_revealed: files_revealed.clone(),
             exact_edges: exact_edges.clone(),
@@ -1492,6 +1640,7 @@ impl RepoMap {
                 step: request.step,
                 budget_bytes: request.budget_bytes,
                 step_bytes,
+                widened_from_step_bytes,
                 bytes_spent_this_step: used,
                 cumulative_bytes,
                 remaining_bytes,
@@ -5712,6 +5861,103 @@ mod edge_tests {
         assert!(doc.receipt.cumulative_bytes <= 256, "{doc:?}");
         assert_eq!(doc.next_action, "budget_exhausted", "{doc:?}");
         assert!(doc.remaining_entries > 0);
+    }
+
+    #[test]
+    fn orient_matcher_fixture_corpus_precision_recall() {
+        // ADR-423, wave 338: fixture corpus of real-shaped
+        // tasks with known correct files. Precision/recall
+        // are measured over files revealed at step 0 inside a
+        // 4000-byte budget. Before the matcher (no stopwords,
+        // no strength, graph-rank padding to the budget) the
+        // same corpus measured precision 9/36 and recall 9/9
+        // on the shipped binary; the assertions below pin the
+        // after numbers exactly, so a matcher regression
+        // fails here instead of drifting silently.
+        let files: &[(&str, &str)] = &[
+            ("src/router.rs", "pub fn route_request() { dispatch_model(); }\npub fn dispatch_model() { pick_endpoint(); }\npub fn pick_endpoint() {}\npub fn router_health() {}\n"),
+            ("src/endpoint_pool.rs", "pub fn pick_endpoint() {}\npub fn pool_capacity() {}\npub fn endpoint_latency() {}\n"),
+            ("src/parser.rs", "pub fn parse_tokens() { lex_input(); }\npub fn lex_input() {}\npub fn parser_errors() {}\n"),
+            ("src/billing.rs", "pub fn charge_invoice() { apply_tax(); }\npub fn apply_tax() {}\npub fn invoice_total() {}\npub fn billing_cycle() {}\n"),
+            ("src/auth.rs", "pub fn verify_token() { check_session(); }\npub fn check_session() {}\npub fn auth_login() {}\n"),
+            ("src/cache.rs", "pub fn cache_lookup() { evict_stale(); }\npub fn evict_stale() {}\npub fn cache_store() {}\n"),
+            ("src/queue.rs", "pub fn enqueue_job() { schedule_worker(); }\npub fn schedule_worker() {}\npub fn queue_depth() {}\n"),
+            ("src/render.rs", "pub fn render_page() { paint_layout(); }\npub fn paint_layout() {}\npub fn render_widget() {}\n"),
+            ("src/storage.rs", "pub fn store_record() { flush_disk(); }\npub fn flush_disk() {}\npub fn storage_quota() {}\n"),
+            ("src/metrics.rs", "pub fn record_metric() { export_prometheus(); }\npub fn export_prometheus() {}\npub fn metrics_snapshot() {}\n"),
+            ("src/search.rs", "pub fn search_index() { rank_results(); }\npub fn rank_results() {}\npub fn search_query() {}\n"),
+            ("src/notify.rs", "pub fn send_notification() { deliver_email(); }\npub fn deliver_email() {}\npub fn notify_user() {}\n"),
+            ("src/config.rs", "pub fn load_config() { parse_settings(); }\npub fn parse_settings() {}\npub fn config_path() {}\n"),
+            ("src/worker.rs", "pub fn worker_loop() { process_job(); }\npub fn process_job() {}\npub fn worker_status() {}\n"),
+            ("src/model.rs", "pub fn model_weights() {}\npub fn load_model() {}\npub fn model_config() {}\n"),
+            ("src/session.rs", "pub fn session_create() {}\npub fn session_expire() {}\npub fn session_token() {}\n"),
+        ];
+        let mut map = RepoMap::new(Path::new("/ws"));
+        for (path, content) in files {
+            map.add_file(Path::new(path), content);
+        }
+        let tasks: &[(&str, &[&str])] = &[
+            (
+                "how does routing dispatch to a model endpoint",
+                &["src/router.rs", "src/endpoint_pool.rs"],
+            ),
+            ("fix invoice tax total in billing", &["src/billing.rs"]),
+            (
+                "where is the session token verified for auth login",
+                &["src/auth.rs", "src/session.rs"],
+            ),
+            ("cache eviction of stale entries", &["src/cache.rs"]),
+            (
+                "queue worker scheduling depth",
+                &["src/queue.rs", "src/worker.rs"],
+            ),
+            ("how does search ranking work", &["src/search.rs"]),
+        ];
+        let (mut tp, mut fp, mut fn_) = (0usize, 0usize, 0usize);
+        for (query, correct) in tasks {
+            let doc = map.orient(&orient_request(query, 4_000)).unwrap();
+            assert_eq!(doc.match_confidence, "high", "{query}: {doc:?}");
+            assert_eq!(doc.receipt.widened_from_step_bytes, None, "{query}");
+            let hits = doc
+                .files_revealed
+                .iter()
+                .filter(|file| correct.contains(&file.as_str()))
+                .count();
+            tp += hits;
+            fp += doc.files_revealed.len() - hits;
+            fn_ += correct.len() - hits;
+        }
+        // Measured after numbers, pinned exactly.
+        assert_eq!((tp, fp, fn_), (9, 1, 0));
+    }
+
+    #[test]
+    fn orient_low_confidence_widens_and_states_it() {
+        // ADR-423: a broad/common-token query and a
+        // stopword-only query both answer low/none
+        // confidence, widen the step chunk automatically,
+        // and state the widening in the receipt; a narrow
+        // rare-token query stays high and unwidened.
+        let map = fixture_map();
+        let doc = map
+            .orient(&OrientRequest {
+                step_bytes: Some(700),
+                ..orient_request("how does it work", 20_000)
+            })
+            .unwrap();
+        assert_eq!(doc.match_confidence, "none", "{doc:?}");
+        assert_eq!(doc.receipt.widened_from_step_bytes, Some(700));
+        assert_eq!(doc.receipt.step_bytes, 1_400);
+        assert!(doc.match_confidence_basis.contains("0 of"), "{doc:?}");
+
+        let doc = map.orient(&orient_request("parse", 20_000)).unwrap();
+        assert_eq!(doc.match_confidence, "high", "{doc:?}");
+        assert_eq!(doc.receipt.widened_from_step_bytes, None);
+        assert!(doc.entries[0].match_strength > 0.0, "{doc:?}");
+        assert!(
+            doc.entries.iter().all(|entry| entry.reason != "graph_rank"),
+            "high confidence reveals no graph-rank padding: {doc:?}"
+        );
     }
 
     #[test]

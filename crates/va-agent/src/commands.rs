@@ -3845,7 +3845,10 @@ pub fn doctor_next_action(
 /// plus a named next action. ADR-181: `router_live` means the
 /// assignment endpoint answered with a usable role map — a bare
 /// TCP listener on the port (any process) used to read as a live
-/// Router while doctor failed on the same endpoint.
+/// Router while doctor failed on the same endpoint. Eight
+/// stated verdicts, one per fix branch; bundling them into a
+/// struct would hide which verdict each branch reads.
+#[allow(clippy::too_many_arguments)]
 pub fn up_next_action(
     router_live: bool,
     tcp_answering_unusable: bool,
@@ -5534,7 +5537,8 @@ mod tests {
             up_next_action(true, false, true, true, true, true, false, true).0,
             "fix_per_mode_model_files"
         );
-        let (action, detail) = up_next_action(false, false, false, false, false, false, false, false);
+        let (action, detail) =
+            up_next_action(false, false, false, false, false, false, false, false);
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
         assert!(detail.contains("only probes"), "{detail}");
