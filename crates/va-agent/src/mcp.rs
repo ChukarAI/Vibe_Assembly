@@ -700,7 +700,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_query_experience",
-            "description": "Query durable .ai/EXPERIENCE.md lessons, optionally filtered by language/domain. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Query durable .ai/EXPERIENCE.md lessons, optionally filtered by language/domain. An unreadable or incoherent EXPERIENCE.md refuses naming the file instead of answering count 0. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4199,7 +4199,12 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             let r = workspace_root(root, start, name)?;
             let language = args.get("language").and_then(|v| v.as_str()).unwrap_or("");
             let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("");
-            let store = va_harness::experience::ExperienceStore::load(r);
+            // ADR-396: a query answer of count 0 beside an
+            // unreadable or incoherent EXPERIENCE.md reads as
+            // a clean store; refuse naming the file, matching
+            // harness inspect.
+            let store = va_harness::experience::ExperienceStore::load_checked(r)
+                .map_err(|e| json!({"code": -32000, "message": e}))?;
             let lessons = store.lessons_for(language, domain);
             Ok(json!({
                 "content": [{

@@ -727,13 +727,61 @@ impl ExperienceStore {
         }
     }
 
+    /// Checked load for the audit surfaces (ADR-396):
+    /// `harness inspect` and the MCP experience query. The
+    /// lenient `load` above is for prompt history, which
+    /// must not break the run it informs, but an audit
+    /// answer of zero or partial lessons beside a file
+    /// that could not be read, or an entry parse dropped
+    /// as incoherent, reads as a clean store. A missing
+    /// file is still an empty store; anything present
+    /// that cannot be read whole refuses naming the file.
+    pub fn load_checked(root: &Path) -> Result<Self, String> {
+        let raw = va_core::router::read_ai_text(
+            root,
+            "EXPERIENCE.md",
+            va_core::router::AI_STATE_MAX_BYTES,
+        )
+        .map_err(|error| {
+            format!(
+                "cannot read .ai/EXPERIENCE.md lessons: {error}; \
+                 fix it or move it aside and retry"
+            )
+        })?;
+        let (entries, dropped) = match raw {
+            None => (Vec::new(), 0),
+            Some(raw) => Self::parse_counted(&raw),
+        };
+        if dropped > 0 {
+            return Err(format!(
+                ".ai/EXPERIENCE.md holds {dropped} incoherent lesson {} \
+                 that parse would drop; fix or remove {} and retry",
+                if dropped == 1 { "entry" } else { "entries" },
+                if dropped == 1 { "it" } else { "them" }
+            ));
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            entries,
+        })
+    }
+
     /// Parse lessons from the markdown log. ADR-306: an
     /// incoherent entry (a duplicate or unknown structured
     /// field, a missing field, or a shape the writer could
     /// never have produced) drops whole instead of reading as
     /// stated; coherent entries beside it still load.
     pub fn parse(raw: &str) -> Vec<ExperienceEntry> {
+        Self::parse_counted(raw).0
+    }
+
+    /// Parse plus the count of stated entries dropped as
+    /// incoherent or past the entry cap (ADR-396), so the
+    /// checked load can refuse a partial store instead of
+    /// reporting the coherent remainder as the whole.
+    fn parse_counted(raw: &str) -> (Vec<ExperienceEntry>, usize) {
         let mut entries = Vec::new();
+        let mut dropped = 0usize;
         let mut current: Option<ExperienceEntry> = None;
         // Structured fields already stated on the open entry;
         // a repeat is incoherent, never last-wins. Evidence is
@@ -743,7 +791,8 @@ impl ExperienceStore {
         let finish = |current: &mut Option<ExperienceEntry>,
                       seen: &mut Vec<&'static str>,
                       incoherent: &mut bool,
-                      entries: &mut Vec<ExperienceEntry>| {
+                      entries: &mut Vec<ExperienceEntry>,
+                      dropped: &mut usize| {
             if let Some(entry) = current.take() {
                 if !*incoherent
                     && ["Signature", "Candidate", "Lesson", "Rationale"]
@@ -752,6 +801,8 @@ impl ExperienceStore {
                     && validate_experience_entry_shape(&entry).is_ok()
                 {
                     entries.push(entry);
+                } else {
+                    *dropped += 1;
                 }
             }
             seen.clear();
@@ -764,9 +815,20 @@ impl ExperienceStore {
                 // past the cap through: the open entry was not
                 // counted yet, so the next heading opened one
                 // more and the end-of-file finish pushed it.
-                finish(&mut current, &mut seen, &mut incoherent, &mut entries);
+                finish(
+                    &mut current,
+                    &mut seen,
+                    &mut incoherent,
+                    &mut entries,
+                    &mut dropped,
+                );
                 if entries.len() >= EXPERIENCE_MAX_ENTRIES {
-                    break;
+                    // Past the cap the entry is dropped, not
+                    // stored; keep scanning so the checked
+                    // load counts every stated entry it
+                    // would not report (ADR-396).
+                    dropped += 1;
+                    continue;
                 }
                 let (date, scope) = rest.split_once(" - ").unwrap_or((rest, ""));
                 let (language, domain) = scope.split_once(" / ").unwrap_or((scope, ""));
@@ -830,8 +892,14 @@ impl ExperienceStore {
                 incoherent = true;
             }
         }
-        finish(&mut current, &mut seen, &mut incoherent, &mut entries);
-        entries
+        finish(
+            &mut current,
+            &mut seen,
+            &mut incoherent,
+            &mut entries,
+            &mut dropped,
+        );
+        (entries, dropped)
     }
 
     pub fn entries(&self) -> &[ExperienceEntry] {
@@ -2032,6 +2100,54 @@ mod tests {
             reloaded.lessons_for("rust", "workspace"),
             vec!["clone before moving the value".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checked_experience_load_refuses_unreadable_or_dropped_lessons() {
+        // ADR-396: the lenient load is prompt history and
+        // stays lenient, but the audit surfaces reported its
+        // zero or partial lessons as a clean store. The
+        // checked load binds a missing file and a coherent
+        // store, and refuses a directory, non-UTF-8 bytes,
+        // and an incoherent entry beside a coherent one.
+        let root = temp_root("experience-checked");
+        assert!(ExperienceStore::load_checked(&root)
+            .unwrap()
+            .entries()
+            .is_empty());
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        let honest = "# EXPERIENCE\n\n### 2026-12-22 - rust / workspace\n\
+            - **Signature:** `sig`\n- **Candidate:** invariant\n\
+            - **Lesson:** clone before moving\n- **Rationale:** evidence won\n";
+        std::fs::write(ExperienceStore::path_for(&root), honest).unwrap();
+        assert_eq!(
+            ExperienceStore::load_checked(&root)
+                .unwrap()
+                .entries()
+                .len(),
+            1
+        );
+        let mut mixed = honest.to_string();
+        mixed.push_str(
+            "\n### 2099-01-01 - rust / workspace\n- **Signature:** ``\n\
+             - **Candidate:** invariant\n- **Lesson:** \n- **Rationale:** forged\n",
+        );
+        std::fs::write(ExperienceStore::path_for(&root), &mixed).unwrap();
+        // Lenient prompt history still teaches the coherent
+        // lesson; the checked audit load refuses the partial
+        // store and names the dropped entry.
+        assert_eq!(ExperienceStore::load(&root).entries().len(), 1);
+        let error = ExperienceStore::load_checked(&root).unwrap_err();
+        assert!(error.contains("EXPERIENCE.md"), "{error}");
+        assert!(error.contains("1 incoherent lesson entry"), "{error}");
+        std::fs::write(ExperienceStore::path_for(&root), [0xff, 0xfe, b'\n']).unwrap();
+        let error = ExperienceStore::load_checked(&root).unwrap_err();
+        assert!(error.contains("EXPERIENCE.md"), "{error}");
+        std::fs::remove_file(ExperienceStore::path_for(&root)).unwrap();
+        std::fs::create_dir_all(ExperienceStore::path_for(&root)).unwrap();
+        let error = ExperienceStore::load_checked(&root).unwrap_err();
+        assert!(error.contains("EXPERIENCE.md"), "{error}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

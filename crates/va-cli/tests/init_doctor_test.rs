@@ -2399,3 +2399,64 @@ fn chat_list_states_unreadable_conversations() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn harness_inspect_refuses_unreadable_or_incoherent_experience() {
+    // ADR-396: harness inspect is the audit surface for the
+    // durable lessons, and it already refuses a stored
+    // overlay that will not load instead of reporting a
+    // pristine base. The lessons beside it loaded leniently:
+    // EXPERIENCE.md as a directory, and an incoherent entry
+    // beside a coherent one, both reported lessons [] or a
+    // partial list at exit 0 with pristine true.
+    let base = std::env::temp_dir().join(format!(
+        "va-harness-experience-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".ai")).unwrap();
+    // Survivor: no EXPERIENCE.md is an empty lesson list.
+    let (code, stdout, stderr) = run_cli_full(&base, &["harness", "inspect", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"lessons\": []"), "{stdout}");
+    // A coherent lesson lists.
+    let honest = "# EXPERIENCE\n\n### 2026-12-22 - rust / workspace\n\
+        - **Signature:** `sig`\n- **Candidate:** invariant\n\
+        - **Lesson:** clone before moving\n- **Rationale:** evidence won\n";
+    std::fs::write(base.join(".ai/EXPERIENCE.md"), honest).unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["harness", "inspect", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("clone before moving"), "{stdout}");
+    // An incoherent entry beside it refuses, naming the file
+    // and the dropped entry, in JSON and human shapes.
+    let mut mixed = honest.to_string();
+    mixed.push_str(
+        "\n### 2099-01-01 - rust / workspace\n- **Signature:** ``\n\
+         - **Candidate:** invariant\n- **Lesson:** \n- **Rationale:** forged\n",
+    );
+    std::fs::write(base.join(".ai/EXPERIENCE.md"), mixed).unwrap();
+    for args in [
+        vec!["harness", "inspect", "--json"],
+        vec!["--json", "harness", "inspect"],
+        vec!["harness", "inspect"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("EXPERIENCE.md") || stderr.contains("EXPERIENCE.md"),
+            "{args:?}: {stdout} {stderr}"
+        );
+        assert!(!stdout.contains("\"pristine\": true"), "{args:?}: {stdout}");
+    }
+    // Unreadable shape: a directory where the file belongs.
+    std::fs::remove_file(base.join(".ai/EXPERIENCE.md")).unwrap();
+    std::fs::create_dir_all(base.join(".ai/EXPERIENCE.md")).unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["harness", "inspect", "--json"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("EXPERIENCE.md"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&base);
+}

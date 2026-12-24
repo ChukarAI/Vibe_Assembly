@@ -4865,7 +4865,14 @@ fn run_computer_use_dry_run(plan_path: &Path, json: bool) -> ExitCode {
 fn run_harness(root: &Path, command: &HarnessCommand, global_json: bool) -> ExitCode {
     match command {
         HarnessCommand::Inspect { task, json } => {
-            let experience = va_harness::experience::ExperienceStore::load(root);
+            // ADR-396: the audit surface refuses lessons it
+            // cannot read whole, like the overlay refusal
+            // below; the lenient prompt-history load reported
+            // zero or partial lessons beside a pristine base.
+            let experience = match va_harness::experience::ExperienceStore::load_checked(root) {
+                Ok(experience) => experience,
+                Err(e) => return refuse(global_json || *json, 1, &e),
+            };
             let layers = match task {
                 Some(t) => match va_harness::components::HarnessLayers::load_with_overlays(root, t)
                 {
