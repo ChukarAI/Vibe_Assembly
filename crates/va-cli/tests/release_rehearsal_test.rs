@@ -442,3 +442,54 @@ fn arm_assets_build_on_native_arm_runners_and_ci_proves_them() {
         "CI must package the Linux ARM64 assets it smoke-tests"
     );
 }
+
+#[test]
+fn readme_test_counts_state_one_suite() {
+    // ADR-401: the README states the suite size twice, in
+    // the current-status line a stranger reads first and
+    // in the development section. Waves updated the first
+    // and left the second behind, so the launch proof
+    // contradicted itself (1566 tests beside 1560) with
+    // no guard binding the two claims. Both claims must
+    // state one suite: same total, same passing count,
+    // and the passing count exactly the total minus the
+    // 2 pre-existing sandbox UDP-discovery failures both
+    // claims name.
+    let readme = read("README.md");
+    let number_before = |end: usize| -> u64 {
+        let digits: String = readme[..end]
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        digits
+            .parse()
+            .unwrap_or_else(|_| panic!("README test claim at byte {end} states no number"))
+    };
+    let mut claims: Vec<(u64, u64)> = Vec::new();
+    for (passing_at, _) in readme.match_indices(" passing locally") {
+        let passing = number_before(passing_at);
+        let tests_at = readme[..passing_at]
+            .rfind(" tests")
+            .expect("README passing claim follows a tests total");
+        let total = number_before(tests_at);
+        claims.push((total, passing));
+    }
+    assert_eq!(
+        claims.len(),
+        2,
+        "README must state the suite size exactly twice: {claims:?}"
+    );
+    assert_eq!(
+        claims[0], claims[1],
+        "README test counts must state one suite, not two: {claims:?}"
+    );
+    assert_eq!(
+        claims[0].1 + 2,
+        claims[0].0,
+        "passing must be the total minus the 2 named sandbox failures: {claims:?}"
+    );
+}
