@@ -733,7 +733,7 @@ pub fn export_bundle(
         return Err(SyncError::new(
             "corrupt_workspace",
             format!(
-                "{} corrupt conversation file(s) under {}; first: {first}. \
+                "{} unreadable or misplaced conversation file(s) under {}; first: {first}. \
                  Fix or remove it before exporting — an incomplete bundle \
                  is never produced silently",
                 chat_list.errors.len(),

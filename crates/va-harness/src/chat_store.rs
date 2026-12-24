@@ -1124,13 +1124,29 @@ fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
 
 /// The result of listing: every readable conversation,
 /// newest activity first, plus one error string per file
-/// that failed to parse. Callers surface the errors; a
-/// corrupt conversation is reported, never silently dropped
-/// and never allowed to hide the readable ones.
+/// that failed to parse or cannot bind where it sits
+/// (ADR-408). Callers surface the errors; a corrupt or
+/// misplaced conversation is reported, never silently
+/// dropped and never allowed to hide the readable ones.
 #[derive(Debug, Default)]
 pub struct ConversationList {
     pub conversations: Vec<Conversation>,
     pub errors: Vec<String>,
+}
+
+/// Whether a file under `.ai/chats/` states a conversation
+/// that cannot bind where it sits (ADR-408). Only a
+/// `<id>.jsonl` file directly in the chats directory binds.
+/// A `.json` or case-variant suffix, a backup suffix after
+/// `.jsonl`, and a conversation file one folder down each
+/// state history no listing would ever show. An unrelated
+/// stray states no conversation.
+fn conversation_file_cannot_bind(name: &str, top_level: bool) -> bool {
+    if top_level && name.ends_with(".jsonl") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".jsonl") || lower.ends_with(".json") || lower.contains(".jsonl.")
 }
 
 pub fn list_conversations(root: &Path) -> ConversationList {
@@ -1140,14 +1156,93 @@ pub fn list_conversations(root: &Path) -> ConversationList {
         list.errors.push(error);
         return list;
     }
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return list;
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
-        .collect();
+    // ADR-408: judge every stated conversation file, not
+    // only the top-level `.jsonl` names listing binds. The
+    // scan is bounded like the other registry scans; past
+    // the bound the directory cannot be judged whole and
+    // the list says so instead of claiming completeness.
+    const CHATS_DIR_MAX_ENTRIES: usize = 8_192;
+    const CHATS_DIR_MAX_DEPTH: usize = 8;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut misplaced: Vec<String> = Vec::new();
+    let mut scanned = 0usize;
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(dir.clone(), String::new(), 0)];
+    'scan: while let Some((current, rel_dir, depth)) = stack.pop() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(e) if depth == 0 && e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                list.errors
+                    .push(format!("cannot list {}: {e}", current.display()));
+                continue;
+            }
+        };
+        for entry in entries {
+            scanned += 1;
+            if scanned > CHATS_DIR_MAX_ENTRIES {
+                list.errors.push(format!(
+                    "{} holds more than {CHATS_DIR_MAX_ENTRIES} entries; listing cannot \
+                     judge it whole, so a stated conversation past the bound may be missing",
+                    dir.display()
+                ));
+                break 'scan;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    list.errors
+                        .push(format!("cannot list {}: {e}", current.display()));
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(e) => {
+                    list.errors
+                        .push(format!("cannot list {}: {e}", current.display()));
+                    continue;
+                }
+            };
+            if file_type.is_dir() {
+                if conversation_file_cannot_bind(&name, false) {
+                    // A folder named like a conversation file
+                    // states a conversation no listing binds.
+                    misplaced.push(rel);
+                } else if depth >= CHATS_DIR_MAX_DEPTH {
+                    misplaced.push(rel);
+                } else {
+                    stack.push((entry.path(), rel, depth + 1));
+                }
+                continue;
+            }
+            if file_type.is_symlink() && entry.path().is_dir() {
+                // A linked folder could hide stated
+                // conversations this scan must never follow
+                // outside the workspace.
+                misplaced.push(rel);
+                continue;
+            }
+            if depth == 0 && name.ends_with(".jsonl") {
+                paths.push(entry.path());
+            } else if conversation_file_cannot_bind(&name, depth == 0) {
+                misplaced.push(rel);
+            }
+        }
+    }
+    misplaced.sort();
+    for rel in misplaced {
+        list.errors.push(format!(
+            "conversation file `{rel}` in {} cannot bind: conversations live directly in \
+             .ai/chats/ as `<id>.jsonl`; rename or move it there, or remove it",
+            dir.display()
+        ));
+    }
     paths.sort();
     if paths.len() > CONVERSATION_MAX_FILES {
         list.errors.push(format!(
@@ -1271,6 +1366,43 @@ mod tests {
         assert_eq!(list.conversations.len(), 1);
         assert_eq!(list.conversations[0].id, "chat-good");
         assert_eq!(list.errors.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn misplaced_conversation_file_is_stated_never_dropped() {
+        // ADR-408: listing judged only top-level `.jsonl`
+        // files, so a conversation saved with the wrong
+        // suffix or one folder down vanished and the list
+        // claimed no persisted conversations at exit 0.
+        let root = temp_root("misplaced");
+        let good = Conversation::new("chat-good".to_string(), "Good".to_string(), None);
+        create_conversation(&root, &good).unwrap();
+        let dir = chats_dir(&root);
+        // Survivors: an unrelated stray and an empty folder
+        // state no conversation.
+        std::fs::write(dir.join("notes.txt"), "stray").unwrap();
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        let list = list_conversations(&root);
+        assert_eq!(list.conversations.len(), 1);
+        assert!(list.errors.is_empty(), "errors: {:?}", list.errors);
+        // Each misplaced shape is stated by its path beside
+        // the readable conversation, never silently dropped.
+        for rel in [
+            "chat-typo.json",
+            "chat-case.JSONL",
+            "chat-backup.jsonl.bak",
+            "sub/chat-nested.jsonl",
+        ] {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}\n").unwrap();
+            let list = list_conversations(&root);
+            assert_eq!(list.conversations.len(), 1, "{rel}");
+            assert_eq!(list.errors.len(), 1, "{rel}: {:?}", list.errors);
+            assert!(list.errors[0].contains(rel), "{rel}: {}", list.errors[0]);
+            std::fs::remove_file(&path).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

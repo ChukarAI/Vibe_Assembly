@@ -181,7 +181,7 @@ enum GraphAction {
 
 #[derive(Subcommand)]
 enum ChatAction {
-    /// List persisted conversations (.ai/chats/), newest first; a conversation file that cannot be read is stated, never dropped
+    /// List persisted conversations (.ai/chats/), newest first; a conversation file that cannot be read or cannot bind where it sits is stated, never dropped
     List {
         /// Emit machine-readable JSON (a bare array when every file reads, or an object stating conversations and errors beside unreadable files)
         #[arg(long)]

@@ -854,7 +854,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_chat_list",
-            "description": "List persisted chat conversations (.ai/chats/, ADR-112), newest activity first: id, title, created/updated ms, user turns, message count. Corrupt conversation files are named in `errors`, never silently dropped. Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "List persisted chat conversations (.ai/chats/, ADR-112), newest activity first: id, title, created/updated ms, user turns, message count. Corrupt or misplaced conversation files (wrong suffix or folder) are named in `errors`, never silently dropped. Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
