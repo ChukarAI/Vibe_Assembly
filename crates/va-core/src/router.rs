@@ -685,6 +685,146 @@ pub struct ModelFileCheck {
     pub fix: &'static str,
 }
 
+/// Stated offline model files that cannot bind where they
+/// sit (ADR-418), judged per file so each doctor check
+/// fails under its own name.
+pub struct MisplacedModelFiles {
+    pub combo: Option<String>,
+    pub knowledge: Option<String>,
+}
+
+/// Refuse a stated combo or knowledge table that cannot
+/// bind where it sits (ADR-418): a file at the workspace
+/// root, or under a hyphen, case-variant, or backup name
+/// inside `.ai/`, in the shapes a cold agent guesses
+/// first. Every reader judged only the canonical path, so
+/// those stated models read as absent and doctor
+/// certified the Router assignment and no offline table,
+/// even beside coherent canonical files read as the
+/// whole. The scan covers the two flat shapes only,
+/// bounded per directory like the role-map scan; the
+/// seeded example combo states an example and binds as
+/// the absent-combo fallback, a nested document and an
+/// unrelated stray state no model file, a missing
+/// directory states nothing, and a `.ai` wearing a
+/// plain-file or symlink shape keeps the canonical read
+/// refusal that owns it.
+pub fn misplaced_model_files(root: &Path) -> MisplacedModelFiles {
+    const MODEL_FILE_DIR_MAX_ENTRIES: usize = 8_192;
+    fn cannot_bind(name: &str, in_ai: bool, canonical: &str, stems: &[&str]) -> bool {
+        if in_ai && name == canonical {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        stems.iter().any(|stem| {
+            lower == *stem || lower.starts_with(&format!("{stem}.")) || lower == format!("{stem}~")
+        })
+    }
+    fn stated_error(kind: &str, canonical: &str, mut unknown: Vec<String>) -> Option<String> {
+        if unknown.is_empty() {
+            return None;
+        }
+        unknown.sort();
+        let shown = unknown
+            .iter()
+            .take(8)
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if unknown.len() > 8 {
+            format!(" and {} more", unknown.len() - 8)
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "{kind} file(s) that cannot bind {shown}{more}; it lives in              .ai/{canonical}; move the stated file there, or remove it"
+        ))
+    }
+    let mut combo_unknown: Vec<String> = Vec::new();
+    let mut knowledge_unknown: Vec<String> = Vec::new();
+    let mut scan_error: Option<String> = None;
+    for (dir, in_ai) in [(root.to_path_buf(), false), (root.join(".ai"), true)] {
+        if in_ai {
+            match fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                _ => continue,
+            }
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if !in_ai && error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => {
+                scan_error = Some(format!(
+                    "cannot judge stated model files in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                ));
+                break;
+            }
+        };
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > MODEL_FILE_DIR_MAX_ENTRIES {
+                scan_error = Some(format!(
+                    "{} holds more than {MODEL_FILE_DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as model-file state",
+                    dir.display()
+                ));
+                break;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    scan_error = Some(format!(
+                        "cannot judge stated model files in {}: {error}; \
+                         fix it or move it aside and retry",
+                        dir.display()
+                    ));
+                    break;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let shown = if in_ai {
+                format!(".ai/{name}")
+            } else {
+                name.clone()
+            };
+            if cannot_bind(
+                &name,
+                in_ai,
+                "model_combo.txt",
+                &["model_combo.txt", "model-combo.txt"],
+            ) {
+                combo_unknown.push(shown.clone());
+            }
+            if cannot_bind(
+                &name,
+                in_ai,
+                "model_knowledge.json",
+                &["model_knowledge.json", "model-knowledge.json"],
+            ) {
+                knowledge_unknown.push(shown);
+            }
+        }
+        if scan_error.is_some() {
+            break;
+        }
+    }
+    if let Some(error) = scan_error {
+        return MisplacedModelFiles {
+            combo: Some(error.clone()),
+            knowledge: Some(error),
+        };
+    }
+    MisplacedModelFiles {
+        combo: stated_error("model combo", "model_combo.txt", combo_unknown),
+        knowledge: stated_error("model knowledge", "model_knowledge.json", knowledge_unknown),
+    }
+}
+
 /// Judge the stated offline model files a run binds:
 /// `.ai/model_combo.txt` through the strict combo parser and
 /// `.ai/model_knowledge.json` through the validated knowledge
@@ -695,7 +835,20 @@ pub struct ModelFileCheck {
 /// stated file that cannot bind, or a combo stating no model
 /// at all, fails by name.
 pub fn model_file_checks(root: &Path) -> Vec<ModelFileCheck> {
-    let combo = match read_ai_text(root, "model_combo.txt", MAX_COMBO_BYTES) {
+    // ADR-418: a stated model file that cannot bind where
+    // it sits fails its own check before the canonical
+    // read, never an absent-file pass beside stated models.
+    let misplaced = misplaced_model_files(root);
+    let combo = if let Some(detail) = misplaced.combo {
+        ModelFileCheck {
+            name: "model_combo_valid",
+            file: "model_combo.txt",
+            ok: false,
+            detail,
+            fix: "move the stated combo to .ai/model_combo.txt, or remove it to use the Router assignment alone",
+        }
+    } else {
+        match read_ai_text(root, "model_combo.txt", MAX_COMBO_BYTES) {
         Ok(None) => ModelFileCheck {
             name: "model_combo_valid",
             file: "model_combo.txt",
@@ -738,9 +891,18 @@ pub fn model_file_checks(root: &Path) -> Vec<ModelFileCheck> {
             detail: format!(".ai/model_combo.txt cannot be read: {reason}"),
             fix: "replace .ai/model_combo.txt with a regular file, or delete it to use the Router assignment alone",
         },
+        }
     };
     let knowledge_path = root.join(".ai").join("model_knowledge.json");
-    let knowledge = if fs::symlink_metadata(&knowledge_path).is_err() {
+    let knowledge = if let Some(detail) = misplaced.knowledge {
+        ModelFileCheck {
+            name: "model_knowledge_valid",
+            file: "model_knowledge.json",
+            ok: false,
+            detail,
+            fix: "move the stated table to .ai/model_knowledge.json, or remove it to drop the offline knowledge table",
+        }
+    } else if fs::symlink_metadata(&knowledge_path).is_err() {
         ModelFileCheck {
             name: "model_knowledge_valid",
             file: "model_knowledge.json",
@@ -799,6 +961,20 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
     let mut notes: Vec<String> = Vec::new();
     if let Some(e) = &endpoint_error {
         notes.push(format!("invalid router endpoint: {e}"));
+    }
+    // ADR-418: a stated model file that cannot bind where
+    // it sits is named in the offline source, never dropped
+    // beside the canonical file or an absent-file verdict.
+    // A misplaced table beside a canonical one is named by
+    // the knowledge loader below, so it is not stated twice.
+    let misplaced = misplaced_model_files(root);
+    if let Some(detail) = misplaced.combo {
+        notes.push(detail);
+    }
+    if let Some(detail) = misplaced.knowledge {
+        if fs::symlink_metadata(root.join(".ai").join("model_knowledge.json")).is_err() {
+            notes.push(detail);
+        }
     }
     let offline_source = |base: &str, notes: &[String]| -> String {
         if notes.is_empty() {
@@ -1122,6 +1298,98 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn misplaced_model_files_fail_checks_instead_of_absent() {
+        // ADR-418: a stated combo or knowledge table at the
+        // workspace root, or under a hyphen, case-variant, or
+        // backup name inside `.ai/`, used to read as absent,
+        // so doctor certified the Router assignment and no
+        // offline table while the stated models never bound,
+        // even beside coherent canonical files read as the
+        // whole. The seeded example combo states an example,
+        // never a misplaced combo.
+        let dir = std::env::temp_dir().join(format!(
+            "va-router-misplaced-model-files-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ai = dir.join(".ai");
+        fs::create_dir_all(&ai).unwrap();
+        fs::write(ai.join("model_combo.txt"), "real-model\n").unwrap();
+        fs::write(ai.join("model_combo.example.txt"), "example-model\n").unwrap();
+        fs::write(
+            ai.join("model_knowledge.json"),
+            r#"{"classes":{"fast":"f","reasoner":"r","coder":"c","flagship":"g","workhorse":"w"},"mode_requirements":{"chat":{"primary_class":"fast","fallback_classes":[]}},"models":[{"name":"M","aliases":["m1"],"class":"fast","context_tokens":128000}]}"#,
+        )
+        .unwrap();
+        fs::write(ai.join("notes.txt"), "stray").unwrap();
+        let checks = model_file_checks(&dir);
+        assert!(checks.iter().all(|check| check.ok));
+        for (stated, check_name, shown) in [
+            ("model_combo.txt", "model_combo_valid", "`model_combo.txt`"),
+            (
+                ".ai/model-combo.txt",
+                "model_combo_valid",
+                "`.ai/model-combo.txt`",
+            ),
+            (
+                ".ai/Model_Combo.TXT",
+                "model_combo_valid",
+                "`.ai/Model_Combo.TXT`",
+            ),
+            (
+                ".ai/model_combo.txt.bak",
+                "model_combo_valid",
+                "`.ai/model_combo.txt.bak`",
+            ),
+            (
+                "model_knowledge.json",
+                "model_knowledge_valid",
+                "`model_knowledge.json`",
+            ),
+            (
+                ".ai/model-knowledge.json",
+                "model_knowledge_valid",
+                "`.ai/model-knowledge.json`",
+            ),
+            (
+                ".ai/Model_Knowledge.JSON",
+                "model_knowledge_valid",
+                "`.ai/Model_Knowledge.JSON`",
+            ),
+            (
+                ".ai/model_knowledge.json.bak",
+                "model_knowledge_valid",
+                "`.ai/model_knowledge.json.bak`",
+            ),
+        ] {
+            fs::write(dir.join(stated), "stated").unwrap();
+            let checks = model_file_checks(&dir);
+            let check = checks
+                .iter()
+                .find(|check| check.name == check_name)
+                .unwrap();
+            assert!(!check.ok, "{stated} -> {}", check.detail);
+            assert!(check.detail.contains(shown), "{stated} -> {}", check.detail);
+            let resolved = resolve_assignment(&dir);
+            assert!(
+                resolved.source.contains(shown),
+                "{stated} -> {}",
+                resolved.source
+            );
+            if check_name == "model_knowledge_valid" {
+                let err = crate::allocator::load_knowledge(&dir).unwrap_err();
+                assert!(err.contains(shown), "{stated} -> {err}");
+            }
+            fs::remove_file(dir.join(stated)).unwrap();
+        }
+        // A folder wearing a misplaced name states a file too.
+        fs::create_dir(ai.join("model-combo.txt")).unwrap();
+        let checks = model_file_checks(&dir);
+        assert!(!checks[0].ok, "{}", checks[0].detail);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn live_assignment_refuses_hostile_payloads() {
         // ADR-192: duplicate canonical modes, invented `unknown`

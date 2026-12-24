@@ -1756,6 +1756,21 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
         }
     };
 
+    // ADR-418: a stated combo that cannot bind where it
+    // sits refuses here too, instead of the canonical or
+    // example combo reading as the whole pool.
+    if let Some(detail) = va_core::router::misplaced_model_files(root).combo {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"status": "error", "error": detail})
+            );
+        } else {
+            eprintln!("\u{274c} {detail}");
+        }
+        return ExitCode::from(1);
+    }
+
     // ADR-192: one combo parser for every surface. This copy
     // used to apply blank/unknown/duplicate locks silently
     // (`boss=` allocated automatically with a warning) while
@@ -2619,11 +2634,16 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
         // the source names it instead of reading as missing,
         // and the example file is only the absent-combo
         // fallback, never a mask for an invalid one.
-        let combo_read = va_core::router::read_ai_text(
-            root,
-            "model_combo.txt",
-            va_core::router::MAX_COMBO_BYTES,
-        );
+        // ADR-418: a stated combo that cannot bind where it
+        // sits contributes nothing and the source names it.
+        let combo_read = match va_core::router::misplaced_model_files(root).combo {
+            Some(detail) => Err(detail),
+            None => va_core::router::read_ai_text(
+                root,
+                "model_combo.txt",
+                va_core::router::MAX_COMBO_BYTES,
+            ),
+        };
         let (name, read) = match combo_read {
             Ok(None) => (
                 "model_combo.example.txt",

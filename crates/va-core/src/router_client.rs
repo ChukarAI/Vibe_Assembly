@@ -3711,7 +3711,16 @@ pub fn available_model_pool(root: &Path) -> (Vec<String>, String) {
         // duplicates, entries past the cap) and silently skip
         // invalid locks. An invalid file contributes nothing
         // and the source names it.
-        match crate::router::read_ai_text(root, "model_combo.txt", crate::router::MAX_COMBO_BYTES) {
+        // ADR-418: a stated combo that cannot bind where it
+        // sits contributes nothing and the source names it,
+        // never the canonical pool reading as the whole.
+        let combo_read = match crate::router::misplaced_model_files(root).combo {
+            Some(detail) => Err(detail),
+            None => {
+                crate::router::read_ai_text(root, "model_combo.txt", crate::router::MAX_COMBO_BYTES)
+            }
+        };
+        match combo_read {
             Ok(Some(text)) => match crate::router::parse_combo(&text) {
                 Ok((combo, _locks)) => {
                     models = combo;

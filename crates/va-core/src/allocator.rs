@@ -108,6 +108,13 @@ pub fn load_knowledge(root: &Path) -> Result<ModelKnowledge, String> {
         root.join(".ai").join("model_knowledge.json")
     };
     if !direct {
+        // ADR-418: a stated table that cannot bind where it
+        // sits refuses before the canonical read, instead of
+        // the canonical table reading as the whole. A direct
+        // file path is the caller's stated table and binds.
+        if let Some(detail) = crate::router::misplaced_model_files(root).knowledge {
+            return Err(detail);
+        }
         let ai = root.join(".ai");
         if let Ok(meta) = fs::symlink_metadata(&ai) {
             if meta.file_type().is_symlink() {

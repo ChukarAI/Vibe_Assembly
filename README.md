@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1583 tests in the workspace (1581 passing locally; the 2
+**Current status:** 1584 tests in the workspace (1582 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -206,7 +206,13 @@ cargo run -p va-desktop -- --overlay-demo
 ```
 
 `init` and `run --auto-combo` auto-seed `.ai/model_combo.txt` when it is absent.
-The file is gitignored because it is machine-local configuration.
+The file is gitignored because it is machine-local configuration. A stated
+combo or `.ai/model_knowledge.json` table that cannot bind where it sits
+(at the workspace root, or under a hyphen, case-variant, or backup name
+inside `.ai/`) refuses or fails its doctor check naming the stated file,
+instead of reading as absent beside stated models; the seeded
+`model_combo.example.txt` states an example and stays the absent-combo
+fallback.
 
 ### Liquid Glass surface (default)
 
@@ -1132,7 +1138,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1583 tests (1581 passing locally; 2 pre-existing sandbox
+Current workspace: **1584 tests (1582 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

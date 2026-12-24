@@ -1172,13 +1172,9 @@ fn refuse_misplaced_agent_roles_files(root: &Path) -> Result<(), String> {
             return false;
         }
         let lower = name.to_ascii_lowercase();
-        ["agent_roles.json", "agent-roles.json"]
-            .iter()
-            .any(|stem| {
-                lower == *stem
-                    || lower.starts_with(&format!("{stem}."))
-                    || lower == format!("{stem}~")
-            })
+        ["agent_roles.json", "agent-roles.json"].iter().any(|stem| {
+            lower == *stem || lower.starts_with(&format!("{stem}.")) || lower == format!("{stem}~")
+        })
     }
     let mut unknown: Vec<String> = Vec::new();
     for (dir, in_ai) in [(root.to_path_buf(), false), (root.join(".ai"), true)] {
