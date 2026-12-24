@@ -1871,18 +1871,25 @@ fn run_doctor(
     }
     let mut checks: Vec<(bool, String, String)> = Vec::new();
 
-    let ai = root.join(".ai");
+    // ADR-381: a core contract file binds only as a readable
+    // regular file, the same bounded read every state surface
+    // uses. The old exists() pass certified a directory,
+    // symlink, FIFO, oversize, or non-UTF8 file in place of
+    // active_task.md, current_state.md, or ticket_contract.md
+    // as healthy while `status` refused the same workspace,
+    // and the contract consistency check below was silently
+    // omitted when active_task.md could not be read at all.
     for f in ["active_task.md", "current_state.md", "ticket_contract.md"] {
-        let exists = ai.join(f).exists();
-        checks.push((
-            exists,
-            format!(".ai/{} present", f),
-            if exists {
-                String::new()
-            } else {
-                "missing - core contract file".to_string()
-            },
-        ));
+        let (ok, detail) =
+            match va_core::router::read_ai_text(root, f, va_core::router::AI_STATE_MAX_BYTES) {
+                Ok(Some(_)) => (true, String::new()),
+                Ok(None) => (false, "missing - core contract file".to_string()),
+                Err(reason) => (
+                    false,
+                    format!("unreadable - {reason}; replace .ai/{f} with a regular file"),
+                ),
+            };
+        checks.push((ok, format!(".ai/{f} present"), detail));
     }
 
     // Single-writer lockfile check
@@ -2018,7 +2025,9 @@ fn run_doctor(
     }
 
     // Contract consistency (ADR-214: bounded symlink-refusing
-    // .ai read; a seeded symlink/FIFO is simply unreadable here)
+    // .ai read; an unreadable active_task.md already failed its
+    // presence check above, ADR-381, so omitting this check
+    // here never certifies it)
     if let Ok(Some(raw)) =
         va_core::router::read_ai_text(root, "active_task.md", va_core::router::AI_STATE_MAX_BYTES)
     {
@@ -2054,10 +2063,18 @@ fn run_doctor(
                 },
             ));
         }
-        _ => checks.push((
+        Ok(None) => checks.push((
             false,
             ".ai/project_config.md present".to_string(),
             "missing".to_string(),
+        )),
+        // ADR-381: an unreadable project_config.md (a directory
+        // or symlink in its place) fails naming the shape,
+        // never mislabelled as merely missing.
+        Err(reason) => checks.push((
+            false,
+            ".ai/project_config.md present".to_string(),
+            format!("unreadable - {reason}; replace .ai/project_config.md with a regular file"),
         )),
     }
 

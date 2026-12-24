@@ -1754,3 +1754,76 @@ fn doctor_fails_stated_model_config_that_cannot_bind() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn doctor_fails_core_contract_files_that_are_not_readable_files() {
+    // Wave 296 hostile hunt: the human doctor presence checks
+    // for the core contract files used exists(), and the ticket
+    // contract consistency check was silently omitted when
+    // active_task.md could not be read. Measured on the shipped
+    // binary: each of active_task.md, current_state.md, and
+    // ticket_contract.md replaced by a directory left doctor at
+    // failures 0 exit 0, while `status` refused the same
+    // workspace with a contract violation. A core file that is
+    // not a readable regular file must fail doctor by name.
+    let base = std::env::temp_dir().join(format!("va-doctor-core-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let ai = base.join(".ai");
+
+    // Survivor: the seeded workspace passes.
+    let (code, stdout, _) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+
+    // Each core file replaced by a directory fails exactly its
+    // own presence check, naming the shape; restoring it passes.
+    for file in ["active_task.md", "current_state.md", "ticket_contract.md"] {
+        let seeded = std::fs::read_to_string(ai.join(file)).unwrap();
+        std::fs::remove_file(ai.join(file)).unwrap();
+        std::fs::create_dir(ai.join(file)).unwrap();
+        let (code, stdout, stderr) = run_cli_full(&base, &["doctor", "--json"]);
+        assert_eq!(code, 2, "{file}: {stdout} {stderr}");
+        assert!(
+            stdout.contains(&format!("\"name\": \".ai/{file} present\"")),
+            "{file}: {stdout}"
+        );
+        assert!(stdout.contains("not a regular file"), "{file}: {stdout}");
+        std::fs::remove_dir(ai.join(file)).unwrap();
+        std::fs::write(ai.join(file), seeded).unwrap();
+    }
+
+    // A non-UTF8 active_task.md is unreadable to every state
+    // surface; doctor must fail it by name, not omit the
+    // contract check and pass.
+    let seeded = std::fs::read(ai.join("active_task.md")).unwrap();
+    std::fs::write(ai.join("active_task.md"), [0xff, 0xfe, 0xfd]).unwrap();
+    let (code, stdout, _) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 2, "{stdout}");
+    assert!(
+        stdout.contains("\"name\": \".ai/active_task.md present\""),
+        "{stdout}"
+    );
+    std::fs::write(ai.join("active_task.md"), seeded).unwrap();
+
+    // project_config.md as a directory fails naming the shape,
+    // never mislabelled as merely missing.
+    let seeded = std::fs::read_to_string(ai.join("project_config.md")).unwrap();
+    std::fs::remove_file(ai.join("project_config.md")).unwrap();
+    std::fs::create_dir(ai.join("project_config.md")).unwrap();
+    let (code, stdout, _) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 2, "{stdout}");
+    assert!(stdout.contains("project_config.md"), "{stdout}");
+    assert!(stdout.contains("not a regular file"), "{stdout}");
+    std::fs::remove_dir(ai.join("project_config.md")).unwrap();
+    std::fs::write(ai.join("project_config.md"), seeded).unwrap();
+
+    // Restored workspace passes again.
+    let (code, stdout, _) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
