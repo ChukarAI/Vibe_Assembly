@@ -2738,7 +2738,12 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     let fork_id = session.fork(node_id, reason).map_err(
                         |e| json!({"code": -32000, "message": format!("Fork error: {e}")}),
                     )?;
-                    let _ = persist_mcp_session(session_root, &session);
+                    // ADR-383: a mutation that could not persist
+                    // is an error, never a success the next call
+                    // cannot see (the tournament_step shape).
+                    persist_mcp_session(session_root, &session).map_err(|e| {
+                        json!({"code": -32000, "message": format!("fork ran but the session could not be persisted: {e}")})
+                    })?;
 
                     Ok(json!({
                         "content": [{
@@ -2755,11 +2760,27 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                             |e| json!({"code": -32000, "message": format!("Rollback error: {e}")}),
                         )?;
                     } else {
-                        session.rollback_to_last_verified().map_err(|e| {
-                            json!({"code": -32000, "message": format!("Rollback to verified error: {e}")})
-                        })?;
+                        // ADR-383: an empty session has nothing to
+                        // roll back to; Ok(None) answered "Rolled
+                        // back; new head is None" at success and
+                        // persisted an empty session.jsonl.
+                        match session.rollback_to_last_verified() {
+                            Ok(Some(_)) => {}
+                            Ok(None) => {
+                                return Err(
+                                    json!({"code": -32000, "message": "the session is empty; there is no verified node to roll back to, run a task first"}),
+                                );
+                            }
+                            Err(e) => {
+                                return Err(
+                                    json!({"code": -32000, "message": format!("Rollback to verified error: {e}")}),
+                                );
+                            }
+                        }
                     }
-                    let _ = persist_mcp_session(session_root, &session);
+                    persist_mcp_session(session_root, &session).map_err(|e| {
+                        json!({"code": -32000, "message": format!("rollback ran but the session could not be persisted: {e}")})
+                    })?;
 
                     Ok(json!({
                         "content": [{
@@ -2793,8 +2814,12 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         end: to_id,
                         summary: summary.to_string(),
                     });
-                    let _ = session.commit();
-                    let _ = persist_mcp_session(session_root, &session);
+                    session.commit().map_err(|e| {
+                        json!({"code": -32000, "message": format!("compaction not committed: {e}")})
+                    })?;
+                    persist_mcp_session(session_root, &session).map_err(|e| {
+                        json!({"code": -32000, "message": format!("compaction ran but the session could not be persisted: {e}")})
+                    })?;
 
                     Ok(json!({
                         "content": [{
@@ -5856,6 +5881,45 @@ mod tests {
             let resp = call_tool(&root, tool, args.clone());
             assert!(resp.get("error").is_none(), "{tool} {args}: {resp}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_session_rollback_on_empty_session_refuses() {
+        // ADR-383: rollback with no node_id on an empty
+        // session answered "Rolled back; new head is None" at
+        // isError false and persisted an empty session.jsonl,
+        // the MCP twin of the CLI invented node 0.
+        let root = mcp_temp_root("empty-rollback");
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_session_dag",
+            json!({"action": "rollback"}),
+        );
+        assert!(resp.get("error").is_some(), "{resp}");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("empty")),
+            "{resp}"
+        );
+        assert!(
+            !root.join(".ai/session.jsonl").exists(),
+            "a refused rollback plants no session file"
+        );
+        // Survivor: a session with nodes still rolls back.
+        std::fs::write(
+            root.join(".ai/session.jsonl"),
+            "{\"id\":1,\"parents\":[],\"label\":\"prompt\",\"content_hash\":0,\"state_hash\":0}\n{\"id\":2,\"parents\":[1],\"label\":\"thought\",\"content_hash\":0,\"state_hash\":0}\n",
+        )
+        .unwrap();
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_session_dag",
+            json!({"action": "rollback"}),
+        );
+        assert!(resp.get("error").is_none(), "{resp}");
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

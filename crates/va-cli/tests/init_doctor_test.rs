@@ -1902,3 +1902,47 @@ fn up_fails_stated_local_config_that_cannot_bind() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn session_rollback_to_verified_on_empty_session_refuses() {
+    // ADR-383: a fresh init seeds no session.jsonl, and
+    // `session rollback --to-verified` on that empty session
+    // reported rolled_back with new_head 0 at exit 0 and
+    // planted an empty session.jsonl, inventing a node that
+    // does not exist.
+    let base = std::env::temp_dir().join(format!("va-empty-rollback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!base.join(".ai/session.jsonl").exists());
+
+    let (code, stdout, stderr) =
+        run_cli_full(&base, &["session", "rollback", "--to-verified", "--json"]);
+    assert_ne!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"status\":\"error\""), "{stdout}");
+    assert!(stdout.contains("empty"), "{stdout}");
+    assert!(
+        !base.join(".ai/session.jsonl").exists(),
+        "a refused rollback plants no session file"
+    );
+
+    // Human shape refuses the same way.
+    let (code, stdout, stderr) = run_cli_full(&base, &["session", "rollback", "--to-verified"]);
+    assert_ne!(code, 0, "{stdout} {stderr}");
+    assert!(!base.join(".ai/session.jsonl").exists());
+
+    // Survivor: a session with nodes still rolls back, to the
+    // root when no verification is on the path.
+    std::fs::write(
+        base.join(".ai/session.jsonl"),
+        "{\"id\":1,\"parents\":[],\"label\":\"prompt\",\"content_hash\":0,\"state_hash\":0}\n{\"id\":2,\"parents\":[1],\"label\":\"thought\",\"content_hash\":0,\"state_hash\":0}\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) =
+        run_cli_full(&base, &["session", "rollback", "--to-verified", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"new_head\":1"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

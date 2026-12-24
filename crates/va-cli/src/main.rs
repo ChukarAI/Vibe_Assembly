@@ -4920,9 +4920,21 @@ fn run_session(root: &Path, command: &SessionCommand, global_json: bool) -> Exit
                 );
             }
             let outcome = if *to_verified {
-                session
-                    .rollback_to_last_verified()
-                    .map(|opt| opt.unwrap_or(0))
+                // ADR-383: an empty session has no verified node
+                // and no root to rewind to; mapping None to node
+                // 0 reported a rollback to a node that does not
+                // exist and planted an empty session.jsonl.
+                match session.rollback_to_last_verified() {
+                    Ok(Some(head)) => Ok(head),
+                    Ok(None) => {
+                        return refuse(
+                            effective_json,
+                            1,
+                            "the session is empty; there is no verified node to roll back to, run a task first",
+                        )
+                    }
+                    Err(e) => Err(e),
+                }
             } else if let Some(target) = to {
                 session.rollback(*target).map(|_| *target)
             } else {
