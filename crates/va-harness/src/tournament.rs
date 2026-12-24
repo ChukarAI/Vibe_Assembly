@@ -153,10 +153,25 @@ impl SpeculativeTournament {
         }
         let canonical_root = self.repo_root.canonicalize().map_err(TournamentError::Io)?;
 
-        let base_node = session
-            .last_verified()?
-            .or_else(|| session.head())
-            .unwrap_or(0);
+        // ADR-373: an empty session has no node to fork
+        // from, and pushing the first candidate fork
+        // marker as the root built a checkpoint the loader
+        // refuses (a fork marker branches from one node),
+        // so a fresh-workspace tournament persisted a
+        // session no later tool could load. Seed a root
+        // first, as the recursive loop does, and fork
+        // every candidate from the base.
+        let base_node = match session.last_verified()?.or_else(|| session.head()) {
+            Some(id) => id,
+            None => {
+                let id = session.push(NodeKind::Prompt {
+                    role: "system".into(),
+                    text: "tournament base".into(),
+                });
+                session.commit()?;
+                id
+            }
+        };
 
         let mut evaluations = Vec::with_capacity(candidates.len());
         // Precomputed (original, final) per file, per candidate:
@@ -166,21 +181,13 @@ impl SpeculativeTournament {
         let mut seen_ids: HashSet<String> = HashSet::new();
 
         for candidate in candidates {
-            let branch_id = if base_node > 0 {
-                session.fork(
-                    base_node,
-                    &format!(
-                        "tournament candidate {}: {}",
-                        candidate.id, candidate.description
-                    ),
-                )?
-            } else {
-                let id = session.push(NodeKind::Fork {
-                    reason: format!("tournament candidate {}", candidate.id),
-                });
-                session.commit()?;
-                id
-            };
+            let branch_id = session.fork(
+                base_node,
+                &format!(
+                    "tournament candidate {}: {}",
+                    candidate.id, candidate.description
+                ),
+            )?;
 
             let mut eval = CandidateEvaluation {
                 candidate_id: candidate.id.clone(),

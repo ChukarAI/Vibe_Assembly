@@ -347,3 +347,38 @@ fn duplicate_and_reordered_lines_are_judged_and_counted() {
     assert_eq!(outcome.winner_id.as_deref(), Some("clean"));
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn tournament_on_an_empty_session_round_trips_through_the_loader() {
+    // ADR-373: on a fresh workspace the MCP tournament
+    // loads an empty session, and the empty-session branch
+    // pushed the first candidate fork marker as the root.
+    // The checkpoint persisted, and the loader then
+    // refused it as a fork stating no parent, so every
+    // later session tool failed on the workspace the
+    // tournament had just written. The tournament now
+    // seeds a root and forks every candidate from it.
+    let (repo, _seeded) = setup_tournament_test_repo("empty-session");
+    let content = std::fs::read_to_string(repo.join("lib.rs")).unwrap();
+    let target = segment_blocks(&content)[0].hash;
+    let candidate = CandidatePatch {
+        id: "clean".into(),
+        description: "Minimal clean solution".into(),
+        patches: vec![(
+            PathBuf::from("lib.rs"),
+            PatchOp::new(target, "pub fn compute(x: i32) -> i32 {\n    x * 2\n}"),
+        )],
+        cost_micros: 150,
+        latency_ms: 80,
+    };
+    let mut session = Session::new();
+    let mut tournament = SpeculativeTournament::new(&repo);
+    let outcome = tournament.run(&mut session, &[candidate]).unwrap();
+    assert_eq!(outcome.winner_id.as_deref(), Some("clean"));
+    let branch = session.get(outcome.evaluations[0].branch_node_id).unwrap();
+    assert_eq!(branch.parents.len(), 1, "fork marker parents: {branch:?}");
+    let loaded = Session::from_jsonl(&session.to_jsonl()).unwrap();
+    assert_eq!(loaded.len(), session.len());
+    assert_eq!(loaded.head(), session.head());
+    let _ = std::fs::remove_dir_all(&repo);
+}

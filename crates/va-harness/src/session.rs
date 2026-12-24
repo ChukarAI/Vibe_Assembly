@@ -173,6 +173,15 @@ pub enum SessionError {
     /// staged; committing them under the fork's name would
     /// move work the caller never committed.
     PendingNodesStaged(usize),
+    /// ADR-373: a staged node states a kind shape the
+    /// checkpoint loader refuses as corrupt (ADR-307), or
+    /// a judge hash was recorded on a failed verification;
+    /// committing or recording it would build a session
+    /// its own checkpoint refuses to load.
+    InvalidNodeKind {
+        node: NodeId,
+        reason: &'static str,
+    },
     /// JSONL parse error.
     JsonlParseError(String),
 }
@@ -231,6 +240,9 @@ impl std::fmt::Display for SessionError {
                     "{count} node(s) are staged but not committed; commit or \
                      discard them before forking"
                 )
+            }
+            SessionError::InvalidNodeKind { node, reason } => {
+                write!(f, "node {node} states an invalid kind shape: {reason}")
             }
             SessionError::JsonlParseError(err) => write!(f, "JSONL parse error: {err}"),
         }
@@ -476,6 +488,62 @@ impl Session {
                     return Err(SessionError::MissingParent(*parent));
                 }
             }
+            // ADR-373: judge the ADR-307 kind shapes here,
+            // where the batch can still refuse whole. The
+            // loader judges them at load, so a fork root or
+            // merge, a multi-token prompt role or tool
+            // name, a blank patch path, or a compaction
+            // range over nodes not already in the DAG used
+            // to commit into a checkpoint that then refused
+            // to load. An empty fork reason or compaction
+            // summary refuses here as at the named writers
+            // (ADR-350). A compaction range may name
+            // earlier staged nodes: they land before it in
+            // file order, exactly as the loader reads them.
+            let invalid = |reason: &'static str| SessionError::InvalidNodeKind {
+                node: node.id,
+                reason,
+            };
+            match &node.kind {
+                NodeKind::Fork { reason } => {
+                    if reason.trim().is_empty() {
+                        return Err(SessionError::EmptyForkReason);
+                    }
+                    if node.parents.len() != 1 {
+                        return Err(invalid("a fork marker branches from exactly one node"));
+                    }
+                }
+                NodeKind::Prompt { role, .. }
+                    if role.trim().is_empty() || role.chars().any(char::is_whitespace) =>
+                {
+                    return Err(invalid("a prompt role is one token"));
+                }
+                NodeKind::ToolCall { name, .. }
+                    if name.trim().is_empty() || name.chars().any(char::is_whitespace) =>
+                {
+                    return Err(invalid("a tool-call name is one token"));
+                }
+                NodeKind::Patch { path, .. } if path.trim().is_empty() => {
+                    return Err(invalid("a patch node states its path"));
+                }
+                NodeKind::Compacted {
+                    start,
+                    end,
+                    summary,
+                } => {
+                    if summary.trim().is_empty() {
+                        return Err(SessionError::EmptyCompactionSummary);
+                    }
+                    let in_dag =
+                        |id: &NodeId| self.nodes.contains_key(id) || staged_ids.contains(id);
+                    if start > end || !in_dag(start) || !in_dag(end) {
+                        return Err(invalid(
+                            "a compaction range covers nodes already in the DAG",
+                        ));
+                    }
+                }
+                _ => {}
+            }
             staged_ids.insert(node.id);
         }
         let staged = std::mem::take(&mut self.pending);
@@ -699,6 +767,20 @@ impl Session {
         id: NodeId,
         verified_hash: u64,
     ) -> Result<(), SessionError> {
+        // ADR-373: the loader refuses a failed
+        // verification carrying a judge-verified hash
+        // (ADR-307: it read as verified in the desktop
+        // DAG), so recording one built a checkpoint that
+        // refused to load. Refuse before recording; a
+        // passed verification and other kinds keep the
+        // hash the loader allows them.
+        let node = self.nodes.get(&id).ok_or(SessionError::UnknownNode(id))?;
+        if matches!(node.kind, NodeKind::Verification { passed: false, .. }) {
+            return Err(SessionError::InvalidNodeKind {
+                node: id,
+                reason: "a failed verification carries no judge-verified hash",
+            });
+        }
         let node = self
             .nodes
             .get_mut(&id)
@@ -1994,6 +2076,168 @@ mod auto_context_tests {
         full.discard_pending();
         let loaded = Session::from_jsonl(&full.to_jsonl()).unwrap();
         assert_eq!(loaded.len(), SESSION_MAX_NODES);
+    }
+
+    #[test]
+    fn commit_binds_the_loader_kind_shapes() {
+        // ADR-373: ADR-372 bound the loader caps at commit
+        // and left the ADR-307 kind shapes judged only at
+        // load, so a hand-staged fork root, a two-word
+        // prompt role, a blank tool name or patch path, or
+        // a compaction range over nodes not in the DAG
+        // committed whole and the checkpoint then refused
+        // to load the session commit just built. A judge
+        // hash recorded on a failed verification did the
+        // same through the telemetry writer. Commit and
+        // the judge writer now judge the shapes the loader
+        // judges, before anything moves.
+        let thought = |text: &str| NodeKind::Thought { text: text.into() };
+
+        // A fork marker as the root, and a fork marker
+        // merging two parents, both refuse whole.
+        let mut empty = Session::new();
+        empty.push(NodeKind::Fork {
+            reason: "branch".into(),
+        });
+        assert!(empty.commit().is_err());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.head(), None);
+        empty.discard_pending();
+
+        let mut session = Session::new();
+        let root = session.push(thought("root"));
+        session.commit().unwrap();
+        let child = session.push(thought("child"));
+        session.commit().unwrap();
+        session.push_merging(
+            vec![root, child],
+            NodeKind::Fork {
+                reason: "merge fork".into(),
+            },
+        );
+        assert!(session.commit().is_err());
+        assert_eq!(session.len(), 2);
+        session.discard_pending();
+
+        // The one-token and named-path shapes refuse, and
+        // an empty fork reason or compaction summary
+        // refuses at commit as it does at the named
+        // writers (ADR-350).
+        let bad_kinds = [
+            NodeKind::Prompt {
+                role: "user admin".into(),
+                text: "task".into(),
+            },
+            NodeKind::Prompt {
+                role: " ".into(),
+                text: "task".into(),
+            },
+            NodeKind::ToolCall {
+                name: "two words".into(),
+                arguments: "{}".into(),
+            },
+            NodeKind::ToolCall {
+                name: " ".into(),
+                arguments: "{}".into(),
+            },
+            NodeKind::Patch {
+                path: " ".into(),
+                summary: "edited".into(),
+            },
+            NodeKind::Fork { reason: " ".into() },
+            NodeKind::Compacted {
+                start: 90,
+                end: 99,
+                summary: "summary".into(),
+            },
+            NodeKind::Compacted {
+                start: child,
+                end: root,
+                summary: "summary".into(),
+            },
+            NodeKind::Compacted {
+                start: root,
+                end: root,
+                summary: " ".into(),
+            },
+        ];
+        for kind in bad_kinds {
+            let label = kind.label();
+            session.push(kind);
+            assert!(session.commit().is_err(), "{label} shape committed");
+            assert_eq!(session.len(), 2, "{label} shape moved the session");
+            assert_eq!(session.head(), Some(child));
+            session.discard_pending();
+        }
+
+        // A compaction range naming the staged node itself
+        // refuses: the range must already be in the DAG.
+        let staged_id = session.push(NodeKind::Compacted {
+            start: root,
+            end: child + 1,
+            summary: "summary".into(),
+        });
+        assert_eq!(staged_id, child + 1);
+        assert!(session.commit().is_err());
+        assert_eq!(session.len(), 2);
+        session.discard_pending();
+
+        // A bad kind in the second staged node refuses the
+        // whole batch: the good first node does not land.
+        session.push(thought("good"));
+        session.push(NodeKind::Patch {
+            path: String::new(),
+            summary: "edited".into(),
+        });
+        assert!(session.commit().is_err());
+        assert_eq!(session.len(), 2);
+        assert_eq!(session.head(), Some(child));
+        session.discard_pending();
+
+        // A judge hash on a failed verification refuses
+        // and records nothing; on a passed verification
+        // and on a tool call it binds, as the loader
+        // allows both.
+        let failed = session.push(NodeKind::Verification {
+            passed: false,
+            detail: "gate failed".into(),
+        });
+        session.commit().unwrap();
+        assert!(session.record_judge_verified(failed, 42).is_err());
+        assert_eq!(session.get(failed).unwrap().judge_verified_hash, None);
+        let passed = session.push(NodeKind::Verification {
+            passed: true,
+            detail: "gate passed".into(),
+        });
+        session.commit().unwrap();
+        session.record_judge_verified(passed, 42).unwrap();
+        assert_eq!(session.get(passed).unwrap().judge_verified_hash, Some(42));
+        let loaded = Session::from_jsonl(&session.to_jsonl()).unwrap();
+        assert_eq!(loaded.len(), session.len());
+
+        // Honest survivors in one batch: a prompt root, a
+        // thought, and a compaction over the two earlier
+        // staged nodes commit whole and round-trip, and a
+        // single-parent fork marker still binds.
+        let mut honest = Session::new();
+        let prompt = honest.push(NodeKind::Prompt {
+            role: "user".into(),
+            text: "task".into(),
+        });
+        let step = honest.push_merging(vec![prompt], thought("step"));
+        honest.push_merging(
+            vec![step],
+            NodeKind::Compacted {
+                start: prompt,
+                end: step,
+                summary: "summary".into(),
+            },
+        );
+        honest.commit().unwrap();
+        honest.fork(step, "branch").unwrap();
+        let loaded = Session::from_jsonl(&honest.to_jsonl()).unwrap();
+        assert_eq!(loaded.len(), honest.len());
+        assert_eq!(loaded.head(), honest.head());
     }
 
     #[test]
