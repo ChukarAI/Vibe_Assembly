@@ -108,16 +108,40 @@ pub const EARLY_EXIT_MAX_CALLS: u64 = 20;
 /// temp workspace compiles from scratch.
 const DEFAULT_CHECK_TIMEOUT_MS: u64 = 300_000;
 
+/// Whether a name states a fixture definition that cannot
+/// bind where it sits (ADR-412): any `.json`-shaped name
+/// other than the one binding shape at its level. A fixture
+/// binds only as `<name>/fixture.json` beside `<name>/seed/`;
+/// a json file at the fixtures root, a second json file
+/// inside a fixture directory, and a case-variant or backup
+/// suffix each state a fixture no load would ever measure.
+/// An unrelated non-json stray states no fixture.
+fn fixture_file_cannot_bind(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".json") || lower.contains(".json.")
+}
+
 /// Load every fixture under `dir` (one subdirectory per fixture,
 /// sorted by name). Fail-closed: a malformed fixture, an empty task
-/// or check, or a missing seed refuses the whole load with the
-/// fixture named — an eval that silently skips a broken fixture
-/// measures a different suite than the one reported.
+/// or check, a missing seed, or a stated fixture file that
+/// cannot bind where it sits (ADR-412) refuses the whole load
+/// with the fixture named - an eval that silently skips a
+/// broken fixture measures a different suite than the one
+/// reported.
 pub fn load_fixtures(dir: &Path) -> Result<Vec<Fixture>, String> {
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("cannot read fixtures dir {}: {e}", dir.display()))?;
     let mut names: Vec<String> = Vec::new();
+    let mut scanned = 0usize;
     for entry in entries {
+        scanned += 1;
+        if scanned > 8_192 {
+            return Err(format!(
+                "fixtures dir {} holds more than 8192 entries; refusing to judge it whole, \
+                 so a stated fixture past the bound cannot be silently skipped",
+                dir.display()
+            ));
+        }
         let entry =
             entry.map_err(|e| format!("cannot read fixtures dir {}: {e}", dir.display()))?;
         let file_type = entry
@@ -134,7 +158,16 @@ pub fn load_fixtures(dir: &Path) -> Result<Vec<Fixture>, String> {
                 dir.display()
             ));
         }
+        let name = entry.file_name().to_string_lossy().into_owned();
         if file_type.is_dir() {
+            if fixture_file_cannot_bind(&name) {
+                return Err(format!(
+                    "fixture file `{name}` in {} cannot bind: a fixture lives in its own \
+                     directory as `<name>/fixture.json` beside `<name>/seed/`; rename or \
+                     move it there, or remove it",
+                    dir.display()
+                ));
+            }
             let name = entry.file_name().into_string().map_err(|raw| {
                 format!(
                     "fixture directory name `{}` is not valid UTF-8",
@@ -142,6 +175,16 @@ pub fn load_fixtures(dir: &Path) -> Result<Vec<Fixture>, String> {
                 )
             })?;
             names.push(name);
+        } else if fixture_file_cannot_bind(&name) {
+            // ADR-412: a fixture stated as one json file at
+            // the root used to filter out here, and the suite
+            // measured fewer fixtures than stated at success.
+            return Err(format!(
+                "fixture file `{name}` in {} cannot bind: a fixture lives in its own \
+                 directory as `<name>/fixture.json` beside `<name>/seed/`; rename or \
+                 move it there, or remove it",
+                dir.display()
+            ));
         }
     }
     if names.len() > 1024 {
@@ -163,6 +206,34 @@ pub fn load_fixtures(dir: &Path) -> Result<Vec<Fixture>, String> {
 }
 
 fn load_fixture(root: &Path, name: &str) -> Result<Fixture, String> {
+    // ADR-412: judge every stated fixture file inside the
+    // fixture directory, not only the `fixture.json` the
+    // loader probes. A second json file here states a
+    // fixture definition no load binds; the seed tree is
+    // fixture content and is not judged.
+    let entries = std::fs::read_dir(root)
+        .map_err(|e| format!("fixture `{name}`: cannot read {}: {e}", root.display()))?;
+    let mut scanned = 0usize;
+    for entry in entries {
+        scanned += 1;
+        if scanned > 1_024 {
+            return Err(format!(
+                "fixture `{name}`: {} holds more than 1024 entries; refusing to judge it whole",
+                root.display()
+            ));
+        }
+        let entry =
+            entry.map_err(|e| format!("fixture `{name}`: cannot read {}: {e}", root.display()))?;
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        if entry_name != "fixture.json" && fixture_file_cannot_bind(&entry_name) {
+            return Err(format!(
+                "fixture `{name}`: fixture file `{entry_name}` in {} cannot bind: the one \
+                 fixture definition here is `fixture.json` beside `seed/`; rename or move \
+                 it into its own fixture directory, or remove it",
+                root.display()
+            ));
+        }
+    }
     let file = root.join("fixture.json");
     // Bounded, regular-file read (ADR-184): a symlinked or
     // huge fixture.json is not fixture data.
@@ -2250,6 +2321,44 @@ mod tests {
             let err = copy_seed(&seed, &dest).unwrap_err();
             assert!(err.contains("symlink"), "{err}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn misplaced_fixture_files_refuse_instead_of_a_smaller_suite() {
+        // ADR-412: load_fixtures states its own contract, that
+        // an eval which silently skips a broken fixture
+        // measures a different suite than the one reported,
+        // but discovery judged only directories and filtered
+        // every plain file at the fixtures root out before any
+        // error could name it, so a fixture stated as one json
+        // file at the root, or as a second json file inside a
+        // fixture directory, never entered the suite and the
+        // reported pass rate measured fewer fixtures than the
+        // author stated. The misplaced-file twins ADR-407 to
+        // ADR-411 closed the same shape for overlays,
+        // conversations, rules, recipes, and run records.
+        let root = temp_dir("misplaced-fixtures");
+        write_greet_fixture(&root);
+        // A valid fixture beside an unrelated stray still binds.
+        std::fs::write(root.join("notes.txt"), "stray\n").unwrap();
+        assert_eq!(load_fixtures(&root).unwrap().len(), 1);
+        for (rel, needle) in [
+            ("new-fixture.json", "new-fixture.json"),
+            ("fixture.json", "fixture.json"),
+            ("new-fixture.JSON", "new-fixture.JSON"),
+            ("new-fixture.json.bak", "new-fixture.json.bak"),
+            ("greet-fn/extra.json", "extra.json"),
+            ("greet-fn/fixture.JSON", "fixture.JSON"),
+            ("greet-fn/fixture.json.bak", "fixture.json.bak"),
+        ] {
+            std::fs::write(root.join(rel), "{}\n").unwrap();
+            let err = load_fixtures(&root).unwrap_err();
+            assert!(err.contains(needle), "{rel}: {err}");
+            assert!(err.contains("cannot bind"), "{rel}: {err}");
+            std::fs::remove_file(root.join(rel)).unwrap();
+        }
+        assert_eq!(load_fixtures(&root).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

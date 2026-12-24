@@ -1398,9 +1398,7 @@ fn run_record_name_binds(name: &str, top_level: bool, in_snapshots: bool) -> boo
     }
     valid_run_id(stem)
         || matches!(stem, "gate-baseline" | "graph-cache")
-        || stem
-            .strip_suffix(".plan")
-            .is_some_and(valid_run_id)
+        || stem.strip_suffix(".plan").is_some_and(valid_run_id)
 }
 
 fn run_record_file_cannot_bind(name: &str, top_level: bool, in_snapshots: bool) -> bool {
@@ -6057,11 +6055,7 @@ mod tests {
         );
         for record in &scan.unreadable {
             assert_eq!(record.code, "run_record_misplaced");
-            assert!(
-                record.message.contains("cannot bind"),
-                "{}",
-                record.message
-            );
+            assert!(record.message.contains("cannot bind"), "{}", record.message);
             assert!(
                 record.message.contains(".ai/agent_runs/"),
                 "{}",

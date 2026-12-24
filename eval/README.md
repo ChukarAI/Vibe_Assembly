@@ -18,6 +18,11 @@ are measured instead of argued about.
   `run_timeout_ms` must exceed one per-call completion timeout
   (180 s default) or the planner refuses to start.
 
+A fixture stated as a json file at the fixtures root, or as a second
+json file inside a fixture directory, refuses the whole load naming
+the file that cannot bind: the suite never silently measures fewer
+fixtures than stated.
+
 Every seed must FAIL its check before the task and pass after a
 correct solution — a seed that already passes measures nothing.
 

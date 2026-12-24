@@ -90,9 +90,8 @@ use serde_json::{Map, Value};
 
 use crate::agent_runs::{
     list_run_ids, load_record, misplaced_run_registry_files, now_ms, record_path,
-    run_registry_error, runs_dir, save_record,
-    validate_new_run_records_fit_registry_cap, validate_record_shape, RunRecord,
-    RUN_REGISTRY_MAX_ENTRIES_SCANNED,
+    run_registry_error, runs_dir, save_record, validate_new_run_records_fit_registry_cap,
+    validate_record_shape, RunRecord, RUN_REGISTRY_MAX_ENTRIES_SCANNED,
 };
 use crate::chat_store::{
     append_messages, chats_dir, create_conversation, list_conversations, load_conversation,
