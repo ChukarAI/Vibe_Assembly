@@ -89,7 +89,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::agent_runs::{
-    list_run_ids, load_record, now_ms, record_path, save_record,
+    list_run_ids, load_record, now_ms, record_path, run_registry_error, save_record,
     validate_new_run_records_fit_registry_cap, validate_record_shape, RunRecord,
     RUN_REGISTRY_MAX_ENTRIES_SCANNED,
 };
@@ -730,6 +730,18 @@ pub fn export_bundle(
     let mut conversations = chat_list.conversations;
     conversations.sort_by(|a, b| a.id.cmp(&b.id));
 
+    // ADR-395: a registry that cannot be listed exports
+    // zero runs only by hiding them; refuse like a corrupt
+    // record, naming the shape, before any bundle exists.
+    if let Some(error) = run_registry_error(root) {
+        return Err(SyncError::new(
+            "corrupt_workspace",
+            format!(
+                "run registry cannot be exported: {error}. \
+                 Fix or remove it before exporting"
+            ),
+        ));
+    }
     // Run records (metadata only), sorted by id.
     let mut records: Vec<RunRecord> = Vec::new();
     for run_id in list_run_ids(root) {
@@ -2020,6 +2032,33 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn export_refuses_a_run_registry_that_is_not_a_directory() {
+        // ADR-395: a corrupt chat or run record aborts the
+        // export, but .ai/agent_runs as a plain file listed
+        // no run ids, so the bundle carried zero runs at
+        // success: the incomplete bundle the export contract
+        // says is never produced silently.
+        let root = temp_root("registry-shape-export");
+        std::fs::write(root.join(".ai/agent_runs"), "not a directory\n").unwrap();
+        let error = export_bundle(
+            &root,
+            &ExportOptions {
+                include_contents: false,
+                exported_at_ms: Some(42_000),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, "corrupt_workspace");
+        assert!(error.message.contains("agent_runs"), "{}", error.message);
+        assert!(
+            error.message.contains("not a directory"),
+            "{}",
+            error.message
+        );
+        cleanup(&root);
     }
 
     #[test]

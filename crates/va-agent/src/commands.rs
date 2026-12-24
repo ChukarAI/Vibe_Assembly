@@ -3052,8 +3052,10 @@ pub fn run_agent(
             // stated beside the rows, never dropped: the list
             // used to read as an empty registry at exit 0
             // while `status <id>` refused the same record.
-            let (records, unreadable) = scan_run_records(root);
-            for record in &records {
+            let scan = scan_run_records(root);
+            let records = &scan.records;
+            let unreadable = &scan.unreadable;
+            for record in records {
                 // ADR-151: same structured next move as MCP list.
                 let (stop_reason, budget_kind, resumable, next_action, detail) =
                     derive_run_next_action(root, record, now);
@@ -3102,8 +3104,12 @@ pub fn run_agent(
             // ADR-160 cold-drive: an empty list carried no
             // next move, so a fresh agent had to guess between
             // doctor/run/plan. The list itself now says it.
-            let (list_next_action, list_next_detail) =
-                runs_list_next_action(rows.is_empty(), category_filter.is_some(), unreadable.len());
+            let (list_next_action, list_next_detail) = runs_list_next_action(
+                rows.is_empty(),
+                category_filter.is_some(),
+                unreadable.len(),
+                scan.registry_error.is_some(),
+            );
             if *json {
                 let mut doc = serde_json::json!({
                     "runs": rows,
@@ -3115,8 +3121,11 @@ pub fn run_agent(
                 if !unreadable.is_empty() {
                     doc["unreadable_runs"] = serde_json::json!(unreadable);
                 }
+                if let Some(error) = &scan.registry_error {
+                    doc["registry_error"] = serde_json::json!(error);
+                }
                 println!("{doc}");
-            } else if rows.is_empty() && unreadable.is_empty() {
+            } else if rows.is_empty() && unreadable.is_empty() && scan.registry_error.is_none() {
                 match category_filter {
                     Some(category) => {
                         println!("○ No runs with failure category {category} in this workspace.")
@@ -3139,11 +3148,14 @@ pub fn run_agent(
                         row["cost_label"].as_str().unwrap_or("unknown")
                     );
                 }
-                for record in &unreadable {
+                for record in unreadable {
                     println!(
                         " ⚠ run {} could not be read ({}): {}",
                         record.run_id, record.code, record.message
                     );
+                }
+                if let Some(error) = &scan.registry_error {
+                    println!(" ⚠ run registry could not be read: {error}");
                 }
                 if let Some(holder) = &locked_by {
                     println!("  workspace locked by run {holder}");
@@ -3642,7 +3654,17 @@ pub fn runs_list_next_action(
     empty: bool,
     filtered: bool,
     unreadable: usize,
+    registry_unreadable: bool,
 ) -> (&'static str, String) {
+    // ADR-395: a registry that cannot be listed is not a
+    // fresh workspace, filtered or not; the fix is the
+    // directory shape stated in registry_error.
+    if registry_unreadable {
+        return (
+            "inspect_run",
+            "the run registry could not be read and is stated in registry_error; replace .ai/agent_runs with a real directory inside the workspace (or remove the file or link blocking it), then list again".to_string(),
+        );
+    }
     // ADR-391: unreadable records are runs the registry
     // holds, so the list never reads as a fresh workspace
     // beside them, filtered or not (a corrupt record's
@@ -5348,12 +5370,22 @@ mod tests {
     #[test]
     fn runs_list_next_action_names_first_run() {
         // ADR-160 cold-drive guess: empty runs list, no move.
-        assert_eq!(runs_list_next_action(true, false, 0).0, "run_task");
-        assert_eq!(runs_list_next_action(true, true, 0).0, "list_runs");
-        assert_eq!(runs_list_next_action(false, false, 0).0, "inspect_run");
+        assert_eq!(runs_list_next_action(true, false, 0, false).0, "run_task");
+        assert_eq!(runs_list_next_action(true, true, 0, false).0, "list_runs");
+        assert_eq!(
+            runs_list_next_action(false, false, 0, false).0,
+            "inspect_run"
+        );
         // ADR-391: unreadable records never read as fresh.
-        assert_eq!(runs_list_next_action(true, false, 1).0, "inspect_run");
-        assert_eq!(runs_list_next_action(true, true, 2).0, "inspect_run");
+        assert_eq!(
+            runs_list_next_action(true, false, 1, false).0,
+            "inspect_run"
+        );
+        assert_eq!(runs_list_next_action(true, true, 2, false).0, "inspect_run");
+        // ADR-395: an unlistable registry is not a fresh one.
+        let (action, detail) = runs_list_next_action(true, false, 0, true);
+        assert_eq!(action, "inspect_run");
+        assert!(detail.contains("registry_error"), "{detail}");
     }
 
     #[test]

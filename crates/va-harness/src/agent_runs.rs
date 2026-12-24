@@ -1357,25 +1357,58 @@ pub struct UnreadableRunRecord {
     pub message: String,
 }
 
-/// Every listed run record, split readable and unreadable
-/// (ADR-391). One scan for the CLI list, the MCP list, and
+/// Why the run registry itself cannot be listed (ADR-395),
+/// or `None` when it can. A missing `.ai/agent_runs` is a
+/// fresh empty registry; a present one that is a file, a
+/// symlink, or otherwise unlistable is a corrupt registry,
+/// and listing no ids beside it read as a fresh workspace
+/// on every list surface while `status <id>` refused the
+/// same shape. The chat registry already states this shape
+/// in its list errors (ADR-393).
+pub fn run_registry_error(root: &Path) -> Option<String> {
+    if let Err(error) = refuse_symlinked_registry_dirs(root, None) {
+        return Some(error);
+    }
+    match std::fs::read_dir(runs_dir(root)) {
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => Some(format!("cannot list {}: {error}", runs_dir(root).display())),
+    }
+}
+
+/// One registry scan (ADR-391, ADR-395): the readable
+/// records, the listed records the loader refused, and the
+/// registry-level refusal when the directory itself cannot
+/// be listed. One scan for the CLI list, the MCP list, and
 /// the savings meter, so the three cannot drift on what a
-/// corrupt record does to the answer: it is stated, never
-/// silently skipped.
-pub fn scan_run_records(root: &Path) -> (Vec<RunRecord>, Vec<UnreadableRunRecord>) {
-    let mut records = Vec::new();
-    let mut unreadable = Vec::new();
+/// corrupt record or registry does to the answer: it is
+/// stated, never silently skipped.
+#[derive(Debug, Default)]
+pub struct RunRegistryScan {
+    pub records: Vec<RunRecord>,
+    pub unreadable: Vec<UnreadableRunRecord>,
+    pub registry_error: Option<String>,
+}
+
+pub fn scan_run_records(root: &Path) -> RunRegistryScan {
+    let mut scan = RunRegistryScan {
+        registry_error: run_registry_error(root),
+        ..RunRegistryScan::default()
+    };
+    if scan.registry_error.is_some() {
+        return scan;
+    }
     for id in list_run_ids(root) {
         match load_record(root, &id) {
-            Ok(record) => records.push(record),
-            Err(error) => unreadable.push(UnreadableRunRecord {
+            Ok(record) => scan.records.push(record),
+            Err(error) => scan.unreadable.push(UnreadableRunRecord {
                 run_id: id,
                 code: error.code.to_string(),
                 message: error.message,
             }),
         }
     }
-    (records, unreadable)
+    scan
 }
 
 /// Refuse new run records that would push the registry past
@@ -3297,6 +3330,13 @@ pub struct SavingsMeter {
     /// registry keeps its exact shape.
     #[serde(default, skip_serializing_if = "usize_is_zero")]
     pub excluded_unreadable_records: usize,
+    /// The registry-level refusal (ADR-395) when
+    /// `.ai/agent_runs` itself cannot be listed; every
+    /// total then covers no records and says so. Absent
+    /// when the registry lists, so a clean registry keeps
+    /// its exact shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_error: Option<String>,
     pub totals: SavingsEstimate,
     pub baseline_method: String,
     /// Always `estimate`.
@@ -3317,8 +3357,12 @@ impl SavingsMeter {
         } else {
             String::new()
         };
+        let registry = match &self.registry_error {
+            Some(error) => format!("; run registry unreadable: {error}"),
+            None => String::new(),
+        };
         format!(
-            "estimated ~{} tokens saved in {} ({} run(s), estimate: context-transfer proxy, not measured; {} run(s) excluded, usage unknown{unreadable})",
+            "estimated ~{} tokens saved in {} ({} run(s), estimate: context-transfer proxy, not measured; {} run(s) excluded, usage unknown{unreadable}{registry})",
             self.totals.saved_estimate_tokens,
             match self.period.as_str() {
                 "7d" => "last 7 days",
@@ -3347,9 +3391,9 @@ pub fn savings_meter(root: &Path, period_days: Option<u64>, now_ms: u64) -> Savi
     let mut excluded_unknown_usage = 0usize;
     let (mut bc, mut bp, mut bcomp, mut cc, mut cp, mut ccomp) =
         (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-    let (records, unreadable) = scan_run_records(root);
-    let excluded_unreadable_records = unreadable.len();
-    for record in &records {
+    let scan = scan_run_records(root);
+    let excluded_unreadable_records = scan.unreadable.len();
+    for record in &scan.records {
         let Some(finished_at_ms) = record.finished_at_ms else {
             continue;
         };
@@ -3399,6 +3443,7 @@ pub fn savings_meter(root: &Path, period_days: Option<u64>, now_ms: u64) -> Savi
         entries,
         excluded_unknown_usage,
         excluded_unreadable_records,
+        registry_error: scan.registry_error,
         totals: SavingsEstimate::from_split(bc, bp, bcomp, cc, cp, ccomp),
         baseline_method: crate::receipt::SAVINGS_BASELINE_METHOD.to_string(),
         kind: "estimate".to_string(),
@@ -5729,6 +5774,53 @@ mod tests {
 
         let meter7 = savings_meter(&root, Some(7), now);
         assert_eq!(meter7.entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_registry_directory_shape_is_stated_not_an_empty_registry() {
+        // ADR-395: ADR-391 stated a listed record the loader
+        // refuses, but the registry directory itself reading
+        // as a file or symlink listed no ids at all, so the
+        // runs list and savings meter read as a fresh empty
+        // workspace at success while status refused the same
+        // shape. A missing registry is still a fresh empty
+        // one; a present one that cannot be listed states
+        // itself beside the empty rows.
+        let root = temp_root("registry-shape");
+        let clean = savings_meter(&root, None, now_ms());
+        assert!(clean.entries.is_empty());
+        assert!(!clean.label().contains("registry"), "{}", clean.label());
+        let clean_scan = scan_run_records(&root);
+        assert!(clean_scan.records.is_empty());
+        assert!(clean_scan.unreadable.is_empty());
+        assert!(clean_scan.registry_error.is_none());
+        std::fs::write(runs_dir(&root), "not a directory\n").unwrap();
+        let scan = scan_run_records(&root);
+        assert!(scan.records.is_empty());
+        assert!(scan.unreadable.is_empty());
+        let registry_error = scan.registry_error.expect("registry shape stated");
+        assert!(registry_error.contains("agent_runs"), "{registry_error}");
+        assert!(
+            registry_error.contains("not a directory"),
+            "{registry_error}"
+        );
+        let meter = savings_meter(&root, None, now_ms());
+        assert_eq!(
+            meter.registry_error.as_deref(),
+            Some(registry_error.as_str())
+        );
+        assert!(meter.entries.is_empty());
+        assert!(
+            meter.label().contains("run registry unreadable"),
+            "{}",
+            meter.label()
+        );
+        assert!(
+            meter.label().contains("not a directory"),
+            "{}",
+            meter.label()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
