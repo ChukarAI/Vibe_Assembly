@@ -731,6 +731,45 @@ fn empty_model_refusal(flag: &str) -> String {
     format!("{flag} is not a usable model id; pass one non-empty model id token with no whitespace or invisible/direction characters, or drop {flag} to use the resolved model")
 }
 
+/// ADR-387: a stated run environment binds the CLI
+/// execution surfaces or refuses by name. The agent run
+/// refused a malformed VIBE_ASSEMBLY_EDIT_FORMAT before
+/// the run existed (ADR-207) and `profile` refused a
+/// malformed VIBE_ASSEMBLY_PROFILE, but CLI prompt, run,
+/// and chat dropped both and executed under the registry
+/// edit format and the auto profile the operator never
+/// stated. The caller names which variables bind where it
+/// stands: the edit format wherever a planner executes
+/// (the run plan preview dispatches none, like the agent
+/// dry-run), the profile wherever run resolves one and
+/// no explicit --profile won (the environment is then
+/// not consulted, the detect_system_specs rule).
+fn stated_run_env_refusal(
+    json: bool,
+    check_profile: bool,
+    check_edit_format: bool,
+) -> Option<ExitCode> {
+    if check_profile {
+        if let Err(e) = va_core::runtime::resolve_profile_env() {
+            return Some(refuse(
+                json,
+                2,
+                &format!("{e}; unset VIBE_ASSEMBLY_PROFILE or set auto|vps|portable|workstation, or pass --profile, then re-run"),
+            ));
+        }
+    }
+    if check_edit_format {
+        if let Err(e) = va_harness::edit_format::validate_edit_format_env() {
+            return Some(refuse(
+                json,
+                2,
+                &format!("{e}; unset VIBE_ASSEMBLY_EDIT_FORMAT or set block|whole_file|hashline, then re-run"),
+            ));
+        }
+    }
+    None
+}
+
 /// Whether the invoked command asked for machine-readable output,
 /// so a refusal can honour `--json` instead of printing prose a
 /// script cannot parse (ADR-179).
@@ -1164,6 +1203,14 @@ fn real_main() -> ExitCode {
             if let Some((flag, fix)) = dropped {
                 return refuse(*stream_jsonl, 2, &format!("{flag} would be ignored {fix}"));
             }
+            // ADR-387: the stated profile binds every run
+            // shape (the preview renders it); the stated
+            // edit format binds once a planner executes.
+            if let Some(code) =
+                stated_run_env_refusal(*stream_jsonl, profile.is_none(), *live || *offline_mock)
+            {
+                return code;
+            }
             if *auto_combo {
                 va_agent::commands::seed_model_combo(&root);
             }
@@ -1259,6 +1306,12 @@ fn real_main() -> ExitCode {
             if let Some((flag, fix)) = dropped {
                 return refuse(json, 2, &format!("{flag} would be ignored {fix}"));
             }
+            // ADR-387: prompt executes a planner in every
+            // mode, so the stated edit format binds; it
+            // resolves no hardware profile.
+            if let Some(code) = stated_run_env_refusal(json, false, true) {
+                return code;
+            }
             return run_prompt(
                 &root,
                 text,
@@ -1320,6 +1373,13 @@ fn real_main() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return refuse(command_wants_json(&cli), 2, &e),
             };
+            // ADR-387: interactive chat executes a planner,
+            // so the stated edit format binds before the
+            // first prompt or conversation write, as the
+            // agent chat run already refuses it.
+            if let Some(code) = stated_run_env_refusal(false, false, true) {
+                return code;
+            }
             return run_chat(
                 &root,
                 language,

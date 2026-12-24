@@ -2078,3 +2078,89 @@ fn stated_model_ids_are_one_trustworthy_token() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn stated_run_environment_binds_cli_execution() {
+    // ADR-387: the agent run refused a malformed
+    // VIBE_ASSEMBLY_EDIT_FORMAT before the run existed
+    // (ADR-207) and `profile` refused a malformed
+    // VIBE_ASSEMBLY_PROFILE, but the CLI execution surfaces
+    // dropped both: prompt and run executed under the
+    // registry edit format and the auto profile the
+    // operator never stated.
+    let base = std::env::temp_dir().join(format!("va-run-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let edit = [("VIBE_ASSEMBLY_EDIT_FORMAT", "bogus")];
+    for args in [
+        vec!["prompt", "hi", "--mode", "chat", "--offline-mock", "--json"],
+        vec!["prompt", "hi", "--offline-mock", "--json"],
+        vec!["run", "--offline-mock", "--stream-jsonl"],
+        vec!["chat"],
+    ] {
+        let (code, stdout, stderr) = run_cli_env(&base, &args, &edit);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("VIBE_ASSEMBLY_EDIT_FORMAT")
+                || stderr.contains("VIBE_ASSEMBLY_EDIT_FORMAT"),
+            "{args:?} must name the variable: {stdout} {stderr}"
+        );
+    }
+    assert!(
+        !base.join(".ai/session.jsonl").exists(),
+        "a refused execution plants no session"
+    );
+    // The plan preview executes nothing and dispatches no
+    // edit format, so it still previews, like the agent
+    // dry-run.
+    let (code, stdout, stderr) = run_cli_env(&base, &["run"], &edit);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    let profile = [("VIBE_ASSEMBLY_PROFILE", "bogus")];
+    for args in [
+        vec!["run"],
+        vec!["run", "--stream-jsonl"],
+        vec!["run", "--offline-mock"],
+    ] {
+        let (code, stdout, stderr) = run_cli_env(&base, &args, &profile);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("VIBE_ASSEMBLY_PROFILE") || stderr.contains("VIBE_ASSEMBLY_PROFILE"),
+            "{args:?} must name the variable: {stdout} {stderr}"
+        );
+    }
+    // An explicit --profile wins and the environment is not
+    // consulted, the detect_system_specs rule.
+    let (code, stdout, stderr) = run_cli_env(&base, &["run", "--profile", "vps"], &profile);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    // Prompt resolves no hardware profile, so the variable
+    // does not bind there.
+    let (code, stdout, stderr) = run_cli_env(
+        &base,
+        &["prompt", "hi", "--mode", "chat", "--offline-mock", "--json"],
+        &profile,
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // Survivors: stated valid values and blanks execute.
+    let (code, stdout, stderr) = run_cli_env(
+        &base,
+        &["prompt", "hi", "--mode", "chat", "--offline-mock", "--json"],
+        &[("VIBE_ASSEMBLY_EDIT_FORMAT", "hashline")],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let (code, stdout, stderr) = run_cli_env(
+        &base,
+        &["run", "--offline-mock"],
+        &[
+            ("VIBE_ASSEMBLY_EDIT_FORMAT", " "),
+            ("VIBE_ASSEMBLY_PROFILE", " "),
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
