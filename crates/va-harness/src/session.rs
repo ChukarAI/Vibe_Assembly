@@ -146,6 +146,33 @@ pub enum SessionError {
         start: NodeId,
         end: NodeId,
     },
+    /// ADR-372: a staged node past the first states no
+    /// parents; one trajectory has one root, and the loader
+    /// refuses a second root as corrupt.
+    SecondRoot(NodeId),
+    /// ADR-372: a staged node lists one parent twice; the
+    /// loader refuses a repeated parent as corrupt.
+    DuplicateParent {
+        node: NodeId,
+        parent: NodeId,
+    },
+    /// ADR-372: a staged node lists more parents than the
+    /// loader cap allows.
+    TooManyParents {
+        node: NodeId,
+        parents: usize,
+    },
+    /// ADR-372: committing the staged batch would pass the
+    /// loader node cap, so the checkpoint would refuse to
+    /// load the session commit just built.
+    NodeCapExceeded {
+        committed: usize,
+        staged: usize,
+    },
+    /// ADR-372: fork was asked to branch while nodes are
+    /// staged; committing them under the fork's name would
+    /// move work the caller never committed.
+    PendingNodesStaged(usize),
     /// JSONL parse error.
     JsonlParseError(String),
 }
@@ -177,6 +204,33 @@ impl std::fmt::Display for SessionError {
             ),
             SessionError::InvalidCompactionRange { start, end } => {
                 write!(f, "invalid compaction range from node {start} to {end}")
+            }
+            SessionError::SecondRoot(id) => {
+                write!(f, "node {id} is a second root; one trajectory has one root")
+            }
+            SessionError::DuplicateParent { node, parent } => {
+                write!(f, "node {node} lists parent {parent} twice")
+            }
+            SessionError::TooManyParents { node, parents } => {
+                write!(
+                    f,
+                    "node {node} lists {parents} parents, over the {SESSION_MAX_PARENTS} cap"
+                )
+            }
+            SessionError::NodeCapExceeded { committed, staged } => {
+                write!(
+                    f,
+                    "committing {staged} staged node(s) onto {committed} committed \
+                     would pass the {SESSION_MAX_NODES}-node session cap; refusing \
+                     the whole batch"
+                )
+            }
+            SessionError::PendingNodesStaged(count) => {
+                write!(
+                    f,
+                    "{count} node(s) are staged but not committed; commit or \
+                     discard them before forking"
+                )
             }
             SessionError::JsonlParseError(err) => write!(f, "JSONL parse error: {err}"),
         }
@@ -318,15 +372,14 @@ impl Session {
 
     /// Discard staged nodes without committing.
     pub fn discard_pending(&mut self) {
-        self.pending.clear();
-        // Roll the id counter back so a discarded attempt leaves no gap.
-        if let Some(last) = self.pending_staged_max() {
-            self.next_id = last;
+        // Roll the id counter back so a discarded attempt
+        // leaves no gap. ADR-372: the counter was read after
+        // clearing, so it never rolled back and every
+        // discarded attempt left a permanent id gap.
+        if let Some(first) = self.pending.iter().map(|n| n.id).min() {
+            self.next_id = first;
         }
-    }
-
-    fn pending_staged_max(&self) -> Option<NodeId> {
-        self.pending.iter().map(|n| n.id).max()
+        self.pending.clear();
     }
 
     fn compute_content_hash(node: &Node) -> u64 {
@@ -375,18 +428,60 @@ impl Session {
         if self.pending.is_empty() {
             return Ok(Vec::new());
         }
+        // ADR-372: judge the whole staged batch before any
+        // node lands. Inserting one by one and returning on
+        // the first bad node left the earlier nodes committed
+        // and the head moved while the caller read an error,
+        // and the node and parent caps bound only the loader,
+        // so commit could build a session its own checkpoint
+        // refused to load. A refused batch stays staged, so
+        // the caller can discard it and retry; the committed
+        // trajectory and the head do not move.
+        if self.nodes.len() + self.pending.len() > SESSION_MAX_NODES {
+            return Err(SessionError::NodeCapExceeded {
+                committed: self.nodes.len(),
+                staged: self.pending.len(),
+            });
+        }
+        // Only staged ids need a set: committed parents and
+        // duplicates answer from the node map directly, so a
+        // one-node commit stays O(parents), not O(session).
+        let mut staged_ids: std::collections::HashSet<NodeId> =
+            std::collections::HashSet::with_capacity(self.pending.len());
+        for (index, node) in self.pending.iter().enumerate() {
+            if self.nodes.contains_key(&node.id) || staged_ids.contains(&node.id) {
+                return Err(SessionError::DuplicateNode(node.id));
+            }
+            // Only the very first node may state no parents.
+            // A root stating a parent falls to the
+            // missing-parent refusal below, which names it.
+            let is_root = self.nodes.is_empty() && index == 0;
+            if !is_root && node.parents.is_empty() {
+                return Err(SessionError::SecondRoot(node.id));
+            }
+            if node.parents.len() > SESSION_MAX_PARENTS {
+                return Err(SessionError::TooManyParents {
+                    node: node.id,
+                    parents: node.parents.len(),
+                });
+            }
+            for (parent_index, parent) in node.parents.iter().enumerate() {
+                if node.parents[..parent_index].contains(parent) {
+                    return Err(SessionError::DuplicateParent {
+                        node: node.id,
+                        parent: *parent,
+                    });
+                }
+                if !self.nodes.contains_key(parent) && !staged_ids.contains(parent) {
+                    return Err(SessionError::MissingParent(*parent));
+                }
+            }
+            staged_ids.insert(node.id);
+        }
         let staged = std::mem::take(&mut self.pending);
         let mut committed = Vec::with_capacity(staged.len());
 
         for mut node in staged {
-            if self.nodes.contains_key(&node.id) {
-                return Err(SessionError::DuplicateNode(node.id));
-            }
-            for parent in &node.parents {
-                if !self.nodes.contains_key(parent) {
-                    return Err(SessionError::MissingParent(*parent));
-                }
-            }
             node.content_hash = Self::compute_content_hash(&node);
 
             // State hash folds in the parents' state hashes, so any change to
@@ -418,13 +513,26 @@ impl Session {
         if !self.nodes.contains_key(&at) {
             return Err(SessionError::UnknownNode(at));
         }
+        // ADR-372: fork commits its marker through the staged
+        // batch, so forking beside staged nodes committed
+        // them too and returned the first staged id as the
+        // marker. Refuse until the caller commits or discards
+        // them; nothing moves.
+        if !self.pending.is_empty() {
+            return Err(SessionError::PendingNodesStaged(self.pending.len()));
+        }
         let marker = NodeKind::Fork {
             reason: reason.to_string(),
         };
+        let previous_head = self.head;
         self.head = Some(at);
-        self.push(marker);
-        let id = self.pending[0].id;
-        self.commit()?;
+        let id = self.push(marker);
+        if let Err(error) = self.commit() {
+            // The marker stays staged for discard; the head
+            // returns to where the caller left it.
+            self.head = previous_head;
+            return Err(error);
+        }
         self.detached = true;
         Ok(id)
     }
@@ -1791,6 +1899,101 @@ mod auto_context_tests {
         let (zero_child, _) = line(1, &[0], thought("child"), &[zero_state], None);
         assert!(Session::from_jsonl(&join(&[zero_root, zero_child])).is_ok());
         assert_eq!(Session::default().push(thought("first")), 1);
+    }
+
+    #[test]
+    fn commit_is_atomic_and_binds_the_loader_caps() {
+        // ADR-372: commit inserted staged nodes one by one and
+        // returned on the first bad one, so a batch whose
+        // second node named a missing parent left the first
+        // node committed and the head moved, while the caller
+        // read an error. The node and parent caps bound only
+        // the loader, so commit could build a session its own
+        // checkpoint then refused to load, and a second root
+        // or a repeated parent committed into a trajectory
+        // the loader calls corrupt. Fork beside staged nodes
+        // committed them too and returned the first staged id
+        // as the fork marker.
+        let thought = |text: &str| NodeKind::Thought { text: text.into() };
+        let mut session = Session::new();
+        let root = session.push(thought("root"));
+        session.commit().unwrap();
+
+        // A bad second node refuses the whole batch: nothing
+        // commits, the head stays, and discarding the staged
+        // batch rolls the id counter back with no gap.
+        let staged = session.push(thought("staged"));
+        session.push_merging(vec![999], thought("orphan"));
+        let error = session.commit().unwrap_err();
+        assert_eq!(error, SessionError::MissingParent(999));
+        assert_eq!(session.len(), 1);
+        assert_eq!(session.head(), Some(root));
+        session.discard_pending();
+        assert_eq!(session.push(thought("retry")), staged);
+        session.commit().unwrap();
+        assert_eq!(session.len(), 2);
+
+        // A second root and a repeated parent refuse whole.
+        session.push_merging(vec![], thought("second root"));
+        assert!(session.commit().is_err());
+        assert_eq!(session.len(), 2);
+        session.discard_pending();
+        session.push_merging(vec![root, root], thought("repeated parent"));
+        assert!(session.commit().is_err());
+        assert_eq!(session.len(), 2);
+        session.discard_pending();
+
+        // Fork beside staged nodes refuses instead of
+        // committing them under the fork's name.
+        session.push(thought("staged beside fork"));
+        assert!(session.fork(root, "branch").is_err());
+        assert_eq!(session.len(), 2);
+        assert_eq!(session.head(), Some(2));
+        session.commit().unwrap();
+        assert_eq!(session.len(), 3);
+
+        // The parent cap binds commit: 65 distinct parents
+        // refuse, exactly 64 bind.
+        let mut wide = Session::new();
+        let wide_root = wide.push(thought("root"));
+        wide.commit().unwrap();
+        let mut ids = vec![wide_root];
+        for _ in 0..SESSION_MAX_PARENTS {
+            ids.push(wide.push(thought("child")));
+        }
+        wide.commit().unwrap();
+        assert_eq!(wide.len(), SESSION_MAX_PARENTS + 1);
+        wide.push_merging(ids.clone(), thought("too many parents"));
+        let error = wide.commit().unwrap_err().to_string();
+        assert!(error.contains("64"), "{error}");
+        assert_eq!(wide.len(), SESSION_MAX_PARENTS + 1);
+        wide.discard_pending();
+        wide.push_merging(
+            ids[..SESSION_MAX_PARENTS].to_vec(),
+            thought("merge at the cap"),
+        );
+        wide.commit().unwrap();
+        assert_eq!(wide.len(), SESSION_MAX_PARENTS + 2);
+
+        // The node cap binds commit: a session at exactly the
+        // cap loads back whole, and one node past it refuses
+        // with the session unchanged.
+        let mut full = Session::new();
+        let mut previous = full.push(thought("root"));
+        full.commit().unwrap();
+        for _ in 1..SESSION_MAX_NODES {
+            previous = full.push_merging(vec![previous], thought("node"));
+            full.commit().unwrap();
+        }
+        assert_eq!(full.len(), SESSION_MAX_NODES);
+        full.push(thought("one past the cap"));
+        let error = full.commit().unwrap_err().to_string();
+        assert!(error.contains("100000"), "{error}");
+        assert_eq!(full.len(), SESSION_MAX_NODES);
+        assert_eq!(full.head(), Some(previous));
+        full.discard_pending();
+        let loaded = Session::from_jsonl(&full.to_jsonl()).unwrap();
+        assert_eq!(loaded.len(), SESSION_MAX_NODES);
     }
 
     #[test]
