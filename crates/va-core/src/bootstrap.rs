@@ -340,12 +340,12 @@ pub fn load_template_catalog(templates_dir: &Path) -> Vec<TemplateInfo> {
     // huge catalog is no catalog, never a hang or OOM.
     // ADR-214: growth-capped too, not metadata-then-slurp.
     let bounded = crate::router::read_bounded_text(&catalog_path, 1024 * 1024).ok();
-    if let Some(c) = bounded {
+    if let Some(c) = bounded.as_deref().map(crate::router::strip_one_bom) {
         #[derive(serde::Deserialize)]
         struct Cat {
             templates: Vec<TemplateInfo>,
         }
-        if let Ok(cat) = serde_json::from_str::<Cat>(&c) {
+        if let Ok(cat) = serde_json::from_str::<Cat>(c) {
             // ADR-257: a repeated object key (an unknown field
             // the typed shape drops, escaped spelling likewise)
             // or one template name stated twice (case variants
@@ -358,7 +358,7 @@ pub fn load_template_catalog(templates_dir: &Path) -> Vec<TemplateInfo> {
                 .templates
                 .iter()
                 .any(|template| !names.insert(template.name.to_ascii_lowercase()));
-            if !duplicate_name && !crate::router_client::has_duplicate_keys(&c) {
+            if !duplicate_name && !crate::router_client::has_duplicate_keys(c) {
                 return cat.templates;
             }
         }
@@ -1093,6 +1093,64 @@ mod tests {
             r#"{"templates":[{"name":"todo","description":"\"note\":\"a\",\"note\":\"b\"","entry":"app/index.html"}]}"#,
         );
         assert_eq!(survivor.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_leading_bom_binds_in_stated_json_config() {
+        // Wave 295 hostile hunt: a Windows editor saving a
+        // hand-edited JSON config writes one UTF-8 BOM, the
+        // shape the markdown parser and the combo parser
+        // already strip, but the stated JSON loaders refused
+        // it as "expected value at line 1 column 1" (roles,
+        // knowledge) or silently read no catalog at all
+        // (templates), so the same editor touch that binds in
+        // .ai/active_task.md broke every JSON config beside it.
+        // One leading BOM binds; a second one is garbage and
+        // still refuses, and a BOM never masks a duplicate key.
+        let roles = "{\"version\":3,\"roles\":{\"boss\":{\"model\":\"some-model\"}}}";
+        let parsed = crate::agent_roles::parse_agent_roles(&format!("\u{feff}{roles}"))
+            .expect("one BOM before the role map binds");
+        assert_eq!(parsed.roles["boss"].model, "some-model");
+        assert!(
+            crate::agent_roles::parse_agent_roles(&format!("\u{feff}\u{feff}{roles}")).is_err(),
+            "a second BOM is not an editor shape"
+        );
+        let duplicate = "{\"version\":3,\"version\":3}";
+        let err =
+            crate::agent_roles::parse_agent_roles(&format!("\u{feff}{duplicate}")).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+
+        let dir =
+            std::env::temp_dir().join(format!("va-bootstrap-bom-json-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".ai")).unwrap();
+        let knowledge = "{\"classes\":{\"fast\":\"f\",\"reasoner\":\"r\",\"coder\":\"c\",\"flagship\":\"g\",\"workhorse\":\"w\"},\"mode_requirements\":{\"chat\":{\"primary_class\":\"fast\",\"fallback_classes\":[]}},\"models\":[]}";
+        fs::write(
+            dir.join(".ai").join("model_knowledge.json"),
+            format!("\u{feff}{knowledge}"),
+        )
+        .unwrap();
+        assert!(
+            crate::allocator::load_knowledge(&dir).is_ok(),
+            "one BOM before the knowledge table binds"
+        );
+        fs::write(
+            dir.join(".ai").join("model_knowledge.json"),
+            format!("\u{feff}\u{feff}{knowledge}"),
+        )
+        .unwrap();
+        assert!(crate::allocator::load_knowledge(&dir).is_err());
+
+        let catalog = "{\"templates\":[{\"name\":\"todo\",\"description\":\"d\",\"entry\":\"app/index.html\"}]}";
+        fs::write(dir.join("catalog.json"), format!("\u{feff}{catalog}")).unwrap();
+        assert_eq!(load_template_catalog(&dir).len(), 1);
+        fs::write(
+            dir.join("catalog.json"),
+            format!("\u{feff}\u{feff}{catalog}"),
+        )
+        .unwrap();
+        assert!(load_template_catalog(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -111,12 +111,14 @@ pub fn load_knowledge(root: &Path) -> Result<ModelKnowledge, String> {
     }
     let content = crate::router::read_bounded_text(&p, MAX_KNOWLEDGE_BYTES)
         .map_err(|e| format!("Could not read {}: {}", p.display(), e))?;
-    let mut knowledge: ModelKnowledge = serde_json::from_str(&content)
+    // ADR-380: one leading BOM binds, as in the role map.
+    let content = crate::router::strip_one_bom(&content);
+    let mut knowledge: ModelKnowledge = serde_json::from_str(content)
         .map_err(|e| format!("Could not parse {}: {}", p.display(), e))?;
     // ADR-252: the derive rejects a repeated struct field,
     // but repeated class/mode map keys last-wins inside the
     // BTreeMaps, discarding the first entry written.
-    if crate::router_client::has_duplicate_keys(&content) {
+    if crate::router_client::has_duplicate_keys(content) {
         return Err(format!(
             "Invalid {}: duplicate JSON key; send each field once",
             p.display()

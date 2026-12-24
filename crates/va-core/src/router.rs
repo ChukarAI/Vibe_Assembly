@@ -604,6 +604,14 @@ pub fn write_operator_text(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Strip exactly one leading UTF-8 BOM (ADR-380): the shape a
+/// Windows editor writes into a hand-edited file, already
+/// stripped by the markdown and combo parsers. A second BOM
+/// is garbage the strict parser still refuses.
+pub(crate) fn strip_one_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// Parse `.ai/model_combo.txt`: plain model ids plus
 /// `mode=model` locks. Fail-closed (ADR-192): a blank lock
 /// model, a whitespace-bearing model id (ADR-378), an unknown
@@ -758,7 +766,8 @@ pub fn model_file_checks(root: &Path) -> Vec<ModelFileCheck> {
                 file: "model_knowledge.json",
                 ok: false,
                 detail: format!(".ai/model_knowledge.json does not bind: {reason}"),
-                fix: "fix .ai/model_knowledge.json, or delete it to drop the offline knowledge table",
+                fix:
+                    "fix .ai/model_knowledge.json, or delete it to drop the offline knowledge table",
             },
         }
     };

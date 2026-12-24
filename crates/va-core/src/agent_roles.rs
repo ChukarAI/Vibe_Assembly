@@ -465,6 +465,10 @@ impl AgentRoles {
 /// Parse and validate the role-map document. Strict: any deviation from
 /// the schema is an error naming the offending field.
 pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
+    // ADR-380: one leading BOM is the Windows-editor shape,
+    // stripped as the markdown and combo parsers strip it;
+    // the duplicate-key census reads the same stripped text.
+    let text = crate::router::strip_one_bom(text);
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("invalid {AGENT_ROLES_FILE}: {e}"))?;
     // ADR-252: a repeated role/model/limit last-wins parsed,
