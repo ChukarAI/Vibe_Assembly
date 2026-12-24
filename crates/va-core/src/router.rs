@@ -51,12 +51,11 @@ pub const MAX_COMBO_BYTES: u64 = 256 * 1024;
 const MAX_COMBO_ENTRIES: usize = 512;
 
 fn usable_model_id(model: &str) -> bool {
-    // ADR-378: one token, like every other model-id boundary
-    // (agent_roles, desktop --model): a whitespace-bearing
-    // line is a stated mistake, never a model name.
-    !model.trim().is_empty()
-        && model.len() <= 512
-        && !model.chars().any(|c| c.is_control() || c.is_whitespace())
+    // ADR-378/386: the one shared token rule, like every
+    // other model-id boundary (agent_roles, desktop
+    // --model): a whitespace- or spoof-bearing line is a
+    // stated mistake, never a model name.
+    crate::allocator::usable_model_id(model.trim())
 }
 
 fn usable_label(text: &str) -> bool {
@@ -652,7 +651,7 @@ pub fn parse_combo(text: &str) -> Result<(Vec<String>, BTreeMap<String, String>)
             }
             if !usable_model_id(model) {
                 return Err(format!(
-                    "line {}: lock for {mode} has no usable model id (one token, no whitespace)",
+                    "line {}: lock for {mode} has no usable model id (one token, no whitespace or invisible/direction characters)",
                     index + 1
                 ));
             }
@@ -662,7 +661,7 @@ pub fn parse_combo(text: &str) -> Result<(Vec<String>, BTreeMap<String, String>)
         } else {
             if !usable_model_id(clean) {
                 return Err(format!(
-                    "line {}: no usable model id (one token, no whitespace; locks are `mode=model`)",
+                    "line {}: no usable model id (one token, no whitespace or invisible/direction characters; locks are `mode=model`)",
                     index + 1
                 ));
             }

@@ -69,6 +69,31 @@ fn has_control(s: &str) -> bool {
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
+/// The one usable model-id rule every stated boundary binds
+/// (ADR-378, ADR-386): a single token of at most 512 bytes
+/// with no whitespace, no control character, and no
+/// direction embedding/override/isolate or invisible
+/// zero-width character, the spoof set ADR-285 refuses in a
+/// desktop provider model_id. Such an id renders as another
+/// model in menus and reports while the request states a
+/// different identity, so it is never allocated, parsed, or
+/// accepted as a stated override. Callers trim surrounding
+/// whitespace first where their shape allows padding;
+/// direction marks and non-Latin letters stay ordinary id
+/// text.
+pub fn usable_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 512
+        && !id.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '\u{200b}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+}
+
 /// Load and validate `.ai/model_knowledge.json`. The file is
 /// stranger-repo input: bounded, regular-file only, symlinked
 /// `.ai` or file refused, and every shape that used to apply
@@ -404,24 +429,19 @@ pub fn allocate(
     locked: &BTreeMap<String, String>,
 ) -> AllocationResult {
     let mut warnings = Vec::new();
-    // Blank, whitespace-bearing (ADR-378), control-character,
-    // oversize, and duplicate combo entries are not models:
-    // never assigned, and a duplicate never counts as a second
-    // distinct model.
+    // Blank, whitespace-bearing (ADR-378), spoof-bearing
+    // (ADR-386), oversize, and duplicate combo entries are
+    // not models: never assigned, and a duplicate never
+    // counts as a second distinct model.
     let mut seen_combo: Vec<&str> = Vec::new();
     let classified: Vec<ClassifiedModel> = combo
         .iter()
         .filter(|m| {
             let id = m.trim();
-            !id.is_empty()
-                && id.len() <= 512
-                && !has_control(id)
-                && !id.chars().any(char::is_whitespace)
-                && !seen_combo.contains(&id)
-                && {
-                    seen_combo.push(id);
-                    true
-                }
+            usable_model_id(id) && !seen_combo.contains(&id) && {
+                seen_combo.push(id);
+                true
+            }
         })
         .map(|m| classify_model(m.trim(), knowledge))
         .collect();
@@ -817,6 +837,67 @@ mod tests {
         );
         // The legacy hermes lock lands on agent.
         assert!(r.assignments["agent"].locked);
+    }
+
+    #[test]
+    fn spoof_model_ids_never_allocate_or_parse() {
+        // ADR-386: ADR-378 made a model id one token and
+        // ADR-285 refused direction/invisible characters in
+        // a desktop provider model_id, but the allocation
+        // boundaries still accepted them: a combo or roles
+        // id carrying U+202E renders as another model in
+        // every menu and report while the request states a
+        // different identity.
+        let kb = sample_knowledge();
+        for spoof in [
+            "gpt\u{202e}4o",
+            "gpt\u{200b}4o",
+            "gpt\u{2066}4o",
+            "gpt\u{feff}4o",
+            "gpt\u{202a}4o",
+        ] {
+            let r = allocate(&[spoof.to_string()], &kb, &BTreeMap::new());
+            assert!(
+                r.assignments.is_empty(),
+                "{spoof:?} allocated: {:?}",
+                r.assignments
+            );
+            assert!(
+                crate::knowledge::auto_combo(&[spoof.to_string()], 0.5).is_empty(),
+                "{spoof:?} filled a role"
+            );
+            assert!(
+                crate::router::parse_combo(&format!("{spoof}\n")).is_err(),
+                "{spoof:?} parsed as a combo model"
+            );
+            assert!(
+                crate::router::parse_combo(&format!("boss={spoof}\n")).is_err(),
+                "{spoof:?} parsed as a combo lock"
+            );
+            let doc =
+                format!("{{\"version\": 3, \"roles\": {{\"boss\": {{\"model\": \"{spoof}\"}}}}}}");
+            assert!(
+                crate::agent_roles::parse_agent_roles(&doc).is_err(),
+                "{spoof:?} parsed as a role model"
+            );
+            let doc = format!(
+                "{{\"version\": 3, \"roles\": {{\"boss\": {{\"model\": \"real\", \"fallbacks\": [\"{spoof}\"]}}}}}}"
+            );
+            assert!(
+                crate::agent_roles::parse_agent_roles(&doc).is_err(),
+                "{spoof:?} parsed as a fallback"
+            );
+        }
+        // Survivors: the usual separators and non-Latin
+        // letters state as written and still allocate.
+        for real in ["qwen/qwen3-coder:free", "model_v2.1+beta"] {
+            let r = allocate(&[real.to_string()], &kb, &BTreeMap::new());
+            assert_eq!(r.assignments.len(), 5, "{real}");
+            assert!(
+                crate::router::parse_combo(&format!("{real}\n")).is_ok(),
+                "{real}"
+            );
+        }
     }
 
     fn write_knowledge(tag: &str, body: &str) -> std::path::PathBuf {

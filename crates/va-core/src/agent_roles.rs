@@ -571,9 +571,9 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                     "invalid {AGENT_ROLES_FILE}: role `{key}` has an empty `model`"
                 ));
             }
-            if model.chars().any(char::is_whitespace) {
+            if !crate::allocator::usable_model_id(model) {
                 return Err(format!(
-                    "invalid {AGENT_ROLES_FILE}: role `{key}` model `{model}` contains whitespace"
+                    "invalid {AGENT_ROLES_FILE}: role `{key}` model `{model}` contains whitespace or invisible/direction characters"
                 ));
             }
             // The `external` marker is a version 3 feature: an older file
@@ -758,9 +758,9 @@ pub fn parse_agent_roles(text: &str) -> Result<AgentRoles, String> {
                                 "invalid {AGENT_ROLES_FILE}: role `{key}` has an empty fallback model"
                             ));
                         }
-                        if id.chars().any(char::is_whitespace) {
+                        if !crate::allocator::usable_model_id(id) {
                             return Err(format!(
-                                "invalid {AGENT_ROLES_FILE}: role `{key}` fallback `{id}` contains whitespace"
+                                "invalid {AGENT_ROLES_FILE}: role `{key}` fallback `{id}` contains whitespace or invisible/direction characters"
                             ));
                         }
                         if id.starts_with(LOCAL_MODEL_PREFIX) && local_model_id(id).is_none() {

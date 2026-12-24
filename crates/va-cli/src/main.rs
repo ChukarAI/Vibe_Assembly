@@ -711,16 +711,24 @@ fn refuse(json: bool, code: u8, message: &str) -> ExitCode {
 /// ADR-347: a stated flag with an empty value refuses
 /// instead of dropping: a pinned `--model ""` fell back to
 /// the combo model and the run proceeded under a model the
-/// caller never named. Returns the first empty flag's name.
+/// caller never named. ADR-386: the same boundary binds
+/// the one-token rule every other model-id surface states,
+/// so a whitespace- or spoof-bearing pin refuses instead
+/// of running under an identity no request can state as
+/// written. Returns the first unusable flag's name.
 fn empty_stated_flag<'a>(flags: &[(&'a str, &Option<String>)]) -> Option<&'a str> {
     flags
         .iter()
-        .find(|(_, value)| value.as_deref().is_some_and(|v| v.trim().is_empty()))
+        .find(|(_, value)| {
+            value
+                .as_deref()
+                .is_some_and(|v| !va_core::allocator::usable_model_id(v.trim()))
+        })
         .map(|(flag, _)| *flag)
 }
 
 fn empty_model_refusal(flag: &str) -> String {
-    format!("{flag} is empty; pass a non-empty model id, or drop {flag} to use the resolved model")
+    format!("{flag} is not a usable model id; pass one non-empty model id token with no whitespace or invisible/direction characters, or drop {flag} to use the resolved model")
 }
 
 /// Whether the invoked command asked for machine-readable output,

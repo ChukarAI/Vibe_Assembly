@@ -402,7 +402,7 @@ fn tool_catalog() -> Value {
                         "additionalProperties": {
                             "type": "object",
                             "properties": {
-                                "model": { "type": "string", "description": "Model id, or the literal external when the caller does this role itself (required, non-empty, no whitespace)" },
+                                "model": { "type": "string", "description": "Model id, or the literal external when the caller does this role itself (required, non-empty, no whitespace or invisible/direction characters)" },
                                 "effort": { "type": "string", "enum": ["auto", "minimal", "low", "fast", "medium", "balanced", "high", "deep", "xhigh", "x-high", "max"], "default": "auto", "description": "Reasoning effort auto|minimal|low|medium|high|xhigh (fast|balanced|deep|x-high|max are accepted aliases); omitted resets the role to default auto" },
                                 "max_cost_micros": { "type": "integer", "minimum": 0, "description": "Per-role spend cap in micro-dollars (minimum 0; 0 = no per-role cap, the run-wide cap still applies); omitted keeps the existing value" },
                                 "max_tokens": { "type": "integer", "minimum": 1, "maximum": 131072, "description": "Per-role output cap in tokens (1..=131072); omitted keeps the existing value, and with none set the 16384 run value applies" },
@@ -466,7 +466,7 @@ fn tool_catalog() -> Value {
                     "offline_mock": { "type": "boolean", "default": false, "description": "Deterministic offline no-op smoke run (does NOT implement the task); never calls the Router (default false)" },
                     "role_models": {
                         "type": "object",
-                        "description": "Ephemeral per-role model overrides for this run only: {role: model-id} keyed by boss|code|debug|judge|agent|chat|finder; values are model ids (non-empty, no internal whitespace, surrounding whitespace trimmed) or the literal external (the caller does that role itself); omitted roles keep the role map, and a role given here without a matching role_effort resets its effort to auto for this run",
+                        "description": "Ephemeral per-role model overrides for this run only: {role: model-id} keyed by boss|code|debug|judge|agent|chat|finder; values are model ids (non-empty, no internal whitespace or invisible/direction characters, surrounding whitespace trimmed) or the literal external (the caller does that role itself); omitted roles keep the role map, and a role given here without a matching role_effort resets its effort to auto for this run",
                         "propertyNames": { "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"] },
                         "additionalProperties": { "type": "string" }
                     },
@@ -521,7 +521,7 @@ fn tool_catalog() -> Value {
                     "offline_mock": { "type": "boolean", "default": false, "description": "For run/preview: deterministic offline no-op smoke steps (do NOT implement the task); never calls the Router (default false)" },
                     "role_models": {
                         "type": "object",
-                        "description": "For run/preview: ephemeral per-role model overrides for the plan's model steps: {role: model-id} keyed by boss|code|debug|judge|agent|chat|finder; values are model ids (non-empty, no internal whitespace, surrounding whitespace trimmed) or the literal external (that step pauses as needs-caller); omitted roles keep the role map, and a role given here without a matching role_effort resets its effort to auto for these steps",
+                        "description": "For run/preview: ephemeral per-role model overrides for the plan's model steps: {role: model-id} keyed by boss|code|debug|judge|agent|chat|finder; values are model ids (non-empty, no internal whitespace or invisible/direction characters, surrounding whitespace trimmed) or the literal external (that step pauses as needs-caller); omitted roles keep the role map, and a role given here without a matching role_effort resets its effort to auto for these steps",
                         "propertyNames": { "enum": ["boss", "code", "debug", "judge", "agent", "chat", "finder"] },
                         "additionalProperties": { "type": "string" }
                     },
@@ -1878,7 +1878,8 @@ fn mcp_router_auth(args: &Value, offline_mock: bool) -> Result<Option<RouterAuth
 /// canonicalise through `Role::parse` (so `agent` beside its
 /// legacy `hermes` alias is one role written twice, refused
 /// instead of one silently winning), and a model id must be
-/// non-empty with no internal whitespace (an empty string used
+/// one usable token (ADR-386: non-empty, no internal
+/// whitespace or invisible/direction characters; an empty string used
 /// to leak the effort-only sentinel and silently keep the mapped
 /// model). Surrounding whitespace is trimmed, like the CLI
 /// `--role-model` flag and the roles `set` handler.
@@ -1916,9 +1917,9 @@ fn mcp_role_overrides(args: &Value) -> Result<BTreeMap<String, RoleModel>, Value
                     ))
                 })?;
                 let model = model.trim();
-                if model.is_empty() || model.chars().any(char::is_whitespace) {
+                if !va_core::allocator::usable_model_id(model) {
                     return Err(refuse(format!(
-                        "argument `role_models.{key}` must be a model id (non-empty, no internal whitespace) or the literal external"
+                        "argument `role_models.{key}` must be a model id (non-empty, no internal whitespace or invisible/direction characters) or the literal external"
                     )));
                 }
                 overrides.insert(role.as_str().to_string(), RoleModel::new(model));

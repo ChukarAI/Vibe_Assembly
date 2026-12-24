@@ -108,7 +108,8 @@ pub fn scope_label(scope: RoleScope) -> String {
 }
 
 /// Parse a `--fallbacks` flag: comma list of model ids. An empty value
-/// clears the chain. Each id must be non-empty with no whitespace;
+/// clears the chain. Each id must be one usable model token
+/// (ADR-386: no whitespace or invisible/direction characters);
 /// duplicates are rejected here (the strict parser re-checks them
 /// against the primary on the round-trip before anything lands on disk).
 pub fn parse_fallbacks_flag(s: &str) -> Result<Vec<String>, String> {
@@ -118,9 +119,9 @@ pub fn parse_fallbacks_flag(s: &str) -> Result<Vec<String>, String> {
         if id.is_empty() {
             continue;
         }
-        if id.chars().any(char::is_whitespace) {
+        if !va_core::allocator::usable_model_id(id) {
             return Err(format!(
-                "fallback model `{id}` contains whitespace in --fallbacks"
+                "fallback model `{id}` contains whitespace or invisible/direction characters in --fallbacks"
             ));
         }
         if list.iter().any(|m: &String| m == id) {
@@ -267,6 +268,14 @@ fn parse_role_models(
         };
         if model_id.trim().is_empty() {
             return Err(format!("empty model in --role-model `{item}`"));
+        }
+        // ADR-386: the override is a stated model identity;
+        // whitespace or invisible/direction characters make
+        // it a different model than the one it renders as.
+        if !va_core::allocator::usable_model_id(model_id.trim()) {
+            return Err(format!(
+                "model in --role-model `{item}` contains whitespace or invisible/direction characters; pass one model id token"
+            ));
         }
         // ADR-260: a repeated role last-wins, silently
         // dropping the first model stated (case and

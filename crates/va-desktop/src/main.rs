@@ -123,15 +123,14 @@ fn set_once<T>(slot: &mut Option<T>, value: T, option: &str) -> Result<(), Strin
 }
 
 /// A model id from flag or environment (ADR-208): trimmed,
-/// non-empty, no whitespace/control, bounded. A spaced or
-/// control-bearing value used to ride into VIBE_MODEL and
-/// the catalogue as a model that cannot exist.
+/// then the one shared usable-token rule (ADR-386: no
+/// whitespace, control, or invisible/direction characters,
+/// bounded). A spaced or spoof-bearing value used to ride
+/// into VIBE_MODEL and the catalogue as a model that
+/// cannot exist.
 fn validate_model_id(value: &str, source: &str) -> Result<String, String> {
     let trimmed = value.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 512
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
+    if !va_core::allocator::usable_model_id(trimmed) {
         return Err(format!(
             "{source}: model id must be one token of at most 512 chars"
         ));

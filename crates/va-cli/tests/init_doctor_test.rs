@@ -1984,3 +1984,97 @@ fn summary_binds_contract_violation() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn stated_model_ids_are_one_trustworthy_token() {
+    // ADR-386: a stated --model / --role-model still took
+    // whitespace and direction-override ids every other
+    // boundary refuses, so the run proceeded under an
+    // identity no request can state as written.
+    let base = std::env::temp_dir().join(format!("va-model-token-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+
+    for args in [
+        vec![
+            "prompt",
+            "hi",
+            "--mode",
+            "chat",
+            "--model",
+            "hello world",
+            "--json",
+        ],
+        vec![
+            "prompt",
+            "hi",
+            "--mode",
+            "chat",
+            "--model",
+            "gpt\u{202e}4o",
+            "--json",
+        ],
+        vec!["run", "--judge-model", "gpt\u{200b}4o", "--stream-jsonl"],
+        vec![
+            "agent",
+            "run",
+            "--task",
+            "x",
+            "--role-model",
+            "boss=hello world",
+            "--dry-run",
+            "--json",
+        ],
+        vec![
+            "agent",
+            "roles-set",
+            "--role",
+            "boss",
+            "--model",
+            "gpt\u{202e}4o",
+            "--json",
+        ],
+        vec![
+            "agent",
+            "roles-set",
+            "--role",
+            "boss",
+            "--model",
+            "real-model",
+            "--fallbacks",
+            "gpt\u{2066}4o",
+            "--json",
+        ],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_ne!(code, 0, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("model") || stderr.contains("model"),
+            "{args:?} must name the model refusal: {stdout} {stderr}"
+        );
+    }
+    assert!(
+        !base.join(".ai/agent_roles.json").exists(),
+        "a refused roles-set plants no role map"
+    );
+
+    // Survivor: a real id still sets.
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "agent",
+            "roles-set",
+            "--role",
+            "boss",
+            "--model",
+            "qwen/qwen3-coder:free",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("qwen/qwen3-coder:free"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

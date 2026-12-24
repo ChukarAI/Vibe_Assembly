@@ -444,23 +444,19 @@ pub struct Assignment {
 /// Each model is used at most once; a second pass reuses the best remaining
 /// model for any role left unfilled, so the result always covers every role.
 pub fn auto_combo(models: &[String], baseline: f32) -> Vec<Assignment> {
-    // Blank, whitespace-bearing (ADR-378), control-character,
-    // oversize, and duplicate ids from a hostile catalogue are
-    // not models: they never fill a role, and a duplicate
-    // never counts as a distinct model.
+    // Blank, whitespace-bearing (ADR-378), spoof-bearing
+    // (ADR-386), oversize, and duplicate ids from a hostile
+    // catalogue are not models: they never fill a role, and
+    // a duplicate never counts as a distinct model.
     let mut seen: Vec<&str> = Vec::new();
     let fitness: Vec<Fitness> = models
         .iter()
         .filter(|m| {
             let id = m.trim();
-            !id.is_empty()
-                && id.len() <= 512
-                && !id.chars().any(|c| c.is_control() || c.is_whitespace())
-                && !seen.contains(&id)
-                && {
-                    seen.push(id);
-                    true
-                }
+            crate::allocator::usable_model_id(id) && !seen.contains(&id) && {
+                seen.push(id);
+                true
+            }
         })
         .map(|m| score_model(m.trim(), baseline))
         .collect();
