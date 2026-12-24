@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1582 tests in the workspace (1580 passing locally; the 2
+**Current status:** 1583 tests in the workspace (1581 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -785,7 +785,10 @@ Put the strongest model on Boss, a coder on Code, a cheap model on Chat:
 
 Set it from the CLI (`roles-set` round-trips through the strict parser, so
 the file on disk is valid by construction) or write the file by hand —
-an invalid file refuses every run, fail-closed:
+an invalid file refuses every run, fail-closed, and so does a stated map
+that cannot bind where it sits (at the workspace root, or under a hyphen,
+case-variant, or backup name inside `.ai/`), instead of doctor certifying
+defaults beside stated models:
 
 ```bash
 vibe-assembly-agent roles-set --role boss --model gpt-5 --effort high
@@ -1129,7 +1132,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1582 tests (1580 passing locally; 2 pre-existing sandbox
+Current workspace: **1583 tests (1581 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

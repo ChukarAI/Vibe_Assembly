@@ -1152,9 +1152,104 @@ fn roles_path(root: &Path) -> std::path::PathBuf {
     root.join(".ai").join(AGENT_ROLES_FILE)
 }
 
+/// Refuse a stated role map that cannot bind where it sits
+/// (ADR-417): a map at the workspace root, or under a
+/// hyphen, case-variant, or backup json name inside `.ai/`,
+/// in the shapes a cold agent guesses first. The load
+/// judged only the canonical path, so those stated models
+/// read as absent and doctor certified defaults, even
+/// beside a coherent canonical map read as the whole. The
+/// scan covers the two flat shapes only, bounded per
+/// directory like the experience scan; a nested document
+/// and an unrelated stray state no role map. A missing
+/// directory states nothing, and a `.ai` wearing a
+/// plain-file or symlink shape keeps the canonical read
+/// refusal that owns it.
+fn refuse_misplaced_agent_roles_files(root: &Path) -> Result<(), String> {
+    const ROLE_MAP_DIR_MAX_ENTRIES: usize = 8_192;
+    fn cannot_bind(name: &str, in_ai: bool) -> bool {
+        if in_ai && name == AGENT_ROLES_FILE {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        ["agent_roles.json", "agent-roles.json"]
+            .iter()
+            .any(|stem| {
+                lower == *stem
+                    || lower.starts_with(&format!("{stem}."))
+                    || lower == format!("{stem}~")
+            })
+    }
+    let mut unknown: Vec<String> = Vec::new();
+    for (dir, in_ai) in [(root.to_path_buf(), false), (root.join(".ai"), true)] {
+        if in_ai {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                _ => continue,
+            }
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if !in_ai && error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot judge stated role maps in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                ));
+            }
+        };
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > ROLE_MAP_DIR_MAX_ENTRIES {
+                return Err(format!(
+                    "{} holds more than {ROLE_MAP_DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as role-map state",
+                    dir.display()
+                ));
+            }
+            let entry = entry.map_err(|error| {
+                format!(
+                    "cannot judge stated role maps in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                )
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if cannot_bind(&name, in_ai) {
+                unknown.push(if in_ai { format!(".ai/{name}") } else { name });
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort();
+    let shown = unknown
+        .iter()
+        .take(8)
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if unknown.len() > 8 {
+        format!(" and {} more", unknown.len() - 8)
+    } else {
+        String::new()
+    };
+    Err(format!(
+        "role map file(s) that cannot bind {shown}{more}; the per-role \
+         model map lives in .ai/agent_roles.json; move the stated file \
+         there, or remove it to use defaults"
+    ))
+}
+
 /// Load the role map for a workspace root. `Ok(None)` when the file is
 /// absent (no overrides). A present-but-invalid file is an error.
 pub fn load_agent_roles(root: &Path) -> Result<Option<AgentRoles>, String> {
+    refuse_misplaced_agent_roles_files(root)?;
     // ADR-212: bounded regular-file read; a symlinked .ai or
     // roles file must not route roles from outside state.
     match crate::router::read_ai_text(root, AGENT_ROLES_FILE, 1024 * 1024) {
@@ -2245,6 +2340,39 @@ mod tests {
         let err = save_agent_roles(&dir, &parsed).unwrap_err();
         assert!(err.contains("not initialised"), "{err}");
         assert!(err.contains("init"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_refuses_misplaced_role_map_instead_of_defaults() {
+        // ADR-417: a stated role map at the workspace root, or
+        // under a hyphen, case-variant, or backup name inside
+        // `.ai/`, used to load as absent, so doctor certified
+        // defaults while the stated models never bound, even
+        // beside a coherent canonical map read as the whole.
+        let dir =
+            std::env::temp_dir().join(format!("va_agent_roles_misplaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".ai")).unwrap();
+        let parsed = parse_agent_roles(valid_doc()).unwrap();
+        save_agent_roles(&dir, &parsed).unwrap();
+        std::fs::write(dir.join(".ai/notes.txt"), "stray").unwrap();
+        assert_eq!(load_agent_roles(&dir).unwrap().unwrap(), parsed);
+        for (stated, shown) in [
+            ("agent_roles.json", "`agent_roles.json`"),
+            (".ai/agent-roles.json", "`.ai/agent-roles.json`"),
+            (".ai/Agent_Roles.JSON", "`.ai/Agent_Roles.JSON`"),
+            (".ai/agent_roles.json.bak", "`.ai/agent_roles.json.bak`"),
+        ] {
+            std::fs::write(dir.join(stated), valid_doc()).unwrap();
+            let err = load_agent_roles(&dir).unwrap_err();
+            assert!(err.contains(shown), "{stated} -> {err}");
+            assert!(err.contains(".ai/agent_roles.json"), "{stated} -> {err}");
+            std::fs::remove_file(dir.join(stated)).unwrap();
+        }
+        // A folder wearing a misplaced name states a map too.
+        std::fs::create_dir(dir.join(".ai/agent-roles.json")).unwrap();
+        assert!(load_agent_roles(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
