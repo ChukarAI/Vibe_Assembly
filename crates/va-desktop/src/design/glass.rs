@@ -1088,18 +1088,44 @@ fn git_output(root: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// The checkout physically containing `start`, if any.
+/// ADR-406: ascend physical ancestors, never lexical
+/// parents. A stated VIBE_WORKSPACE carrying `..` to a
+/// sibling with no checkout invented the launch directory
+/// as an ancestor through the empty path and bound the
+/// launch checkout ADR-208 says it must not fall through
+/// to, and a symlinked folder pointing outside claimed its
+/// lexical parent's checkout. Canonicalising the start
+/// first makes every step a real parent; a start that
+/// cannot canonicalise names no checkout. A found root is
+/// still named by the stated lexical ancestor when that
+/// ancestor is the same directory.
+fn physical_checkout_root(start: &Path) -> Option<PathBuf> {
+    let physical = start.canonicalize().ok()?;
+    for dir in physical.ancestors() {
+        if dir.join(".git").exists() {
+            for stated in start.ancestors() {
+                let stated = if stated.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    stated
+                };
+                if stated.canonicalize().is_ok_and(|same| same == dir) {
+                    return Some(stated.to_path_buf());
+                }
+            }
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
 /// Walks up from the workspace, the launch directory, and the executable so
 /// both `cargo run` and the installed build find the checkout they live in.
 fn checkout_root_from(starts: &[PathBuf]) -> Option<PathBuf> {
-    starts.iter().find_map(|start| {
-        let mut dir = start.as_path();
-        loop {
-            if dir.join(".git").exists() {
-                return Some(dir.to_path_buf());
-            }
-            dir = dir.parent()?;
-        }
-    })
+    starts
+        .iter()
+        .find_map(|start| physical_checkout_root(start))
 }
 
 fn repo_root() -> Option<PathBuf> {
@@ -1148,20 +1174,12 @@ fn snapshot_for(start: Option<&Path>) -> RepoSnapshot {
 /// itself as the root — the workspace is real even when git is not —
 /// with every git field left unknown rather than invented.
 fn snapshot_repo_for(folder: &Path) -> RepoSnapshot {
-    let mut dir = folder;
-    loop {
-        if dir.join(".git").exists() {
-            return snapshot_repo_at(dir.to_path_buf());
-        }
-        match dir.parent() {
-            Some(parent) => dir = parent,
-            None => {
-                return RepoSnapshot {
-                    root: Some(folder.to_path_buf()),
-                    ..RepoSnapshot::default()
-                }
-            }
-        }
+    match physical_checkout_root(folder) {
+        Some(root) => snapshot_repo_at(root),
+        None => RepoSnapshot {
+            root: Some(folder.to_path_buf()),
+            ..RepoSnapshot::default()
+        },
     }
 }
 
@@ -15347,6 +15365,51 @@ mod tests {
             checkout_root_from(&[PathBuf::from("/definitely/not/a/checkout-xyz")]),
             None
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkout_probe_parent_components_never_invent_the_launch_checkout() {
+        // ADR-406: the checkout probe walked lexical parents,
+        // so a stated VIBE_WORKSPACE carrying `..` to a
+        // sibling with no checkout invented the launch
+        // directory as an ancestor through the empty path and
+        // bound the launch checkout ADR-208 says it must not
+        // fall through to; the snapshot walk for a workspace
+        // folder did the same. A symlinked folder pointing
+        // outside a checkout claimed its lexical parent's
+        // checkout too. Both walks must ascend physical
+        // ancestors, while a stated path that does reach a
+        // checkout still finds it.
+        let base =
+            std::env::temp_dir().join(format!("va-glass-checkout-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let checkout = base.join("repo");
+        let other = base.join("other");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::create_dir_all(checkout.join("sub")).unwrap();
+        std::fs::create_dir_all(other.join("deep")).unwrap();
+        // Through `..` to a sibling with no checkout: none,
+        // never the checkout left behind.
+        assert_eq!(
+            checkout_root_from(&[checkout.join("sub/../../other")]),
+            None
+        );
+        assert_eq!(
+            snapshot_repo_for(&checkout.join("sub/../../other")).root,
+            Some(checkout.join("sub/../../other"))
+        );
+        // Through `..` back into the checkout: still found.
+        let found = checkout_root_from(&[other.join("../repo/sub")]).unwrap();
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            checkout.canonicalize().unwrap()
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(other.join("deep"), checkout.join("link")).unwrap();
+            assert_eq!(checkout_root_from(&[checkout.join("link")]), None);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
