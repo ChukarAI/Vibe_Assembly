@@ -508,6 +508,24 @@ fn transport_attempt_cap_ms(
     }
 }
 
+/// Wave 286: what one attempt charges the transport-retry
+/// budget. The exchange itself is total-deadline bounded by
+/// the attempt timeout (ADR-184), so elapsed past that cap is
+/// local scheduling after the deadline, not upstream burn.
+/// Charging the raw elapsed broke the ADR-151 fair-share
+/// guarantee under CPU starvation: a hung primary capped at
+/// its 150 ms share of a 300 ms budget measured over 300 ms
+/// elapsed on a loaded machine, the whole budget read as
+/// spent, and the untried fallback was never attempted (the
+/// full-suite transport_retry hang: the test then joined a
+/// fake server still waiting to accept the fallback attempt
+/// that never came). The charge is the wait the attempt was
+/// allotted, at most; a fast failure still charges only its
+/// measured elapsed.
+fn transport_attempt_charge_ms(elapsed_ms: u64, attempt_timeout_ms: u64) -> u64 {
+    elapsed_ms.min(attempt_timeout_ms)
+}
+
 /// ADR-175: a completion failure is a connection refusal only
 /// when the connect path said so. The plain-TCP clients prefix
 /// connect errors with `connect:` and carry the OS wording
@@ -3801,7 +3819,10 @@ impl LiveRouterPlanner {
                     if charged_to_retry_budget || completion.is_err() {
                         self.transport_retry_spent_ms = self
                             .transport_retry_spent_ms
-                            .saturating_add(attempt_started.elapsed().as_millis() as u64);
+                            .saturating_add(transport_attempt_charge_ms(
+                                attempt_started.elapsed().as_millis() as u64,
+                                attempt_timeout_ms,
+                            ));
                     }
                     // ADR-106: observed wall latency per model, every
                     // attempt, success or failure — the seam deadline
@@ -17452,6 +17473,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Wave 286: a fake-Router accept with a deadline. Every
+    /// scripted response used to wait in an unbounded accept,
+    /// so a client that placed fewer attempts than scripted
+    /// (the transport_retry hang: budget read as spent after
+    /// one starved attempt, fallback never sent) left the
+    /// server thread waiting forever and the test join hung
+    /// the whole suite instead of failing by name. The wait
+    /// is bounded like the parallel rendezvous: on deadline
+    /// the server thread returns, the join completes, and the
+    /// recorded-bodies assertion names the missing attempt.
+    /// The accepted stream also gets a read deadline, so a
+    /// client that connects and never finishes its request
+    /// cannot hold the server thread either. Thirty seconds
+    /// sits far above every scripted gap in this module
+    /// (attempt timeouts at most 5 s, refused waits at most
+    /// the 12 s test budget).
+    fn accept_bounded(
+        listener: &std::net::TcpListener,
+        timeout: std::time::Duration,
+    ) -> Option<std::net::TcpStream> {
+        listener.set_nonblocking(true).ok()?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                    return Some(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn accept_fake_router(listener: &std::net::TcpListener) -> Option<std::net::TcpStream> {
+        accept_bounded(listener, std::time::Duration::from_secs(30))
+    }
+
     /// A minimal fake Router: answers each accepted connection with the
     /// next scripted `(status, body)` pair, then closes. The client sends
     /// one request per connection (`Connection: close`), so one accept
@@ -17469,7 +17534,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             for (status, body) in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_router(&listener) else {
                     return;
                 };
                 // Read the request head, then the declared body, so the
@@ -17881,6 +17946,34 @@ mod tests {
     }
 
     #[test]
+    fn fake_router_accept_waits_are_bounded() {
+        // Wave 286, the transport_retry full-suite hang: a
+        // scripted response whose attempt never arrives must
+        // end the server thread on a deadline, so the join
+        // completes and the bodies assertion fails by name
+        // instead of the suite hanging on an unbounded accept.
+        // No client: the bounded accept gives up.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let started = std::time::Instant::now();
+        assert!(
+            accept_bounded(&listener, std::time::Duration::from_millis(60)).is_none(),
+            "an attempt that never arrives ends the wait"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "bounded near the deadline, took {:?}",
+            started.elapsed()
+        );
+        // A client that does arrive is accepted as before.
+        let port = listener.local_addr().unwrap().port();
+        let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert!(
+            accept_bounded(&listener, std::time::Duration::from_secs(5)).is_some(),
+            "a real attempt is still accepted"
+        );
+    }
+
+    #[test]
     fn transport_fair_share_lets_untried_fallbacks_answer() {
         // ADR-151, the measured wave-60/65 death shape scaled
         // down: budget == one call timeout, primary fails fast
@@ -17898,6 +17991,13 @@ mod tests {
         assert_eq!(transport_fair_share_timeout_ms(180_000, 1), 180_000);
         assert_eq!(transport_fair_share_timeout_ms(180_000, 0), 180_000);
         assert_eq!(transport_fair_share_timeout_ms(10, 3), 4);
+        // Wave 286: the charge never exceeds the attempt cap,
+        // so scheduling delay after the exchange deadline
+        // cannot spend the shares behind it; a fast failure
+        // charges only its measured elapsed.
+        assert_eq!(transport_attempt_charge_ms(10_000, 150), 150);
+        assert_eq!(transport_attempt_charge_ms(100, 150), 100);
+        assert_eq!(transport_attempt_charge_ms(0, 150), 0);
         let root = temp_root("transport-fair-share");
         let (port, server, bodies) = run_fake_router_delayed(vec![
             (500, r#"{"error":{"message":"boom"}}"#.to_string(), 0),
@@ -18131,7 +18231,10 @@ mod tests {
         let (restart_tx, restart_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             use std::io::{Read, Write};
-            if restart_rx.recv().is_err() {
+            if restart_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_err()
+            {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -18149,7 +18252,7 @@ mod tests {
             }
             let listener = listener.expect("restarted fake gateway binds");
             loop {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_router(&listener) else {
                     return;
                 };
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
@@ -18521,7 +18624,7 @@ mod tests {
         let recorded = bodies.clone();
         let handle = std::thread::spawn(move || {
             for (status, body, cost) in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_router(&listener) else {
                     return;
                 };
                 let mut head = Vec::new();
@@ -19192,7 +19295,7 @@ mod tests {
         let recorded = bodies.clone();
         let handle = std::thread::spawn(move || {
             for (status, body) in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_router(&listener) else {
                     return;
                 };
                 let mut head = Vec::new();
@@ -19254,7 +19357,7 @@ mod tests {
         let recorded = bodies.clone();
         let handle = std::thread::spawn(move || {
             for (status, body, delay_ms) in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_router(&listener) else {
                     return;
                 };
                 let recorded = recorded.clone();
@@ -19514,7 +19617,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             for response in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_router(&listener) else {
                     return;
                 };
                 let mut head = Vec::new();
@@ -28959,7 +29062,7 @@ mod tests {
             std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
         let handle = std::thread::spawn(move || {
             for _ in 0..2 {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_router(&listener) else {
                     return;
                 };
                 let alpha_reply = alpha_reply.clone();
