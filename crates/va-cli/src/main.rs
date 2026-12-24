@@ -2205,6 +2205,23 @@ fn run_doctor(
         ));
     }
 
+    // Stated prompt registries bind (ADR-415): a rule or
+    // recipe discovery refuses in a run fails here by
+    // name, through the one census both doctors and `up`
+    // use; the check rides only when a stated registry
+    // cannot bind, so a clean report keeps its shape.
+    let prompt_registry_errors = va_agent::doctor::stated_prompt_registry_errors(root);
+    if !prompt_registry_errors.is_empty() {
+        checks.push((
+            false,
+            "stated prompt registries".to_string(),
+            format!(
+                "{}; fix the named rule or recipe file, or remove it, then re-run `vibe-assembly doctor --json`",
+                prompt_registry_errors.join("; ")
+            ),
+        ));
+    }
+
     if json {
         // ADR-163: same checks, machine-readable, exit code unchanged.
         let failures = checks.iter().filter(|(ok, _, _)| !ok).count();

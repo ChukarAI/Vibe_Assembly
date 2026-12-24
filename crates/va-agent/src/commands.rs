@@ -3760,6 +3760,7 @@ pub fn up_next_action(
     local_live: bool,
     local_config_invalid: bool,
     run_config_invalid: bool,
+    prompt_registries_invalid: bool,
 ) -> (&'static str, &'static str) {
     // ADR-382: a stated VIBE_LOCAL_* value that cannot bind is
     // the first fix, ahead of every endpoint verdict. Both
@@ -3774,7 +3775,18 @@ pub fn up_next_action(
     // `up` must not certify readiness over it. The
     // variable itself is named in the run_environment
     // detail.
-    if run_config_invalid {
+    // ADR-415: a stated rule or recipe that cannot bind
+    // is a first fix too, ahead of every endpoint
+    // verdict; discovery refuses it in a run (ADR-409/410),
+    // so `up` must not certify readiness over it. The
+    // stated files are named in the prompt_registries
+    // detail.
+    if prompt_registries_invalid {
+        (
+            "fix_prompt_registries",
+            "a stated rule or recipe cannot bind (named in the prompt_registries detail): fix the named file so it sits directly in .ai/rules/ or .ai/recipes/ with a .md suffix and valid frontmatter, or remove it, then re-run `up`; a run refuses it by name until then",
+        )
+    } else if run_config_invalid {
         (
             "fix_run_configuration",
             "a stated run-environment value cannot bind (named in the run_environment detail): fix or unset that variable, then re-run `up`; a run refuses it by name until then",
@@ -3973,13 +3985,19 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     // way, through the one census both doctors use.
     let run_env_errors = crate::doctor::stated_run_env_errors(true);
     let run_config_invalid = !run_env_errors.is_empty();
-    let config_invalid = local_config_invalid || run_config_invalid;
+    // ADR-415: judge the stated prompt registries the
+    // same way, through the one census both doctors use.
+    let prompt_registry_errors = crate::doctor::stated_prompt_registry_errors(root);
+    let prompt_registries_invalid = !prompt_registry_errors.is_empty();
+    let config_invalid =
+        local_config_invalid || run_config_invalid || prompt_registries_invalid;
     let (next_action, next_action_detail) = up_next_action(
         router_live,
         tcp_unusable,
         local_node.is_some(),
         local_config_invalid,
         run_config_invalid,
+        prompt_registries_invalid,
     );
 
     if json {
@@ -4055,6 +4073,16 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             payload["run_environment"] = serde_json::json!({
                 "status": "invalid_configuration",
                 "detail": run_env_errors.join("; "),
+            });
+        }
+        // ADR-415: the prompt-registry verdict rides only
+        // when a stated rule or recipe cannot bind, the
+        // run_environment shape; a clean report keeps its
+        // exact payload.
+        if prompt_registries_invalid {
+            payload["prompt_registries"] = serde_json::json!({
+                "status": "invalid_configuration",
+                "detail": prompt_registry_errors.join("; "),
             });
         }
         println!(
@@ -4164,6 +4192,16 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             style.reset,
             style.yellow,
             run_env_errors.join("; "),
+            style.reset
+        );
+    }
+    if prompt_registries_invalid {
+        println!(
+            "   {}Prompt registries:{} {}⚠ configuration invalid: {}{}",
+            style.dim,
+            style.reset,
+            style.yellow,
+            prompt_registry_errors.join("; "),
             style.reset
         );
     }
@@ -5274,38 +5312,45 @@ mod tests {
             "cd \"../c\" && vibe-assembly-agent doctor --json"
         );
         assert_eq!(
-            up_next_action(true, false, false, false, false).0,
+            up_next_action(true, false, false, false, false, false).0,
             "none_live"
         );
         assert_eq!(
-            up_next_action(false, false, true, false, false).0,
+            up_next_action(false, false, true, false, false, false).0,
             "accept_local_or_start_router"
         );
         // ADR-181: a TCP listener that is not a Router is its own
         // named fix, never none_live.
         assert_eq!(
-            up_next_action(false, true, false, false, false).0,
+            up_next_action(false, true, false, false, false, false).0,
             "fix_router_endpoint"
         );
         // ADR-382: a stated local value that cannot bind is the
         // first fix, ahead of a live Router and of every
         // endpoint verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, false).0,
+            up_next_action(true, false, true, true, false, false).0,
             "fix_local_configuration"
         );
         assert_eq!(
-            up_next_action(false, true, false, true, false).0,
+            up_next_action(false, true, false, true, false, false).0,
             "fix_local_configuration"
         );
         // ADR-388: a stated run-environment value that cannot
         // bind is the first fix, ahead of a live Router and
         // of the local-configuration verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true).0,
+            up_next_action(true, false, true, true, true, false).0,
             "fix_run_configuration"
         );
-        let (action, detail) = up_next_action(false, false, false, false, false);
+        // ADR-415: a stated prompt registry that cannot
+        // bind is the first fix, ahead of a live Router
+        // and of the run-environment verdict.
+        assert_eq!(
+            up_next_action(true, false, true, true, true, true).0,
+            "fix_prompt_registries"
+        );
+        let (action, detail) = up_next_action(false, false, false, false, false, false);
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
         assert!(detail.contains("only probes"), "{detail}");

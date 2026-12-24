@@ -71,6 +71,36 @@ pub fn stated_run_env_errors(include_models_timeout: bool) -> Vec<String> {
     errors
 }
 
+/// ADR-415: the stated prompt registries a run binds,
+/// judged where readiness is certified. The Boss catalog
+/// discovery refuses a stated recipe that cannot bind
+/// (ADR-410) and the coder slice refuses a stated rule
+/// that cannot bind (ADR-409), but both doctors and `up`
+/// reported healthy or ready over the same files, so the
+/// first refusal arrived only after the operator trusted
+/// the pre-flight. Returns one named error per registry
+/// that cannot bind, empty when every stated rule and
+/// recipe binds (absent registries are the defaults).
+/// A missing or non-directory `.ai` states no registry
+/// this census can judge: the workspace checks own that
+/// shape, and naming it again per registry would bury
+/// the one verdict that matters.
+pub fn stated_prompt_registry_errors(root: &Path) -> Vec<String> {
+    let ai = root.join(".ai");
+    match std::fs::symlink_metadata(&ai) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        _ => return Vec::new(),
+    }
+    let mut errors = Vec::new();
+    if let Err(error) = va_harness::rules::discover_rules(root) {
+        errors.push(error);
+    }
+    if let Err(error) = va_harness::recipes::discover_recipes(root) {
+        errors.push(error);
+    }
+    errors
+}
+
 /// One pre-flight check.
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheck {
@@ -516,6 +546,20 @@ fn run_doctor_checks_with_assignment(
             "stated_run_environment",
             run_env_errors.join("; "),
             "fix or unset the named variable, then re-run `vibe-assembly-agent doctor --json`",
+        ));
+    }
+
+    // 2d. Stated prompt registries bind (ADR-415): a rule
+    // or recipe that cannot bind fails here by name, the
+    // way discovery refuses it in a run. The check rides
+    // only when a stated registry cannot bind, so a clean
+    // report keeps its shape.
+    let prompt_registry_errors = stated_prompt_registry_errors(root);
+    if !prompt_registry_errors.is_empty() {
+        checks.push(DoctorCheck::fail(
+            "stated_prompt_registries",
+            prompt_registry_errors.join("; "),
+            "fix the named rule or recipe file so it sits directly in .ai/rules/ or .ai/recipes/ with a .md suffix and valid frontmatter, or remove it, then re-run `vibe-assembly-agent doctor --json`",
         ));
     }
 

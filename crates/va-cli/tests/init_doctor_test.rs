@@ -2255,6 +2255,101 @@ fn doctors_and_up_judge_stated_run_environment() {
 }
 
 #[test]
+fn doctors_and_up_judge_stated_prompt_registries() {
+    // ADR-415: both doctors and `up` certified readiness
+    // over stated rules and recipes no run can bind. A
+    // nested rule and a nested recipe (ADR-409/410 refuse
+    // both at discovery) left the human doctor at failures
+    // 0 with files healthy, the agent doctor naming no
+    // prompt-registry failure, and `up` ready at exit 0,
+    // while the Boss catalog and the coder slice refuse
+    // the same files before any model call.
+    let base = std::env::temp_dir().join(format!("va-doctor-prompt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Clean survivors keep their exact shapes: the new
+    // verdict rides only when a stated registry cannot bind.
+    let (code, stdout, stderr) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+    assert!(!stdout.contains("stated prompt registries"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["up", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(!stdout.contains("prompt_registries"), "{stdout}");
+    let (_, stdout, _) = run_cli_full(&base, &["agent", "doctor", "--json"]);
+    assert!(!stdout.contains("stated_prompt_registries"), "{stdout}");
+
+    // Nested stated guidance in both registries: every
+    // readiness surface fails naming both stated files.
+    std::fs::create_dir_all(base.join(".ai/rules/sub")).unwrap();
+    std::fs::write(
+        base.join(".ai/rules/sub/nested.md"),
+        "---\nglobs: src/**/*.rs\n---\nNever unwrap.\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(base.join(".ai/recipes/sub")).unwrap();
+    std::fs::write(
+        base.join(".ai/recipes/sub/nested.md"),
+        "---\nname: nested\ndescription: Nested guidance.\n---\nSteps.\n",
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.contains("stated prompt registries"), "{stdout}");
+    assert!(stdout.contains("sub/nested.md"), "{stdout}");
+    assert!(!stdout.contains("\"failures\": 0"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["doctor"]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.contains("sub/nested.md"), "{stdout}");
+
+    let (_, stdout, stderr) = run_cli_full(&base, &["agent", "doctor", "--json"]);
+    assert!(stdout.contains("stated_prompt_registries"), "{stdout} {stderr}");
+    assert!(stdout.contains("sub/nested.md"), "{stdout} {stderr}");
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["up", "--json"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("prompt_registries"), "{stdout}");
+    assert!(stdout.contains("sub/nested.md"), "{stdout}");
+    assert!(
+        stdout.contains("\"next_action\": \"fix_prompt_registries\""),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli_full(&base, &["up"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("NOT READY"), "{stdout}");
+    assert!(stdout.contains("sub/nested.md"), "{stdout}");
+
+    // The same guidance stated where it binds passes
+    // exactly as clean on every surface.
+    std::fs::remove_dir_all(base.join(".ai/rules/sub")).unwrap();
+    std::fs::remove_dir_all(base.join(".ai/recipes/sub")).unwrap();
+    std::fs::write(
+        base.join(".ai/rules/rust.md"),
+        "---\nglobs: src/**/*.rs\n---\nNever unwrap.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join(".ai/recipes/nested.md"),
+        "---\nname: nested\ndescription: Nested guidance.\n---\nSteps.\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["up", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(!stdout.contains("prompt_registries"), "{stdout}");
+    let (_, stdout, _) = run_cli_full(&base, &["agent", "doctor", "--json"]);
+    assert!(!stdout.contains("stated_prompt_registries"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn graph_resolved_json_states_the_resolved_outcome() {
     // ADR-392: `graph --resolved --json` stated its outcome
     // only on stderr (the honest limit ADR-389 named), so a
