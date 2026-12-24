@@ -21,7 +21,7 @@ use va_core::agent_roles::{
 use va_core::bootstrap;
 use va_core::knowledge::Role;
 use va_core::local_node::{
-    discover_lan_workers, discovery_port, host_port_authority, probe_vibe_local,
+    discover_lan_workers, host_port_authority, probe_vibe_local, resolve_discovery_port,
     resolve_local_endpoint, LocalNodeStatus,
 };
 use va_core::model_recommend::{metadata_for, recommend};
@@ -3681,8 +3681,21 @@ pub fn up_next_action(
     router_live: bool,
     tcp_answering_unusable: bool,
     local_live: bool,
+    local_config_invalid: bool,
 ) -> (&'static str, &'static str) {
-    if router_live {
+    // ADR-382: a stated VIBE_LOCAL_* value that cannot bind is
+    // the first fix, ahead of every endpoint verdict. Both
+    // doctors already fail it (ADR-357/360); `up` dropped it,
+    // so a malformed discovery port read as discovery that ran
+    // and found nothing, and a malformed local port left the
+    // next action naming only the Router. The variable itself
+    // is named in the vibe_local / lan_discovery detail.
+    if local_config_invalid {
+        (
+            "fix_local_configuration",
+            "a stated VIBE_LOCAL_* value cannot bind (named in the vibe_local / lan_discovery detail): fix or unset that variable, then re-run `up`; `run --offline-mock` works now with no endpoint",
+        )
+    } else if router_live {
         (
             "none_live",
             "Router assignment answered — run `vibe-assembly-agent doctor --json`, then a first task",
@@ -3855,10 +3868,27 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     let tcp_unusable = final_alive && !router_live;
 
     let (local_node, spawned_local) = ensure_vibe_local(root);
-    let lan_workers = discover_lan_workers(discovery_port(), 200);
+    // ADR-382: judge the stated local configuration here, not
+    // through the sentinel wrappers. A malformed discovery
+    // port discovers nothing and is named, never read as a
+    // discovery that ran and found no workers; a malformed
+    // local endpoint already states itself in vibe_local, and
+    // both now bind the verdict and the next action.
+    let local_config_error = resolve_local_endpoint().err();
+    let (lan_workers, discovery_error) = match resolve_discovery_port() {
+        Ok(port) => (discover_lan_workers(port, 200), None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let local_config_invalid = local_config_error.is_some() || discovery_error.is_some();
+    let (next_action, next_action_detail) = up_next_action(
+        router_live,
+        tcp_unusable,
+        local_node.is_some(),
+        local_config_invalid,
+    );
 
     if json {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "status": if router_live { "live" } else { "offline" },
             "endpoint": endpoint,
             "spawned_router": started,
@@ -3881,8 +3911,8 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
                 "detail": "nothing answers TCP on the Router port",
                 "roles": [],
             })),
-            "next_action": up_next_action(router_live, tcp_unusable, local_node.is_some()).0,
-            "next_action_detail": up_next_action(router_live, tcp_unusable, local_node.is_some()).1,
+            "next_action": next_action,
+            "next_action_detail": next_action_detail,
             "mode": if router_live { "vibe-link" } else { "standalone-offline" },
             "vibe_local": local_node.as_ref().map(|node| serde_json::json!({
                 "status": "live",
@@ -3914,17 +3944,35 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
                 "models": w.models,
             })).collect::<Vec<_>>()
         });
+        // ADR-382: the discovery verdict rides only when a
+        // stated value cannot bind, the doctor lan_discovery
+        // shape; a clean report keeps its exact payload.
+        if let Some(error) = &discovery_error {
+            payload["lan_discovery"] = serde_json::json!({
+                "status": "invalid_configuration",
+                "detail": error,
+            });
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
-        return ExitCode::SUCCESS;
+        return if local_config_invalid {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
     }
 
     println!();
     println!(
-        " {}⚡ VIBE ASSEMBLY READY{}  {}·  {}{}",
+        " {}⚡ VIBE ASSEMBLY {}{}  {}·  {}{}",
         style.bold,
+        if local_config_invalid {
+            "NOT READY"
+        } else {
+            "READY"
+        },
         style.reset,
         style.dim,
         root.display(),
@@ -4003,18 +4051,24 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             style.reset
         );
     }
-    if !router_live {
+    if let Some(error) = &discovery_error {
+        println!(
+            "   {}LAN discovery:{} {}⚠ configuration invalid: {error}{}",
+            style.dim, style.reset, style.yellow, style.reset
+        );
+    }
+    if !router_live || local_config_invalid {
         println!(
             "   {}Next:{}       {}{}{}",
-            style.dim,
-            style.reset,
-            style.yellow,
-            up_next_action(false, tcp_unusable, local_node.is_some()).1,
-            style.reset
+            style.dim, style.reset, style.yellow, next_action_detail, style.reset
         );
     }
     println!();
-    ExitCode::SUCCESS
+    if local_config_invalid {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// Probe Vibe Local; when offline, try to spawn `vibe-local serve` from
@@ -5109,15 +5163,29 @@ mod tests {
             ),
             "cd \"../c\" && vibe-assembly-agent doctor --json"
         );
-        assert_eq!(up_next_action(true, false, false).0, "none_live");
+        assert_eq!(up_next_action(true, false, false, false).0, "none_live");
         assert_eq!(
-            up_next_action(false, false, true).0,
+            up_next_action(false, false, true, false).0,
             "accept_local_or_start_router"
         );
         // ADR-181: a TCP listener that is not a Router is its own
         // named fix, never none_live.
-        assert_eq!(up_next_action(false, true, false).0, "fix_router_endpoint");
-        let (action, detail) = up_next_action(false, false, false);
+        assert_eq!(
+            up_next_action(false, true, false, false).0,
+            "fix_router_endpoint"
+        );
+        // ADR-382: a stated local value that cannot bind is the
+        // first fix, ahead of a live Router and of every
+        // endpoint verdict.
+        assert_eq!(
+            up_next_action(true, false, true, true).0,
+            "fix_local_configuration"
+        );
+        assert_eq!(
+            up_next_action(false, true, false, true).0,
+            "fix_local_configuration"
+        );
+        let (action, detail) = up_next_action(false, false, false, false);
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
         assert!(detail.contains("only probes"), "{detail}");

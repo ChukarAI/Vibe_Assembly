@@ -1827,3 +1827,78 @@ fn doctor_fails_core_contract_files_that_are_not_readable_files() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn up_fails_stated_local_config_that_cannot_bind() {
+    // Wave 297 hostile hunt: ADR-357/360 made both doctors fail
+    // a stated VIBE_LOCAL_* value that cannot bind, but `up`
+    // still dropped it. Measured on the shipped binary: a
+    // malformed VIBE_LOCAL_DISCOVERY_PORT left `up --json` at
+    // exit 0 with ready true, lan_workers empty exactly as if
+    // discovery had run and found nothing, and a next_action
+    // naming only the Router; a malformed VIBE_LOCAL_PORT was
+    // stated in vibe_local but the verdict and next_action
+    // ignored it the same way. A stated local value that
+    // cannot bind must fail `up` by name.
+    let base = std::env::temp_dir().join(format!("va-up-local-config-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // Survivor: clean stated configuration keeps the offline
+    // verdict at exit 0 with no lan_discovery field.
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("\"next_action\": \"start_router_or_offline_mock\""),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("lan_discovery"), "{stdout}");
+
+    // A malformed discovery port fails by name: nonzero exit,
+    // the fix_local_configuration next action, and the variable
+    // named in the lan_discovery detail.
+    let (code, stdout, _) = run_cli_env(
+        &base,
+        &["up", "--json"],
+        &[("VIBE_LOCAL_DISCOVERY_PORT", "bogus")],
+    );
+    assert_ne!(code, 0, "{stdout}");
+    assert!(
+        stdout.contains("\"next_action\": \"fix_local_configuration\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("lan_discovery"), "{stdout}");
+    assert!(stdout.contains("VIBE_LOCAL_DISCOVERY_PORT"), "{stdout}");
+
+    // A malformed local port fails the same way, named in the
+    // vibe_local detail.
+    let (code, stdout, _) = run_cli_env(&base, &["up", "--json"], &[("VIBE_LOCAL_PORT", "bogus")]);
+    assert_ne!(code, 0, "{stdout}");
+    assert!(
+        stdout.contains("\"next_action\": \"fix_local_configuration\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("VIBE_LOCAL_PORT"), "{stdout}");
+
+    // Both stated wrong names both variables in one report.
+    let (code, stdout, _) = run_cli_env(
+        &base,
+        &["up", "--json"],
+        &[
+            ("VIBE_LOCAL_PORT", "bogus"),
+            ("VIBE_LOCAL_DISCOVERY_PORT", "bogus"),
+        ],
+    );
+    assert_ne!(code, 0, "{stdout}");
+    assert!(stdout.contains("VIBE_LOCAL_PORT"), "{stdout}");
+    assert!(stdout.contains("VIBE_LOCAL_DISCOVERY_PORT"), "{stdout}");
+
+    // Human output names the variable and the fix, exit nonzero.
+    let (code, stdout, _) = run_cli_env(&base, &["up"], &[("VIBE_LOCAL_DISCOVERY_PORT", "bogus")]);
+    assert_ne!(code, 0, "{stdout}");
+    assert!(stdout.contains("VIBE_LOCAL_DISCOVERY_PORT"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
