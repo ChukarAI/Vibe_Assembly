@@ -69,17 +69,17 @@ impl Workspace {
         if !start.is_dir() {
             return None;
         }
-        let mut cur = Some(start);
-        while let Some(dir) = cur {
-            // The parent of a bare relative name (`sub`) is the empty
-            // path, which means the current directory — name it `.`
-            // so a discovered root is never the empty string, and
-            // stop there (`.`'s parent is the empty path again).
-            let (dir, next) = if dir.as_os_str().is_empty() {
-                (Path::new("."), None)
-            } else {
-                (dir, dir.parent())
-            };
+        // ADR-405: walk physical ancestors, never lexical
+        // parents. A stated root carrying `..` (`--root
+        // ../sibling` from inside a workspace) invented the
+        // cwd as an ancestor through the empty path and
+        // discovered the workspace just pointed away from,
+        // and a symlinked start pointing outside claimed its
+        // lexical parent's workspace. Canonicalising the
+        // start first makes every step a real parent; a start
+        // that cannot canonicalise refuses.
+        let physical = start.canonicalize().ok()?;
+        for dir in physical.ancestors() {
             // ADR-332: the nearest stated `.ai` marker decides.
             // A real directory is the workspace; any other
             // existing shape (a regular file, a dangling link, a
@@ -93,12 +93,27 @@ impl Workspace {
             // ascends.
             match std::fs::symlink_metadata(dir.join(".ai")) {
                 Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                    // Name the root the way the operator stated
+                    // it when a lexical ancestor is that same
+                    // directory (`--root ../ws/sub` reports
+                    // `../ws`, a bare `sub` reports `.`); the
+                    // physical path only decides, it does not
+                    // rename a stated root that already binds.
+                    for stated in start.ancestors() {
+                        let stated = if stated.as_os_str().is_empty() {
+                            Path::new(".")
+                        } else {
+                            stated
+                        };
+                        if stated.canonicalize().is_ok_and(|same| same == dir) {
+                            return Some(stated.to_path_buf());
+                        }
+                    }
                     return Some(dir.to_path_buf());
                 }
                 Ok(_) => return None,
                 Err(_) => {}
             }
-            cur = next;
         }
         None
     }
@@ -281,6 +296,51 @@ mod discover_tests {
         std::fs::create_dir_all(nested.join(".ai")).unwrap();
         assert_eq!(Workspace::discover(&nested.join("deep")), Some(nested));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_parent_components_never_invent_the_cwd_workspace() {
+        // ADR-405: the ancestor walk was lexical, so a stated
+        // root carrying `..` invented ancestors that are not
+        // physical parents: `--root ../sibling` from inside a
+        // workspace walked `..` then the empty path, named
+        // `.`, and discovered the cwd workspace the operator
+        // had just pointed away from; `sub/../..` likewise
+        // claimed the workspace through `sub/..`. A symlinked
+        // start pointing outside did the same through its
+        // lexical parent. Discovery must walk physical
+        // ancestors, while a stated path that does reach the
+        // workspace still discovers it.
+        let base = std::env::temp_dir().join(format!("va-discover-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let other = base.join("other");
+        std::fs::create_dir_all(workspace.join(".ai")).unwrap();
+        std::fs::create_dir_all(workspace.join("sub")).unwrap();
+        std::fs::create_dir_all(other.join("deep")).unwrap();
+        // Through `..` to a sibling with no workspace: no
+        // discovery, never the workspace left behind.
+        assert_eq!(
+            Workspace::discover(&workspace.join("sub/../../other")),
+            None
+        );
+        assert_eq!(Workspace::discover(&workspace.join("sub/../..")), None);
+        // Through `..` back into the workspace: still found,
+        // and the returned root is that workspace.
+        let found = Workspace::discover(&other.join("../ws/sub")).unwrap();
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            workspace.canonicalize().unwrap()
+        );
+        #[cfg(unix)]
+        {
+            // A symlinked start whose target is outside the
+            // workspace is not inside it, whatever its lexical
+            // parent says.
+            std::os::unix::fs::symlink(other.join("deep"), workspace.join("link")).unwrap();
+            assert_eq!(Workspace::discover(&workspace.join("link")), None);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
