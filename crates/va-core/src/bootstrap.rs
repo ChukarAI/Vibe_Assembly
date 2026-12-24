@@ -616,6 +616,28 @@ fn plan_filesystem_template(
         ));
     }
 
+    // ADR-377: only `app/` files and `.ai/` seeds copy, so an
+    // entry outside those two roots (a stranger's top-level
+    // `index.html`, a `src/` tree, a README) used to be
+    // silently dropped while init reported success. Refuse
+    // whole naming the entry and the copied shape instead.
+    // Sorted so the named entry is deterministic.
+    let mut top_level: Vec<String> = Vec::new();
+    let entries =
+        fs::read_dir(&src).map_err(|e| format!("Failed to read dir {}: {}", src.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        top_level.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    top_level.sort();
+    for name in &top_level {
+        if name != "app" && name != ".ai" {
+            return Err(format!(
+                "Template '{template_name}' holds '{name}' outside the copied roots; only app/ files and .ai/ seed files copy, so '{name}' would be silently dropped. next_action: move template files under app/ (and workspace seeds under .ai/), or retry without --template; nothing was written."
+            ));
+        }
+    }
+
     // Preflight the whole app tree before copying any of it:
     // symlinks (a template link must not pull outside content
     // in), depth, entry count, and destination shapes (an
@@ -662,6 +684,13 @@ fn plan_filesystem_template(
             }
             seed_files.push((TemplateSource::File(entry.path()), dst));
         }
+    }
+    // ADR-377: a template carrying no copied file at all is
+    // empty, not a plain workspace wearing its name.
+    if app_files.is_empty() && seed_files.is_empty() {
+        return Err(format!(
+            "Template '{template_name}' is empty: it holds no app/ file and no .ai/ seed file to copy. next_action: put template files under app/ (and workspace seeds under .ai/), or retry without --template; nothing was written."
+        ));
     }
     Ok(TemplatePlan {
         app_files,
@@ -1425,6 +1454,91 @@ mod tests {
             "mine\n"
         );
         assert!(!in_place.join(".ai").exists(), "partial init seeded .ai/");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn filesystem_template_entries_outside_app_and_ai_refuse_whole() {
+        // ADR-377: only `app/` files and `.ai/` seeds copy, so a
+        // stranger's custom template holding its files at the top
+        // level (or an empty template directory) initialised a
+        // plain workspace at success with every template file
+        // silently dropped. An entry outside the two copied
+        // roots refuses whole naming it, a template carrying no
+        // copied file at all refuses as empty, and the ordinary
+        // app-plus-seeds shape still lands.
+        let temp_dir = std::env::temp_dir().join(format!(
+            "va-bootstrap-test-template-shape-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let templates = temp_dir.join("templates");
+
+        // Top-level files beside nothing copied: refused whole,
+        // no project created.
+        let flat = templates.join("flat");
+        fs::create_dir_all(&flat).unwrap();
+        fs::write(flat.join("index.html"), "mine\n").unwrap();
+        let project = temp_dir.join("flat-proj");
+        let err =
+            init_workspace(&project, "flat-proj", Some("flat"), Some(&templates)).unwrap_err();
+        assert!(err.contains("index.html"), "{err}");
+        assert!(err.contains("app/"), "{err}");
+        assert!(err.contains("nothing was written"), "{err}");
+        assert!(!project.exists(), "refused init created the project");
+
+        // An ignored entry beside a valid app tree refuses too:
+        // the copy must not silently drop half the template.
+        let mixed = templates.join("mixed");
+        fs::create_dir_all(mixed.join("app")).unwrap();
+        fs::write(mixed.join("app/main.txt"), "from template\n").unwrap();
+        fs::write(mixed.join("README.md"), "about\n").unwrap();
+        let project = temp_dir.join("mixed-proj");
+        let err =
+            init_workspace(&project, "mixed-proj", Some("mixed"), Some(&templates)).unwrap_err();
+        assert!(err.contains("README.md"), "{err}");
+        assert!(!project.exists(), "refused init created the project");
+
+        // Empty template, and app/.ai roots holding no file:
+        // refused as empty instead of a plain workspace wearing
+        // the template's name.
+        for name in ["empty", "hollow"] {
+            let dir = templates.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            if name == "hollow" {
+                fs::create_dir_all(dir.join("app")).unwrap();
+                fs::create_dir_all(dir.join(".ai")).unwrap();
+            }
+            let project = temp_dir.join(format!("{name}-proj"));
+            let err = init_workspace(
+                &project,
+                &format!("{name}-proj"),
+                Some(name),
+                Some(&templates),
+            )
+            .unwrap_err();
+            assert!(err.contains("empty"), "{err}");
+            assert!(!project.exists(), "refused init created the project");
+        }
+
+        // The ordinary shape survives: app files plus .ai seeds.
+        let good = templates.join("good");
+        fs::create_dir_all(good.join("app")).unwrap();
+        fs::create_dir_all(good.join(".ai")).unwrap();
+        fs::write(good.join("app/main.txt"), "from template\n").unwrap();
+        fs::write(good.join(".ai/project_overview.md"), "overview\n").unwrap();
+        let project = temp_dir.join("good-proj");
+        init_workspace(&project, "good-proj", Some("good"), Some(&templates))
+            .expect("app-plus-seeds template must init");
+        assert_eq!(
+            fs::read_to_string(project.join("app/main.txt")).unwrap(),
+            "from template\n"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join(".ai/project_overview.md")).unwrap(),
+            "overview\n"
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
