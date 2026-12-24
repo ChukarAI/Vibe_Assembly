@@ -1946,3 +1946,41 @@ fn session_rollback_to_verified_on_empty_session_refuses() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn summary_binds_contract_violation() {
+    // ADR-385: `--summary` is the Boss wave report, but it
+    // dropped the contract violation status exits 2 on: a
+    // garbage active_task.md reported "0/0 tickets done" at
+    // exit 0, a clean wave that does not exist.
+    let base = std::env::temp_dir().join(format!("va-summary-violation-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Survivor: a consistent workspace still reports at exit 0.
+    let (code, stdout, stderr) = run_cli_full(&base, &["--summary"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("# Wave Report"), "{stdout}");
+    assert!(!stdout.contains("CONTRACT VIOLATION"), "{stdout}");
+
+    let task = base.join(".ai/active_task.md");
+    let original = std::fs::read_to_string(&task).unwrap();
+    std::fs::write(&task, "garbage\n").unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["--summary"]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.contains("CONTRACT VIOLATION"), "{stdout}");
+    assert!(
+        !stdout.contains("tickets done"),
+        "a violated contract states no progress: {stdout}"
+    );
+
+    // Restoring the contract restores the report.
+    std::fs::write(&task, original).unwrap();
+    let (code, stdout, _) = run_cli_full(&base, &["--summary"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("tickets done"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

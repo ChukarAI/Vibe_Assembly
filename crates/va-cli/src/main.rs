@@ -2206,6 +2206,16 @@ fn run_summary(root: &Path) -> ExitCode {
     );
     println!();
     println!("- **Workspace:** `{}`", root.display());
+    // ADR-385: the wave report binds the contract verdict
+    // status already exits 2 on. The old shape dropped
+    // ws.violation and reported the empty queue a garbage
+    // active_task.md parses to as "0/0 tickets done" at
+    // exit 0, a clean wave that does not exist.
+    if let Some(violation) = &ws.violation {
+        println!("- **CONTRACT VIOLATION:** {violation}");
+        println!("- Return to Boss and fix .ai/active_task.md.");
+        return ExitCode::from(2);
+    }
     println!("- **Progress:** {}/{} tickets done", done, at.queue.len());
     println!();
     println!("| Ticket | Title | Status |");
