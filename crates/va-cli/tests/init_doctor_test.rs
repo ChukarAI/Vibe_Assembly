@@ -2505,5 +2505,29 @@ fn harness_inspect_refuses_unknown_overlay_surface_file() {
             "{args:?}: {stdout}"
         );
     }
+    // ADR-414: an overlay stated directly in
+    // `.ai/harness_overlays/`, one folder up, refuses the
+    // task load and the base audit alike instead of
+    // reporting pristine beside rules no task binds.
+    std::fs::remove_file(dir.join("c1_system_promt.md")).unwrap();
+    std::fs::write(
+        base.join(".ai/harness_overlays/c1_system_prompt.md"),
+        "CUSTOM RULES",
+    )
+    .unwrap();
+    for args in [
+        vec!["harness", "inspect", "--task", "task1", "--json"],
+        vec!["harness", "inspect", "--json"],
+        vec!["--json", "harness", "inspect"],
+        vec!["harness", "inspect"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("c1_system_prompt.md") || stderr.contains("c1_system_prompt.md"),
+            "{args:?}: {stdout} {stderr}"
+        );
+        assert!(!stdout.contains("\"pristine\": true"), "{args:?}: {stdout}");
+    }
     let _ = std::fs::remove_dir_all(&base);
 }

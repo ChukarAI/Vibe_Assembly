@@ -6166,11 +6166,7 @@ mod tests {
                 "{}",
                 record.message
             );
-            assert!(
-                record.message.contains("<id>.cancel"),
-                "{}",
-                record.message
-            );
+            assert!(record.message.contains("<id>.cancel"), "{}", record.message);
         }
         let meter = savings_meter(&root, None, now_ms());
         assert_eq!(meter.excluded_unreadable_records, 7);

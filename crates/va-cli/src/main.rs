@@ -4958,7 +4958,17 @@ fn run_harness(root: &Path, command: &HarnessCommand, global_json: bool) -> Exit
                         return refuse(global_json || *json, 1, &e.to_string());
                     }
                 },
-                None => va_harness::components::HarnessLayers::base(),
+                None => {
+                    // ADR-414: the base audit refuses a stated
+                    // root overlay too, never pristine over
+                    // custom rules no task load would bind.
+                    if let Err(e) =
+                        va_harness::components::HarnessLayers::refuse_misplaced_root_overlays(root)
+                    {
+                        return refuse(global_json || *json, 1, &e);
+                    }
+                    va_harness::components::HarnessLayers::base()
+                }
             };
             if global_json || *json {
                 let surfaces: Vec<_> = layers

@@ -384,6 +384,108 @@ impl HarnessLayers {
             .map_err(|e| e.to_string())
     }
 
+    /// Refuse a stated overlay that sits directly in
+    /// `.ai/harness_overlays/` instead of in a task directory
+    /// (ADR-414), and an overlays store wearing a plain-file
+    /// or symlink shape. ADR-397/407 judged stated overlays
+    /// inside a task directory, but the root itself was never
+    /// scanned: an overlay stated one folder up, in the flat
+    /// shape every sibling registry uses, loaded no task and
+    /// left every audit reading pristine beside custom rules
+    /// that never bound. Task directories bind as before, the
+    /// removed legacy surfaces stay ignored (ADR-077), and an
+    /// unrelated non-markdown stray states no overlay. The
+    /// base audit (`harness inspect` with no task) calls this
+    /// beside the task load, so neither shape reports pristine
+    /// over a stated root overlay.
+    pub fn refuse_misplaced_root_overlays(root: &Path) -> Result<(), String> {
+        const OVERLAY_ROOT_MAX_ENTRIES: usize = 8_192;
+        let mut dir = root.to_path_buf();
+        for part in [".ai", "harness_overlays"] {
+            dir.push(part);
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "{} is a symlink; overlays must live inside the workspace - replace it with a real directory",
+                        dir.display()
+                    ));
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(format!(
+                        "{} is not a directory; overlays live in .ai/harness_overlays/<task_id>/ - replace it with a real directory, or remove it",
+                        dir.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    return Err(format!("overlay directory {}: {e}", dir.display()));
+                }
+            }
+        }
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("overlay directory {}: {e}", dir.display()))?;
+        let mut unknown: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > OVERLAY_ROOT_MAX_ENTRIES {
+                return Err(format!(
+                    "overlay directory {} holds more than {OVERLAY_ROOT_MAX_ENTRIES} entries; refusing to judge it as overlay state",
+                    dir.display()
+                ));
+            }
+            let entry = entry.map_err(|e| format!("overlay directory {}: {e}", dir.display()))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("overlay directory {}: {e}", dir.display()))?;
+            if file_type.is_dir() {
+                // A task directory binds by its own load; a
+                // symlinked folder is not a directory here and
+                // falls through to the name judgement below.
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if file_type.is_symlink() && entry.path().is_dir() {
+                // A linked task folder could hide stated
+                // overlays this scan must never follow outside
+                // the workspace.
+                unknown.push(name);
+                continue;
+            }
+            if matches!(name.as_str(), "c6_skills.md" | "c8_plugins.md") {
+                continue;
+            }
+            if overlay_file_cannot_bind(&name, false) {
+                unknown.push(name);
+            }
+        }
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        unknown.sort();
+        let shown = unknown
+            .iter()
+            .take(8)
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if unknown.len() > 8 {
+            format!(" and {} more", unknown.len() - 8)
+        } else {
+            String::new()
+        };
+        Err(format!(
+            "overlay file(s) that cannot bind {shown}{more} in {}; an overlay file must sit directly in a task directory under that directory, named for one of the six surfaces ({}); move it into .ai/harness_overlays/<task_id>/, or remove it, nothing was loaded",
+            dir.display(),
+            SURFACE_IDS
+                .iter()
+                .map(|id| format!("{id}.md"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    }
+
     /// Load base plus any overlays stored for this task. A missing directory
     /// yields the pristine base. A present overlay that is a
     /// symlink, not a regular file, oversize, or unreadable
@@ -394,12 +496,16 @@ impl HarnessLayers {
     /// a typo'd surface name states custom rules that would
     /// otherwise never bind beside a pristine report. A
     /// stated overlay one folder down, or named for a surface
-    /// with the wrong suffix, refuses too (ADR-407). The
+    /// with the wrong suffix, refuses too (ADR-407), and a
+    /// stated overlay one folder up, directly in
+    /// `.ai/harness_overlays/`, refuses the same way
+    /// (ADR-414). The
     /// removed `c6_skills`/`c8_plugins` files stay ignored
     /// (ADR-077), and an unrelated non-markdown stray states
     /// no overlay.
     pub fn load_with_overlays(root: &Path, task_id: &str) -> Result<Self, String> {
         validate_task_id(task_id)?;
+        Self::refuse_misplaced_root_overlays(root)?;
         let mut layers = Self::base();
         let dir = refuse_symlinked_overlay_chain(root, task_id)?;
         if !dir.exists() {
@@ -1076,6 +1182,59 @@ mod tests {
             assert!(err.contains(rel), "{rel}: {err}");
             std::fs::remove_file(&path).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn root_level_overlay_file_refuses_instead_of_pristine() {
+        // ADR-414: ADR-397/407 judged stated overlays inside a
+        // task directory, but an overlay stated directly in
+        // `.ai/harness_overlays/` (one folder up, the flat
+        // shape every sibling registry uses) was never scanned,
+        // so loading any task, and inspecting the base, read as
+        // pristine beside custom rules that never bound.
+        let root = temp_root("root-overlay");
+        let dir = HarnessLayers::overlay_dir(&root, "task-a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let overlays = root.join(".ai").join("harness_overlays");
+        // Survivors: a known task overlay binds, an unrelated
+        // non-markdown stray and the removed legacy surfaces at
+        // the root state no overlay, and an empty task folder
+        // binds nothing.
+        std::fs::write(dir.join("c4_tool_guidance.md"), "overlay a").unwrap();
+        std::fs::write(overlays.join("notes.txt"), "stray").unwrap();
+        std::fs::write(overlays.join("c6_skills.md"), "legacy").unwrap();
+        std::fs::create_dir_all(overlays.join("empty-task")).unwrap();
+        let layers = HarnessLayers::load_with_overlays(&root, "task-a").unwrap();
+        assert_eq!(layers.get("c4_tool_guidance").unwrap(), "overlay a");
+        assert!(HarnessLayers::refuse_misplaced_root_overlays(&root).is_ok());
+        // A surface file at the root, a markdown file naming no
+        // surface, and a surface name carrying the wrong suffix
+        // each refuse naming the stated file and the task shape,
+        // on the task load and on the base audit alike.
+        for name in [
+            "c1_system_prompt.md",
+            "c1_system_promt.md",
+            "custom.md",
+            "c2_guardrails.txt",
+            "c3_memory.MD",
+            "c4_tool_guidance.md.bak",
+        ] {
+            std::fs::write(overlays.join(name), "CUSTOM RULES").unwrap();
+            let err = HarnessLayers::load_with_overlays(&root, "task-a").unwrap_err();
+            assert!(err.contains(name), "{name}: {err}");
+            assert!(err.contains("<task_id>"), "{name}: {err}");
+            let err = HarnessLayers::refuse_misplaced_root_overlays(&root).unwrap_err();
+            assert!(err.contains(name), "{name}: {err}");
+            std::fs::remove_file(overlays.join(name)).unwrap();
+        }
+        // The overlays store wearing a plain-file shape states
+        // itself instead of reading as no overlays.
+        std::fs::remove_dir_all(&overlays).unwrap();
+        std::fs::write(&overlays, "not a folder\n").unwrap();
+        let err = HarnessLayers::load_with_overlays(&root, "task-a").unwrap_err();
+        assert!(err.contains("harness_overlays"), "error: {err}");
+        assert!(HarnessLayers::refuse_misplaced_root_overlays(&root).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
