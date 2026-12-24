@@ -109,16 +109,21 @@ impl std::fmt::Display for AgentError {
 
 impl std::error::Error for AgentError {}
 
-/// Unknown role name, with a did-you-mean over the six canonical roles
-/// (plus the legacy `hermes` alias).
+/// Unknown role name, with a did-you-mean over every role
+/// the parser accepts (plus the legacy `hermes` alias).
+/// ADR-404: the list derives from `Role::all`, never a
+/// hand-kept copy: finder (ADR-146) bound in the parser,
+/// the role map, roles-set, and recommend while this fix
+/// still listed six roles and `findr` earned no suggestion.
 pub fn unknown_role(input: &str) -> AgentError {
-    let roles = ["boss", "code", "debug", "judge", "agent", "chat", "hermes"];
+    let mut roles: Vec<&str> = crate::knowledge::Role::all()
+        .iter()
+        .map(|role| role.as_str())
+        .collect();
+    let fix = format!("use one of {}", roles.join("|"));
+    roles.push("hermes");
     let suggestion = suggest_closest(input, &roles).map(str::to_string);
-    let mut err = AgentError::new(
-        "unknown_role",
-        format!("unknown role `{input}`"),
-        "use one of boss|code|debug|judge|agent|chat",
-    );
+    let mut err = AgentError::new("unknown_role", format!("unknown role `{input}`"), fix);
     if let Some(s) = suggestion {
         err = err.with_suggestions(vec![s]);
     }
@@ -246,6 +251,40 @@ mod tests {
         assert!(err.fix.contains("boss|code|debug"));
         let err = unknown_role("wizard");
         assert!(err.suggestions.is_empty());
+    }
+
+    #[test]
+    fn unknown_role_names_every_role_the_parser_accepts() {
+        // ADR-404: finder (ADR-146) is a role the parser, the
+        // role map, roles-set, and recommend all accept, but
+        // the unknown-role fix listed six roles and the
+        // suggestion pool omitted finder, so `findr` earned
+        // no suggestion and the fix stated a role set smaller
+        // than the one that binds. Derive the expectation
+        // from Role::all so a future role cannot drift out
+        // of the error the same way.
+        let err = unknown_role("findr");
+        assert_eq!(err.suggestions, vec!["finder".to_string()]);
+        for role in crate::knowledge::Role::all() {
+            assert!(
+                err.fix.contains(role.as_str()),
+                "fix must name {}: {}",
+                role.as_str(),
+                err.fix
+            );
+            assert!(
+                crate::knowledge::Role::parse(role.as_str()).is_some(),
+                "{} must parse",
+                role.as_str()
+            );
+        }
+        // The legacy alias still suggests, and a far miss
+        // still suggests nothing.
+        assert_eq!(
+            unknown_role("herme").suggestions,
+            vec!["hermes".to_string()]
+        );
+        assert!(unknown_role("wizard").suggestions.is_empty());
     }
 
     #[test]
