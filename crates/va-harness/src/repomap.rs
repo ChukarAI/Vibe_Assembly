@@ -601,6 +601,19 @@ impl RepoMap {
         // of overflowing (panic in debug, wrap in release).
         let token_budget = if max_tokens == 0 { 2048 } else { max_tokens };
         let char_limit = token_budget.saturating_mul(4);
+        // ADR-394: the text map states the stale reason the
+        // JSON map carries in stale_reason and the graph
+        // surfaces state in their freshness line. A skipped
+        // unreadable file used to vanish from this render, so
+        // the CLI and MCP text maps and the planner prompt
+        // map read as the whole repo. The statement rides
+        // first and counts against the budget; a clean map
+        // renders byte for byte as before.
+        let stale_line = self
+            .stale_reason
+            .as_ref()
+            .map(|reason| format!("[... repomap incomplete, STALE: {reason} ...]\n"));
+        let stale_cost = stale_line.as_ref().map_or(0, |line| line.len());
 
         struct Item {
             file: PathBuf,
@@ -689,7 +702,7 @@ impl RepoMap {
                 headers[path].len() + 1 + items.iter().map(|i| i.line.len()).sum::<usize>()
             })
             .sum();
-        if total_cost <= char_limit {
+        if total_cost + stale_cost <= char_limit {
             // Everything fits: priority files first, then
             // alphabetical, symbols in source order (pre-ADR-100).
             let mut ordered: Vec<&PathBuf> = Vec::new();
@@ -707,7 +720,10 @@ impl RepoMap {
                     ordered.push(k);
                 }
             }
-            let mut out = String::with_capacity(total_cost);
+            let mut out = String::with_capacity(total_cost + stale_cost);
+            if let Some(line) = &stale_line {
+                out.push_str(line);
+            }
             for path in ordered {
                 out.push_str(&headers[path]);
                 for item in &per_file[path] {
@@ -768,8 +784,12 @@ impl RepoMap {
                 .then(a.name.cmp(&b.name))
                 .then(a.line.cmp(&b.line))
         });
-        // Reserve room for the omitted statement itself.
-        let fill_limit = char_limit.saturating_sub(280.min(char_limit / 2));
+        // Reserve room for the omitted statement itself and
+        // the stale statement, so neither pushes the render
+        // past the stated budget uncounted.
+        let fill_limit = char_limit
+            .saturating_sub(280.min(char_limit / 2))
+            .saturating_sub(stale_cost);
         let mut used = 0usize;
         let mut selected: Vec<&Item> = Vec::new();
         let mut selected_files: HashSet<&PathBuf> = HashSet::new();
@@ -800,6 +820,9 @@ impl RepoMap {
             by_file.entry(&item.file).or_default().push(item);
         }
         let mut out = String::with_capacity(char_limit.min(64 * 1024));
+        if let Some(line) = &stale_line {
+            out.push_str(line);
+        }
         for path in file_order {
             out.push_str(&headers[path]);
             for item in &by_file[path] {
@@ -5626,6 +5649,42 @@ mod edge_tests {
             full.find("aaa_leaf00").unwrap() < full.find("zzz_hub").unwrap(),
             "alphabetical when it fits: {full}"
         );
+    }
+
+    #[test]
+    fn text_render_states_the_stale_reason_it_skipped_files_for() {
+        // ADR-394: the text map dropped the skip statement
+        // the JSON map and the graph surfaces carry. A source
+        // file the scan skipped as unreadable left the CLI
+        // and MCP text renders, and the planner prompt map,
+        // reading as the whole repo at success, while
+        // repomap --json stated the same skip in
+        // stale_reason.
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(Path::new("src/lib.rs"), "pub fn inside() {}\n");
+        // Clean map: no stale statement, shape unchanged.
+        let clean = map.render_within_budget(2048, &[]);
+        assert!(clean.contains("inside"), "{clean}");
+        assert!(!clean.contains("STALE"), "{clean}");
+        map.stale_reason =
+            Some("src/broken.rs skipped: unreadable or non-UTF-8: broken".to_string());
+        // Under budget: the statement rides with the map.
+        let rendered = map.render_within_budget(2048, &[]);
+        assert!(rendered.contains("inside"), "{rendered}");
+        assert!(rendered.contains("STALE"), "{rendered}");
+        assert!(rendered.contains("src/broken.rs skipped"), "{rendered}");
+        // Over budget: truncation and the skip both state,
+        // neither masquerades as the whole repo.
+        for i in 0..20 {
+            map.add_file(
+                Path::new(&format!("src/leaf{i:02}.rs")),
+                &format!("fn lonely_leaf_{i}() {{}}\n"),
+            );
+        }
+        let tight = map.render_ranked(60, &[], None, &[]);
+        assert!(tight.contains("STALE"), "{tight}");
+        assert!(tight.contains("src/broken.rs skipped"), "{tight}");
+        assert!(tight.contains("omitted"), "{tight}");
     }
 
     #[test]
