@@ -600,3 +600,59 @@ fn agent_logs_json_states_malformed_lines_skipped() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn agent_runs_list_states_unreadable_records() {
+    // ADR-391: a corrupt run record vanished from the runs
+    // list at exit 0. `status bad-run` refuses it by name,
+    // but the list an outer agent scans first dropped it
+    // silently: JSON read as an empty registry, the human
+    // shape said no runs yet, and the savings meter excluded
+    // it with no count, so a workspace holding a corrupt
+    // record was indistinguishable from a fresh one.
+    let (base, root) = fresh_workspace("runs-unreadable");
+    // Clean registry: no unreadable field, unchanged shape.
+    let (ok, out, err) = run_cli(&root, &["agent", "runs", "--json"]);
+    assert!(ok, "clean runs failed: {out} {err}");
+    let clean = json_of(&out);
+    assert_eq!(clean["runs"].as_array().map(|rows| rows.len()), Some(0));
+    assert!(
+        clean.get("unreadable_runs").is_none(),
+        "clean list keeps its shape: {out}"
+    );
+    // Plant one corrupt record beside the empty registry.
+    let runs_dir = root.join(".ai").join("agent_runs");
+    std::fs::create_dir_all(&runs_dir).unwrap();
+    std::fs::write(runs_dir.join("bad-run.json"), "not json at all").unwrap();
+    // JSON states the omission with its error code, the
+    // savings meter counts its exclusion, and the next move
+    // no longer reads as a fresh workspace.
+    let (ok, out, err) = run_cli(&root, &["agent", "runs", "--json"]);
+    assert!(ok, "runs with corrupt record failed: {out} {err}");
+    let doc = json_of(&out);
+    assert_eq!(doc["runs"].as_array().map(|rows| rows.len()), Some(0));
+    let unreadable = doc["unreadable_runs"]
+        .as_array()
+        .expect("unreadable_runs stated");
+    assert_eq!(unreadable.len(), 1, "{out}");
+    assert_eq!(unreadable[0]["run_id"], "bad-run", "{out}");
+    assert_eq!(unreadable[0]["code"], "run_record_corrupt", "{out}");
+    assert_eq!(
+        doc["savings_30d"]["excluded_unreadable_records"], 1,
+        "{out}"
+    );
+    assert_eq!(doc["next_action"], "inspect_run", "{out}");
+    // The human shape names it instead of claiming no runs.
+    let (ok, out, err) = run_cli(&root, &["agent", "runs"]);
+    assert!(ok, "human runs failed: {out} {err}");
+    assert!(
+        !out.contains("No runs yet"),
+        "human list must not claim an empty registry: {out}"
+    );
+    assert!(out.contains("bad-run"), "human list names it: {out}");
+    assert!(
+        out.contains("could not be read"),
+        "human list states the omission: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

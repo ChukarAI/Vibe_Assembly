@@ -545,7 +545,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_agent_runs",
-            "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). Row/status/summary next_action values: resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete; the list-level next_action is run_task | list_runs | inspect_run. resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any; a listed record the loader refuses is stated in unreadable_runs with its error code, never dropped, so an empty runs array beside unreadable_runs is a corrupt registry, not a fresh one); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). Row/status/summary next_action values: resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete; the list-level next_action is run_task | list_runs | inspect_run. resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3419,15 +3419,16 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 };
                 let now = now_ms();
                 let mut rows: Vec<Value> = Vec::new();
-                for id in va_harness::agent_runs::list_run_ids(r) {
-                    let Ok(record) = load_record(r, &id) else {
-                        continue;
-                    };
+                // ADR-391: unreadable records are stated
+                // beside the rows, never dropped, matching
+                // the CLI list.
+                let (records, unreadable) = va_harness::agent_runs::scan_run_records(r);
+                for record in &records {
                     // ADR-151: every row carries the structured
                     // next move, so a cold agent scanning the list
                     // never guesses which runs need a resume.
                     let (stop_reason, budget_kind, resumable, next_action, detail) =
-                        derive_run_next_action(r, &record, now);
+                        derive_run_next_action(r, record, now);
                     let failure_category = record.terminal_failure_category(now);
                     if let Some(wanted) = category_filter {
                         if failure_category != Some(wanted) {
@@ -3457,7 +3458,11 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     }));
                 }
                 let locked_by = read_run_lock(r).map(|info| info.run_id);
-                return Ok(tool_text(&json!({ "runs": rows, "locked_by": locked_by })));
+                let mut doc = json!({ "runs": rows, "locked_by": locked_by });
+                if !unreadable.is_empty() {
+                    doc["unreadable_runs"] = json!(unreadable);
+                }
+                return Ok(tool_text(&doc));
             }
             let run_id = args
                 .get("run_id")
@@ -6704,6 +6709,27 @@ mod tests {
                 .contains("stagnation_identical"),
             "typo: {typo}"
         );
+        // ADR-391: a corrupt record beside the readable
+        // one is stated in unreadable_runs, never dropped
+        // from the MCP list either.
+        std::fs::write(
+            root.join(".ai").join("agent_runs").join("bad-run.json"),
+            "not json at all",
+        )
+        .unwrap();
+        let listed = call_tool(&root, "vibe_assembly_agent_runs", json!({"action": "list"}));
+        let doc = tool_doc(&listed);
+        assert_eq!(
+            doc["runs"].as_array().map(|rows| rows.len()),
+            Some(1),
+            "{doc}"
+        );
+        assert_eq!(doc["unreadable_runs"][0]["run_id"], "bad-run", "{doc}");
+        assert_eq!(
+            doc["unreadable_runs"][0]["code"], "run_record_corrupt",
+            "{doc}"
+        );
+        std::fs::remove_file(root.join(".ai").join("agent_runs").join("bad-run.json")).unwrap();
         let status = call_tool(
             &root,
             "vibe_assembly_agent_runs",

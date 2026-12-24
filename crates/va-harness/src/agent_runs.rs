@@ -1343,6 +1343,41 @@ pub fn load_record(root: &Path, run_id: &str) -> Result<RunRecord, AgentError> {
     Ok(record)
 }
 
+/// One run record the registry lists but the loader
+/// refuses (ADR-391): corrupt JSON, a shape the writer
+/// would never persist, an unreadable file. List surfaces
+/// state these beside the readable rows instead of
+/// dropping them, so a partial registry never reads as a
+/// complete or empty one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadableRunRecord {
+    pub run_id: String,
+    /// The loader error code `status <run_id>` refuses with.
+    pub code: String,
+    pub message: String,
+}
+
+/// Every listed run record, split readable and unreadable
+/// (ADR-391). One scan for the CLI list, the MCP list, and
+/// the savings meter, so the three cannot drift on what a
+/// corrupt record does to the answer: it is stated, never
+/// silently skipped.
+pub fn scan_run_records(root: &Path) -> (Vec<RunRecord>, Vec<UnreadableRunRecord>) {
+    let mut records = Vec::new();
+    let mut unreadable = Vec::new();
+    for id in list_run_ids(root) {
+        match load_record(root, &id) {
+            Ok(record) => records.push(record),
+            Err(error) => unreadable.push(UnreadableRunRecord {
+                run_id: id,
+                code: error.code.to_string(),
+                message: error.message,
+            }),
+        }
+    }
+    (records, unreadable)
+}
+
 /// Refuse new run records that would push the registry past
 /// the scan bound `list_run_ids` examines, before anything
 /// is written (ADR-367): the bound capped listing and, for
@@ -3256,16 +3291,34 @@ pub struct SavingsMeter {
     /// Terminal runs in the period whose usage was not
     /// recorded; excluded from every total.
     pub excluded_unknown_usage: usize,
+    /// Listed records the loader refused (ADR-391);
+    /// excluded from every total and counted here, never
+    /// silently dropped. Absent when zero, so a clean
+    /// registry keeps its exact shape.
+    #[serde(default, skip_serializing_if = "usize_is_zero")]
+    pub excluded_unreadable_records: usize,
     pub totals: SavingsEstimate,
     pub baseline_method: String,
     /// Always `estimate`.
     pub kind: String,
 }
 
+fn usize_is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 impl SavingsMeter {
     pub fn label(&self) -> String {
+        let unreadable = if self.excluded_unreadable_records > 0 {
+            format!(
+                "; {} unreadable record(s) excluded",
+                self.excluded_unreadable_records
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "estimated ~{} tokens saved in {} ({} run(s), estimate: context-transfer proxy, not measured; {} run(s) excluded, usage unknown)",
+            "estimated ~{} tokens saved in {} ({} run(s), estimate: context-transfer proxy, not measured; {} run(s) excluded, usage unknown{unreadable})",
             self.totals.saved_estimate_tokens,
             match self.period.as_str() {
                 "7d" => "last 7 days",
@@ -3294,10 +3347,9 @@ pub fn savings_meter(root: &Path, period_days: Option<u64>, now_ms: u64) -> Savi
     let mut excluded_unknown_usage = 0usize;
     let (mut bc, mut bp, mut bcomp, mut cc, mut cp, mut ccomp) =
         (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-    for id in list_run_ids(root) {
-        let Ok(record) = load_record(root, &id) else {
-            continue;
-        };
+    let (records, unreadable) = scan_run_records(root);
+    let excluded_unreadable_records = unreadable.len();
+    for record in &records {
         let Some(finished_at_ms) = record.finished_at_ms else {
             continue;
         };
@@ -3335,7 +3387,7 @@ pub fn savings_meter(root: &Path, period_days: Option<u64>, now_ms: u64) -> Savi
         cp = cp.saturating_add(savings.coder_prompt_bytes);
         ccomp = ccomp.saturating_add(savings.coder_completion_bytes);
         entries.push(SavingsEntry {
-            run_id: record.run_id,
+            run_id: record.run_id.clone(),
             status: record.status.as_str().to_string(),
             finished_at_ms,
             savings,
@@ -3346,6 +3398,7 @@ pub fn savings_meter(root: &Path, period_days: Option<u64>, now_ms: u64) -> Savi
         period,
         entries,
         excluded_unknown_usage,
+        excluded_unreadable_records,
         totals: SavingsEstimate::from_split(bc, bp, bcomp, cc, cp, ccomp),
         baseline_method: crate::receipt::SAVINGS_BASELINE_METHOD.to_string(),
         kind: "estimate".to_string(),

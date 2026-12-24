@@ -40,8 +40,8 @@ use va_harness::agent_run::{
     should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    derive_run_next_action, list_run_ids, load_record, now_ms, read_events, read_run_lock,
-    request_cancel, run_diff, savings_meter, summarize_run, CancelOutcome, RunRecord, RunSummary,
+    derive_run_next_action, load_record, now_ms, read_events, read_run_lock, request_cancel,
+    run_diff, savings_meter, scan_run_records, summarize_run, CancelOutcome, RunRecord, RunSummary,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
@@ -3048,13 +3048,15 @@ pub fn run_agent(
             }
             let now = now_ms();
             let mut rows: Vec<serde_json::Value> = Vec::new();
-            for id in list_run_ids(root) {
-                let Ok(record) = load_record(root, &id) else {
-                    continue;
-                };
+            // ADR-391: a listed record the loader refuses is
+            // stated beside the rows, never dropped: the list
+            // used to read as an empty registry at exit 0
+            // while `status <id>` refused the same record.
+            let (records, unreadable) = scan_run_records(root);
+            for record in &records {
                 // ADR-151: same structured next move as MCP list.
                 let (stop_reason, budget_kind, resumable, next_action, detail) =
-                    derive_run_next_action(root, &record, now);
+                    derive_run_next_action(root, record, now);
                 let failure_category = record.terminal_failure_category(now);
                 if let Some(wanted) = category_filter {
                     if failure_category != Some(wanted) {
@@ -3101,19 +3103,20 @@ pub fn run_agent(
             // next move, so a fresh agent had to guess between
             // doctor/run/plan. The list itself now says it.
             let (list_next_action, list_next_detail) =
-                runs_list_next_action(rows.is_empty(), category_filter.is_some());
+                runs_list_next_action(rows.is_empty(), category_filter.is_some(), unreadable.len());
             if *json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "runs": rows,
-                        "savings_30d": savings_meter(root, Some(30), now),
-                        "locked_by": locked_by,
-                        "next_action": list_next_action,
-                        "next_action_detail": list_next_detail,
-                    })
-                );
-            } else if rows.is_empty() {
+                let mut doc = serde_json::json!({
+                    "runs": rows,
+                    "savings_30d": savings_meter(root, Some(30), now),
+                    "locked_by": locked_by,
+                    "next_action": list_next_action,
+                    "next_action_detail": list_next_detail,
+                });
+                if !unreadable.is_empty() {
+                    doc["unreadable_runs"] = serde_json::json!(unreadable);
+                }
+                println!("{doc}");
+            } else if rows.is_empty() && unreadable.is_empty() {
                 match category_filter {
                     Some(category) => {
                         println!("○ No runs with failure category {category} in this workspace.")
@@ -3136,9 +3139,16 @@ pub fn run_agent(
                         row["cost_label"].as_str().unwrap_or("unknown")
                     );
                 }
+                for record in &unreadable {
+                    println!(
+                        " ⚠ run {} could not be read ({}): {}",
+                        record.run_id, record.code, record.message
+                    );
+                }
                 if let Some(holder) = &locked_by {
                     println!("  workspace locked by run {holder}");
                 }
+                println!("   next action: {list_next_action} — {list_next_detail}");
                 println!();
             }
             ExitCode::SUCCESS
@@ -3628,19 +3638,35 @@ pub fn run_agent(
 /// ADR-160: the list-level next move for `runs` (cold-drive:
 /// init -> doctor said run_task, then an empty `runs --json`
 /// said nothing and the agent had to guess).
-pub fn runs_list_next_action(empty: bool, filtered: bool) -> (&'static str, &'static str) {
+pub fn runs_list_next_action(
+    empty: bool,
+    filtered: bool,
+    unreadable: usize,
+) -> (&'static str, String) {
+    // ADR-391: unreadable records are runs the registry
+    // holds, so the list never reads as a fresh workspace
+    // beside them, filtered or not (a corrupt record's
+    // failure category is unknown, not absent).
+    if unreadable > 0 {
+        return (
+            "inspect_run",
+            format!(
+                "{unreadable} run record(s) could not be read and are stated in unreadable_runs; `vibe-assembly-agent status <run-id> --json` names the refusal for each: fix the record or move it aside, then list again"
+            ),
+        );
+    }
     match (empty, filtered) {
         (true, false) => (
             "run_task",
-            "no runs yet: `vibe-assembly-agent run --task \"<task>\"` runs one task through the loop; `vibe-assembly-agent doctor --json` pre-flights the workspace first",
+            "no runs yet: `vibe-assembly-agent run --task \"<task>\"` runs one task through the loop; `vibe-assembly-agent doctor --json` pre-flights the workspace first".to_string(),
         ),
         (true, true) => (
             "list_runs",
-            "no failed runs in that category: `vibe-assembly-agent runs --json` lists every run with its failure_category",
+            "no failed runs in that category: `vibe-assembly-agent runs --json` lists every run with its failure_category".to_string(),
         ),
         (false, _) => (
             "inspect_run",
-            "`vibe-assembly-agent runs summary <run-id> --json` digests one run; each row's next_action names its own next move",
+            "`vibe-assembly-agent runs summary <run-id> --json` digests one run; each row's next_action names its own next move".to_string(),
         ),
     }
 }
@@ -5322,9 +5348,12 @@ mod tests {
     #[test]
     fn runs_list_next_action_names_first_run() {
         // ADR-160 cold-drive guess: empty runs list, no move.
-        assert_eq!(runs_list_next_action(true, false).0, "run_task");
-        assert_eq!(runs_list_next_action(true, true).0, "list_runs");
-        assert_eq!(runs_list_next_action(false, false).0, "inspect_run");
+        assert_eq!(runs_list_next_action(true, false, 0).0, "run_task");
+        assert_eq!(runs_list_next_action(true, true, 0).0, "list_runs");
+        assert_eq!(runs_list_next_action(false, false, 0).0, "inspect_run");
+        // ADR-391: unreadable records never read as fresh.
+        assert_eq!(runs_list_next_action(true, false, 1).0, "inspect_run");
+        assert_eq!(runs_list_next_action(true, true, 2).0, "inspect_run");
     }
 
     #[test]
