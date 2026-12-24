@@ -546,7 +546,12 @@ fn run_doctor_checks_with_assignment(
             ("model_knowledge_valid", true) => {
                 DoctorCheck::pass("model_knowledge_valid", check.detail)
             }
-            _ => DoctorCheck::fail("model_knowledge_valid", check.detail, check.fix),
+            ("model_knowledge_valid", false) => {
+                DoctorCheck::fail("model_knowledge_valid", check.detail, check.fix)
+            }
+            // ADR-421: rides only when a stated per-mode
+            // pin cannot bind.
+            _ => DoctorCheck::fail("stated_per_mode_model_files", check.detail, check.fix),
         };
         checks.push(judged);
     }

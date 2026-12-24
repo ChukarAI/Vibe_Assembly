@@ -825,6 +825,265 @@ pub fn misplaced_model_files(root: &Path) -> MisplacedModelFiles {
     }
 }
 
+/// Modes a per-mode model pin may name (ADR-421): the
+/// execution modes `resolve_model` reads the pin for, not
+/// the planner roles a cold agent guesses first.
+const PER_MODE_MODES: [&str; 4] = ["code", "web", "chat", "debug"];
+
+/// Judge the stated per-mode model pins a run binds
+/// (ADR-421): `.ai/models/<mode>.txt` or
+/// `.ai/model_<mode>.txt`. The planner reader judged only
+/// those two canonical paths and read every failure as
+/// absence, so a pin stated at the workspace root, under
+/// a hyphen, case-variant, or backup name, for a role
+/// instead of a mode, or in a canonical file that does
+/// not parse or states no model, fell through to the
+/// Router assignment, the combo, or the default model
+/// with no surface naming it, and two canonical pins
+/// naming different models silently dropped the second.
+/// Returns one named error per stated pin that cannot
+/// bind, empty when every stated pin binds. A missing or
+/// non-directory `.ai` states no pin this census can
+/// judge inside it: the workspace checks own that shape,
+/// and a root pin is still judged.
+pub fn per_mode_model_errors(root: &Path) -> Vec<String> {
+    per_mode_model_errors_scoped(root, None)
+}
+
+/// The ADR-421 judgement for one mode only, joined for a
+/// caller that refuses a completion by name: a broken pin
+/// for another mode never blocks this mode's run, while
+/// the doctors judge every mode through
+/// `per_mode_model_errors`.
+pub fn per_mode_model_error_for(root: &Path, mode: &str) -> Option<String> {
+    let errors = per_mode_model_errors_scoped(root, Some(mode));
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    }
+}
+
+fn per_mode_model_errors_scoped(root: &Path, only_mode: Option<&str>) -> Vec<String> {
+    const PER_MODE_DIR_MAX_ENTRIES: usize = 8_192;
+    let modes: Vec<&str> = PER_MODE_MODES
+        .into_iter()
+        .filter(|mode| only_mode.is_none_or(|only| only == *mode))
+        .collect();
+    let ai = root.join(".ai");
+    let ai_is_real_dir = matches!(
+        fs::symlink_metadata(&ai),
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+    );
+    let mut errors: Vec<String> = Vec::new();
+    // Stated pins that cannot bind where they sit, in the
+    // flat shapes a cold agent guesses first.
+    let models_dir = ai.join("models");
+    if ai_is_real_dir {
+        match fs::symlink_metadata(&models_dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => errors.push(
+                "per-mode model pin directory `.ai/models` is not a real directory; \
+                 replace it with a directory holding <mode>.txt pins, or remove it"
+                    .to_string(),
+            ),
+            Err(_) => {}
+        }
+    }
+    for (dir, shown_prefix, in_models) in [
+        (root.to_path_buf(), "", false),
+        (ai.clone(), ".ai/", false),
+        (models_dir.clone(), ".ai/models/", true),
+    ] {
+        if shown_prefix == ".ai/" && !ai_is_real_dir {
+            continue;
+        }
+        if in_models
+            && !matches!(
+                fs::symlink_metadata(&dir),
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+            )
+        {
+            continue;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                errors.push(format!(
+                    "cannot judge stated per-mode model pins in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > PER_MODE_DIR_MAX_ENTRIES {
+                errors.push(format!(
+                    "{} holds more than {PER_MODE_DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as per-mode model pin state",
+                    dir.display()
+                ));
+                break;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    errors.push(format!(
+                        "cannot judge stated per-mode model pins in {}: {error}; \
+                         fix it or move it aside and retry",
+                        dir.display()
+                    ));
+                    break;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let shown = format!("{shown_prefix}{name}");
+            let lower = name.to_ascii_lowercase();
+            if in_models {
+                if PER_MODE_MODES.iter().any(|mode| name == format!("{mode}.txt")) {
+                    continue;
+                }
+                if let Some(mode) = modes.iter().find(|mode| {
+                    lower == **mode
+                        || lower.starts_with(&format!("{mode}."))
+                        || lower == format!("{mode}~")
+                }) {
+                    errors.push(format!(
+                        "per-mode model file that cannot bind `{shown}`; a {mode} pin \
+                         lives in .ai/models/{mode}.txt or .ai/model_{mode}.txt; \
+                         move the stated file there, or remove it"
+                    ));
+                } else if only_mode.is_none() {
+                    errors.push(format!(
+                        "per-mode model file that cannot bind `{shown}`; .ai/models \
+                         holds only <mode>.txt pins for {}; rename it to a mode pin, \
+                         or remove it",
+                        PER_MODE_MODES.join(", ")
+                    ));
+                }
+                continue;
+            }
+            if shown_prefix == ".ai/"
+                && modes.iter().any(|mode| name == format!("model_{mode}.txt"))
+            {
+                continue;
+            }
+            let mut judged = false;
+            for mode in &modes {
+                let stems = [format!("model_{mode}.txt"), format!("model-{mode}.txt")];
+                if stems.iter().any(|stem| {
+                    lower == *stem
+                        || lower.starts_with(&format!("{stem}."))
+                        || lower == format!("{stem}~")
+                }) {
+                    errors.push(format!(
+                        "per-mode model file that cannot bind `{shown}`; a {mode} pin \
+                         lives in .ai/models/{mode}.txt or .ai/model_{mode}.txt; \
+                         move the stated file there, or remove it"
+                    ));
+                    judged = true;
+                    break;
+                }
+            }
+            if judged || shown_prefix != ".ai/" || only_mode.is_some() {
+                continue;
+            }
+            // A pin for a name that is not a mode, stated
+            // inside `.ai/` where only state lives: the
+            // combo and knowledge files keep their own
+            // checks and are never judged here.
+            let stem = lower
+                .strip_prefix("model_")
+                .or_else(|| lower.strip_prefix("model-"));
+            if let Some(stem) = stem {
+                let stated_mode = stem.split('.').next().unwrap_or("");
+                if stem.contains(".txt")
+                    && !PER_MODE_MODES.contains(&stated_mode)
+                    && !matches!(stated_mode, "combo" | "knowledge")
+                {
+                    errors.push(format!(
+                        "per-mode model file that cannot bind `{shown}`; modes are \
+                         {} and a pin lives in .ai/models/<mode>.txt or \
+                         .ai/model_<mode>.txt; rename it to a mode pin, or remove it",
+                        PER_MODE_MODES.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    // Canonical pins that cannot bind: unreadable, not
+    // parsing, stating no model, or disagreeing with the
+    // other canonical shape for the same mode.
+    if ai_is_real_dir {
+        for mode in &modes {
+            let mut stated: Vec<(&str, String)> = Vec::new();
+            let dir_pin = format!(".ai/models/{mode}.txt");
+            let dir_pin_path = models_dir.join(format!("{mode}.txt"));
+            if fs::symlink_metadata(&dir_pin_path).is_ok() {
+                let read = if matches!(
+                    fs::symlink_metadata(&models_dir),
+                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+                ) {
+                    read_bounded_text(&dir_pin_path, MAX_COMBO_BYTES)
+                } else {
+                    Err(".ai/models is not a real directory".to_string())
+                };
+                match read {
+                    Ok(text) => stated.push((".ai/models", text)),
+                    Err(reason) => errors.push(format!(
+                        "per-mode model file `{dir_pin}` cannot be read: {reason}; \
+                         replace it with a regular file naming one model id, or remove it"
+                    )),
+                }
+            }
+            let flat_pin = format!(".ai/model_{mode}.txt");
+            match read_ai_text(root, &format!("model_{mode}.txt"), MAX_COMBO_BYTES) {
+                Ok(Some(text)) => stated.push((".ai", text)),
+                Ok(None) => {}
+                Err(reason) => errors.push(format!(
+                    "per-mode model file `{flat_pin}` cannot be read: {reason}; \
+                     replace it with a regular file naming one model id, or remove it"
+                )),
+            }
+            let mut first_models: Vec<(&str, String)> = Vec::new();
+            for (shape, text) in stated {
+                let shown = if shape == ".ai/models" {
+                    dir_pin.clone()
+                } else {
+                    flat_pin.clone()
+                };
+                match parse_combo(&text) {
+                    Ok((models, _locks)) => match models.into_iter().next() {
+                        Some(model) => first_models.push((shape, model)),
+                        None => errors.push(format!(
+                            "per-mode model file `{shown}` states no model id; add one \
+                             model id line, or remove it to use the Router assignment"
+                        )),
+                    },
+                    Err(reason) => errors.push(format!(
+                        "per-mode model file `{shown}` does not parse: {reason}; fix it \
+                         to name one model id, or remove it to use the Router assignment"
+                    )),
+                }
+            }
+            if first_models.len() == 2 && first_models[0].1 != first_models[1].1 {
+                errors.push(format!(
+                    "per-mode model files `{dir_pin}` and `{flat_pin}` name different \
+                     models ({} and {}); keep one pin for {mode} and remove the other",
+                    first_models[0].1, first_models[1].1
+                ));
+            }
+        }
+    }
+    errors.sort();
+    errors.dedup();
+    errors
+}
+
 /// Judge the stated offline model files a run binds:
 /// `.ai/model_combo.txt` through the strict combo parser and
 /// `.ai/model_knowledge.json` through the validated knowledge
@@ -932,7 +1191,21 @@ pub fn model_file_checks(root: &Path) -> Vec<ModelFileCheck> {
             },
         }
     };
-    vec![combo, knowledge]
+    let mut checks = vec![combo, knowledge];
+    // ADR-421: a stated per-mode pin that cannot bind
+    // fails its own check, riding only on that failure so
+    // a clean report keeps its exact shape.
+    let per_mode_errors = per_mode_model_errors(root);
+    if !per_mode_errors.is_empty() {
+        checks.push(ModelFileCheck {
+            name: "stated_per_mode_model_files",
+            file: "models/<mode>.txt",
+            ok: false,
+            detail: per_mode_errors.join("; "),
+            fix: "fix the named per-mode pin so it names one model id in .ai/models/<mode>.txt or .ai/model_<mode>.txt, or remove it to use the Router assignment",
+        });
+    }
+    checks
 }
 
 /// Resolve role allocations, first querying Vibe Router, and gracefully falling
@@ -1387,6 +1660,101 @@ mod tests {
         fs::create_dir(ai.join("model-combo.txt")).unwrap();
         let checks = model_file_checks(&dir);
         assert!(!checks[0].ok, "{}", checks[0].detail);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stated_per_mode_model_pin_refuses_instead_of_falling_through() {
+        // ADR-421: a stated per-mode pin that cannot bind
+        // used to read as absent, so resolution fell
+        // through to the Router assignment, the combo, or
+        // the default model and both doctors certified the
+        // workspace, even beside a coherent canonical pin
+        // read as the whole. The combo and its example keep
+        // their own checks and state no pin.
+        let dir = std::env::temp_dir().join(format!(
+            "va-router-per-mode-model-pin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ai = dir.join(".ai");
+        fs::create_dir_all(ai.join("models")).unwrap();
+        fs::write(ai.join("model_combo.txt"), "combo-model\n").unwrap();
+        fs::write(ai.join("model_combo.example.txt"), "example-model\n").unwrap();
+        fs::write(ai.join("models").join("code.txt"), "pinned-model\n").unwrap();
+        assert!(per_mode_model_errors(&dir).is_empty());
+        assert!(model_file_checks(&dir).iter().all(|check| check.ok));
+        for stated in [
+            "model_code.txt",
+            ".ai/model-code.txt",
+            ".ai/Model_Code.TXT",
+            ".ai/model_code.txt.bak",
+            ".ai/models/Code.TXT",
+            ".ai/models/code.txt.bak",
+            ".ai/models/code.md",
+            ".ai/model_boss.txt",
+            ".ai/models/boss.txt",
+            ".ai/models/notes.txt",
+        ] {
+            fs::write(dir.join(stated), "other-model\n").unwrap();
+            let errors = per_mode_model_errors(&dir);
+            assert!(
+                errors.iter().any(|error| error.contains(&format!("`{stated}`"))),
+                "{stated} -> {errors:?}"
+            );
+            let checks = model_file_checks(&dir);
+            let check = checks
+                .iter()
+                .find(|check| check.name == "stated_per_mode_model_files")
+                .unwrap();
+            assert!(!check.ok, "{stated} -> {}", check.detail);
+            fs::remove_file(dir.join(stated)).unwrap();
+        }
+        // A canonical pin that does not parse, states no
+        // model, or disagrees with the other canonical
+        // shape refuses by name instead of falling through.
+        fs::write(ai.join("models").join("code.txt"), "not a model id\n").unwrap();
+        let errors = per_mode_model_errors(&dir);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("`.ai/models/code.txt` does not parse")),
+            "{errors:?}"
+        );
+        assert!(per_mode_model_error_for(&dir, "code").is_some());
+        assert!(per_mode_model_error_for(&dir, "chat").is_none());
+        fs::write(ai.join("models").join("code.txt"), "# no model here\n").unwrap();
+        let errors = per_mode_model_errors(&dir);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("`.ai/models/code.txt` states no model id")),
+            "{errors:?}"
+        );
+        fs::write(ai.join("models").join("code.txt"), "pinned-model\n").unwrap();
+        fs::write(ai.join("model_code.txt"), "other-model\n").unwrap();
+        let errors = per_mode_model_errors(&dir);
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("name different models")
+                    && error.contains("pinned-model")
+                    && error.contains("other-model")
+            }),
+            "{errors:?}"
+        );
+        fs::write(ai.join("model_code.txt"), "pinned-model\n").unwrap();
+        assert!(per_mode_model_errors(&dir).is_empty());
+        // A folder wearing a canonical pin name states a
+        // pin that cannot bind.
+        fs::remove_file(ai.join("model_code.txt")).unwrap();
+        fs::create_dir(ai.join("model_chat.txt")).unwrap();
+        let errors = per_mode_model_errors(&dir);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("`.ai/model_chat.txt` cannot be read")),
+            "{errors:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

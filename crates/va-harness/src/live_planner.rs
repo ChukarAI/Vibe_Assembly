@@ -3285,6 +3285,34 @@ impl LiveRouterPlanner {
                 role: role.to_string(),
             });
         }
+        // Stated per-mode model pin that cannot bind
+        // (ADR-421): refuse before any network call when
+        // resolution would consult the pin, instead of
+        // silently completing against the Router
+        // assignment, the combo, or the default model the
+        // operator did not choose. A pinned model, a
+        // sticky fallback, a role-map model, or a cached
+        // resolution decides first and never consults the
+        // pin, and an offline mock sends no completion.
+        // The wording matches no fallback-eligible class,
+        // so neither the fallback chain nor auto-resume
+        // retries it.
+        if !self.config.offline_mock
+            && self.config.mock_actions.is_none()
+            && self.config.model.is_none()
+            && !self.fallback_models.contains_key(role)
+            && !self.config.role_models.contains_key(role)
+            && !self.models.contains_key(role)
+        {
+            if let Some(e) = va_core::router::per_mode_model_error_for(
+                &self.config.repo_root,
+                self.config.mode.as_str(),
+            ) {
+                return Err(EngineError::Aborted(format!(
+                    "stated per-mode model pin cannot bind: {e}; no completion was sent"
+                )));
+            }
+        }
         // Malformed Router endpoint override (ADR-057): refuse before
         // any network call — including the assignment fetch inside
         // `resolve_model` — rather than silently completing against
