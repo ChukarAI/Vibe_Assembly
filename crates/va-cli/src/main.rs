@@ -1969,6 +1969,13 @@ fn run_doctor(
     // as healthy while `status` refused the same workspace,
     // and the contract consistency check below was silently
     // omitted when active_task.md could not be read at all.
+    // ADR-419: a stated core contract file that cannot bind
+    // where it sits fails its own check naming the stated
+    // file, never a healthy verdict beside the canonical
+    // files alone. The remaining seeded state files ride
+    // one check that appears only when one cannot bind, so
+    // a clean report keeps its exact shape.
+    let misplaced_core = va_core::state::misplaced_core_contract_files(root);
     for f in ["active_task.md", "current_state.md", "ticket_contract.md"] {
         let (ok, detail) =
             match va_core::router::read_ai_text(root, f, va_core::router::AI_STATE_MAX_BYTES) {
@@ -1979,7 +1986,28 @@ fn run_doctor(
                     format!("unreadable - {reason}; replace .ai/{f} with a regular file"),
                 ),
             };
+        let (ok, detail) = match misplaced_core.iter().find(|(canonical, _)| *canonical == f) {
+            Some((_, error)) => (false, error.clone()),
+            None => (ok, detail),
+        };
         checks.push((ok, format!(".ai/{f} present"), detail));
+    }
+    let other_misplaced: Vec<&str> = misplaced_core
+        .iter()
+        .filter(|(canonical, _)| {
+            !matches!(
+                *canonical,
+                "active_task.md" | "current_state.md" | "ticket_contract.md" | "project_config.md"
+            )
+        })
+        .map(|(_, error)| error.as_str())
+        .collect();
+    if !other_misplaced.is_empty() {
+        checks.push((
+            false,
+            "stated core contract files bind".to_string(),
+            other_misplaced.join("; "),
+        ));
     }
 
     // Single-writer lockfile check
@@ -2135,37 +2163,50 @@ fn run_doctor(
         }
     }
 
-    // Fresh-template detection
-    match va_core::router::read_ai_text(
-        root,
-        "project_config.md",
-        va_core::router::AI_STATE_MAX_BYTES,
-    ) {
-        Ok(Some(c)) => {
-            let fresh = c.contains("CHANGE_ME_");
-            checks.push((
-                !fresh,
-                "project configured".to_string(),
-                if fresh {
-                    "CHANGE_ME_* placeholders remain - finish 👑 Boss first setup".to_string()
-                } else {
-                    String::new()
-                },
-            ));
+    // Fresh-template detection. ADR-419: a stated
+    // project_config.md that cannot bind where it sits
+    // fails here naming the stated file instead.
+    if let Some((_, error)) = misplaced_core
+        .iter()
+        .find(|(canonical, _)| *canonical == "project_config.md")
+    {
+        checks.push((
+            false,
+            ".ai/project_config.md present".to_string(),
+            error.clone(),
+        ));
+    } else {
+        match va_core::router::read_ai_text(
+            root,
+            "project_config.md",
+            va_core::router::AI_STATE_MAX_BYTES,
+        ) {
+            Ok(Some(c)) => {
+                let fresh = c.contains("CHANGE_ME_");
+                checks.push((
+                    !fresh,
+                    "project configured".to_string(),
+                    if fresh {
+                        "CHANGE_ME_* placeholders remain - finish 👑 Boss first setup".to_string()
+                    } else {
+                        String::new()
+                    },
+                ));
+            }
+            Ok(None) => checks.push((
+                false,
+                ".ai/project_config.md present".to_string(),
+                "missing".to_string(),
+            )),
+            // ADR-381: an unreadable project_config.md (a directory
+            // or symlink in its place) fails naming the shape,
+            // never mislabelled as merely missing.
+            Err(reason) => checks.push((
+                false,
+                ".ai/project_config.md present".to_string(),
+                format!("unreadable - {reason}; replace .ai/project_config.md with a regular file"),
+            )),
         }
-        Ok(None) => checks.push((
-            false,
-            ".ai/project_config.md present".to_string(),
-            "missing".to_string(),
-        )),
-        // ADR-381: an unreadable project_config.md (a directory
-        // or symlink in its place) fails naming the shape,
-        // never mislabelled as merely missing.
-        Err(reason) => checks.push((
-            false,
-            ".ai/project_config.md present".to_string(),
-            format!("unreadable - {reason}; replace .ai/project_config.md with a regular file"),
-        )),
     }
 
     // Stated model configuration binds (ADR-379): the role

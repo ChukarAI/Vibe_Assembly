@@ -3761,6 +3761,7 @@ pub fn up_next_action(
     local_config_invalid: bool,
     run_config_invalid: bool,
     prompt_registries_invalid: bool,
+    core_contract_invalid: bool,
 ) -> (&'static str, &'static str) {
     // ADR-382: a stated VIBE_LOCAL_* value that cannot bind is
     // the first fix, ahead of every endpoint verdict. Both
@@ -3781,7 +3782,18 @@ pub fn up_next_action(
     // so `up` must not certify readiness over it. The
     // stated files are named in the prompt_registries
     // detail.
-    if prompt_registries_invalid {
+    // ADR-419: a stated core contract file that cannot
+    // bind is a first fix too, ahead of every endpoint
+    // verdict; status states it as a violation and both
+    // doctors fail it, so `up` must not certify readiness
+    // over it. The stated files are named in the
+    // core_contract_files detail.
+    if core_contract_invalid {
+        (
+            "fix_core_contract_files",
+            "a stated core contract file cannot bind where it sits (named in the core_contract_files detail): move each named file to the .ai/ name its detail states, or remove it, then re-run `up`; the stated ticket, state, or configuration never binds until then",
+        )
+    } else if prompt_registries_invalid {
         (
             "fix_prompt_registries",
             "a stated rule or recipe cannot bind (named in the prompt_registries detail): fix the named file so it sits directly in .ai/rules/ or .ai/recipes/ with a .md suffix and valid frontmatter, or remove it, then re-run `up`; a run refuses it by name until then",
@@ -3989,7 +4001,14 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     // same way, through the one census both doctors use.
     let prompt_registry_errors = crate::doctor::stated_prompt_registry_errors(root);
     let prompt_registries_invalid = !prompt_registry_errors.is_empty();
-    let config_invalid = local_config_invalid || run_config_invalid || prompt_registries_invalid;
+    // ADR-419: judge the stated core contract files the
+    // same way, through the one census both doctors use.
+    let core_contract_errors = crate::doctor::stated_core_contract_errors(root);
+    let core_contract_invalid = !core_contract_errors.is_empty();
+    let config_invalid = local_config_invalid
+        || run_config_invalid
+        || prompt_registries_invalid
+        || core_contract_invalid;
     let (next_action, next_action_detail) = up_next_action(
         router_live,
         tcp_unusable,
@@ -3997,6 +4016,7 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         local_config_invalid,
         run_config_invalid,
         prompt_registries_invalid,
+        core_contract_invalid,
     );
 
     if json {
@@ -4082,6 +4102,16 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             payload["prompt_registries"] = serde_json::json!({
                 "status": "invalid_configuration",
                 "detail": prompt_registry_errors.join("; "),
+            });
+        }
+        // ADR-419: the core-contract verdict rides only
+        // when a stated file cannot bind, the
+        // prompt_registries shape; a clean report keeps
+        // its exact payload.
+        if core_contract_invalid {
+            payload["core_contract_files"] = serde_json::json!({
+                "status": "invalid_configuration",
+                "detail": core_contract_errors.join("; "),
             });
         }
         println!(
@@ -4201,6 +4231,16 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             style.reset,
             style.yellow,
             prompt_registry_errors.join("; "),
+            style.reset
+        );
+    }
+    if core_contract_invalid {
+        println!(
+            "   {}Core contract files:{} {}⚠ configuration invalid: {}{}",
+            style.dim,
+            style.reset,
+            style.yellow,
+            core_contract_errors.join("; "),
             style.reset
         );
     }
@@ -5311,45 +5351,52 @@ mod tests {
             "cd \"../c\" && vibe-assembly-agent doctor --json"
         );
         assert_eq!(
-            up_next_action(true, false, false, false, false, false).0,
+            up_next_action(true, false, false, false, false, false, false).0,
             "none_live"
         );
         assert_eq!(
-            up_next_action(false, false, true, false, false, false).0,
+            up_next_action(false, false, true, false, false, false, false).0,
             "accept_local_or_start_router"
         );
         // ADR-181: a TCP listener that is not a Router is its own
         // named fix, never none_live.
         assert_eq!(
-            up_next_action(false, true, false, false, false, false).0,
+            up_next_action(false, true, false, false, false, false, false).0,
             "fix_router_endpoint"
         );
         // ADR-382: a stated local value that cannot bind is the
         // first fix, ahead of a live Router and of every
         // endpoint verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, false, false).0,
+            up_next_action(true, false, true, true, false, false, false).0,
             "fix_local_configuration"
         );
         assert_eq!(
-            up_next_action(false, true, false, true, false, false).0,
+            up_next_action(false, true, false, true, false, false, false).0,
             "fix_local_configuration"
         );
         // ADR-388: a stated run-environment value that cannot
         // bind is the first fix, ahead of a live Router and
         // of the local-configuration verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true, false).0,
+            up_next_action(true, false, true, true, true, false, false).0,
             "fix_run_configuration"
         );
         // ADR-415: a stated prompt registry that cannot
         // bind is the first fix, ahead of a live Router
         // and of the run-environment verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true, true).0,
+            up_next_action(true, false, true, true, true, true, false).0,
             "fix_prompt_registries"
         );
-        let (action, detail) = up_next_action(false, false, false, false, false, false);
+        // ADR-419: a stated core contract file that cannot
+        // bind is the first fix, ahead of a live Router
+        // and of the prompt-registry verdict.
+        assert_eq!(
+            up_next_action(true, false, true, true, true, true, true).0,
+            "fix_core_contract_files"
+        );
+        let (action, detail) = up_next_action(false, false, false, false, false, false, false);
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
         assert!(detail.contains("only probes"), "{detail}");

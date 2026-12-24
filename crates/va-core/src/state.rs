@@ -55,6 +55,127 @@ pub fn resolve_under_stated_root(stated_root: Option<&Path>, path: &Path) -> Pat
     }
 }
 
+/// Stated core contract files that cannot bind where they
+/// sit (ADR-419), judged per file so each doctor check
+/// fails under its own name: the canonical `.ai/` name and
+/// the refusal naming the stated file. A scan that cannot
+/// judge a directory returns one entry with an empty
+/// canonical name, stated whole rather than per file.
+pub fn misplaced_core_contract_files(root: &Path) -> Vec<(&'static str, String)> {
+    const CORE_FILE_DIR_MAX_ENTRIES: usize = 8_192;
+    // The distinctive underscore names init seeds and the
+    // state surfaces bind. Generic root documents
+    // (changelog.md, decisions.md, progress.md) state no
+    // contract file and stay unjudged.
+    const CORE_FILES: [&str; 7] = [
+        "active_task.md",
+        "current_state.md",
+        "ticket_contract.md",
+        "project_config.md",
+        "project_overview.md",
+        "known_bugs.md",
+        "session_context.md",
+    ];
+    fn cannot_bind(name: &str, in_ai: bool, canonical: &str) -> bool {
+        if in_ai && name == canonical {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        let hyphen = canonical.replace('_', "-");
+        [canonical, hyphen.as_str()].iter().any(|stem| {
+            lower == *stem || lower.starts_with(&format!("{stem}.")) || lower == format!("{stem}~")
+        })
+    }
+    let mut unknown: Vec<(&'static str, Vec<String>)> =
+        CORE_FILES.iter().map(|name| (*name, Vec::new())).collect();
+    for (dir, in_ai) in [(root.to_path_buf(), false), (root.join(".ai"), true)] {
+        if in_ai {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                _ => continue,
+            }
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if !in_ai && error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return vec![(
+                    "",
+                    format!(
+                        "cannot judge stated core contract files in {}: {error}; \
+                         fix it or move it aside and retry",
+                        dir.display()
+                    ),
+                )];
+            }
+        };
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > CORE_FILE_DIR_MAX_ENTRIES {
+                return vec![(
+                    "",
+                    format!(
+                        "{} holds more than {CORE_FILE_DIR_MAX_ENTRIES} entries; \
+                         refusing to judge it as core contract state",
+                        dir.display()
+                    ),
+                )];
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    return vec![(
+                        "",
+                        format!(
+                            "cannot judge stated core contract files in {}: {error}; \
+                             fix it or move it aside and retry",
+                            dir.display()
+                        ),
+                    )];
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let shown = if in_ai {
+                format!(".ai/{name}")
+            } else {
+                name.clone()
+            };
+            for (canonical, stated) in unknown.iter_mut() {
+                if cannot_bind(&name, in_ai, canonical) {
+                    stated.push(shown.clone());
+                }
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    for (canonical, mut stated) in unknown {
+        if stated.is_empty() {
+            continue;
+        }
+        stated.sort();
+        let shown = stated
+            .iter()
+            .take(8)
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if stated.len() > 8 {
+            format!(" and {} more", stated.len() - 8)
+        } else {
+            String::new()
+        };
+        errors.push((
+            canonical,
+            format!(
+                "core contract file(s) that cannot bind {shown}{more}; it lives in \
+                 .ai/{canonical}; move the stated file there, or remove it"
+            ),
+        ));
+    }
+    errors
+}
+
 impl Workspace {
     /// Walk up from `start` looking for a `.ai/` directory, mirroring the
     /// `vibe-assembly` CLI's discovery rule.
@@ -151,7 +272,25 @@ impl Workspace {
         let active_task = parse_active_task(&active_raw);
         // A refused state file is the root cause; the contract
         // verdict on the empty substitute would mask it.
-        let violation = refusal.or_else(|| validate_contract(&active_task));
+        // ADR-419: a stated core contract file that cannot
+        // bind where it sits is a violation too, never a
+        // healthy load beside the canonical files alone.
+        let misplaced = misplaced_core_contract_files(root);
+        let violation = refusal
+            .or_else(|| {
+                if misplaced.is_empty() {
+                    None
+                } else {
+                    Some(
+                        misplaced
+                            .iter()
+                            .map(|(_, error)| error.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    )
+                }
+            })
+            .or_else(|| validate_contract(&active_task));
 
         // Progress is a git-log-shaped list; keep only the historical lines
         // and drop the section scaffolding.
@@ -341,6 +480,64 @@ mod discover_tests {
             assert_eq!(Workspace::discover(&workspace.join("link")), None);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn misplaced_core_contract_files_state_a_violation_instead_of_healthy() {
+        // ADR-419: a stated core contract file at the
+        // workspace root, or under a hyphen, case-variant, or
+        // backup name inside `.ai/`, used to read as absent
+        // beside coherent canonical files, so status and
+        // doctor certified the canonical files as the whole
+        // while the stated ticket, state, or configuration
+        // never bound. Generic root documents state no
+        // contract file and stay unjudged.
+        let root = temp_workspace("misplaced-core");
+        for name in [
+            "active_task.md",
+            "current_state.md",
+            "ticket_contract.md",
+            "project_config.md",
+            "project_overview.md",
+            "known_bugs.md",
+            "session_context.md",
+        ] {
+            std::fs::write(root.join(".ai").join(name), "# canonical\n").unwrap();
+        }
+        std::fs::write(root.join("changelog.md"), "# mine\n").unwrap();
+        std::fs::write(root.join("decisions.md"), "# mine\n").unwrap();
+        assert!(misplaced_core_contract_files(&root).is_empty());
+        for (stated, canonical) in [
+            ("active_task.md", "active_task.md"),
+            (".ai/current-state.md", "current_state.md"),
+            (".ai/Ticket_Contract.MD", "ticket_contract.md"),
+            (".ai/project_config.md.bak", "project_config.md"),
+            ("project_overview.md", "project_overview.md"),
+            (".ai/known-bugs.md", "known_bugs.md"),
+            ("session_context.md~", "session_context.md"),
+        ] {
+            std::fs::write(root.join(stated), "# stated\n").unwrap();
+            let errors = misplaced_core_contract_files(&root);
+            assert_eq!(errors.len(), 1, "{stated} -> {errors:?}");
+            assert_eq!(errors[0].0, canonical, "{stated}");
+            assert!(
+                errors[0].1.contains(&format!("`{stated}`")),
+                "{stated} -> {}",
+                errors[0].1
+            );
+            let violation = Workspace::load(&root).violation.unwrap_or_default();
+            assert!(
+                violation.contains(&format!("`{stated}`")),
+                "{stated} -> {violation}"
+            );
+            std::fs::remove_file(root.join(stated)).unwrap();
+        }
+        // A folder wearing a misplaced name states a file too.
+        std::fs::create_dir(root.join(".ai/active-task.md")).unwrap();
+        let errors = misplaced_core_contract_files(&root);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].1.contains("`.ai/active-task.md`"), "{errors:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

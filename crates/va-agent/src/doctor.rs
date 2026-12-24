@@ -101,6 +101,23 @@ pub fn stated_prompt_registry_errors(root: &Path) -> Vec<String> {
     errors
 }
 
+/// ADR-419: the stated core contract files, judged where
+/// readiness is certified. Every reader judged only the
+/// canonical `.ai/` path, so a ticket, state, or
+/// configuration file stated at the workspace root or
+/// under a hyphen, case-variant, or backup name inside
+/// `.ai/` read as absent beside coherent canonical files
+/// and both doctors certified those files as the whole.
+/// Returns one named error per stated file that cannot
+/// bind, empty when every stated core contract file binds
+/// where it sits.
+pub fn stated_core_contract_errors(root: &Path) -> Vec<String> {
+    va_core::state::misplaced_core_contract_files(root)
+        .into_iter()
+        .map(|(_, error)| error)
+        .collect()
+}
+
 /// One pre-flight check.
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheck {
@@ -560,6 +577,20 @@ fn run_doctor_checks_with_assignment(
             "stated_prompt_registries",
             prompt_registry_errors.join("; "),
             "fix the named rule or recipe file so it sits directly in .ai/rules/ or .ai/recipes/ with a .md suffix and valid frontmatter, or remove it, then re-run `vibe-assembly-agent doctor --json`",
+        ));
+    }
+
+    // 2e. Stated core contract files bind (ADR-419): a
+    // ticket, state, or configuration file that cannot
+    // bind where it sits fails here by name. The check
+    // rides only when a stated file cannot bind, so a
+    // clean report keeps its shape.
+    let core_contract_errors = stated_core_contract_errors(root);
+    if !core_contract_errors.is_empty() {
+        checks.push(DoctorCheck::fail(
+            "stated_core_contract_files",
+            core_contract_errors.join("; "),
+            "move each named file to the .ai/ name its detail states, or remove it, then re-run `vibe-assembly-agent doctor --json`",
         ));
     }
 
