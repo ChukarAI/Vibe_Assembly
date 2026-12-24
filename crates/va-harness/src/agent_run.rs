@@ -1914,6 +1914,30 @@ fn fill_preview_from_assignment(
     filled
 }
 
+/// ADR-374: a preview creates no run and takes no lock,
+/// so a stated run id or lock wait beside it cannot bind
+/// and refuses by name instead of dropping at success.
+/// The zero wait is the default and still previews.
+/// Shared by the run preview and the plan preview, whose
+/// all-external steps never reach the run preview.
+pub(crate) fn refuse_preview_run_controls(req: &AgentRunRequest) -> Result<(), AgentError> {
+    if req.run_id.is_some() {
+        return Err(AgentError::new(
+            "invalid_combination",
+            "`run_id` would be ignored beside a dry-run preview (a preview creates no run); drop `run_id` or run for real",
+            "drop `run_id`, or omit the preview to create the run under that id",
+        ));
+    }
+    if req.wait_ms > 0 {
+        return Err(AgentError::new(
+            "invalid_combination",
+            "`wait_ms` would be ignored beside a dry-run preview (a preview takes no workspace run lock); drop `wait_ms` or run for real",
+            "drop `wait_ms`, or omit the preview to wait for the lock",
+        ));
+    }
+    Ok(())
+}
+
 /// Build a dry-run preview for a run request. Hard input errors (bad
 /// role file, unknown override role, out-of-range limit) are returned
 /// as `Err`; a run that would be refused at pre-flight (unknown model,
@@ -1937,6 +1961,7 @@ pub fn preview_agent_run(
             "pass --wait-ms within 0..=3600000",
         ));
     }
+    refuse_preview_run_controls(req)?;
     let roles = merge_roles(root, req)?;
     let mode = req.mode;
     let auth = req
@@ -4090,6 +4115,46 @@ mod tests {
             preview_agent_run(&root, &bad_wait).unwrap_err().code,
             "invalid_limit"
         );
+        // ADR-374: a preview creates no run and takes no
+        // lock, so a stated run id or lock wait beside it
+        // was dropped at success: the caller believed a
+        // run existed under that id, or that the preview
+        // had waited its turn. Both refuse by name; the
+        // default wait and no run id still preview.
+        for (req, needle) in [
+            (
+                AgentRunRequest {
+                    task: "x".to_string(),
+                    mode: ExecutionMode::Chat,
+                    offline_mock: true,
+                    run_id: Some("run-preview".to_string()),
+                    ..Default::default()
+                },
+                "run_id",
+            ),
+            (
+                AgentRunRequest {
+                    task: "x".to_string(),
+                    mode: ExecutionMode::Chat,
+                    offline_mock: true,
+                    wait_ms: 1_000,
+                    ..Default::default()
+                },
+                "wait_ms",
+            ),
+        ] {
+            let err = preview_agent_run(&root, &req).unwrap_err();
+            assert_eq!(err.code, "invalid_combination", "{needle}: {err:?}");
+            assert!(err.message.contains(needle), "{needle}: {}", err.message);
+        }
+        let honest = AgentRunRequest {
+            task: "x".to_string(),
+            mode: ExecutionMode::Chat,
+            offline_mock: true,
+            wait_ms: 0,
+            ..Default::default()
+        };
+        assert!(preview_agent_run(&root, &honest).is_ok());
         let mut overrides = BTreeMap::new();
         overrides.insert(
             "wizard".to_string(),

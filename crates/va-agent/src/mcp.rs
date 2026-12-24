@@ -533,7 +533,7 @@ fn tool_catalog() -> Value {
                     },
                     "router_token": { "type": "string", "description": "For run/preview: Router bearer token for THIS plan's model steps only (same handling as run_task router_token; refuses beside offline_mock)" },
                     "router_api_key": { "type": "string", "description": "For run/preview: Router API key for THIS plan's model steps only (same handling as run_task router_api_key)" },
-                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "For run/preview: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "For run: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0); beside preview a stated wait above 0 refuses, as a preview takes no lock" },
                     "status": { "type": "string", "enum": ["ok", "failed"], "default": "ok", "description": "For step: the outcome status (default ok)" },
                     "summary": { "type": "string", "description": "For step: one line saying what the caller did" },
                     "files_touched": { "type": "array", "items": { "type": "string" }, "description": "For step: files the caller touched while performing the step" },
@@ -3261,11 +3261,23 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             };
             // A dry-run preview is the answer, not a run: no lock, no
             // record, no model call. `isError` when the preview refuses.
-            if args
+            let dry_run = args
                 .get("dry_run")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            // ADR-374: a preview streams no run events, so
+            // stream_events beside dry_run refuses instead
+            // of dropping at success, as the CLI refused
+            // --stream-jsonl beside --dry-run in ADR-343.
+            // A stated run_id or wait_ms beside the preview
+            // refuses in preview_agent_run itself.
+            if dry_run && stream {
+                return Err(json!({
+                    "code": -32602,
+                    "message": "`stream_events` would be ignored beside `dry_run` (a preview streams no run events); drop `stream_events` or drop `dry_run`"
+                }));
+            }
+            if dry_run {
                 let preview = preview_agent_run(r, &req).map_err(|e| agent_error_json(&e))?;
                 let is_error = !preview.would_run;
                 let text = serde_json::to_string_pretty(&preview).unwrap_or_default();
@@ -6622,6 +6634,52 @@ mod tests {
         assert_eq!(doc["mode"], "chat");
         assert_eq!(doc["would_call_models"], false);
         assert_eq!(doc["files"]["known"], true);
+        // ADR-374: a preview streams no events, creates no
+        // run, and takes no lock, so stream_events, a
+        // stated run_id, and a stated wait_ms beside
+        // dry_run refuse by name instead of dropping at
+        // success (the CLI refused the stream twin in
+        // ADR-343). A plan preview likewise refuses a
+        // stated wait_ms, which belongs to plan run. The
+        // false and zero defaults still preview.
+        for (tool, args, needle) in [
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "mode": "chat", "offline_mock": true, "dry_run": true, "stream_events": true}),
+                "stream_events",
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "mode": "chat", "offline_mock": true, "dry_run": true, "run_id": "run-preview"}),
+                "run_id",
+            ),
+            (
+                "vibe_assembly_run_task",
+                json!({"task": "hi", "mode": "chat", "offline_mock": true, "dry_run": true, "wait_ms": 1000}),
+                "wait_ms",
+            ),
+            (
+                "vibe_assembly_plan",
+                json!({"action": "preview", "steps": [{"role": "code", "task": "t"}], "offline_mock": true, "wait_ms": 1000}),
+                "wait_ms",
+            ),
+        ] {
+            let resp = call_tool(&root, tool, args.clone());
+            assert_eq!(resp["error"]["code"], -32602, "{tool} {args}: {resp}");
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(needle),
+                "{tool} {args}: {resp}"
+            );
+        }
+        let honest = call_tool(
+            &root,
+            "vibe_assembly_run_task",
+            json!({"task": "hi", "mode": "chat", "offline_mock": true, "dry_run": true, "stream_events": false, "wait_ms": 0}),
+        );
+        assert_eq!(honest["result"]["isError"], false, "{honest}");
         // No run was created: the list is empty.
         let listed = call_tool(&root, "vibe_assembly_agent_runs", json!({"action": "list"}));
         let doc = tool_doc(&listed);

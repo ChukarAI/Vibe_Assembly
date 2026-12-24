@@ -29,7 +29,8 @@ use va_core::modes::ExecutionMode;
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::agent_run::{
-    merge_roles, preview_agent_run, run_agent_task_with_sink, AgentRunPreview, AgentRunRequest,
+    merge_roles, preview_agent_run, refuse_preview_run_controls, run_agent_task_with_sink,
+    AgentRunPreview, AgentRunRequest,
 };
 use crate::agent_runs::{
     acquire_plan_lock, append_event, now_ms, read_registry_file, refuse_symlinked_registry_dirs,
@@ -1366,6 +1367,11 @@ pub fn preview_plan_steps(
     steps: &[PlanStepRecord],
     base: &AgentRunRequest,
 ) -> Result<Vec<PlanStepPreview>, AgentError> {
+    // ADR-374: judge the preview run controls before any
+    // step previews, so an all-external plan (whose steps
+    // never reach preview_agent_run) refuses a stated run
+    // id or lock wait the same way.
+    refuse_preview_run_controls(base)?;
     validate_step_records(steps).map_err(|reason| {
         AgentError::new(
             "invalid_plan",

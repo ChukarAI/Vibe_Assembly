@@ -1521,7 +1521,7 @@ pub enum AgentCommand {
         #[arg(long)]
         router_api_key: Option<String>,
         /// How long to wait (ms, 0..=3600000) for the workspace run lock
-        /// (previews never take it; validated for parity with plan-run)
+        /// (a preview never takes it, so a stated wait above 0 refuses)
         #[arg(long)]
         wait_ms: Option<u64>,
         /// Emit machine-readable JSON (errors as JSON too)
