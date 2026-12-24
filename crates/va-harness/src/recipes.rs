@@ -28,7 +28,7 @@
 //! the file — a broken recipe is an operator error to fix, not
 //! text to silently skip or truncate into the prompt.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Description cap, in characters (the catalog line the Boss
 /// reads for every recipe, every planning round).
@@ -89,6 +89,167 @@ pub(crate) fn prompt_text_spoof(ch: char) -> bool {
         ch,
         '\u{200b}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// The stated directory for one markdown registry under
+/// `.ai/` (recipes here, rules in `crate::rules`), or `None`
+/// when nothing is stated. A present path that is a symlink
+/// or a plain file is stated state that cannot bind, never
+/// an empty registry: reading it as absent would drop the
+/// guidance the operator placed there without a word
+/// (ADR-409).
+pub(crate) fn stated_markdown_dir(
+    repo_root: &Path,
+    leaf: &str,
+    kind: &str,
+) -> Result<Option<PathBuf>, String> {
+    for part in [repo_root.join(".ai"), repo_root.join(".ai").join(leaf)] {
+        let meta = match std::fs::symlink_metadata(&part) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read {}: {e}", part.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{} is a symlink; {kind}s must live inside the workspace - replace it with a real directory",
+                part.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "{} is not a directory; {kind}s must live in .ai/{leaf}/*.md inside the workspace - replace it with a real directory or remove it",
+                part.display()
+            ));
+        }
+    }
+    Ok(Some(repo_root.join(".ai").join(leaf)))
+}
+
+/// Whether a stated markdown name cannot bind where it sits:
+/// anything markdown-shaped that is not a top-level exact
+/// `.md` file name, meaning a case-variant or long suffix, a
+/// backup suffix after the markdown suffix, or markdown
+/// below the top level. An unrelated non-markdown stray
+/// states nothing and stays unjudged.
+fn markdown_cannot_bind(name: &str, top_level: bool) -> bool {
+    if top_level {
+        if let Some(stem) = name.strip_suffix(".md") {
+            if !stem.is_empty() {
+                return false;
+            }
+        }
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        return true;
+    }
+    // A markdown segment before the final suffix is a backup
+    // or renamed copy (`rust.md.bak`, `rust.md~`): stated
+    // guidance under a name no loader binds.
+    lower
+        .split('.')
+        .any(|segment| matches!(segment.trim_end_matches('~'), "md" | "markdown"))
+}
+
+/// Scan one stated markdown registry directory whole and
+/// return its top-level exact `.md` files, refusing any
+/// stated markdown that cannot bind where it sits
+/// (ADR-409). The scan is bounded like the other registry
+/// scans: a dedicated directory holding more entries than
+/// this, or nested deeper than this, is not state this
+/// loader can judge whole. Symlinked folders are refused
+/// by name rather than followed outside the workspace; a
+/// top-level `.md` symlink or special file is returned for
+/// the caller's regular-file refusal, as before.
+pub(crate) fn scan_stated_markdown_dir(dir: &Path, kind: &str) -> Result<Vec<PathBuf>, String> {
+    const DIR_MAX_ENTRIES: usize = 1_024;
+    const DIR_MAX_DEPTH: usize = 8;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    let mut scanned = 0usize;
+    // (directory, its path relative to the registry dir, depth)
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(dir.to_path_buf(), String::new(), 0)];
+    while let Some((current, rel_dir, depth)) = stack.pop() {
+        let entries = std::fs::read_dir(&current)
+            .map_err(|e| format!("{kind} directory {}: {e}", current.display()))?;
+        for entry in entries {
+            scanned += 1;
+            if scanned > DIR_MAX_ENTRIES {
+                return Err(format!(
+                    "{kind} directory {} holds more than {DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as {kind} state",
+                    dir.display()
+                ));
+            }
+            let entry =
+                entry.map_err(|e| format!("{kind} directory {}: {e}", current.display()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("{kind} directory {}: {e}", current.display()))?;
+            if file_type.is_dir() {
+                if markdown_cannot_bind(&name, false) {
+                    // A folder named like a stated file cannot
+                    // bind; the refusal already names it, so
+                    // its contents need no judging.
+                    unknown.push(rel);
+                    continue;
+                }
+                if depth >= DIR_MAX_DEPTH {
+                    return Err(format!(
+                        "{kind} directory {} nests deeper than {DIR_MAX_DEPTH} \
+                         folders at `{rel}`; refusing to judge it as {kind} state",
+                        dir.display()
+                    ));
+                }
+                stack.push((entry.path(), rel, depth + 1));
+                continue;
+            }
+            if file_type.is_symlink() && entry.path().is_dir() {
+                // A linked folder could hide stated files this
+                // scan must never follow outside the
+                // workspace, so the tree cannot be judged
+                // whole beside it.
+                unknown.push(rel);
+                continue;
+            }
+            let binds = depth == 0
+                && name
+                    .strip_suffix(".md")
+                    .is_some_and(|stem| !stem.is_empty());
+            if binds {
+                files.push(entry.path());
+            } else if markdown_cannot_bind(&name, depth == 0) {
+                unknown.push(rel);
+            }
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort();
+        let shown = unknown
+            .iter()
+            .take(8)
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if unknown.len() > 8 {
+            format!(" and {} more", unknown.len() - 8)
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "{kind} file(s) that cannot bind {shown}{more} in {}; a {kind} file must \
+             sit directly in that directory with a .md suffix; rename or move it, \
+             or remove it, nothing was loaded",
+            dir.display()
+        ));
+    }
+    Ok(files)
 }
 
 /// Parse one recipe file. Fail-closed on every shape fault,

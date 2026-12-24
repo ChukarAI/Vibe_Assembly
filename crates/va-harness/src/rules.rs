@@ -21,10 +21,11 @@
 //!
 //! Parsing is fail-closed like recipes: malformed frontmatter, an
 //! unknown key, a missing/empty `globs`, an over-large body, or too
-//! many rule files refuse naming the file — a broken rule is an
-//! operator error to fix, not text to silently skip or truncate
-//! into the prompt. The rendered section is byte-capped the same
-//! way.
+//! many rule files refuse naming the file, and a stated rule file
+//! that cannot bind where it sits refuses the same way
+//! (ADR-409): a broken or misplaced rule is an operator error
+//! to fix, not text to silently skip or truncate into the
+//! prompt. The rendered section is byte-capped the same way.
 //!
 //! Glob semantics (own matcher, zero dependencies): patterns and
 //! paths are `/`-separated segments. `*` matches any run of
@@ -176,35 +177,21 @@ pub fn parse_rule(text: &str, source: &str) -> Result<Rule, String> {
 
 /// Discover a workspace's rules from `.ai/rules/*.md`, sorted by
 /// file name. A missing directory is no rules; a present-but-
-/// malformed rule refuses the whole set naming the file.
+/// malformed rule refuses the whole set naming the file. A
+/// stated rule that cannot bind where it sits (nested, a
+/// case-variant or long markdown suffix, a backup suffix, a
+/// folder named like a rule file, or `.ai/rules` itself as a
+/// plain file) refuses the same way instead of reading as no
+/// rules (ADR-409); an unrelated non-markdown stray and an
+/// empty folder state no rule.
 pub fn discover_rules(repo_root: &Path) -> Result<Vec<Rule>, String> {
-    let dir = repo_root.join(".ai").join("rules");
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
     // A symlinked .ai or rules dir would read rule text from
-    // outside the workspace into coder prompts.
-    for part in [repo_root.join(".ai"), dir.clone()] {
-        if std::fs::symlink_metadata(&part)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            return Err(format!(
-                "{} is a symlink; rules must live inside the workspace - replace it with a real directory",
-                part.display()
-            ));
-        }
-    }
-    let mut files: Vec<PathBuf> = Vec::new();
-    let entries =
-        std::fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "md") {
-            files.push(path);
-        }
-    }
+    // outside the workspace into coder prompts, and a plain
+    // file at either path is stated state that cannot bind.
+    let Some(dir) = crate::recipes::stated_markdown_dir(repo_root, "rules", "rule")? else {
+        return Ok(Vec::new());
+    };
+    let mut files = crate::recipes::scan_stated_markdown_dir(&dir, "rule")?;
     files.sort();
     if files.len() > RULE_MAX_FILES {
         return Err(format!(
@@ -486,6 +473,68 @@ mod tests {
         assert!(!glob_matches(&glob, &path));
         let hit = format!("{}/x.rs", ["seg"; 24].join("/"));
         assert!(glob_matches(&glob, &hit));
+    }
+
+    #[test]
+    fn misplaced_rule_files_refuse_instead_of_no_rules() {
+        // ADR-409: discovery judged only top-level exact `.md`
+        // files, so a stated rule one folder down, with a
+        // case-variant or long markdown suffix, or under a
+        // backup suffix never bound and no surface said so;
+        // the coder slice simply shipped without the guidance.
+        // A `.ai/rules` that is a plain file read as no rules
+        // the same way.
+        let valid = "---\nglobs: src/**/*.rs\n---\nNever unwrap.\n";
+        let root = temp_root("misplaced-survivors");
+        std::fs::write(root.join(".ai/rules/rust.md"), valid).unwrap();
+        std::fs::write(root.join(".ai/rules/notes.txt"), "not a rule\n").unwrap();
+        std::fs::create_dir_all(root.join(".ai/rules/empty")).unwrap();
+        let rules = discover_rules(&root).expect("stated rule binds beside a stray");
+        assert_eq!(rules.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+
+        for (tag, rel) in [
+            ("nested", "sub/nested.md"),
+            ("deep", "sub/deep/long.markdown"),
+            ("upper", "UPPER.MD"),
+            ("long", "long.markdown"),
+            ("backup", "rust.md.bak"),
+        ] {
+            let root = temp_root(tag);
+            std::fs::write(root.join(".ai/rules/rust.md"), valid).unwrap();
+            let stated = root.join(".ai/rules").join(rel);
+            std::fs::create_dir_all(stated.parent().unwrap()).unwrap();
+            std::fs::write(&stated, valid).unwrap();
+            let err = discover_rules(&root).unwrap_err();
+            assert!(
+                err.contains(rel) && err.contains("cannot bind"),
+                "{rel} must refuse naming itself: {err}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // A folder named like a rule file states a rule that
+        // cannot bind where it sits.
+        let root = temp_root("folder");
+        std::fs::create_dir_all(root.join(".ai/rules/folder.md")).unwrap();
+        let err = discover_rules(&root).unwrap_err();
+        assert!(
+            err.contains("folder.md") && err.contains("cannot bind"),
+            "folder.md must refuse naming itself: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // `.ai/rules` as a plain file is stated rule state
+        // that cannot bind, not an empty rule set.
+        let root = temp_root("plain-file");
+        std::fs::remove_dir_all(root.join(".ai/rules")).unwrap();
+        std::fs::write(root.join(".ai/rules"), valid).unwrap();
+        let err = discover_rules(&root).unwrap_err();
+        assert!(
+            err.contains("not a directory"),
+            "plain-file rules path must refuse: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
