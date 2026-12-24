@@ -853,6 +853,730 @@ impl RepoMap {
     }
 }
 
+/// Boss orientation bounds (ADR-422, wave 337). The total
+/// budget is explicit and caller-stated on every surface: a
+/// zero, undersized, or oversized budget refuses instead of
+/// defaulting or clamping, so the measured understanding cost
+/// is always the cost the Boss agreed to pay.
+pub const ORIENT_MIN_BUDGET_BYTES: usize = 256;
+pub const ORIENT_MAX_BUDGET_BYTES: usize = 1_048_576;
+pub const ORIENT_MIN_STEP_BYTES: usize = 256;
+pub const ORIENT_MAX_STEP_BYTES: usize = 65_536;
+/// Default per-step chunk when the caller states only the
+/// total budget: the smaller of the budget and this cap, so a
+/// large budget still expands stepwise instead of dumping the
+/// whole map in step 0.
+pub const ORIENT_DEFAULT_STEP_CAP_BYTES: usize = 8_192;
+pub const ORIENT_MAX_QUERY_BYTES: usize = 4_096;
+pub const ORIENT_MAX_SEEN_IDS: usize = 10_000;
+pub const ORIENT_MAX_STEP: usize = 1_000;
+/// Incident edges shown per revealed entry, exact/resolved
+/// first. Past the cap the omission is counted in the
+/// document, never silent.
+pub const ORIENT_MAX_EDGES_PER_ENTRY: usize = 12;
+
+/// One Boss orientation request (ADR-422). Stateless by
+/// design: the caller carries `seen_ids` and `spent_bytes`
+/// from the previous receipt back in, so no ledger is written
+/// and the receipt in the response is the whole record. The
+/// stated spend is validated for coherence (never past the
+/// budget, step 0 spends nothing) but cannot be server-verified
+/// without a persisted ledger; that limit is stated in the
+/// document basis.
+#[derive(Debug, Clone, Default)]
+pub struct OrientRequest {
+    pub query: String,
+    pub budget_bytes: usize,
+    pub step_bytes: Option<usize>,
+    pub step: usize,
+    pub spent_bytes: usize,
+    pub seen_ids: Vec<String>,
+    pub seen_files: Vec<PathBuf>,
+}
+
+/// One ranked file/symbol entry revealed by an orientation
+/// step. `id` is the exact value to carry back in `seen_ids`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrientEntry {
+    pub id: String,
+    pub rank: usize,
+    pub file: String,
+    pub symbol: String,
+    pub kind: String,
+    pub line: usize,
+    pub block_range: (usize, usize),
+    pub block_short_hash: String,
+    /// `task_mentioned` (the query names the symbol),
+    /// `query_match` (a query word matches a symbol/path
+    /// segment), or `graph_rank` (revealed by graph rank
+    /// alone). The reason is stated, never inferred silently.
+    pub reason: String,
+    pub score: f64,
+    pub degree: usize,
+}
+
+/// One dependency edge incident to a revealed entry. Exact and
+/// resolved edges ride in `exact_edges`; ambiguous edges ride
+/// separately in `ambiguous_edges` with `to_file: null` and
+/// their candidate count, and never decide ranking inclusion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrientEdge {
+    pub from_file: String,
+    pub from_symbol: Option<String>,
+    pub to_file: Option<String>,
+    pub to_symbol: String,
+    pub kind: String,
+    pub confidence: String,
+    pub candidates: usize,
+}
+
+/// The receipt for one orientation step: what this step cost,
+/// what understanding has cost so far, and what budget is
+/// left. `cumulative_bytes` never exceeds `budget_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrientReceipt {
+    pub step: usize,
+    pub budget_bytes: usize,
+    pub step_bytes: usize,
+    pub bytes_spent_this_step: usize,
+    pub cumulative_bytes: usize,
+    pub remaining_bytes: usize,
+    pub entries_revealed: usize,
+    pub files_revealed: usize,
+    pub symbols_revealed: usize,
+    pub exact_edges_shown: usize,
+    pub ambiguous_edges_shown: usize,
+    pub incident_edges_omitted: usize,
+    /// What the byte counts measure, stated in every document
+    /// so the receipt is never read as a whole-response size.
+    pub basis: String,
+}
+
+/// The orientation document every surface returns (ADR-422):
+/// the ranked chunk for this step, exact and ambiguous edges
+/// separated, the receipt, and one exact `next_action`
+/// (`expand` | `cut_slice` | `budget_exhausted`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrientDoc {
+    pub status: String,
+    pub query: String,
+    pub repo_fingerprint: String,
+    pub generation: u64,
+    pub stale_reason: Option<String>,
+    pub total_files: usize,
+    pub total_symbols: usize,
+    pub total_entries: usize,
+    pub query_matched_entries: usize,
+    pub entries: Vec<OrientEntry>,
+    pub files_revealed: Vec<String>,
+    pub exact_edges: Vec<OrientEdge>,
+    pub ambiguous_edges: Vec<OrientEdge>,
+    pub revealed_ids: Vec<String>,
+    /// Cumulative seen ids (stated plus revealed), ready to
+    /// pass back verbatim on the next expansion.
+    pub seen_ids: Vec<String>,
+    pub remaining_entries: usize,
+    pub receipt: OrientReceipt,
+    pub next_action: String,
+    pub next_action_detail: String,
+}
+
+/// Word segments of a symbol name or path for query matching:
+/// split on non-alphanumerics and camelCase transitions,
+/// lowercased. Segment equality (never substring) keeps a
+/// query word like `the` from matching inside `other`.
+fn orient_segments(text: &str) -> BTreeSet<String> {
+    let mut segments = BTreeSet::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+    for ch in text.chars() {
+        if !ch.is_alphanumeric() {
+            if !current.is_empty() {
+                segments.insert(current.to_lowercase());
+                current = String::new();
+            }
+            prev_lower = false;
+        } else if ch.is_uppercase() && prev_lower && !current.is_empty() {
+            segments.insert(current.to_lowercase());
+            current = String::new();
+            current.push(ch);
+            prev_lower = false;
+        } else {
+            prev_lower = ch.is_lowercase() || ch.is_numeric();
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        segments.insert(current.to_lowercase());
+    }
+    segments
+}
+
+impl RepoMap {
+    /// Boss orientation (ADR-422, wave 337): understand first,
+    /// then cut, then execute. Step 0 reveals the top ranked
+    /// file/symbol chunk for `query` within the explicit total
+    /// byte budget; each expansion (the caller passes the
+    /// receipt's `seen_ids` and `cumulative_bytes` back as
+    /// `seen_ids`/`spent_bytes` with `step + 1`) reveals the
+    /// next ranked chunk not already seen, so exploratory
+    /// whole-codebase work pays a measured, receipted cost
+    /// instead of an unbounded dump. Ranking reuses the
+    /// repomap personalized PageRank over exact/resolved edges
+    /// only (task-mentioned and query-matched symbols seed it);
+    /// ambiguous edges are labelled and shown separately and
+    /// never rank or include anything. Read-only: nothing is
+    /// written; the receipt rides in the document.
+    ///
+    /// Byte accounting: an entry or shown edge costs its
+    /// compact-JSON byte length plus one newline byte. The
+    /// cumulative spend never exceeds the stated budget; a
+    /// single entry may exceed the per-step chunk only when it
+    /// is the step's first entry and still fits the remaining
+    /// total, so expansion always makes progress or states
+    /// `budget_exhausted`. Every stated argument binds or
+    /// refuses by name (both the MCP and CLI spellings).
+    pub fn orient(&self, request: &OrientRequest) -> Result<OrientDoc, String> {
+        let query = request.query.trim();
+        if query.is_empty() {
+            return Err(
+                "`query` (--query) is empty; state the task or question to orient on".to_string(),
+            );
+        }
+        if request.query.len() > ORIENT_MAX_QUERY_BYTES {
+            return Err(format!(
+                "`query` (--query) is {} bytes, over the {ORIENT_MAX_QUERY_BYTES}-byte cap; state a shorter task or question",
+                request.query.len()
+            ));
+        }
+        if request.query.contains('\0') {
+            return Err("`query` (--query) contains a NUL byte; state plain task text".to_string());
+        }
+        if !(ORIENT_MIN_BUDGET_BYTES..=ORIENT_MAX_BUDGET_BYTES).contains(&request.budget_bytes) {
+            return Err(format!(
+                "`budget_bytes` (--budget-bytes) must be in {ORIENT_MIN_BUDGET_BYTES}..={ORIENT_MAX_BUDGET_BYTES}, got {}; the budget is refused, not defaulted or clamped",
+                request.budget_bytes
+            ));
+        }
+        let step_bytes = match request.step_bytes {
+            Some(step) => {
+                if !(ORIENT_MIN_STEP_BYTES..=ORIENT_MAX_STEP_BYTES).contains(&step) {
+                    return Err(format!(
+                        "`step_bytes` (--step-bytes) must be in {ORIENT_MIN_STEP_BYTES}..={ORIENT_MAX_STEP_BYTES}, got {step}; the chunk size is refused, not clamped"
+                    ));
+                }
+                if step > request.budget_bytes {
+                    return Err(format!(
+                        "`step_bytes` (--step-bytes) {step} exceeds `budget_bytes` (--budget-bytes) {}; state a step no larger than the total budget, or drop `step_bytes` for the default chunk",
+                        request.budget_bytes
+                    ));
+                }
+                step
+            }
+            None => request.budget_bytes.min(ORIENT_DEFAULT_STEP_CAP_BYTES),
+        };
+        if request.step > ORIENT_MAX_STEP {
+            return Err(format!(
+                "`step` (--step) must be in 0..={ORIENT_MAX_STEP}, got {}; restart orientation at step 0 with a fresh budget instead of expanding without bound",
+                request.step
+            ));
+        }
+        if request.spent_bytes > request.budget_bytes {
+            return Err(format!(
+                "`spent_bytes` (--spent-bytes) {} exceeds `budget_bytes` (--budget-bytes) {}; pass the previous receipt's cumulative_bytes, or raise the budget",
+                request.spent_bytes, request.budget_bytes
+            ));
+        }
+        if request.seen_ids.len() > ORIENT_MAX_SEEN_IDS {
+            return Err(format!(
+                "`seen_ids` (--seen-id) states {} ids, over the {ORIENT_MAX_SEEN_IDS} cap; cut the slice from what is already revealed instead of expanding further",
+                request.seen_ids.len()
+            ));
+        }
+        let mut seen_id_set: BTreeSet<&str> = BTreeSet::new();
+        for id in &request.seen_ids {
+            if id.trim().is_empty() || id.len() > 1024 || id.contains('\0') {
+                return Err(format!(
+                    "`seen_ids` (--seen-id) entry {id:?} is not a revealed entry id; pass the previous document's seen_ids verbatim"
+                ));
+            }
+            if !seen_id_set.insert(id.as_str()) {
+                return Err(format!(
+                    "`seen_ids` (--seen-id) lists {id} twice; pass each revealed id once, exactly as the previous document stated it"
+                ));
+            }
+        }
+        if request.step == 0 && (request.spent_bytes > 0 || !request.seen_ids.is_empty()) {
+            return Err(
+                "`step` (--step) 0 is the first chunk and spends nothing; drop `seen_ids`/`spent_bytes` (--seen-id/--spent-bytes) for step 0, or state the step the previous receipt reported plus one"
+                    .to_string(),
+            );
+        }
+        if request.step > 0 && (request.spent_bytes == 0 || request.seen_ids.is_empty()) {
+            return Err(
+                "an expansion step states what earlier steps revealed and spent; pass the previous document's seen_ids and receipt cumulative_bytes as `seen_ids`/`spent_bytes` (--seen-id/--spent-bytes), or restart at step 0"
+                    .to_string(),
+            );
+        }
+        let seen_files =
+            self.bind_priority_files(&request.seen_files, "`seen_files` (--seen-file)")?;
+        let seen_file_set: BTreeSet<PathBuf> = seen_files.into_iter().collect();
+
+        // Ranked entries: every symbol, plus a block outline
+        // entry for files with no symbols (the render_ranked
+        // shape), so a symbol-less file is still orientable.
+        let edges = self.edges();
+        let degrees = symbol_degrees(&edges);
+        let query_tokens: BTreeSet<String> = orient_segments(query)
+            .into_iter()
+            .filter(|token| token.len() >= 4)
+            .collect();
+        struct Ranked {
+            entry: OrientEntry,
+            file_path: PathBuf,
+            mentioned: bool,
+            query_match: bool,
+        }
+        let mut ranked: Vec<Ranked> = Vec::new();
+        for (path, file) in &self.files {
+            if file.symbols.is_empty() && file.blocks.is_empty() {
+                continue;
+            }
+            let display = crate::display_rel_path(path);
+            let path_segments = orient_segments(&display);
+            let path_match = query_tokens
+                .iter()
+                .any(|token| path_segments.contains(token));
+            if file.symbols.is_empty() {
+                for block in &file.blocks {
+                    let symbol = format!("block_{:04X}", (block.hash >> 48) as u16);
+                    ranked.push(Ranked {
+                        entry: OrientEntry {
+                            id: format!(
+                                "{display}#{symbol}@{}:{}",
+                                block.start_line,
+                                short_hash(block.hash)
+                            ),
+                            rank: 0,
+                            file: display.clone(),
+                            symbol,
+                            kind: "block".to_string(),
+                            line: block.start_line,
+                            block_range: (block.start_line, block.end_line),
+                            block_short_hash: short_hash(block.hash),
+                            reason: if path_match {
+                                "query_match".to_string()
+                            } else {
+                                "graph_rank".to_string()
+                            },
+                            score: 0.0,
+                            degree: 0,
+                        },
+                        file_path: path.clone(),
+                        mentioned: false,
+                        query_match: path_match,
+                    });
+                }
+            } else {
+                for sym in &file.symbols {
+                    let mentioned = task_mentions_symbol(query, &sym.name);
+                    let symbol_segments = orient_segments(&sym.name);
+                    let query_match = path_match
+                        || query_tokens
+                            .iter()
+                            .any(|token| symbol_segments.contains(token));
+                    ranked.push(Ranked {
+                        entry: OrientEntry {
+                            id: format!(
+                                "{display}#{}@{}:{}",
+                                sym.name, sym.line, sym.block_short_hash
+                            ),
+                            rank: 0,
+                            file: display.clone(),
+                            symbol: sym.name.clone(),
+                            kind: sym.kind.as_str().to_string(),
+                            line: sym.line,
+                            block_range: sym.block_range,
+                            block_short_hash: sym.block_short_hash.clone(),
+                            reason: if mentioned {
+                                "task_mentioned".to_string()
+                            } else if query_match {
+                                "query_match".to_string()
+                            } else {
+                                "graph_rank".to_string()
+                            },
+                            score: 0.0,
+                            degree: degrees
+                                .get(&(path.clone(), sym.name.clone()))
+                                .copied()
+                                .unwrap_or(0),
+                        },
+                        file_path: path.clone(),
+                        mentioned,
+                        query_match,
+                    });
+                }
+            }
+        }
+        let known_ids: BTreeSet<&str> = ranked.iter().map(|item| item.entry.id.as_str()).collect();
+        for id in &request.seen_ids {
+            if !known_ids.contains(id.as_str()) {
+                return Err(format!(
+                    "`seen_ids` (--seen-id) entry {id} matches no entry in the current map; the repo changed since it was revealed or the id was mistyped, so restart orientation at step 0"
+                ));
+            }
+        }
+        let query_matched_entries = ranked
+            .iter()
+            .filter(|item| item.mentioned || item.query_match)
+            .count();
+        if query_matched_entries > 0 {
+            let rank_items: Vec<((PathBuf, String), bool, bool)> = ranked
+                .iter()
+                .map(|item| {
+                    (
+                        (item.file_path.clone(), item.entry.symbol.clone()),
+                        item.mentioned || item.query_match,
+                        false,
+                    )
+                })
+                .collect();
+            let scores = personalized_pagerank(&rank_items, &edges);
+            for item in ranked.iter_mut() {
+                let score = scores
+                    .get(&(item.file_path.clone(), item.entry.symbol.clone()))
+                    .copied()
+                    .unwrap_or(0.0);
+                item.entry.score = (score * 1_000_000.0).round() / 1_000_000.0;
+            }
+        }
+        ranked.sort_by(|a, b| {
+            b.mentioned
+                .cmp(&a.mentioned)
+                .then(b.query_match.cmp(&a.query_match))
+                .then(b.entry.score.total_cmp(&a.entry.score))
+                .then(b.entry.degree.cmp(&a.entry.degree))
+                .then(a.entry.file.cmp(&b.entry.file))
+                .then(a.entry.symbol.cmp(&b.entry.symbol))
+                .then(a.entry.line.cmp(&b.entry.line))
+                .then(a.entry.id.cmp(&b.entry.id))
+        });
+        for (index, item) in ranked.iter_mut().enumerate() {
+            item.entry.rank = index + 1;
+        }
+
+        // Incident edges per entry. An ambiguous edge is
+        // incident to every same-name definition (its target
+        // is not claimed, so each candidate is labelled with
+        // it) and to its stated source; exact/resolved edges
+        // bind both stated ends.
+        let orient_edges: Vec<OrientEdge> = edges
+            .iter()
+            .map(|edge| OrientEdge {
+                from_file: crate::display_rel_path(&edge.from_file),
+                from_symbol: edge.from_symbol.clone(),
+                to_file: edge
+                    .to_file
+                    .as_ref()
+                    .map(|path| crate::display_rel_path(path)),
+                to_symbol: edge.to_symbol.clone(),
+                kind: edge.kind.as_str().to_string(),
+                confidence: edge.confidence.as_str().to_string(),
+                candidates: edge.candidates,
+            })
+            .collect();
+        let mut by_key: BTreeMap<(PathBuf, String), Vec<usize>> = BTreeMap::new();
+        let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (index, item) in ranked.iter().enumerate() {
+            by_key
+                .entry((item.file_path.clone(), item.entry.symbol.clone()))
+                .or_default()
+                .push(index);
+            by_name
+                .entry(item.entry.symbol.clone())
+                .or_default()
+                .push(index);
+        }
+        let mut incident: Vec<Vec<usize>> = vec![Vec::new(); ranked.len()];
+        for (edge_index, edge) in edges.iter().enumerate() {
+            let mut targets: BTreeSet<usize> = BTreeSet::new();
+            if let Some(from) = &edge.from_symbol {
+                if let Some(indices) = by_key.get(&(edge.from_file.clone(), from.clone())) {
+                    targets.extend(indices.iter().copied());
+                }
+            }
+            if edge.confidence == EdgeConfidence::Ambiguous {
+                if let Some(indices) = by_name.get(&edge.to_symbol) {
+                    targets.extend(indices.iter().copied());
+                }
+            } else if let Some(to_file) = &edge.to_file {
+                if let Some(indices) = by_key.get(&(to_file.clone(), edge.to_symbol.clone())) {
+                    targets.extend(indices.iter().copied());
+                }
+            }
+            for target in targets {
+                incident[target].push(edge_index);
+            }
+        }
+        for list in incident.iter_mut() {
+            list.sort_by(|a, b| {
+                let (ea, eb) = (&edges[*a], &edges[*b]);
+                confidence_rank(ea.confidence)
+                    .cmp(&confidence_rank(eb.confidence))
+                    .then(ea.from_file.cmp(&eb.from_file))
+                    .then(ea.from_symbol.cmp(&eb.from_symbol))
+                    .then(ea.to_file.cmp(&eb.to_file))
+                    .then(ea.to_symbol.cmp(&eb.to_symbol))
+                    .then(ea.kind.as_str().cmp(eb.kind.as_str()))
+            });
+            list.dedup();
+        }
+        let entry_cost: Vec<usize> = ranked
+            .iter()
+            .map(|item| {
+                serde_json::to_string(&item.entry)
+                    .map(|text| text.len() + 1)
+                    .unwrap_or(usize::MAX / 2)
+            })
+            .collect();
+        let edge_cost: Vec<usize> = orient_edges
+            .iter()
+            .map(|edge| {
+                serde_json::to_string(edge)
+                    .map(|text| text.len() + 1)
+                    .unwrap_or(usize::MAX / 2)
+            })
+            .collect();
+
+        let remaining_total = request.budget_bytes - request.spent_bytes;
+        let mut used = 0usize;
+        let mut selected: Vec<usize> = Vec::new();
+        let mut shown_edges: BTreeSet<usize> = BTreeSet::new();
+        for (index, item) in ranked.iter().enumerate() {
+            if seen_id_set.contains(item.entry.id.as_str())
+                || seen_file_set.contains(&item.file_path)
+            {
+                continue;
+            }
+            let new_edges: Vec<usize> = incident[index]
+                .iter()
+                .copied()
+                .filter(|edge| !shown_edges.contains(edge))
+                .take(ORIENT_MAX_EDGES_PER_ENTRY)
+                .collect();
+            let cost =
+                entry_cost[index] + new_edges.iter().map(|edge| edge_cost[*edge]).sum::<usize>();
+            let limit = if selected.is_empty() {
+                remaining_total
+            } else {
+                step_bytes.min(remaining_total)
+            };
+            if used + cost > limit {
+                continue; // a shorter later entry may still fit
+            }
+            used += cost;
+            shown_edges.extend(new_edges);
+            selected.push(index);
+        }
+        let unseen_total = ranked
+            .iter()
+            .filter(|item| {
+                !seen_id_set.contains(item.entry.id.as_str())
+                    && !seen_file_set.contains(&item.file_path)
+            })
+            .count();
+        let remaining_entries = unseen_total - selected.len();
+        let cumulative_bytes = request.spent_bytes + used;
+        let remaining_bytes = request.budget_bytes - cumulative_bytes;
+        let cheapest_unseen = ranked
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| {
+                !selected.contains(index)
+                    && !seen_id_set.contains(item.entry.id.as_str())
+                    && !seen_file_set.contains(&item.file_path)
+            })
+            .map(|(index, _)| entry_cost[index])
+            .min();
+
+        let entries: Vec<OrientEntry> = selected
+            .iter()
+            .map(|index| ranked[*index].entry.clone())
+            .collect();
+        let mut files_revealed: Vec<String> = Vec::new();
+        for entry in &entries {
+            if !files_revealed.contains(&entry.file) {
+                files_revealed.push(entry.file.clone());
+            }
+        }
+        let symbols_revealed = entries.iter().filter(|entry| entry.kind != "block").count();
+        let mut exact_edges: Vec<OrientEdge> = Vec::new();
+        let mut ambiguous_edges: Vec<OrientEdge> = Vec::new();
+        for edge_index in &shown_edges {
+            if edges[*edge_index].confidence == EdgeConfidence::Ambiguous {
+                ambiguous_edges.push(orient_edges[*edge_index].clone());
+            } else {
+                exact_edges.push(orient_edges[*edge_index].clone());
+            }
+        }
+        let incident_edges_omitted = {
+            let mut omitted: BTreeSet<usize> = BTreeSet::new();
+            for index in &selected {
+                for edge in &incident[*index] {
+                    if !shown_edges.contains(edge) {
+                        omitted.insert(*edge);
+                    }
+                }
+            }
+            omitted.len()
+        };
+        let revealed_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+        let mut seen_ids = request.seen_ids.clone();
+        seen_ids.extend(revealed_ids.iter().cloned());
+
+        let (next_action, next_action_detail) = if ranked.is_empty() {
+            (
+                "cut_slice".to_string(),
+                "no indexed file or symbol entries exist in this workspace, so there is nothing to orient on and no slice to cut; verify the workspace root and that indexable source files are present, then orient again"
+                    .to_string(),
+            )
+        } else if remaining_entries == 0 {
+            (
+                "cut_slice".to_string(),
+                format!(
+                    "every ranked entry not already seen is revealed ({cumulative_bytes} of {} budget bytes spent); cut the bounded execution slice from the revealed files and symbols now instead of expanding further",
+                    request.budget_bytes
+                ),
+            )
+        } else if remaining_bytes == 0
+            || cheapest_unseen.is_some_and(|cheapest| cheapest > remaining_bytes)
+        {
+            (
+                "budget_exhausted".to_string(),
+                format!(
+                    "{remaining_entries} ranked entries remain but {remaining_bytes} budget bytes are left, too few for the next entry; either cut the bounded slice from what is revealed, or re-call with the same seen_ids/spent_bytes/step and a larger budget_bytes to keep expanding"
+                ),
+            )
+        } else {
+            (
+                "expand".to_string(),
+                format!(
+                    "{remaining_entries} ranked entries remain and {remaining_bytes} budget bytes are left; to expand, re-call with the same query and budget_bytes, step {}, spent_bytes {cumulative_bytes}, and this document's seen_ids verbatim, or cut the bounded slice now if the revealed map already decides it",
+                    request.step + 1
+                ),
+            )
+        };
+
+        Ok(OrientDoc {
+            status: if ranked.is_empty() {
+                "empty".to_string()
+            } else {
+                "ok".to_string()
+            },
+            query: query.to_string(),
+            repo_fingerprint: format!("{:016x}", self.fingerprint()),
+            generation: self.generation,
+            stale_reason: self.stale_reason.clone(),
+            total_files: self.total_files(),
+            total_symbols: self.total_symbols(),
+            total_entries: ranked.len(),
+            query_matched_entries,
+            entries,
+            files_revealed: files_revealed.clone(),
+            exact_edges: exact_edges.clone(),
+            ambiguous_edges: ambiguous_edges.clone(),
+            revealed_ids,
+            seen_ids,
+            remaining_entries,
+            receipt: OrientReceipt {
+                step: request.step,
+                budget_bytes: request.budget_bytes,
+                step_bytes,
+                bytes_spent_this_step: used,
+                cumulative_bytes,
+                remaining_bytes,
+                entries_revealed: selected.len(),
+                files_revealed: files_revealed.len(),
+                symbols_revealed,
+                exact_edges_shown: exact_edges.len(),
+                ambiguous_edges_shown: ambiguous_edges.len(),
+                incident_edges_omitted,
+                basis: "compact-JSON bytes of the revealed entries plus the shown exact/ambiguous edges, one newline byte each; the document envelope, seen_ids list, and receipt are not counted, and stated spent_bytes is validated for coherence, not server-verified (no ledger is written)"
+                    .to_string(),
+            },
+            next_action,
+            next_action_detail,
+        })
+    }
+}
+
+/// Human rendering of one orientation document: the ranked
+/// chunk, the separated edge counts, the receipt, and the
+/// exact next action. The JSON document is the machine shape;
+/// this is the same facts for a terminal.
+pub fn render_orient_text(doc: &OrientDoc) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "orient step {} for {:?}: {} of {} entries revealed ({} files, {} symbols), {} remaining\n",
+        doc.receipt.step,
+        doc.query,
+        doc.receipt.entries_revealed,
+        doc.total_entries,
+        doc.receipt.files_revealed,
+        doc.receipt.symbols_revealed,
+        doc.remaining_entries
+    ));
+    if let Some(reason) = &doc.stale_reason {
+        out.push_str(&format!("[... repomap incomplete, STALE: {reason} ...]\n"));
+    }
+    for entry in &doc.entries {
+        out.push_str(&format!(
+            "  #{:<4} {} {} {} {}..{} [{}]\n",
+            entry.rank,
+            entry.file,
+            entry.kind,
+            entry.symbol,
+            entry.block_range.0,
+            entry.block_range.1,
+            entry.reason
+        ));
+    }
+    for edge in &doc.exact_edges {
+        out.push_str(&format!(
+            "  edge {} {}:{} -> {}:{} ({})\n",
+            edge.confidence,
+            edge.from_file,
+            edge.from_symbol.as_deref().unwrap_or("-"),
+            edge.to_file.as_deref().unwrap_or("-"),
+            edge.to_symbol,
+            edge.kind
+        ));
+    }
+    for edge in &doc.ambiguous_edges {
+        out.push_str(&format!(
+            "  edge ambiguous {}:{} -> {} ({} candidates, target not claimed; {})\n",
+            edge.from_file,
+            edge.from_symbol.as_deref().unwrap_or("-"),
+            edge.to_symbol,
+            edge.candidates,
+            edge.kind
+        ));
+    }
+    out.push_str(&format!(
+        "receipt: {} bytes this step, {} cumulative of {} budget, {} remaining (step chunk {})\n",
+        doc.receipt.bytes_spent_this_step,
+        doc.receipt.cumulative_bytes,
+        doc.receipt.budget_bytes,
+        doc.receipt.remaining_bytes,
+        doc.receipt.step_bytes
+    ));
+    out.push_str(&format!(
+        "next_action: {} — {}\n",
+        doc.next_action, doc.next_action_detail
+    ));
+    out
+}
+
 /// Personalized PageRank over symbol nodes (ADR-149, Aider-style
 /// weights): personalization 1 per symbol, x10 in a priority
 /// file, x50 when task-mentioned (both multiply); undirected
@@ -4777,6 +5501,239 @@ mod edge_tests {
             "pub struct Widget;\nimpl Widget {\n    pub fn new() -> Self { Widget }\n}\npub fn shared() {}\n",
         );
         map
+    }
+
+    fn orient_request(query: &str, budget_bytes: usize) -> OrientRequest {
+        OrientRequest {
+            query: query.to_string(),
+            budget_bytes,
+            ..OrientRequest::default()
+        }
+    }
+
+    #[test]
+    fn orient_expansion_is_budgeted_receipted_and_monotonic() {
+        // ADR-422: step 0 plus expansions reveal the ranked
+        // map in chunks; cumulative spend never passes the
+        // stated total budget, each receipt adds up, no entry
+        // repeats, and the walk ends at cut_slice with every
+        // entry revealed exactly once.
+        let map = fixture_map();
+        let mut request = orient_request("parse shared Widget run", 20_000);
+        request.step_bytes = Some(700);
+        let first = map.orient(&request).unwrap();
+        let again = map.orient(&request).unwrap();
+        assert_eq!(first, again, "same input must give the same document");
+        assert_eq!(first.receipt.step, 0);
+        assert!(first.receipt.cumulative_bytes <= 20_000);
+        assert_eq!(
+            first.receipt.cumulative_bytes,
+            first.receipt.bytes_spent_this_step
+        );
+        assert_eq!(
+            first.receipt.remaining_bytes,
+            20_000 - first.receipt.cumulative_bytes
+        );
+        assert!(
+            first.receipt.bytes_spent_this_step <= 700 || first.entries.len() == 1,
+            "chunk bound holds except a single first entry: {:?}",
+            first.receipt
+        );
+        assert_eq!(first.next_action, "expand", "{first:?}");
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut spent = 0usize;
+        let mut doc = first;
+        for step in 0..20 {
+            assert_eq!(doc.receipt.step, step);
+            assert_eq!(
+                doc.receipt.cumulative_bytes,
+                spent + doc.receipt.bytes_spent_this_step,
+                "receipt cumulative must add up at step {step}"
+            );
+            assert!(doc.receipt.cumulative_bytes <= 20_000);
+            for id in &doc.revealed_ids {
+                assert!(!seen.contains(id), "entry revealed twice: {id}");
+                seen.push(id.clone());
+            }
+            assert_eq!(doc.seen_ids, seen, "seen_ids is cumulative verbatim");
+            spent = doc.receipt.cumulative_bytes;
+            if doc.next_action != "expand" {
+                break;
+            }
+            let mut next = orient_request("parse shared Widget run", 20_000);
+            next.step_bytes = Some(700);
+            next.step = step + 1;
+            next.spent_bytes = spent;
+            next.seen_ids = seen.clone();
+            doc = map.orient(&next).unwrap();
+        }
+        assert_eq!(doc.next_action, "cut_slice", "{doc:?}");
+        assert_eq!(doc.remaining_entries, 0);
+        assert_eq!(seen.len(), doc.total_entries);
+    }
+
+    #[test]
+    fn orient_ambiguous_edges_labelled_and_never_rank() {
+        // ADR-422: `shared` has two definitions, so the call
+        // to it is ambiguous: labelled separately with no
+        // claimed target, absent from exact_edges, and
+        // contributing no degree to either definition.
+        let map = fixture_map();
+        let doc = map.orient(&orient_request("shared", 20_000)).unwrap();
+        let ambiguous: Vec<&OrientEdge> = doc
+            .ambiguous_edges
+            .iter()
+            .filter(|edge| edge.to_symbol == "shared")
+            .collect();
+        assert!(!ambiguous.is_empty(), "{doc:?}");
+        for edge in ambiguous {
+            assert_eq!(edge.confidence, "ambiguous");
+            assert_eq!(edge.to_file, None);
+            assert_eq!(edge.candidates, 2);
+        }
+        assert!(
+            doc.exact_edges
+                .iter()
+                .all(|edge| edge.confidence != "ambiguous"),
+            "ambiguous edges never ride as exact: {:?}",
+            doc.exact_edges
+        );
+        for entry in doc.entries.iter().filter(|entry| entry.symbol == "shared") {
+            assert_eq!(
+                entry.degree, 0,
+                "ambiguous inbound must not rank {} in {}",
+                entry.symbol, entry.file
+            );
+        }
+    }
+
+    #[test]
+    fn orient_invalid_budget_and_arguments_refuse_by_name() {
+        let map = fixture_map();
+        let cases: Vec<(OrientRequest, &str)> = vec![
+            (orient_request("parse", 0), "budget_bytes"),
+            (orient_request("parse", 255), "budget_bytes"),
+            (orient_request("parse", 1_048_577), "budget_bytes"),
+            (orient_request("  ", 4_000), "query"),
+            (
+                OrientRequest {
+                    step_bytes: Some(255),
+                    ..orient_request("parse", 4_000)
+                },
+                "step_bytes",
+            ),
+            (
+                OrientRequest {
+                    step_bytes: Some(8_000),
+                    ..orient_request("parse", 4_000)
+                },
+                "step_bytes",
+            ),
+            (
+                OrientRequest {
+                    spent_bytes: 10,
+                    ..orient_request("parse", 4_000)
+                },
+                "step",
+            ),
+            (
+                OrientRequest {
+                    step: 1,
+                    ..orient_request("parse", 4_000)
+                },
+                "seen_ids",
+            ),
+            (
+                OrientRequest {
+                    step: 1,
+                    spent_bytes: 4_001,
+                    seen_ids: vec!["x".to_string()],
+                    ..orient_request("parse", 4_000)
+                },
+                "spent_bytes",
+            ),
+            (
+                OrientRequest {
+                    step: 1,
+                    spent_bytes: 10,
+                    seen_ids: vec!["no/such.rs#nope@1:ABCD".to_string()],
+                    ..orient_request("parse", 4_000)
+                },
+                "seen_ids",
+            ),
+            (
+                OrientRequest {
+                    seen_files: vec![PathBuf::from("src/nope.rs")],
+                    ..orient_request("parse", 4_000)
+                },
+                "seen_files",
+            ),
+        ];
+        for (request, named) in cases {
+            let err = map.orient(&request).unwrap_err();
+            assert!(err.contains(named), "refusal must name {named}: {err}");
+        }
+        // A duplicated seen id refuses instead of double-counting.
+        let first = map.orient(&orient_request("parse", 20_000)).unwrap();
+        let id = first.revealed_ids[0].clone();
+        let err = map
+            .orient(&OrientRequest {
+                step: 1,
+                spent_bytes: first.receipt.cumulative_bytes,
+                seen_ids: vec![id.clone(), id],
+                ..orient_request("parse", 20_000)
+            })
+            .unwrap_err();
+        assert!(err.contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn orient_empty_repo_and_tiny_budget_are_honest() {
+        let empty = RepoMap::new(Path::new("/ws"));
+        let doc = empty.orient(&orient_request("anything", 4_000)).unwrap();
+        assert_eq!(doc.status, "empty");
+        assert!(doc.entries.is_empty());
+        assert_eq!(doc.receipt.cumulative_bytes, 0);
+        assert_eq!(doc.receipt.remaining_bytes, 4_000);
+        assert_eq!(doc.next_action, "cut_slice");
+        assert!(
+            doc.next_action_detail.contains("nothing to orient"),
+            "{}",
+            doc.next_action_detail
+        );
+
+        // The minimum budget cannot hold the first ranked
+        // entry plus its incident edges: nothing is revealed,
+        // the budget is not exceeded, and the next action
+        // states exhaustion instead of a silent empty map.
+        let map = fixture_map();
+        let doc = map.orient(&orient_request("parse", 256)).unwrap();
+        assert!(doc.receipt.cumulative_bytes <= 256, "{doc:?}");
+        assert_eq!(doc.next_action, "budget_exhausted", "{doc:?}");
+        assert!(doc.remaining_entries > 0);
+    }
+
+    #[test]
+    fn orient_query_reasons_and_seen_files_bind() {
+        let map = fixture_map();
+        let doc = map.orient(&orient_request("fix parse", 20_000)).unwrap();
+        assert_eq!(doc.entries[0].symbol, "parse", "{doc:?}");
+        assert_eq!(doc.entries[0].reason, "task_mentioned");
+        assert!(doc.query_matched_entries >= 1);
+
+        let mut request = orient_request("alpha", 20_000);
+        request.seen_files = vec![PathBuf::from("src/alpha.rs")];
+        let doc = map.orient(&request).unwrap();
+        assert!(
+            doc.entries.iter().all(|entry| entry.file != "src/alpha.rs"),
+            "seen file excluded whole: {:?}",
+            doc.entries
+        );
+        assert!(doc
+            .entries
+            .iter()
+            .all(|entry| entry.reason != "query_match" || entry.file != "src/alpha.rs"));
     }
 
     #[test]

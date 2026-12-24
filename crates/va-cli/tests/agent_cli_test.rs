@@ -656,3 +656,162 @@ fn agent_runs_list_states_unreadable_records() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn orient_cli_and_agent_expand_with_receipt() {
+    // ADR-422: top-level `orient` and `agent orient` return
+    // the same receipted document; expansion carries seen ids
+    // and cumulative spend back with no repeats; a stated
+    // zero budget and an unknown flag refuse by name.
+    let (base, root) = fresh_workspace("orient");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub mod alpha;\npub fn run() { alpha::parse(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/alpha.rs"),
+        "pub fn parse() { shared(); }\npub fn shared() {}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/beta.rs"), "pub fn shared() {}\n").unwrap();
+
+    let (ok, out, err) = run_cli(
+        &root,
+        &[
+            "orient",
+            "--query",
+            "parse shared",
+            "--budget-bytes",
+            "20000",
+            "--step-bytes",
+            "700",
+            "--json",
+        ],
+    );
+    assert!(ok, "orient failed: {out} {err}");
+    let doc = json_of(&out);
+    assert_eq!(doc["status"], "ok", "{out}");
+    assert_eq!(doc["receipt"]["step"], 0);
+    assert!(doc["receipt"]["cumulative_bytes"].as_u64().unwrap() <= 20000);
+    assert!(
+        ["expand", "cut_slice", "budget_exhausted"].contains(&doc["next_action"].as_str().unwrap()),
+        "{out}"
+    );
+    assert!(
+        doc["ambiguous_edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|edge| edge["confidence"] == "ambiguous" && edge["to_file"].is_null()),
+        "{out}"
+    );
+
+    // The agent surface answers the same step 0 document.
+    let (ok, out, err) = run_cli(
+        &root,
+        &[
+            "agent",
+            "orient",
+            "--query",
+            "parse shared",
+            "--budget-bytes",
+            "20000",
+            "--step-bytes",
+            "700",
+            "--json",
+        ],
+    );
+    assert!(ok, "agent orient failed: {out} {err}");
+    assert_eq!(json_of(&out), doc, "CLI and agent documents must not drift");
+
+    if doc["next_action"] == "expand" {
+        let mut args: Vec<String> = vec![
+            "orient".into(),
+            "--query".into(),
+            "parse shared".into(),
+            "--budget-bytes".into(),
+            "20000".into(),
+            "--step-bytes".into(),
+            "700".into(),
+            "--step".into(),
+            "1".into(),
+            "--spent-bytes".into(),
+            doc["receipt"]["cumulative_bytes"].to_string(),
+            "--json".into(),
+        ];
+        for id in doc["seen_ids"].as_array().unwrap() {
+            args.push("--seen-id".into());
+            args.push(id.as_str().unwrap().to_string());
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&root)
+            .output()
+            .expect("run orient expansion");
+        assert!(
+            output.status.success(),
+            "expansion failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let next = json_of(&String::from_utf8_lossy(&output.stdout));
+        assert_eq!(next["receipt"]["step"], 1);
+        assert_eq!(
+            next["receipt"]["cumulative_bytes"].as_u64().unwrap(),
+            doc["receipt"]["cumulative_bytes"].as_u64().unwrap()
+                + next["receipt"]["bytes_spent_this_step"].as_u64().unwrap()
+        );
+        let first_ids: Vec<&str> = doc["revealed_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|id| id.as_str())
+            .collect();
+        for id in next["revealed_ids"].as_array().unwrap() {
+            assert!(!first_ids.contains(&id.as_str().unwrap()), "repeat {id}");
+        }
+    }
+
+    // Human shape states the receipt and next action.
+    let (ok, out, err) = run_cli(
+        &root,
+        &["orient", "--query", "parse", "--budget-bytes", "4000"],
+    );
+    assert!(ok, "human orient failed: {out} {err}");
+    assert!(out.contains("receipt:"), "{out}");
+    assert!(out.contains("next_action:"), "{out}");
+
+    // A zero budget refuses naming the flag, in JSON shape too.
+    let (ok, out, err) = run_cli(
+        &root,
+        &[
+            "orient",
+            "--query",
+            "parse",
+            "--budget-bytes",
+            "0",
+            "--json",
+        ],
+    );
+    assert!(!ok, "zero budget must refuse: {out}");
+    assert!(
+        out.contains("budget_bytes") || err.contains("budget_bytes"),
+        "{out} {err}"
+    );
+    // An unknown flag refuses instead of being dropped.
+    let (ok, out, err) = run_cli(
+        &root,
+        &[
+            "orient",
+            "--query",
+            "parse",
+            "--budget-bytes",
+            "4000",
+            "--bogus",
+        ],
+    );
+    assert!(!ok, "unknown flag must refuse: {out}");
+    assert!(err.contains("--bogus"), "{err}");
+    let _ = std::fs::remove_dir_all(&base);
+}

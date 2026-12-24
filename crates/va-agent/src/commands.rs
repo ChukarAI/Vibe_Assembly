@@ -45,6 +45,7 @@ use va_harness::agent_runs::{
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
+use va_harness::repomap::{render_orient_text, OrientDoc, OrientRequest, RepoMap};
 
 // ADR-227: fail-closed prints for both binaries (the
 // human CLI delegates its agent group here); see
@@ -1159,7 +1160,8 @@ pub fn agent_command_requires_workspace(action: &AgentCommand) -> bool {
         | AgentCommand::Status { .. }
         | AgentCommand::Logs { .. }
         | AgentCommand::Resume { .. }
-        | AgentCommand::Cancel { .. } => true,
+        | AgentCommand::Cancel { .. }
+        | AgentCommand::Orient { .. } => true,
     }
 }
 
@@ -1183,7 +1185,8 @@ pub fn agent_command_json(action: &AgentCommand) -> bool {
         | AgentCommand::Cancel { json, .. }
         | AgentCommand::Doctor { json, .. }
         | AgentCommand::Eval { json, .. }
-        | AgentCommand::Recommend { json, .. } => *json,
+        | AgentCommand::Recommend { json, .. }
+        | AgentCommand::Orient { json, .. } => *json,
         AgentCommand::Runs { action, json, .. } => {
             *json
                 || matches!(
@@ -1838,6 +1841,68 @@ pub enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Boss orientation (ADR-422): reveal the ranked
+    /// file/symbol map for a task in receipted chunks inside
+    /// an explicit total byte budget, before cutting a slice.
+    /// Read-only; writes nothing. Step 0 states only --query
+    /// and --budget-bytes; to expand, pass the previous
+    /// document's seen_ids as repeated --seen-id, its receipt
+    /// cumulative_bytes as --spent-bytes, and --step one higher.
+    /// Switch on the document's next_action:
+    /// expand | cut_slice | budget_exhausted.
+    Orient {
+        /// Task or question to orient on (non-empty, at most
+        /// 4096 bytes; naming a symbol seeds its ranking)
+        #[arg(long)]
+        query: String,
+        /// Explicit total byte budget for the whole
+        /// orientation (256..=1048576); cumulative spend
+        /// across steps never exceeds it
+        #[arg(long)]
+        budget_bytes: usize,
+        /// Per-step chunk bound (256..=65536, no larger than
+        /// --budget-bytes; default the smaller of
+        /// --budget-bytes and 8192)
+        #[arg(long)]
+        step_bytes: Option<usize>,
+        /// Expansion step (0..=1000, default 0)
+        #[arg(long, default_value_t = 0)]
+        step: usize,
+        /// Previous receipt cumulative_bytes (default 0)
+        #[arg(long, default_value_t = 0)]
+        spent_bytes: usize,
+        /// Entry id already revealed (repeatable; pass the
+        /// previous document's seen_ids verbatim)
+        #[arg(long = "seen-id")]
+        seen_ids: Vec<String>,
+        /// File already read elsewhere to exclude whole
+        /// (repeatable; each must bind to a scanned file)
+        #[arg(long = "seen-file")]
+        seen_files: Vec<PathBuf>,
+        /// Emit machine-readable JSON (the orientation
+        /// document: entries, separated exact/ambiguous
+        /// edges, receipt, next_action)
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// One Boss orientation document for `root` (ADR-422),
+/// shared by the agent command and the human CLI `orient` so
+/// the two surfaces cannot drift. Read-only: the scan writes
+/// nothing and the receipt rides in the document.
+pub fn orient_doc(root: &Path, request: &OrientRequest) -> Result<OrientDoc, String> {
+    RepoMap::scan(root).orient(request)
+}
+
+/// Print one orientation document in the asked shape: the
+/// JSON document, or the human rendering of the same facts.
+pub fn print_orient_doc(doc: &OrientDoc, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(doc).unwrap_or_default());
+    } else {
+        print!("{}", render_orient_text(doc));
+    }
 }
 
 /// ADR-349: a relative path argument beside a stated
@@ -3545,6 +3610,33 @@ pub fn run_agent(
             out.as_deref(),
             *json,
         ),
+        AgentCommand::Orient {
+            query,
+            budget_bytes,
+            step_bytes,
+            step,
+            spent_bytes,
+            seen_ids,
+            seen_files,
+            json,
+        } => {
+            let request = OrientRequest {
+                query: query.clone(),
+                budget_bytes: *budget_bytes,
+                step_bytes: *step_bytes,
+                step: *step,
+                spent_bytes: *spent_bytes,
+                seen_ids: seen_ids.clone(),
+                seen_files: seen_files.clone(),
+            };
+            match orient_doc(root, &request) {
+                Ok(doc) => {
+                    print_orient_doc(&doc, *json);
+                    ExitCode::SUCCESS
+                }
+                Err(message) => agent_error(&message, *json),
+            }
+        }
         AgentCommand::Recommend { role, top, json } => {
             // ADR-343: the stated count binds in the same
             // 1..=500 range the MCP twin enforces; --top 0

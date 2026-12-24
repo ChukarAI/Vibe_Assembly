@@ -57,6 +57,12 @@
 //! models, recommend, computer-use dry-run, doctor, roles
 //! get/validate) work anywhere.
 //!
+//! ADR-422: `vibe_assembly_orient` is the Boss orientation
+//! surface: a read-only ranked file/symbol map revealed in
+//! receipted chunks inside an explicit total byte budget, so
+//! exploratory whole-codebase work is measured before a slice
+//! is cut for execution.
+//!
 //! ADR-310: the request envelope states one coherent JSON-RPC
 //! 2.0 / MCP request or refuses as an invalid request before
 //! anything executes: the stated version, only request fields
@@ -113,7 +119,7 @@ use va_harness::envelope::has_duplicate_keys;
 use va_harness::judge::{Judge, Verdict};
 use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use va_harness::patcher::{apply_patch, segment_blocks, short_hash, PatchOp};
-use va_harness::repomap::RepoMap;
+use va_harness::repomap::{OrientRequest, RepoMap};
 use va_harness::review::parse_unified_diff;
 use va_harness::session::{NodeKind, Session};
 use va_harness::sync_bundle::{
@@ -940,6 +946,23 @@ fn tool_catalog() -> Value {
             }
         },
         {
+            "name": "vibe_assembly_orient",
+            "description": "Boss orientation (ADR-422): understand first, then cut, then execute. Read-only; writes nothing. Step 0 (omit step/seen_ids/spent_bytes) reveals the top ranked file/symbol chunk for `query` inside the explicit total `budget_bytes`; ranking is personalized PageRank over exact/resolved edges only, seeded by task-mentioned and query-matched symbols, and ambiguous edges are labelled in a separate ambiguous_edges list (to_file null, candidates stated) and never decide ranking or inclusion. Each document carries a receipt (bytes_spent_this_step, cumulative_bytes never past budget_bytes, remaining_bytes, files/symbols revealed; basis stated in the receipt) and one exact next_action: expand | cut_slice | budget_exhausted. To expand, re-call with the same query and budget_bytes, step = previous step + 1, spent_bytes = previous receipt cumulative_bytes, and seen_ids = the previous document's seen_ids verbatim; the next chunk reveals only entries not already seen (seen_files also excludes whole files already read elsewhere; each must bind to a scanned file). step_bytes bounds one chunk (default: the smaller of budget_bytes and 8192; a single first entry may exceed the chunk, never the total budget). An empty repo answers status empty with next_action cut_slice and a detail saying no slice exists. Unknown, mistyped, or out-of-range arguments refuse -32602 naming the argument; nothing is defaulted or clamped silently. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Task or question to orient on (required, non-empty, at most 4096 bytes); naming a symbol seeds its ranking" },
+                    "budget_bytes": { "type": "integer", "minimum": 256, "maximum": 1048576, "description": "Explicit total byte budget for the whole orientation (required, 256..=1048576); cumulative spend across steps never exceeds it" },
+                    "step_bytes": { "type": "integer", "minimum": 256, "maximum": 65536, "description": "Per-step chunk bound (256..=65536, no larger than budget_bytes; default the smaller of budget_bytes and 8192)" },
+                    "step": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Expansion step (0..=1000, default 0); step 0 states no seen_ids/spent_bytes, later steps state both from the previous document" },
+                    "spent_bytes": { "type": "integer", "minimum": 0, "maximum": 1048576, "default": 0, "description": "Previous receipt cumulative_bytes (0..=1048576, default 0); must not exceed budget_bytes" },
+                    "seen_ids": { "type": "array", "items": { "type": "string" }, "description": "Entry ids already revealed: pass the previous document's seen_ids verbatim (at most 10000, each once; an id matching no current entry refuses)" },
+                    "seen_files": { "type": "array", "items": { "type": "string" }, "description": "Files already read elsewhere to exclude whole (each must bind to a scanned file: root-relative as listed by repomap, ./-prefixed, lexically normalisable, or absolute under the root)" }
+                },
+                "required": ["query", "budget_bytes"]
+            }
+        },
+        {
             "name": "vibe_assembly_tool_detail",
             "description": "Load the full description and argument semantics for one or more tools by name (progressive disclosure, ADR-166): tools/list is a slim catalog (name, one-line summary, schema shape with property descriptions stripped but minimum/maximum/default kept), so call this before the first use of a tool, or whenever the summary leaves any doubt, instead of guessing argument meaning, ranges, defaults, or side effects. Pass `tool` (one name) or `tools` (array of names); returns the full catalog entries. An unknown name fails closed and lists every valid name. Works anywhere, inside or outside a workspace, and reads/writes nothing.",
             "inputSchema": {
@@ -1424,6 +1447,9 @@ fn tool_summary(name: &str) -> &'static str {
         }
         "vibe_assembly_graph_health" => {
             "Import-edge cycles and dead-code candidates (never claimed dead). [workspace]"
+        }
+        "vibe_assembly_orient" => {
+            "Boss orientation: ranked map in receipted chunks inside an explicit byte budget; switch on next_action. [workspace]"
         }
         "vibe_assembly_tool_detail" => {
             "Full description and argument semantics for named tool(s); tools/list is slim, load detail before first use."
@@ -2098,7 +2124,8 @@ fn mcp_tool_requires_workspace(name: &str, args: &Value) -> bool {
         | "vibe_assembly_sync_export"
         | "vibe_assembly_sync_inspect"
         | "vibe_assembly_sync_import"
-        | "vibe_assembly_graph_health" => true,
+        | "vibe_assembly_graph_health"
+        | "vibe_assembly_orient" => true,
         _ => false,
     }
 }
@@ -2127,6 +2154,51 @@ fn no_workspace_error(start: &Path, tool: &str) -> Value {
             "next_action_detail": detail,
         }
     })
+}
+
+/// One integer argument of `vibe_assembly_orient`, fail-closed:
+/// a non-integer, negative, or fractional value refuses naming
+/// the argument instead of being truncated or defaulted. Range
+/// coherence itself is judged once in `RepoMap::orient`, shared
+/// with the CLI, so the two surfaces cannot drift.
+fn mcp_orient_usize(
+    args: &Value,
+    key: &str,
+    default: Option<usize>,
+) -> Result<Option<usize>, Value> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                json!({"code": -32602, "message": format!("`{key}` must be a non-negative integer; state it exactly or drop `{key}`")})
+            }),
+    }
+}
+
+/// One string-list argument of `vibe_assembly_orient`,
+/// fail-closed: a non-array or a non-string entry refuses
+/// naming the argument and index instead of dropping silently.
+fn mcp_orient_string_list(args: &Value, key: &str) -> Result<Vec<String>, Value> {
+    match args.get(key) {
+        None => Ok(Vec::new()),
+        Some(v) => {
+            let items = v.as_array().ok_or_else(|| {
+                json!({"code": -32602, "message": format!("`{key}` must be an array of strings")})
+            })?;
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    item.as_str().map(str::to_string).ok_or_else(|| {
+                        json!({"code": -32602, "message": format!("`{key}[{index}]` must be a string")})
+                    })
+                })
+                .collect()
+        }
+    }
 }
 
 /// The workspace root a bound tool needs, refused with the same
@@ -4816,6 +4888,38 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 },
             })))
         }
+        "vibe_assembly_orient" => {
+            let r = workspace_root(root, start, name)?;
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    json!({"code": -32602, "message": "Missing required argument `query` (the task or question to orient on)"})
+                })?
+                .to_string();
+            let budget_bytes = mcp_orient_usize(args, "budget_bytes", None)?.ok_or_else(|| {
+                json!({"code": -32602, "message": "Missing required argument `budget_bytes` (explicit total byte budget, 256..=1048576)"})
+            })?;
+            let request = OrientRequest {
+                query,
+                budget_bytes,
+                step_bytes: mcp_orient_usize(args, "step_bytes", None)?,
+                step: mcp_orient_usize(args, "step", Some(0))?.unwrap_or(0),
+                spent_bytes: mcp_orient_usize(args, "spent_bytes", Some(0))?.unwrap_or(0),
+                seen_ids: mcp_orient_string_list(args, "seen_ids")?,
+                seen_files: mcp_orient_string_list(args, "seen_files")?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect(),
+            };
+            let repomap = RepoMap::scan(r);
+            let doc = repomap
+                .orient(&request)
+                .map_err(|message| json!({"code": -32602, "message": message}))?;
+            Ok(tool_text(
+                &serde_json::to_value(&doc).unwrap_or(Value::Null),
+            ))
+        }
         unknown => Err(json!({
             "code": -32601,
             "message": format!("Unknown tool: {unknown}")
@@ -5184,6 +5288,7 @@ mod tests {
         assert!(names.contains(&"vibe_assembly_sync_inspect"));
         assert!(names.contains(&"vibe_assembly_sync_import"));
         assert!(names.contains(&"vibe_assembly_graph_health"));
+        assert!(names.contains(&"vibe_assembly_orient"));
     }
 
     /// ADR-166: `tools/list` is a slim catalog under a byte
@@ -5220,7 +5325,7 @@ mod tests {
         );
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 27, "26 tools plus tool_detail");
+        assert_eq!(tools.len(), 28, "27 tools plus tool_detail");
         fn assert_no_property_descriptions(value: &Value) {
             match value {
                 Value::Object(map) => {
@@ -6118,6 +6223,10 @@ mod tests {
                 json!({"path": "b.va-sync.jsonl", "confirm": true}),
             ),
             ("vibe_assembly_graph_health", json!({})),
+            (
+                "vibe_assembly_orient",
+                json!({"query": "a", "budget_bytes": 4000}),
+            ),
             (
                 "vibe_assembly_agent_roles",
                 json!({"action": "set", "roles": {"boss": {"model": "m"}}}),
@@ -7649,6 +7758,133 @@ mod tests {
         assert_eq!(resp["error"]["data"]["kind"], "secret_path", "{resp}");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn mcp_orient_expands_with_receipt_and_refuses_bad_args() {
+        // ADR-422: the MCP surface reveals a ranked chunk
+        // inside the explicit budget, expansion carries the
+        // receipt state back with no repeats, and unknown,
+        // mistyped, missing, or out-of-range arguments refuse
+        // -32602 naming the argument.
+        let root = mcp_temp_root("orient");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod alpha;\npub fn run() { alpha::parse(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/alpha.rs"),
+            "pub fn parse() { shared(); }\npub fn shared() {}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/beta.rs"), "pub fn shared() {}\n").unwrap();
+
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_orient",
+            json!({"query": "parse shared", "budget_bytes": 20000, "step_bytes": 700}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["status"], "ok", "{doc}");
+        assert_eq!(doc["receipt"]["step"], 0);
+        assert!(
+            doc["receipt"]["cumulative_bytes"].as_u64().unwrap() <= 20000,
+            "{doc}"
+        );
+        assert_eq!(
+            doc["receipt"]["remaining_bytes"].as_u64().unwrap(),
+            20000 - doc["receipt"]["cumulative_bytes"].as_u64().unwrap()
+        );
+        assert!(
+            ["expand", "cut_slice", "budget_exhausted"]
+                .contains(&doc["next_action"].as_str().unwrap()),
+            "{doc}"
+        );
+        assert!(
+            doc["ambiguous_edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|edge| edge["confidence"] == "ambiguous" && edge["to_file"].is_null()),
+            "ambiguous edges labelled, target unclaimed: {doc}"
+        );
+        assert!(
+            doc["exact_edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|edge| edge["confidence"] != "ambiguous"),
+            "{doc}"
+        );
+
+        if doc["next_action"] == "expand" {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_orient",
+                json!({
+                    "query": "parse shared",
+                    "budget_bytes": 20000,
+                    "step_bytes": 700,
+                    "step": 1,
+                    "spent_bytes": doc["receipt"]["cumulative_bytes"],
+                    "seen_ids": doc["seen_ids"],
+                }),
+            );
+            assert_eq!(resp["result"]["isError"], false, "{resp}");
+            let next = tool_doc(&resp);
+            assert_eq!(next["receipt"]["step"], 1);
+            assert_eq!(
+                next["receipt"]["cumulative_bytes"].as_u64().unwrap(),
+                doc["receipt"]["cumulative_bytes"].as_u64().unwrap()
+                    + next["receipt"]["bytes_spent_this_step"].as_u64().unwrap()
+            );
+            let first_ids: Vec<&str> = doc["revealed_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|id| id.as_str())
+                .collect();
+            for id in next["revealed_ids"].as_array().unwrap() {
+                assert!(
+                    !first_ids.contains(&id.as_str().unwrap()),
+                    "expansion repeats {id}"
+                );
+            }
+        }
+
+        for (args, named) in [
+            (json!({"budget_bytes": 4000}), "query"),
+            (json!({"query": "parse"}), "budget_bytes"),
+            (json!({"query": "parse", "budget_bytes": 0}), "budget_bytes"),
+            (
+                json!({"query": "parse", "budget_bytes": "4000"}),
+                "budget_bytes",
+            ),
+            (
+                json!({"query": "parse", "budget_bytes": 4000, "bogus": 1}),
+                "bogus",
+            ),
+            (
+                json!({"query": "parse", "budget_bytes": 4000, "seen_ids": [1]}),
+                "seen_ids",
+            ),
+            (
+                json!({"query": "parse", "budget_bytes": 4000, "step": 1}),
+                "seen_ids",
+            ),
+        ] {
+            let resp = call_tool(&root, "vibe_assembly_orient", args);
+            assert_eq!(resp["error"]["code"], -32602, "{named}: {resp}");
+            let message = resp["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(named),
+                "refusal must name {named}: {message}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

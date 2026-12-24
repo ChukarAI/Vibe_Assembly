@@ -360,6 +360,52 @@ enum Command {
         #[command(subcommand)]
         action: Option<GraphAction>,
     },
+    /// Boss orientation (ADR-422): reveal the ranked
+    /// file/symbol map for a task in receipted chunks inside
+    /// an explicit total byte budget, before cutting a slice.
+    /// Read-only; writes nothing. Step 0 states only --query
+    /// and --budget-bytes; to expand, pass the previous
+    /// document's seen_ids as repeated --seen-id, its receipt
+    /// cumulative_bytes as --spent-bytes, and --step one
+    /// higher. Switch on next_action:
+    /// expand | cut_slice | budget_exhausted. Like repomap and
+    /// graph, this works in any source tree; the MCP and agent
+    /// surfaces are workspace-bound.
+    Orient {
+        /// Task or question to orient on (non-empty, at most
+        /// 4096 bytes; naming a symbol seeds its ranking)
+        #[arg(long)]
+        query: String,
+        /// Explicit total byte budget for the whole
+        /// orientation (256..=1048576); cumulative spend
+        /// across steps never exceeds it
+        #[arg(long)]
+        budget_bytes: usize,
+        /// Per-step chunk bound (256..=65536, no larger than
+        /// --budget-bytes; default the smaller of
+        /// --budget-bytes and 8192)
+        #[arg(long)]
+        step_bytes: Option<usize>,
+        /// Expansion step (0..=1000, default 0)
+        #[arg(long, default_value_t = 0)]
+        step: usize,
+        /// Previous receipt cumulative_bytes (default 0)
+        #[arg(long, default_value_t = 0)]
+        spent_bytes: usize,
+        /// Entry id already revealed (repeatable; pass the
+        /// previous document's seen_ids verbatim)
+        #[arg(long = "seen-id")]
+        seen_ids: Vec<String>,
+        /// File already read elsewhere to exclude whole
+        /// (repeatable; each must bind to a scanned file)
+        #[arg(long = "seen-file")]
+        seen_files: Vec<PathBuf>,
+        /// Emit machine-readable JSON (the orientation
+        /// document: entries, separated exact/ambiguous
+        /// edges, receipt, next_action)
+        #[arg(long)]
+        json: bool,
+    },
     /// Run compiler checks and pinpoint errors to exact code block hashes
     Diagnose {
         /// Compiler check command (defaults to `cargo check --message-format=json`)
@@ -792,6 +838,7 @@ fn command_wants_json(cli: &Cli) -> bool {
         | Some(Command::Reset { json })
         | Some(Command::Up { json, .. })
         | Some(Command::Repomap { json, .. })
+        | Some(Command::Orient { json, .. })
         | Some(Command::Graph { json, .. })
         | Some(Command::Diagnose { json, .. })
         | Some(Command::Prompt { json, .. })
@@ -995,6 +1042,28 @@ fn real_main() -> ExitCode {
         }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
             return run_repomap(&root, *max_tokens, priority, cli.json || *json);
+        }
+        Some(Command::Orient {
+            query,
+            budget_bytes,
+            step_bytes,
+            step,
+            spent_bytes,
+            seen_ids,
+            seen_files,
+            json,
+        }) => {
+            let root = Workspace::discover(&start).unwrap_or(start);
+            let request = va_harness::repomap::OrientRequest {
+                query: query.clone(),
+                budget_bytes: *budget_bytes,
+                step_bytes: *step_bytes,
+                step: *step,
+                spent_bytes: *spent_bytes,
+                seen_ids: seen_ids.clone(),
+                seen_files: seen_files.clone(),
+            };
+            return run_orient(&root, &request, cli.json || *json);
         }
         Some(Command::Graph {
             json,
@@ -4084,6 +4153,20 @@ fn run_repomap(
             p.reset
         );
         ExitCode::SUCCESS
+    }
+}
+
+/// Boss orientation (ADR-422): the shared document from
+/// va-agent's `orient_doc`, printed in the asked shape. A
+/// stated argument that cannot bind refuses at exit 2 naming
+/// it, like repomap's stated bounds.
+fn run_orient(root: &Path, request: &va_harness::repomap::OrientRequest, json: bool) -> ExitCode {
+    match va_agent::commands::orient_doc(root, request) {
+        Ok(doc) => {
+            va_agent::commands::print_orient_doc(&doc, json);
+            ExitCode::SUCCESS
+        }
+        Err(message) => refuse(json, 2, &message),
     }
 }
 

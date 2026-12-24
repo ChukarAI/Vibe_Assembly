@@ -952,6 +952,30 @@ fn catalog_ranges_and_defaults_match_their_producers() {
         );
     }
 
+    // Boss orientation ranges/defaults pinned to the
+    // va-harness producer constants (ADR-422).
+    let orient = "crates/va-harness/src/repomap.rs";
+    expect_range(
+        "vibe_assembly_orient",
+        "budget_bytes",
+        const_value(orient, "ORIENT_MIN_BUDGET_BYTES"),
+        const_value(orient, "ORIENT_MAX_BUDGET_BYTES"),
+    );
+    expect_range(
+        "vibe_assembly_orient",
+        "step_bytes",
+        const_value(orient, "ORIENT_MIN_STEP_BYTES"),
+        const_value(orient, "ORIENT_MAX_STEP_BYTES"),
+    );
+    expect_range(
+        "vibe_assembly_orient",
+        "step",
+        0,
+        const_value(orient, "ORIENT_MAX_STEP"),
+    );
+    expect_default("vibe_assembly_orient", "step", "0");
+    expect_default("vibe_assembly_orient", "spent_bytes", "0");
+
     // Bounded-count handler call sites.
     for (tool, key) in [
         ("vibe_assembly_chat_list", "limit"),

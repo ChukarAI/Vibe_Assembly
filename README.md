@@ -461,6 +461,7 @@ Chat / Architect remains a hard read-only boundary.
 | `reset` | Reset volatile `.ai/` state to pristine template defaults |
 | `up` | Ensure Vibe Router + Vibe Local readiness, report authentication status, and discover LAN workers |
 | `repomap` | Print the token-budgeted, hash-anchored repository symbol map |
+| `orient` | Boss orientation (ADR-422): ranked file/symbol map in receipted chunks inside an explicit total byte budget, before cutting a slice |
 | `graph` | Dependency graph: import/call edges, cycles, dead-code candidates, symbol path, `export-diagram` architecture spec from the workspace manifests (ADR-201, drift-guarded); `--resolved` serves cached rust-analyzer edges only when every cached edge coheres with the current scan, else it recomputes or falls back to text edges (ADR-389) |
 | `sync export\|import\|inspect` | Local-first sync bundle (beta): conversations, run metadata, workspace manifest in one checksummed file |
 | `diagnose` | Run compiler checks and pinpoint errors to block hashes |
@@ -567,6 +568,10 @@ vibe-assembly up
 
 # Discover symbols and block hashes
 vibe-assembly repomap --max-tokens 2048
+
+# Orient before cutting a slice: ranked map, receipted chunks,
+# explicit total byte budget (expand with --step/--spent-bytes/--seen-id)
+vibe-assembly orient --query "how does routing work" --budget-bytes 20000 --json
 
 # Pinpoint compiler diagnostics to block hashes
 vibe-assembly diagnose
@@ -923,7 +928,7 @@ fallback chain — while per-role `max_tokens`, a per-call timeout knob, and a
 budget downgrade at 80% of the cost cap bound the run. Past runs teach the
 next plan through a run-experience section in the Boss prompt.
 
-The same surface exists as 27 MCP tools over stdio (`vibe-assembly-agent` with
+The same surface exists as 28 MCP tools over stdio (`vibe-assembly-agent` with
 no args, or `vibe-assembly mcp`); `tools/list` is a slim catalog (schema shape with machine-readable
 `minimum`/`maximum`/`default` kept, prose descriptions stripped) and
 `vibe_assembly_tool_detail` loads any tool's full description on demand
@@ -949,6 +954,8 @@ the model/latency/prompt-bytes call record),
 explicit `confirm: true` and never overwrites),
 `vibe_assembly_graph_health` (dependency cycles and dead-code
 candidates — candidates only, never claimed dead),
+`vibe_assembly_orient` (Boss orientation: ranked map in receipted
+chunks inside an explicit byte budget),
 `vibe_assembly_list_blocks` / `vibe_assembly_patch_block` /
 `vibe_assembly_diagnose_blocks` (hash-anchored block inspection and
 patching), `vibe_assembly_judge_diff` (deterministic diff gate),
@@ -1037,6 +1044,36 @@ passes, a stated malformed local endpoint fails), `lan_discovery`
 fails), and `local_models_resolvable` (when a local node is in play) — each check
 `{name, status pass|warn|fail, detail, fix}`. Exit 0 unless any check fails or a `--probe` completion proof fails.
 
+**Boss orientation (ADR-422).** A bounded slice is for execution, not
+understanding: exploratory whole-codebase work first orients, then cuts,
+then executes. `vibe_assembly_orient` (MCP, workspace-bound),
+`vibe-assembly-agent orient`, and `vibe-assembly orient` (the human CLI
+form works in any source tree, like `repomap`/`graph`) reveal the ranked
+file/symbol map for a task in chunks inside an explicit total byte
+budget the caller states (`budget_bytes` / `--budget-bytes`,
+256..=1048576, required — never defaulted or clamped). Ranking reuses
+the repomap personalized PageRank over exact/resolved edges only, seeded
+by task-mentioned and query-matched symbols; ambiguous edges ride in a
+separate labelled list (`to_file: null`, candidates stated) and never
+decide ranking or inclusion. Step 0 states only the query and budget;
+each document carries a receipt (`bytes_spent_this_step`,
+`cumulative_bytes` never past the budget, `remaining_bytes`, files and
+symbols revealed, byte basis stated) and one exact `next_action`
+(`expand` | `cut_slice` | `budget_exhausted`). To expand, pass the
+previous document's `seen_ids` verbatim, its receipt `cumulative_bytes`
+as `spent_bytes`, and `step + 1`; the next chunk reveals only entries
+not already seen, and `seen_files` excludes whole files already read
+elsewhere. `step_bytes` bounds one chunk (default: the smaller of the
+budget and 8192). Orientation is read-only and stateless — no ledger is
+written, the receipt in the document is the record, and stated spend is
+validated for coherence, not server-verified. An empty repo answers
+`status: empty` with a detail saying no slice exists.
+
+```bash
+vibe-assembly-agent orient --query "how does routing work" --budget-bytes 20000 --json
+# expand: --step 1 --spent-bytes <receipt.cumulative_bytes> --seen-id <id> [--seen-id <id> ...]
+```
+
 **`next_action` vocabulary.** Every agent surface names its next move
 the same way: a `next_action` value to switch on plus a
 `next_action_detail` naming the exact command, so no caller parses
@@ -1051,6 +1088,7 @@ produces them:
 | `runs` list | `run_task`, `list_runs`, `inspect_run` |
 | plan create/run/step/status/cancel | `run_plan`, `wait`, `submit_step`, `inspect`, `none` |
 | `init --json` | `doctor`, `inspect` |
+| `orient` | `expand`, `cut_slice`, `budget_exhausted` |
 
 Every failure on the agent surface reports a structured error
 `{"error": {"code", "message", "fix", "suggestions", "alternatives"}}`,
