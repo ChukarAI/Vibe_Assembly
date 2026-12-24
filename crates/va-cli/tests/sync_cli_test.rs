@@ -133,6 +133,85 @@ fn sync_contents_need_both_flags() {
 }
 
 #[test]
+fn sync_export_destination_binds_and_never_carries_itself() {
+    // ADR-400: the bundle destination inside the workspace
+    // is the natural first-touch shape (the MCP tool even
+    // suggests `sync.va-sync.jsonl`), but a re-export with
+    // --force listed the previous bundle in its own
+    // manifest, and with contents it embedded the old
+    // bundle whole, growing every round. Worse, the CLI
+    // twin of the MCP destination refusal was missing:
+    // `sync export .ai/chats/chat-cli.jsonl --force` and
+    // `sync export .env --force` overwrote workspace state
+    // and secrets with the bundle at success.
+    let source = temp_workspace("dest_src");
+    seed(&source);
+
+    // First export inside the workspace, then re-export
+    // over it with contents: the manifest still names only
+    // the workspace file, never the bundle itself.
+    let (ok, stdout, stderr) =
+        run_cli(&source, &["sync", "export", "sync.va-sync.jsonl", "--json"]);
+    assert!(ok, "export failed: {stdout} {stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["manifest_files"], 1, "{report}");
+    let (ok, stdout, stderr) = run_cli(
+        &source,
+        &[
+            "sync",
+            "export",
+            "sync.va-sync.jsonl",
+            "--force",
+            "--include-contents",
+            "--json",
+        ],
+    );
+    assert!(ok, "re-export failed: {stdout} {stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["manifest_files"], 1, "{report}");
+    assert_eq!(report["content_files"], 1, "{report}");
+    assert_eq!(
+        report["excluded_destination"], "sync.va-sync.jsonl",
+        "{report}"
+    );
+    let bundle = std::fs::read_to_string(source.join("sync.va-sync.jsonl")).unwrap();
+    assert!(
+        !bundle.contains("\"id\":\"sync.va-sync.jsonl\""),
+        "bundle carries itself: {bundle}"
+    );
+
+    // State and secret destinations refuse even with
+    // --force, and both files stay byte-identical.
+    let chat_before = std::fs::read_to_string(source.join(".ai/chats/chat-cli.jsonl")).unwrap();
+    let (ok, stdout, _) = run_cli(
+        &source,
+        &[
+            "sync",
+            "export",
+            ".ai/chats/chat-cli.jsonl",
+            "--force",
+            "--json",
+        ],
+    );
+    assert!(!ok, "state destination exported: {stdout}");
+    let error: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(error["error"]["kind"], "invalid_bundle_path", "{error}");
+    assert_eq!(
+        std::fs::read_to_string(source.join(".ai/chats/chat-cli.jsonl")).unwrap(),
+        chat_before
+    );
+    let (ok, stdout, _) = run_cli(&source, &["sync", "export", ".env", "--force", "--json"]);
+    assert!(!ok, "secret destination exported: {stdout}");
+    let error: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(error["error"]["kind"], "secret_path", "{error}");
+    assert_eq!(
+        std::fs::read_to_string(source.join(".env")).unwrap(),
+        "TOKEN=never-export-me\n"
+    );
+    let _ = std::fs::remove_dir_all(source.parent().unwrap());
+}
+
+#[test]
 fn sync_corrupt_bundle_fails_with_structured_error() {
     let target = temp_workspace("corrupt_dst");
     let bundle = target.parent().unwrap().join("bad.va-sync.jsonl");

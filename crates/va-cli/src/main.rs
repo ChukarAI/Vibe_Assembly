@@ -214,7 +214,10 @@ enum ChatAction {
 #[derive(Subcommand)]
 enum SyncAction {
     /// Export this workspace to a sync bundle file (refuses
-    /// to overwrite an existing file without --force)
+    /// to overwrite an existing file without --force, and
+    /// refuses a destination inside .ai/ or at a secret
+    /// path; a previous bundle at the destination is kept
+    /// out of its own manifest)
     Export {
         /// Bundle file to write, e.g. workspace.va-sync.jsonl
         path: PathBuf,
@@ -3295,6 +3298,66 @@ fn read_bundle_file(path: &Path) -> Result<String, SyncError> {
     read_bundle_text(path)
 }
 
+/// ADR-400: the export destination binds the way the MCP
+/// tool already judged it. A bundle written into `.ai/`
+/// overwrites the workspace state it just read, and a
+/// secret-named destination overwrites a secret with the
+/// bundle; `--force` states overwrite of a previous
+/// bundle, never of state or secrets. The judgement is
+/// canonical, so a symlinked spelling of either shape
+/// refuses as the file it resolves to.
+fn sync_export_destination_error(root: &Path, path: &Path) -> Option<SyncError> {
+    let canonical_destination = path.canonicalize().ok().or_else(|| {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())?;
+        let name = path.file_name()?;
+        parent.canonicalize().ok().map(|parent| parent.join(name))
+    })?;
+    if let Ok(canonical_root) = root.canonicalize() {
+        if let Ok(relative) = canonical_destination.strip_prefix(&canonical_root) {
+            if relative
+                .components()
+                .next()
+                .is_some_and(|component| component.as_os_str().eq_ignore_ascii_case(".ai"))
+            {
+                return Some(SyncError {
+                    kind: "invalid_bundle_path".to_string(),
+                    message: format!(
+                        "bundle path {} is inside .ai/, the workspace agent-state tree; export refuses to write there, choose a bundle path outside .ai/, e.g. `sync.va-sync.jsonl`",
+                        path.display()
+                    ),
+                });
+            }
+            if va_harness::is_secret_path(relative) {
+                return Some(SyncError {
+                    kind: "secret_path".to_string(),
+                    message: format!(
+                        "bundle path {} matches the ADR-042 secret denylist and is never written as a sync bundle; choose a bundle path outside secret-looking locations, e.g. `sync.va-sync.jsonl`",
+                        path.display()
+                    ),
+                });
+            }
+            return None;
+        }
+    }
+    // Outside the workspace the operator-named path keeps
+    // its authority, except a secret name: overwriting a
+    // secret with a bundle is the same loss wherever it sits.
+    if let Some(name) = canonical_destination.file_name() {
+        if va_harness::is_secret_path(Path::new(name)) {
+            return Some(SyncError {
+                kind: "secret_path".to_string(),
+                message: format!(
+                    "bundle path {} matches the ADR-042 secret denylist and is never written as a sync bundle; choose a bundle path outside secret-looking locations, e.g. `sync.va-sync.jsonl`",
+                    path.display()
+                ),
+            });
+        }
+    }
+    None
+}
+
 /// `sync export|import|inspect` (ADR-114, beta). Export and
 /// import need a workspace root; inspect works anywhere.
 fn run_sync(
@@ -3321,6 +3384,9 @@ fn run_sync(
                 );
             };
             let path = &resolve_under_root(stated_root, path);
+            if let Some(error) = sync_export_destination_error(root, path) {
+                return sync_error_exit(&error, global_json || *json);
+            }
             if path.exists() && !force {
                 return sync_error_exit(
                     &SyncError {
@@ -3338,6 +3404,7 @@ fn run_sync(
                 &ExportOptions {
                     include_contents: *include_contents,
                     exported_at_ms: None,
+                    exclude_path: Some(path.clone()),
                 },
             ) {
                 Ok(pair) => pair,
@@ -3383,6 +3450,11 @@ fn run_sync(
                 println!(
                     "  secret-denied paths excluded (ADR-042), never read: {}",
                     report.denied_paths.join(", ")
+                );
+            }
+            if let Some(destination) = &report.excluded_destination {
+                println!(
+                    "  previous bundle at the destination excluded from its own manifest: {destination}"
                 );
             }
             if !report.excluded_dirs.is_empty() {

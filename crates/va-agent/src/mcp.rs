@@ -893,7 +893,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_sync_export",
-            "description": "Export a sync bundle (ADR-114, beta): conversations, run records (metadata only), and a workspace manifest (paths/sizes/SHA-256) in one checksummed JSONL file at `path` (workspace-relative, confined to the workspace; secret-denied paths are never read or listed, and the bundle target itself may not be a secret path or inside .ai/). File contents travel only with include_contents: true (per-file/total caps stated in the report). Refuses to overwrite an existing bundle without force: true. Returns the export report. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Export a sync bundle (ADR-114, beta): conversations, run records (metadata only), and a workspace manifest (paths/sizes/SHA-256) in one checksummed JSONL file at `path` (workspace-relative, confined to the workspace; secret-denied paths are never read or listed, and the bundle target itself may not be a secret path or inside .ai/). File contents travel only with include_contents: true (per-file/total caps stated in the report). Refuses to overwrite an existing bundle without force: true; a previous bundle at the destination is kept out of its own manifest and stated as excluded_destination. Returns the export report. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4697,6 +4697,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 &ExportOptions {
                     include_contents,
                     exported_at_ms: None,
+                    exclude_path: Some(path.clone()),
                 },
             )
             .map_err(|e| sync_error_json(&e))?;
@@ -7389,6 +7390,24 @@ mod tests {
             json!({"path": ".ai/bundle.va-sync.jsonl", "force": true}),
         );
         assert_eq!(ai_target["error"]["data"]["kind"], "invalid_bundle_path");
+
+        // ADR-400: a forced re-export over the previous
+        // bundle inside the workspace keeps that bundle out
+        // of its own manifest and states the exclusion.
+        let resp = call_tool(
+            &source,
+            "vibe_assembly_sync_export",
+            json!({"path": "sync.va-sync.jsonl", "force": true, "include_contents": true}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["manifest_files"], 1, "{doc}");
+        assert_eq!(doc["excluded_destination"], "sync.va-sync.jsonl", "{doc}");
+        let bundle = std::fs::read_to_string(source.join("sync.va-sync.jsonl")).unwrap();
+        assert!(
+            !bundle.contains("\"id\":\"sync.va-sync.jsonl\""),
+            "bundle carries itself: {bundle}"
+        );
 
         let resp = call_tool(
             &source,

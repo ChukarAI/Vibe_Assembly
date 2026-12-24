@@ -511,6 +511,12 @@ pub struct ExportReport {
     /// Directories excluded by rule (`.ai/`, `target/`,
     /// `node_modules/`), listed once each, pruned whole.
     pub excluded_dirs: Vec<String>,
+    /// The bundle destination itself, when a previous bundle
+    /// at that path was kept out of its own manifest
+    /// (ADR-400); `None` when the destination held no
+    /// workspace file to exclude.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_destination: Option<String>,
     pub skipped_symlinks: usize,
     pub skipped_non_utf8_paths: usize,
     pub bundle_bytes: usize,
@@ -576,6 +582,13 @@ pub struct ImportReport {
 pub struct ExportOptions {
     pub include_contents: bool,
     pub exported_at_ms: Option<u64>,
+    /// Where the caller will write the bundle. A previous
+    /// bundle at that path inside the workspace is kept out
+    /// of the manifest (ADR-400): the destination is the
+    /// one file the export itself is about to replace, so
+    /// listing or embedding it states a file the bundle
+    /// never carries as stated.
+    pub exclude_path: Option<PathBuf>,
 }
 
 /// Import switches. Writing workspace files needs this
@@ -779,6 +792,27 @@ pub fn export_bundle(
         visited: 0,
     };
     walk_manifest(root, Path::new(""), &mut walk)?;
+    // ADR-400: the destination never carries itself. A
+    // re-export over a previous bundle inside the workspace
+    // listed that bundle in its own manifest and, with
+    // contents, embedded it whole, growing every round and
+    // stating a size and hash the write then replaced. The
+    // comparison is canonical, so a symlink destination
+    // excludes the workspace file it resolves to.
+    let mut excluded_destination: Option<String> = None;
+    if let Some(destination) = &options.exclude_path {
+        if let Ok(canonical_destination) = destination.canonicalize() {
+            walk.files.retain(|(rel_text, path)| {
+                let is_destination = path
+                    .canonicalize()
+                    .is_ok_and(|canonical| canonical == canonical_destination);
+                if is_destination {
+                    excluded_destination = Some(rel_text.clone());
+                }
+                !is_destination
+            });
+        }
+    }
     walk.files.sort_by(|a, b| a.0.cmp(&b.0));
     walk.denied_paths.sort();
     walk.excluded_dirs.sort();
@@ -901,6 +935,7 @@ pub fn export_bundle(
         content_omitted,
         denied_paths: walk.denied_paths,
         excluded_dirs: walk.excluded_dirs,
+        excluded_destination,
         skipped_symlinks: walk.skipped_symlinks,
         skipped_non_utf8_paths: walk.skipped_non_utf8_paths,
         bundle_bytes: body.len(),
@@ -2184,6 +2219,7 @@ mod tests {
             &ExportOptions {
                 include_contents,
                 exported_at_ms: Some(42_000),
+                exclude_path: None,
             },
         )
         .unwrap()
@@ -2203,6 +2239,7 @@ mod tests {
             &ExportOptions {
                 include_contents: false,
                 exported_at_ms: Some(42_000),
+                exclude_path: None,
             },
         )
         .unwrap_err();
