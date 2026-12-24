@@ -687,7 +687,7 @@ fn tool_catalog() -> Value {
                     "verification_command": {
                         "type": "string",
                         "default": "cargo check",
-                        "description": "Verification command (default `cargo check`)"
+                        "description": "Verification command (default `cargo check`; a stated empty command refuses)"
                     },
                     "k": {
                         "type": "integer",
@@ -4142,6 +4142,17 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             let r = workspace_root(root, start, name)?;
             let k =
                 usize::try_from(args.get("k").and_then(|v| v.as_u64()).unwrap_or(0)).unwrap_or(1);
+            // ADR-384: a stated empty verification command
+            // refuses by name, the tournament_step shape; it
+            // used to run the empty shell and record a passed
+            // verification node on the fast path.
+            if let Some(stated) = args.get("verification_command") {
+                if stated.as_str().is_none_or(|c| c.trim().is_empty()) {
+                    return Err(
+                        json!({"code": -32602, "message": "`verification_command` must be a non-empty string; omit it for the default `cargo check`"}),
+                    );
+                }
+            }
             let command = args
                 .get("verification_command")
                 .and_then(|v| v.as_str())
@@ -5917,6 +5928,43 @@ mod tests {
             &root,
             "vibe_assembly_session_dag",
             json!({"action": "rollback"}),
+        );
+        assert!(resp.get("error").is_none(), "{resp}");
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_probe_compose_empty_verification_command_refuses() {
+        // ADR-384: propose_probe_compose took a stated empty
+        // verification_command where tournament_step and
+        // diagnose_blocks refuse theirs, ran the empty shell,
+        // and recorded a passed verification node on the fast
+        // path. The stated empty command refuses by name and
+        // records nothing; a real command still verifies.
+        let root = mcp_temp_root("probe-empty-command");
+        for command in ["", "   "] {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_propose_probe_compose",
+                json!({"verification_command": command}),
+            );
+            assert_eq!(resp["error"]["code"], -32602, "{resp}");
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("verification_command")),
+                "{resp}"
+            );
+        }
+        assert!(
+            !root.join(".ai/session.jsonl").exists(),
+            "a refused verification records no session node"
+        );
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_propose_probe_compose",
+            json!({"verification_command": "exit 0"}),
         );
         assert!(resp.get("error").is_none(), "{resp}");
         assert_eq!(resp["result"]["isError"], false, "{resp}");

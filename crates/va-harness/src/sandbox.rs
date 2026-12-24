@@ -116,6 +116,11 @@ pub enum SandboxError {
         source: std::io::Error,
     },
     Io(std::io::Error),
+    /// ADR-384: a stated empty command never runs. An empty
+    /// shell exits 0, so executing it manufactured a passed
+    /// verification at every caller that did not pre-refuse
+    /// its own stated command.
+    EmptyCommand,
 }
 
 impl std::fmt::Display for SandboxError {
@@ -139,6 +144,10 @@ impl std::fmt::Display for SandboxError {
                 cwd.display()
             ),
             SandboxError::Io(e) => write!(f, "io error: {e}"),
+            SandboxError::EmptyCommand => write!(
+                f,
+                "the command is empty; pass a non-empty verification command, an empty command verifies nothing"
+            ),
         }
     }
 }
@@ -208,6 +217,10 @@ impl SandboxExecutor {
         cwd: Option<&Path>,
         timeout: Duration,
     ) -> Result<SandboxResult, SandboxError> {
+        // ADR-384: refuse before any spawn; see EmptyCommand.
+        if command.trim().is_empty() {
+            return Err(SandboxError::EmptyCommand);
+        }
         let work_dir = match cwd {
             Some(d) => self.check_confinement(d)?,
             None => self.config.root.clone(),
@@ -847,6 +860,23 @@ mod tests {
         assert!(res.success);
         assert!(res.stdout.contains("hello"));
         assert!(!res.timed_out);
+    }
+
+    #[test]
+    fn empty_command_refuses_instead_of_passing() {
+        // ADR-384: an empty shell exits 0, so a stated empty
+        // verification command manufactured a passed gate at
+        // every caller that did not pre-refuse it (the MCP
+        // propose_probe_compose shape). The executor refuses
+        // it whole; a real command still runs.
+        let temp = std::env::temp_dir();
+        let sandbox = SandboxExecutor::new(SandboxConfig::default_for(&temp));
+        for command in ["", "   ", "\t\n"] {
+            let err = sandbox.execute(command, None).unwrap_err();
+            assert!(err.to_string().contains("empty"), "{err}");
+        }
+        let res = sandbox.execute("echo hello", None).unwrap();
+        assert!(res.success);
     }
 
     #[test]
