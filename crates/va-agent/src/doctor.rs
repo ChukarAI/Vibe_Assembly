@@ -772,7 +772,7 @@ fn run_doctor_checks_with_assignment(
         Err(e) => checks.push(DoctorCheck::warn(
             "vibe_local_reachable",
             format!("{health} · offer record unreadable: {e}"),
-            "reset it with `vibe-assembly-agent doctor --reset-local-offer` (local routing stays off until then)",
+            "move or remove the named offer record, or reset it with `vibe-assembly-agent doctor --reset-local-offer` (local routing stays off and no offer is made until then)",
         )),
         Ok(record) => {
             match local_offer_decision(local.node.is_some(), record.as_ref()) {

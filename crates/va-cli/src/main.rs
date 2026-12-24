@@ -2148,7 +2148,7 @@ fn run_doctor(
         Some(e) => format!("configuration invalid: {e} (no probe was made)"),
         None => match load_local_offer(root) {
         Err(e) => format!(
-            "{health} — offer record unreadable: {e} (reset with `doctor --reset-local-offer`)"
+            "{health} - offer record unreadable: {e} (move or remove the named file, or reset with `doctor --reset-local-offer`)"
         ),
         Ok(record) => match local_offer_decision(local_node.is_some(), record.as_ref()) {
             LocalOfferDecision::Absent => {

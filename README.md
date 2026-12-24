@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1594 tests in the workspace (1592 passing locally; the 2
+**Current status:** 1597 tests in the workspace (1595 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -701,7 +701,11 @@ by doctor — not a live-ready claim.
   `--decline-local` / `--reset-local-offer` (human + agent CLI, MCP
   `local_offer`) — and the answer persists in `.ai/local_node.json`
   (decline remembered across restarts; only an explicit reset re-offers;
-  no node at all is informational, never an error). Only after accept do
+  no node at all is informational, never an error). A stated answer that
+  cannot bind where it sits (at the workspace root, or under a hyphen,
+  case-variant, or backup name in `.ai/`) refuses by name instead of
+  reading as no answer: no offer is made, no local routing starts, and a
+  save or reset beside it refuses instead of claiming success. Only after accept do
   local/LAN models join the pool, `models`, `run --auto-combo`, and the
   desktop catalogue. `up` still probes both nodes and spawns
   `vibe-local serve` (likewise `vibe-router`) only from the install
@@ -1210,7 +1214,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1594 tests (1592 passing locally; 2 pre-existing sandbox
+Current workspace: **1597 tests (1595 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

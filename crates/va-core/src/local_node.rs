@@ -634,11 +634,110 @@ fn local_offer_path(root: &Path) -> PathBuf {
     root.join(".ai").join(LOCAL_OFFER_FILE)
 }
 
+/// A stated offer answer that cannot bind where it sits
+/// (ADR-424): at the workspace root, or under a hyphen,
+/// case-variant, or backup name inside `.ai/`, in the
+/// flat shapes a cold agent guesses first. Every reader
+/// judged only the canonical path, so a declined answer
+/// stated there read as no answer and the offer was made
+/// again, an accepted answer never routed, and a save or
+/// reset beside it claimed success while the stated
+/// answer still could not bind. Bounded per directory
+/// like the other stated-file scans; a missing or
+/// non-directory `.ai` states nothing inside it, and the
+/// canonical read refusal owns that shape.
+fn misplaced_local_offer_error(root: &Path) -> Option<String> {
+    const LOCAL_OFFER_DIR_MAX_ENTRIES: usize = 8_192;
+    let mut unknown: Vec<String> = Vec::new();
+    for (dir, in_ai) in [(root.to_path_buf(), false), (root.join(".ai"), true)] {
+        if in_ai
+            && !matches!(
+                std::fs::symlink_metadata(&dir),
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+            )
+        {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Some(format!(
+                    "cannot judge stated local-node offer answers in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                ));
+            }
+        };
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > LOCAL_OFFER_DIR_MAX_ENTRIES {
+                return Some(format!(
+                    "{} holds more than {LOCAL_OFFER_DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as local-node offer state",
+                    dir.display()
+                ));
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    return Some(format!(
+                        "cannot judge stated local-node offer answers in {}: {error}; \
+                         fix it or move it aside and retry",
+                        dir.display()
+                    ));
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if in_ai && name == LOCAL_OFFER_FILE {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            let cannot_bind = ["local_node.json", "local-node.json"].iter().any(|stem| {
+                lower == *stem
+                    || lower.starts_with(&format!("{stem}."))
+                    || lower == format!("{stem}~")
+            });
+            if cannot_bind {
+                unknown.push(if in_ai { format!(".ai/{name}") } else { name });
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return None;
+    }
+    unknown.sort();
+    let shown = unknown
+        .iter()
+        .take(8)
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if unknown.len() > 8 {
+        format!(" and {} more", unknown.len() - 8)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "local-node offer answer file(s) that cannot bind {shown}{more}; it lives \
+         in .ai/{LOCAL_OFFER_FILE}; move the stated file there, or remove it"
+    ))
+}
+
 /// Load the persisted offer answer for a workspace. `Ok(None)` when no
 /// answer was ever recorded (the offer may be made). A present but
 /// malformed file is an error: callers fail closed — no offer, no
 /// local routing — and surface the reason instead of guessing.
 pub fn load_local_offer(root: &Path) -> Result<Option<LocalOfferRecord>, String> {
+    // ADR-424: a stated answer that cannot bind where it
+    // sits refuses by name, beside an absent canonical
+    // file and beside a coherent one alike: the stated
+    // consent never binds, and a no-answer verdict would
+    // re-offer a declined node or drop an accepted one.
+    if let Some(error) = misplaced_local_offer_error(root) {
+        return Err(error);
+    }
     // The offer record is a few hundred bytes; a huge file is
     // corrupt, not a record to slurp (ADR-185). ADR-212: the
     // shared bounded reader also refuses a symlinked .ai or
@@ -759,6 +858,12 @@ pub fn serialize_local_offer(record: &LocalOfferRecord) -> String {
 /// when missing: answering the offer in a fresh workspace must not fail
 /// for want of a directory the answer itself belongs in.
 pub fn save_local_offer(root: &Path, record: &LocalOfferRecord) -> Result<(), String> {
+    // ADR-424: never claim an answer was recorded beside
+    // a stated answer that cannot bind; the load would
+    // refuse the workspace the save just certified.
+    if let Some(error) = misplaced_local_offer_error(root) {
+        return Err(error);
+    }
     crate::router::write_ai_text(
         root,
         LOCAL_OFFER_FILE,
@@ -771,6 +876,13 @@ pub fn save_local_offer(root: &Path, record: &LocalOfferRecord) -> Result<(), St
 /// offers again. Resetting when nothing was recorded is a no-op, not
 /// an error — the state the caller asked for already holds.
 pub fn clear_local_offer(root: &Path) -> Result<(), String> {
+    // ADR-424: never claim a reset beside a stated answer
+    // that cannot bind; removing the canonical file alone
+    // leaves the stated answer refusing every load, so
+    // the next detection would not offer again.
+    if let Some(error) = misplaced_local_offer_error(root) {
+        return Err(error);
+    }
     // ADR-212: never delete through a symlinked .ai.
     crate::router::refuse_symlinked_ai_dir(root)?;
     let path = local_offer_path(root);
@@ -1241,6 +1353,73 @@ mod tests {
         std::fs::write(dir.join(".ai").join(LOCAL_OFFER_FILE), "not json").unwrap();
         assert!(load_local_offer(&dir).is_err());
         assert!(accepted_local_node(&dir, 50).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn misplaced_local_offer_answer_refuses_instead_of_no_answer() {
+        // ADR-424: a stated offer answer outside the
+        // canonical path used to read as no answer, so a
+        // declined node was offered again and an accepted
+        // one never routed, even beside a coherent
+        // canonical answer read as the whole, and a save
+        // or reset beside it claimed success while the
+        // stated answer still could not bind.
+        let dir = std::env::temp_dir().join(format!(
+            "va-local-offer-misplaced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let declined =
+            LocalOfferRecord::for_node(LocalOfferState::Declined, &node(&["qwen3-1.7b"], Some(3)));
+        save_local_offer(&dir, &declined).unwrap();
+        std::fs::write(dir.join(".ai").join("notes.txt"), "stray").unwrap();
+        assert_eq!(load_local_offer(&dir).unwrap(), Some(declined.clone()));
+        for stated in [
+            "local_node.json",
+            ".ai/local-node.json",
+            ".ai/Local_Node.JSON",
+            ".ai/local_node.json.bak",
+        ] {
+            std::fs::write(
+                dir.join(stated),
+                r#"{"version":1,"state":"accepted","host":"127.0.0.1","port":20129}"#,
+            )
+            .unwrap();
+            let error = load_local_offer(&dir).unwrap_err();
+            assert!(
+                error.contains(&format!("`{stated}`")),
+                "{stated} -> {error}"
+            );
+            assert!(accepted_local_node(&dir, 50).is_none(), "{stated}");
+            // A save or reset beside the stated answer
+            // refuses instead of claiming success, and the
+            // canonical answer survives both attempts.
+            assert!(save_local_offer(&dir, &declined).is_err(), "{stated}");
+            assert!(clear_local_offer(&dir).is_err(), "{stated}");
+            assert!(dir.join(".ai").join(LOCAL_OFFER_FILE).exists(), "{stated}");
+            std::fs::remove_file(dir.join(stated)).unwrap();
+        }
+        assert_eq!(load_local_offer(&dir).unwrap(), Some(declined));
+        // Beside no canonical answer, the stated copy is
+        // named instead of a no-answer verdict that would
+        // re-offer a declined node.
+        std::fs::rename(
+            dir.join(".ai").join(LOCAL_OFFER_FILE),
+            dir.join("local_node.json"),
+        )
+        .unwrap();
+        let error = load_local_offer(&dir).unwrap_err();
+        assert!(error.contains("`local_node.json`"), "{error}");
+        std::fs::remove_file(dir.join("local_node.json")).unwrap();
+        // A folder wearing a misplaced name states an
+        // answer too.
+        std::fs::create_dir(dir.join(".ai").join("local-node.json")).unwrap();
+        let error = load_local_offer(&dir).unwrap_err();
+        assert!(error.contains("`.ai/local-node.json`"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
