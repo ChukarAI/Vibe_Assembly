@@ -33,8 +33,8 @@ use crate::agent_run::{
     AgentRunPreview, AgentRunRequest,
 };
 use crate::agent_runs::{
-    acquire_plan_lock, append_event, now_ms, read_registry_file, refuse_symlinked_registry_dirs,
-    runs_dir, RegistryReadError, RUN_RECORD_MAX_BYTES,
+    acquire_plan_lock, append_event, misplaced_plan_files, now_ms, read_registry_file,
+    refuse_symlinked_registry_dirs, runs_dir, RegistryReadError, RUN_RECORD_MAX_BYTES,
 };
 use crate::session::Session;
 
@@ -598,6 +598,35 @@ fn save_plan(root: &Path, plan: &PlanRecord) -> Result<(), AgentError> {
     })
 }
 
+/// Stated copies of one plan that cannot bind where they
+/// sit (ADR-420): the persisted shape at the workspace
+/// root or directly in `.ai/`, and a backup or case-variant
+/// name directly in the registry beside the canonical
+/// file. Sorted, as paths relative to the workspace root.
+fn misplaced_plan_copies(root: &Path, plan_id: &str) -> Vec<String> {
+    let canonical = format!("{plan_id}.plan.json");
+    let mut copies: Vec<String> = misplaced_plan_files(root)
+        .into_iter()
+        .filter(|stated| {
+            stated
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.to_ascii_lowercase().starts_with(&canonical))
+        })
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(runs_dir(root)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != canonical && name.to_ascii_lowercase().starts_with(&canonical) {
+                copies.push(format!(".ai/agent_runs/{name}"));
+            }
+        }
+    }
+    copies.sort();
+    copies.dedup();
+    copies
+}
+
 /// Load a plan by id. The id is validated as a file stem: anything
 /// containing a path separator is rejected rather than read.
 pub fn load_plan(root: &Path, plan_id: &str) -> Result<PlanRecord, AgentError> {
@@ -606,6 +635,27 @@ pub fn load_plan(root: &Path, plan_id: &str) -> Result<PlanRecord, AgentError> {
             "plan_not_found",
             format!("no plan `{plan_id}`"),
             "pass the plan id from `agent plan-create` (plan-<hex>)",
+        ));
+    }
+    // ADR-420: a stated copy of this plan that cannot bind
+    // where it sits refuses by name, beside an absent
+    // canonical file and beside a coherent one alike: the
+    // stated plan never binds, and a bare no-plan or
+    // canonical-only verdict would drop it without a word.
+    let copies = misplaced_plan_copies(root, plan_id);
+    if !copies.is_empty() {
+        let shown = copies
+            .iter()
+            .map(|stated| format!("`{stated}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(AgentError::new(
+            "plan_misplaced",
+            format!(
+                "plan file(s) that cannot bind {shown}; a persisted plan lives \
+                 in .ai/agent_runs/{plan_id}.plan.json"
+            ),
+            "move the stated plan file there, or remove it, then retry",
         ));
     }
     // ADR-211: bounded regular-file read like run records; a
@@ -1530,6 +1580,66 @@ mod tests {
         let loaded = load_plan(&root, &plan.plan_id).unwrap();
         assert_eq!(loaded.steps.len(), 2);
         assert_eq!(loaded.status, PlanStatus::Pending);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn misplaced_plan_file_refuses_instead_of_no_plan() {
+        // ADR-420: a stated persisted plan outside the run
+        // registry, or under a backup or case-variant name
+        // inside it, used to read as no plan beside an absent
+        // canonical file and as nothing beside a coherent
+        // one, so plan-status reported no plan and the runs
+        // list an empty registry while the stated plan never
+        // bound. A plan input file states no persisted plan
+        // and stays unjudged.
+        let root = temp_root();
+        let steps = parse_plan_steps(vec![step("code", "one")]).unwrap();
+        let plan = create_plan(&root, steps).unwrap();
+        let canonical = plan_path(&root, &plan.plan_id);
+        std::fs::write(root.join("plan.json"), "{\"steps\":[]}").unwrap();
+        std::fs::write(root.join("my.plan.json"), "{}").unwrap();
+        assert!(load_plan(&root, &plan.plan_id).is_ok());
+        for stated in [
+            format!("{}.plan.json", plan.plan_id),
+            format!(".ai/{}.plan.json", plan.plan_id),
+            format!(".ai/agent_runs/{}.plan.json.bak", plan.plan_id),
+            format!(".ai/agent_runs/{}.PLAN.JSON", plan.plan_id.to_uppercase()),
+        ] {
+            std::fs::copy(&canonical, root.join(&stated)).unwrap();
+            let error = load_plan(&root, &plan.plan_id).unwrap_err();
+            assert_eq!(error.code, "plan_misplaced", "{stated}");
+            assert!(
+                error.message.contains(&format!("`{stated}`")),
+                "{stated} -> {}",
+                error.message
+            );
+            let scan = crate::agent_runs::scan_run_records(&root);
+            assert!(
+                scan.unreadable
+                    .iter()
+                    .any(|record| { record.message.contains(stated.rsplit('/').next().unwrap()) }),
+                "{stated} -> {:?}",
+                scan.unreadable
+            );
+            std::fs::remove_file(root.join(&stated)).unwrap();
+        }
+        // Beside no canonical plan, the stated copy is named
+        // instead of a bare no-plan verdict.
+        std::fs::rename(
+            &canonical,
+            root.join(format!(".ai/{}.plan.json", plan.plan_id)),
+        )
+        .unwrap();
+        let error = load_plan(&root, &plan.plan_id).unwrap_err();
+        assert_eq!(error.code, "plan_misplaced");
+        assert!(
+            error
+                .message
+                .contains(&format!("`.ai/{}.plan.json`", plan.plan_id)),
+            "{}",
+            error.message
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

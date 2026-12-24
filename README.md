@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1585 tests in the workspace (1583 passing locally; the 2
+**Current status:** 1586 tests in the workspace (1584 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -971,7 +971,10 @@ caller can adapt between steps. A plan is validated fail-closed (unknown
 role, empty task, unknown mode, duplicate step id, empty or >50-step plan,
 unknown JSON fields — all rejected with structured errors) and persisted in
 the run registry (`.ai/agent_runs/<plan-id>.plan.json`), so it survives
-across calls:
+across calls. A persisted plan stated at the workspace root, directly
+in `.ai/`, or under a backup or case-variant name in the registry
+cannot bind where it sits: plan commands refuse naming the stated
+file and the runs list states it, never a bare no-plan verdict:
 
 ```bash
 vibe-assembly-agent plan-create --file plan.json --json   # {"steps": [{"role": "code", "task": "..."}]}
@@ -1146,7 +1149,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1585 tests (1583 passing locally; 2 pre-existing sandbox
+Current workspace: **1586 tests (1584 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

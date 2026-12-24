@@ -1545,6 +1545,86 @@ pub fn misplaced_run_registry_files(root: &Path) -> Vec<String> {
     misplaced
 }
 
+/// Stated persisted plan files outside the run registry
+/// that cannot bind where they sit (ADR-420), as paths
+/// relative to the workspace root, sorted. A plan lives
+/// directly in `.ai/agent_runs/` as `<plan-id>.plan.json`;
+/// the same stated shape at the workspace root or directly
+/// in `.ai/`, under a backup name too, states a plan no
+/// loader binds: plan-status reported no plan beside an
+/// absent canonical file and nothing beside a coherent
+/// one, and the runs list read as an empty registry. Only
+/// the generated `plan-` id shape states a persisted plan;
+/// a plan input file (`plan.json`, `my.plan.json`) states
+/// steps to create from and stays unjudged. The scan
+/// covers the two flat shapes only, bounded per directory;
+/// a missing directory states nothing, and a `.ai` wearing
+/// a plain-file or symlink shape keeps the registry
+/// refusal that owns it.
+pub fn misplaced_plan_files(root: &Path) -> Vec<String> {
+    const PLAN_FILE_DIR_MAX_ENTRIES: usize = 8_192;
+    fn cannot_bind(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let Some(stem) = lower
+            .strip_suffix(".plan.json")
+            .or_else(|| lower.split_once(".plan.json.").map(|(stem, _)| stem))
+            .or_else(|| lower.strip_suffix(".plan.json~"))
+        else {
+            return false;
+        };
+        stem.starts_with("plan-") && valid_run_id(stem)
+    }
+    let mut misplaced: Vec<String> = Vec::new();
+    for (dir, in_ai) in [(root.to_path_buf(), false), (root.join(".ai"), true)] {
+        if in_ai {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                _ => continue,
+            }
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if !in_ai && error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                misplaced.push(format!(
+                    "(cannot judge stated plan files in {}: {error})",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > PLAN_FILE_DIR_MAX_ENTRIES {
+                misplaced.push(format!(
+                    "({} holds more than {PLAN_FILE_DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as plan state)",
+                    dir.display()
+                ));
+                break;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    misplaced.push(format!(
+                        "(cannot judge stated plan files in {}: {error})",
+                        dir.display()
+                    ));
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if cannot_bind(&name) {
+                misplaced.push(if in_ai { format!(".ai/{name}") } else { name });
+            }
+        }
+    }
+    misplaced.sort();
+    misplaced.dedup();
+    misplaced
+}
+
 /// One registry scan (ADR-391, ADR-395): the readable
 /// records, the listed records the loader refused, and the
 /// registry-level refusal when the directory itself cannot
@@ -1593,6 +1673,21 @@ pub fn scan_run_records(root: &Path) -> RunRegistryScan {
             ),
             run_id: rel,
             code: "run_record_misplaced".to_string(),
+        });
+    }
+    // ADR-420: a stated persisted plan outside the
+    // registry rides the same unreadable shape, so the
+    // runs list states it instead of reading as an empty
+    // registry beside a plan no loader binds.
+    for stated in misplaced_plan_files(root) {
+        scan.unreadable.push(UnreadableRunRecord {
+            message: format!(
+                "plan file `{stated}` cannot bind: a persisted plan lives \
+                 directly in .ai/agent_runs/ as `<plan-id>.plan.json`; \
+                 move it there, or remove it"
+            ),
+            run_id: stated,
+            code: "plan_misplaced".to_string(),
         });
     }
     scan.unreadable
