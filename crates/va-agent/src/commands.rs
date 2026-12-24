@@ -1694,7 +1694,9 @@ pub enum AgentCommand {
         /// Only the last N events
         #[arg(long)]
         tail: Option<usize>,
-        /// Emit machine-readable JSON
+        /// Emit machine-readable JSON (a bare event array,
+        /// or an object stating malformed_lines_skipped
+        /// when the log held malformed lines)
         #[arg(long)]
         json: bool,
     },
@@ -3232,10 +3234,28 @@ pub fn run_agent(
                 None => events,
             };
             if *json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&events).unwrap_or_default()
-                );
+                // ADR-390: a clean log keeps the bare event
+                // array; a log with malformed lines states
+                // the omission in the document itself, with
+                // the same field name the MCP logs result
+                // carries, so a JSON caller never reads a
+                // truncated log as a complete one.
+                if skipped > 0 {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "run_id": run_id,
+                            "events": events,
+                            "malformed_lines_skipped": skipped,
+                        }))
+                        .unwrap_or_default()
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&events).unwrap_or_default()
+                    );
+                }
             } else {
                 for event in &events {
                     println!("{}", event.to_json_line());

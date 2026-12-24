@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1551 tests in the workspace (1549 passing locally; the 2
+**Current status:** 1552 tests in the workspace (1550 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -871,7 +871,7 @@ vibe-assembly-agent run --task "Add a health endpoint." --mode code --stream-jso
 vibe-assembly-agent run --file task.md --mode chat --offline-mock --json
 vibe-assembly-agent runs                       # list known runs (+ locked_by: the run holding the workspace lock, if any)
 vibe-assembly-agent status run-9f2c41ab77     # state, step, cost, elapsed, models
-vibe-assembly-agent logs run-9f2c41ab77        # the run's event log
+vibe-assembly-agent logs run-9f2c41ab77        # the run's event log (--json states malformed_lines_skipped when the log held malformed lines)
 vibe-assembly-agent resume run-9f2c41ab77      # continue an interrupted/cancelled/failed run
 vibe-assembly-agent cancel run-9f2c41ab77      # stop a running run
 vibe-assembly-agent runs summary run-9f2c41ab77  # compact digest: what happened, what failed, what is left open
@@ -1121,7 +1121,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1551 tests (1549 passing locally; 2 pre-existing sandbox
+Current workspace: **1552 tests (1550 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

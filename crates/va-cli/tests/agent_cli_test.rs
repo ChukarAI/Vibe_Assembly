@@ -526,3 +526,77 @@ fn agent_offline_mock_refuses_stated_router_credentials() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn agent_logs_json_states_malformed_lines_skipped() {
+    // ADR-390: a corrupted event log read as a complete one
+    // under --json. The human shape stated the skipped
+    // count on stderr and the MCP logs result carries
+    // malformed_lines_skipped, but the CLI JSON array had
+    // nowhere to state it, so an outer agent auditing a run
+    // could not tell a truncated log from a whole one.
+    let (base, root) = fresh_workspace("logs-malformed");
+    let (ok, out, err) = run_cli(
+        &root,
+        &[
+            "agent",
+            "run",
+            "--task",
+            "hello",
+            "--mode",
+            "chat",
+            "--offline-mock",
+            "--json",
+        ],
+    );
+    assert!(ok, "agent run failed: {out} {err}");
+    let run_id = json_of(&out)["run_id"]
+        .as_str()
+        .expect("run_id in run result")
+        .to_string();
+    // Clean log: the bare event array, unchanged.
+    let (ok, out, err) = run_cli(&root, &["agent", "logs", &run_id, "--json"]);
+    assert!(ok, "clean logs failed: {out} {err}");
+    let clean = json_of(&out);
+    let clean_events = clean.as_array().expect("clean logs stay a bare array");
+    assert!(!clean_events.is_empty(), "clean log has events: {out}");
+    let clean_len = clean_events.len();
+    // Corrupt the log with two malformed lines.
+    let events_path = root
+        .join(".ai")
+        .join("agent_runs")
+        .join(format!("{run_id}.events.jsonl"));
+    let mut text = std::fs::read_to_string(&events_path).unwrap();
+    text.push_str("not json at all\n{\"truncated\":\n");
+    std::fs::write(&events_path, text).unwrap();
+    // JSON now states the omission beside the same events.
+    let (ok, out, err) = run_cli(&root, &["agent", "logs", &run_id, "--json"]);
+    assert!(ok, "corrupted logs failed: {out} {err}");
+    let doc = json_of(&out);
+    assert_eq!(doc["run_id"], run_id, "{out}");
+    assert_eq!(doc["malformed_lines_skipped"], 2, "{out}");
+    assert_eq!(
+        doc["events"].as_array().map(|events| events.len()),
+        Some(clean_len),
+        "{out}"
+    );
+    // A stated tail still binds, and the skipped count
+    // still rides beside the truncated event list.
+    let (ok, out, err) = run_cli(&root, &["agent", "logs", &run_id, "--tail", "1", "--json"]);
+    assert!(ok, "tailed logs failed: {out} {err}");
+    let doc = json_of(&out);
+    assert_eq!(doc["malformed_lines_skipped"], 2, "{out}");
+    assert_eq!(
+        doc["events"].as_array().map(|events| events.len()),
+        Some(1),
+        "{out}"
+    );
+    // The human shape keeps its stderr note.
+    let (ok, _out, err) = run_cli(&root, &["agent", "logs", &run_id]);
+    assert!(ok, "human logs failed: {err}");
+    assert!(
+        err.contains("(2 malformed log line(s) skipped)"),
+        "human logs note: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
