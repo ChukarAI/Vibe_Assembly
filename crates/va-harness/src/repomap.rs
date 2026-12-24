@@ -1443,6 +1443,7 @@ impl EdgeConfidence {
 
 /// One dependency edge between symbols/files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepoEdge {
     pub from_file: PathBuf,
     pub from_symbol: Option<String>,
@@ -4502,12 +4503,54 @@ pub fn graph_cache_path(root: &Path) -> PathBuf {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GraphCache {
     pub fingerprint: u64,
     pub edges: Vec<RepoEdge>,
 }
 
-pub fn load_graph_cache(root: &Path, fingerprint: u64) -> Option<Vec<RepoEdge>> {
+/// ADR-389: whether one cached edge is a shape the SCIP
+/// producer (`parse_scip_edges`) could have written against
+/// this scan. The fingerprint is not a signature: `graph
+/// --json` prints it, so a stranger checkout can plant a
+/// cache that matches it. Coherence is the boundary a
+/// planted cache cannot cross without also matching the
+/// scan it claims to resolve.
+fn cached_edge_is_coherent(edge: &RepoEdge, map: &RepoMap) -> bool {
+    if edge.kind != EdgeKind::Call
+        || edge.confidence != EdgeConfidence::Resolved
+        || edge.candidates != 1
+    {
+        return false;
+    }
+    let Some(to_file) = &edge.to_file else {
+        return false;
+    };
+    if to_file == &edge.from_file {
+        return false;
+    }
+    let Some(from_entry) = map.files.get(&edge.from_file) else {
+        return false;
+    };
+    let Some(to_entry) = map.files.get(to_file) else {
+        return false;
+    };
+    if let Some(caller) = &edge.from_symbol {
+        let caller_is_function = from_entry.symbols.iter().any(|symbol| {
+            symbol.name == *caller
+                && matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
+        });
+        if !caller_is_function {
+            return false;
+        }
+    }
+    to_entry
+        .symbols
+        .iter()
+        .any(|symbol| symbol.name == edge.to_symbol)
+}
+
+pub fn load_graph_cache(root: &Path, fingerprint: u64, map: &RepoMap) -> Option<Vec<RepoEdge>> {
     // ADR-184/211: the cache lives in the workspace, so a
     // hostile repo can plant a huge or symlinked one (or a
     // symlinked registry holding it); the shared bounded
@@ -4521,11 +4564,26 @@ pub fn load_graph_cache(root: &Path, fingerprint: u64) -> Option<Vec<RepoEdge>> 
     if crate::envelope::has_duplicate_keys(&text) {
         return None;
     }
-    if cache.fingerprint == fingerprint && cache.edges.len() <= 200_000 {
-        Some(cache.edges)
-    } else {
-        None
+    if cache.fingerprint != fingerprint || cache.edges.len() > 200_000 {
+        return None;
     }
+    // ADR-389: every edge must cohere with the scan, and
+    // the producer deduplication key (source file, caller,
+    // target name) must be unique. One incoherent edge
+    // poisons the whole cache: the caller falls back to a
+    // fresh rust-analyzer attempt or text edges, never a
+    // partial serve.
+    let mut seen: HashSet<(&PathBuf, &Option<String>, &str)> = HashSet::new();
+    for edge in &cache.edges {
+        if !cached_edge_is_coherent(edge, map) {
+            return None;
+        }
+        let key = (&edge.from_file, &edge.from_symbol, edge.to_symbol.as_str());
+        if !seen.insert(key) {
+            return None;
+        }
+    }
+    Some(cache.edges)
 }
 
 pub fn store_graph_cache(root: &Path, fingerprint: u64, edges: &[RepoEdge]) {
@@ -4992,18 +5050,266 @@ mod edge_tests {
         let root = std::env::temp_dir().join(format!("va-graph-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        let map = fixture_map();
         let edges = vec![RepoEdge {
-            from_file: PathBuf::from("src/a.rs"),
+            from_file: PathBuf::from("src/lib.rs"),
             from_symbol: Some("run".to_string()),
-            to_file: Some(PathBuf::from("src/b.rs")),
+            to_file: Some(PathBuf::from("src/alpha.rs")),
             to_symbol: "parse".to_string(),
             kind: EdgeKind::Call,
             confidence: EdgeConfidence::Resolved,
             candidates: 1,
         }];
         store_graph_cache(&root, 42, &edges);
-        assert_eq!(load_graph_cache(&root, 42), Some(edges));
-        assert_eq!(load_graph_cache(&root, 43), None);
+        assert_eq!(load_graph_cache(&root, 42, &map), Some(edges));
+        assert_eq!(load_graph_cache(&root, 43, &map), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn graph_cache_incoherent_edges_are_a_miss_not_resolved_edges() {
+        // ADR-389: the cache lives in the workspace, so a
+        // stranger checkout can plant one whose fingerprint
+        // matches (the fingerprint is printed by `graph
+        // --json`). Only edges the SCIP producer could have
+        // written against this scan may ride back as
+        // Resolved; anything else is a whole-cache miss.
+        let root = std::env::temp_dir().join(format!(
+            "va-graph-cache-coherence-{}-{}",
+            std::process::id(),
+            crate::agent_runs::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".ai").join("agent_runs")).unwrap();
+        let map = fixture_map();
+        let path = graph_cache_path(&root);
+        let edge = |from_file: &str,
+                    from_symbol: &str,
+                    to_file: &str,
+                    to_symbol: &str,
+                    kind: &str,
+                    confidence: &str,
+                    candidates: usize| {
+            format!(
+                r#"{{"from_file":"{from_file}","from_symbol":{from_symbol},"to_file":{to_file},"to_symbol":"{to_symbol}","kind":"{kind}","confidence":"{confidence}","candidates":{candidates}}}"#
+            )
+        };
+        let coherent = edge(
+            "src/lib.rs",
+            r#""run""#,
+            r#""src/alpha.rs""#,
+            "parse",
+            "call",
+            "resolved",
+            1,
+        );
+        let write = |edges: &str| {
+            std::fs::write(&path, format!(r#"{{"fingerprint":42,"edges":[{edges}]}}"#)).unwrap();
+        };
+        // Survivors: a coherent edge, a caller-less coherent
+        // edge, and the empty cache.
+        write(&coherent);
+        assert_eq!(load_graph_cache(&root, 42, &map).map(|e| e.len()), Some(1));
+        write(&edge(
+            "src/lib.rs",
+            "null",
+            r#""src/alpha.rs""#,
+            "parse",
+            "call",
+            "resolved",
+            1,
+        ));
+        assert_eq!(load_graph_cache(&root, 42, &map).map(|e| e.len()), Some(1));
+        write("");
+        assert_eq!(load_graph_cache(&root, 42, &map).map(|e| e.len()), Some(0));
+        let incoherent = [
+            // No target file, yet Resolved.
+            edge(
+                "src/lib.rs",
+                r#""run""#,
+                "null",
+                "parse",
+                "call",
+                "resolved",
+                1,
+            ),
+            // Confidence the SCIP producer never writes.
+            edge(
+                "src/lib.rs",
+                r#""run""#,
+                r#""src/alpha.rs""#,
+                "parse",
+                "call",
+                "exact",
+                1,
+            ),
+            edge(
+                "src/lib.rs",
+                r#""run""#,
+                r#""src/alpha.rs""#,
+                "parse",
+                "call",
+                "ambiguous",
+                1,
+            ),
+            // Kind the SCIP producer never writes.
+            edge(
+                "src/lib.rs",
+                r#""run""#,
+                r#""src/alpha.rs""#,
+                "parse",
+                "import",
+                "resolved",
+                1,
+            ),
+            // Candidate count the producer never writes.
+            edge(
+                "src/lib.rs",
+                r#""run""#,
+                r#""src/alpha.rs""#,
+                "parse",
+                "call",
+                "resolved",
+                0,
+            ),
+            edge(
+                "src/lib.rs",
+                r#""run""#,
+                r#""src/alpha.rs""#,
+                "parse",
+                "call",
+                "resolved",
+                2,
+            ),
+            // Files outside the scan, absolute, or escaping.
+            edge(
+                "src/nope.rs",
+                r#""run""#,
+                r#""src/alpha.rs""#,
+                "parse",
+                "call",
+                "resolved",
+                1,
+            ),
+            edge(
+                "src/lib.rs",
+                r#""run""#,
+                r#""src/nope.rs""#,
+                "parse",
+                "call",
+                "resolved",
+                1,
+            ),
+            edge(
+                "/etc/passwd",
+                r#""run""#,
+                r#""src/alpha.rs""#,
+                "parse",
+                "call",
+                "resolved",
+                1,
+            ),
+            edge(
+                "src/lib.rs",
+                r#""run""#,
+                r#""../alpha.rs""#,
+                "parse",
+                "call",
+                "resolved",
+                1,
+            ),
+            // Self edge: the producer drops same-file edges.
+            edge(
+                "src/lib.rs",
+                r#""run""#,
+                r#""src/lib.rs""#,
+                "unique_helper",
+                "call",
+                "resolved",
+                1,
+            ),
+            // Target symbol not defined in the target file.
+            edge(
+                "src/lib.rs",
+                r#""run""#,
+                r#""src/alpha.rs""#,
+                "nope",
+                "call",
+                "resolved",
+                1,
+            ),
+            edge(
+                "src/lib.rs",
+                r#""run""#,
+                r#""src/beta.rs""#,
+                "parse",
+                "call",
+                "resolved",
+                1,
+            ),
+            // Caller not a function or method in the source file.
+            edge(
+                "src/lib.rs",
+                r#""nope""#,
+                r#""src/alpha.rs""#,
+                "parse",
+                "call",
+                "resolved",
+                1,
+            ),
+            edge(
+                "src/beta.rs",
+                r#""Widget""#,
+                r#""src/alpha.rs""#,
+                "parse",
+                "call",
+                "resolved",
+                1,
+            ),
+        ];
+        for bad in &incoherent {
+            write(bad);
+            assert_eq!(load_graph_cache(&root, 42, &map), None, "incoherent: {bad}");
+            // One incoherent edge poisons the whole cache,
+            // never a partial serve beside a coherent edge.
+            write(&format!("{coherent},{bad}"));
+            assert_eq!(load_graph_cache(&root, 42, &map), None, "mixed: {bad}");
+        }
+        // Duplicates the producer deduplicates away, including
+        // one caller and name claimed for two target files.
+        write(&format!("{coherent},{coherent}"));
+        assert_eq!(load_graph_cache(&root, 42, &map), None);
+        let shared_alpha = edge(
+            "src/lib.rs",
+            r#""run""#,
+            r#""src/alpha.rs""#,
+            "shared",
+            "call",
+            "resolved",
+            1,
+        );
+        let shared_beta = edge(
+            "src/lib.rs",
+            r#""run""#,
+            r#""src/beta.rs""#,
+            "shared",
+            "call",
+            "resolved",
+            1,
+        );
+        write(&format!("{shared_alpha},{shared_beta}"));
+        assert_eq!(load_graph_cache(&root, 42, &map), None);
+        // Unknown fields at either level are not the shape
+        // the writer writes.
+        std::fs::write(
+            &path,
+            format!(r#"{{"fingerprint":42,"edges":[{coherent}],"note":1}}"#),
+        )
+        .unwrap();
+        assert_eq!(load_graph_cache(&root, 42, &map), None);
+        let noted = coherent.replace(r#""candidates":1}"#, r#""candidates":1,"note":1}"#);
+        write(&noted);
+        assert_eq!(load_graph_cache(&root, 42, &map), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

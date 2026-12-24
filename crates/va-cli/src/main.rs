@@ -3972,7 +3972,7 @@ fn run_graph(
                     "graph: rust-analyzer disabled by {RUST_ANALYZER_TIMEOUT_ENV}=0; text edges shown"
                 );
             }
-        } else if let Some(cached) = load_graph_cache(root, fingerprint) {
+        } else if let Some(cached) = load_graph_cache(root, fingerprint, &repomap) {
             eprintln!(
                 "graph: {} resolved edges from fingerprint cache",
                 cached.len()

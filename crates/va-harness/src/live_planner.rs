@@ -2423,7 +2423,7 @@ impl LiveRouterPlanner {
                 },
                 session,
             );
-        } else if let Some(cached) = load_graph_cache(&self.config.repo_root, fingerprint) {
+        } else if let Some(cached) = load_graph_cache(&self.config.repo_root, fingerprint, map) {
             let count = cached.len();
             self.resolved_edges = cached;
             self.emit(

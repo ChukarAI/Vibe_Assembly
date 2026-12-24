@@ -3149,15 +3149,26 @@ mod tests {
             r#"{"fingerprint":7,"fingerprint":7,"edges":[]}"#,
         )
         .unwrap();
-        assert!(crate::repomap::load_graph_cache(&root, 7).is_none());
+        assert!(
+            crate::repomap::load_graph_cache(&root, 7, &crate::repomap::RepoMap::new(&root))
+                .is_none()
+        );
         std::fs::write(
             &graph_path,
             r#"{"fingerprint":7,"edges":[],"note":1,"note":2}"#,
         )
         .unwrap();
-        assert!(crate::repomap::load_graph_cache(&root, 7).is_none());
+        assert!(
+            crate::repomap::load_graph_cache(&root, 7, &crate::repomap::RepoMap::new(&root))
+                .is_none()
+        );
         std::fs::write(&graph_path, r#"{"fingerprint":7,"edges":[]}"#).unwrap();
-        assert_eq!(crate::repomap::load_graph_cache(&root, 7).unwrap().len(), 0);
+        assert_eq!(
+            crate::repomap::load_graph_cache(&root, 7, &crate::repomap::RepoMap::new(&root))
+                .unwrap()
+                .len(),
+            0
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
