@@ -727,16 +727,114 @@ impl ExperienceStore {
         }
     }
 
+    /// Refuse a stated experience file that cannot bind
+    /// where it sits (ADR-416): lessons stated at the
+    /// workspace root, or under a case-variant, long, or
+    /// backup markdown name inside `.ai/`, in the shapes a
+    /// cold agent guesses first. The checked load judged
+    /// only the canonical path, so those lessons reported
+    /// zero or partial as a clean store beside a pristine
+    /// base, even beside a coherent canonical store whose
+    /// lessons then read as the whole. The scan covers
+    /// the two flat shapes only, bounded per directory
+    /// like the overlay root scan; a nested document and
+    /// an unrelated stray state no lessons. A missing
+    /// directory states nothing, and a `.ai` wearing a
+    /// plain-file or symlink shape keeps the canonical
+    /// read refusal that owns it.
+    fn refuse_misplaced_experience_files(root: &Path) -> Result<(), String> {
+        const EXPERIENCE_DIR_MAX_ENTRIES: usize = 8_192;
+        fn cannot_bind(name: &str, in_ai: bool) -> bool {
+            if in_ai && name == "EXPERIENCE.md" {
+                return false;
+            }
+            let lower = name.to_ascii_lowercase();
+            lower == "experience.md"
+                || lower == "experience.markdown"
+                || lower.starts_with("experience.md.")
+                || lower.starts_with("experience.markdown.")
+                || lower == "experience.md~"
+                || lower == "experience.markdown~"
+        }
+        let mut unknown: Vec<String> = Vec::new();
+        for (dir, in_ai) in [(root.to_path_buf(), false), (root.join(".ai"), true)] {
+            if in_ai {
+                match std::fs::symlink_metadata(&dir) {
+                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                    _ => continue,
+                }
+            }
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if !in_ai && error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "cannot judge stated experience files in {}: {error}; \
+                         fix it or move it aside and retry",
+                        dir.display()
+                    ));
+                }
+            };
+            let mut scanned = 0usize;
+            for entry in entries {
+                scanned += 1;
+                if scanned > EXPERIENCE_DIR_MAX_ENTRIES {
+                    return Err(format!(
+                        "{} holds more than {EXPERIENCE_DIR_MAX_ENTRIES} entries; \
+                         refusing to judge it as experience state",
+                        dir.display()
+                    ));
+                }
+                let entry = entry.map_err(|error| {
+                    format!(
+                        "cannot judge stated experience files in {}: {error}; \
+                         fix it or move it aside and retry",
+                        dir.display()
+                    )
+                })?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if cannot_bind(&name, in_ai) {
+                    unknown.push(if in_ai { format!(".ai/{name}") } else { name });
+                }
+            }
+        }
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        unknown.sort();
+        let shown = unknown
+            .iter()
+            .take(8)
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if unknown.len() > 8 {
+            format!(" and {} more", unknown.len() - 8)
+        } else {
+            String::new()
+        };
+        Err(format!(
+            "experience file(s) that cannot bind {shown}{more}; durable lessons \
+             live in .ai/EXPERIENCE.md; move the stated file there, or remove \
+             it, nothing was loaded"
+        ))
+    }
+
     /// Checked load for the audit surfaces (ADR-396):
     /// `harness inspect` and the MCP experience query. The
     /// lenient `load` above is for prompt history, which
     /// must not break the run it informs, but an audit
     /// answer of zero or partial lessons beside a file
-    /// that could not be read, or an entry parse dropped
-    /// as incoherent, reads as a clean store. A missing
-    /// file is still an empty store; anything present
-    /// that cannot be read whole refuses naming the file.
+    /// that could not be read, an entry parse dropped
+    /// as incoherent, or a stated experience file that
+    /// cannot bind where it sits (ADR-416) reads as a
+    /// clean store. A missing file is still an empty
+    /// store; anything present that cannot be read whole
+    /// refuses naming the file.
     pub fn load_checked(root: &Path) -> Result<Self, String> {
+        Self::refuse_misplaced_experience_files(root)?;
         let raw = va_core::router::read_ai_text(
             root,
             "EXPERIENCE.md",
@@ -2148,6 +2246,74 @@ mod tests {
         std::fs::create_dir_all(ExperienceStore::path_for(&root)).unwrap();
         let error = ExperienceStore::load_checked(&root).unwrap_err();
         assert!(error.contains("EXPERIENCE.md"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checked_experience_load_refuses_misplaced_lessons() {
+        // ADR-416: the checked load judged only the one
+        // canonical path, so lessons stated where a cold
+        // agent guesses first (the workspace root, or a
+        // case-variant name inside .ai) reported zero
+        // lessons as a clean store on every audit surface,
+        // beside a pristine base. A stated experience file
+        // that cannot bind where it sits refuses naming it,
+        // even beside a coherent canonical store; the
+        // lenient prompt-history load stays lenient.
+        let root = temp_root("experience-misplaced");
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        let honest = "# EXPERIENCE\n\n### 2026-12-22 - rust / workspace\n\
+            - **Signature:** `sig`\n- **Candidate:** invariant\n\
+            - **Lesson:** clone before moving\n- **Rationale:** evidence won\n";
+        // Survivors: no stated file, then the canonical
+        // store beside unrelated strays, bind as before.
+        assert!(ExperienceStore::load_checked(&root)
+            .unwrap()
+            .entries()
+            .is_empty());
+        std::fs::write(ExperienceStore::path_for(&root), honest).unwrap();
+        std::fs::write(root.join("notes.md"), "notes\n").unwrap();
+        std::fs::write(root.join(".ai/current_state.md"), "state\n").unwrap();
+        std::fs::write(root.join("EXPERIENCE.txt"), "not markdown lessons\n").unwrap();
+        assert_eq!(
+            ExperienceStore::load_checked(&root)
+                .unwrap()
+                .entries()
+                .len(),
+            1
+        );
+        // Each misplaced shape refuses naming the stated
+        // file, beside the coherent canonical store.
+        for (rel, shown) in [
+            ("EXPERIENCE.md", "EXPERIENCE.md"),
+            ("experience.md", "experience.md"),
+            (".ai/experience.md", "experience.md"),
+            (".ai/Experience.MD", "Experience.MD"),
+            (".ai/EXPERIENCE.markdown", "EXPERIENCE.markdown"),
+            (".ai/EXPERIENCE.md.bak", "EXPERIENCE.md.bak"),
+        ] {
+            std::fs::write(root.join(rel), honest).unwrap();
+            let error = ExperienceStore::load_checked(&root).unwrap_err();
+            assert!(error.contains(shown), "{rel}: {error}");
+            assert!(error.contains(".ai/EXPERIENCE.md"), "{rel}: {error}");
+            // Lenient prompt history still teaches the
+            // canonical lesson; only the audit refuses.
+            assert_eq!(ExperienceStore::load(&root).entries().len(), 1);
+            std::fs::remove_file(root.join(rel)).unwrap();
+        }
+        // A folder wearing a misplaced name refuses the
+        // same way, and the canonical store alone binds
+        // again once every stated copy is gone.
+        std::fs::create_dir_all(root.join(".ai/experience.md")).unwrap();
+        assert!(ExperienceStore::load_checked(&root).is_err());
+        std::fs::remove_dir_all(root.join(".ai/experience.md")).unwrap();
+        assert_eq!(
+            ExperienceStore::load_checked(&root)
+                .unwrap()
+                .entries()
+                .len(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

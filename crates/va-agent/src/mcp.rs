@@ -700,7 +700,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_query_experience",
-            "description": "Query durable .ai/EXPERIENCE.md lessons, optionally filtered by language/domain. An unreadable or incoherent EXPERIENCE.md refuses naming the file instead of answering count 0. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Query durable .ai/EXPERIENCE.md lessons, optionally filtered by language/domain. An unreadable or incoherent EXPERIENCE.md, or a stated experience file that cannot bind where it sits (at the workspace root, or under a case-variant, long, or backup markdown name inside .ai/), refuses naming the stated file instead of answering count 0. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

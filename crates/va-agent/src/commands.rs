@@ -3989,8 +3989,7 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     // same way, through the one census both doctors use.
     let prompt_registry_errors = crate::doctor::stated_prompt_registry_errors(root);
     let prompt_registries_invalid = !prompt_registry_errors.is_empty();
-    let config_invalid =
-        local_config_invalid || run_config_invalid || prompt_registries_invalid;
+    let config_invalid = local_config_invalid || run_config_invalid || prompt_registries_invalid;
     let (next_action, next_action_detail) = up_next_action(
         router_live,
         tcp_unusable,

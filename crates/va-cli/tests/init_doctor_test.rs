@@ -2307,7 +2307,10 @@ fn doctors_and_up_judge_stated_prompt_registries() {
     assert!(stdout.contains("sub/nested.md"), "{stdout}");
 
     let (_, stdout, stderr) = run_cli_full(&base, &["agent", "doctor", "--json"]);
-    assert!(stdout.contains("stated_prompt_registries"), "{stdout} {stderr}");
+    assert!(
+        stdout.contains("stated_prompt_registries"),
+        "{stdout} {stderr}"
+    );
     assert!(stdout.contains("sub/nested.md"), "{stdout} {stderr}");
 
     let (code, stdout, stderr) = run_cli_full(&base, &["up", "--json"]);
@@ -2553,6 +2556,37 @@ fn harness_inspect_refuses_unreadable_or_incoherent_experience() {
     let (code, stdout, stderr) = run_cli_full(&base, &["harness", "inspect", "--json"]);
     assert_eq!(code, 1, "{stdout} {stderr}");
     assert!(stdout.contains("EXPERIENCE.md"), "{stdout}");
+    std::fs::remove_dir_all(base.join(".ai/EXPERIENCE.md")).unwrap();
+    // ADR-416: lessons stated where a cold agent guesses
+    // first (the workspace root, a lowercase name inside
+    // .ai) refuse naming the stated file in both JSON
+    // positions and the human shape, never zero lessons
+    // beside a pristine base; the canonical store alone
+    // lists again once the stated copy is gone.
+    std::fs::write(base.join(".ai/EXPERIENCE.md"), honest).unwrap();
+    for rel in ["EXPERIENCE.md", ".ai/experience.md"] {
+        std::fs::write(base.join(rel), honest).unwrap();
+        for args in [
+            vec!["harness", "inspect", "--json"],
+            vec!["--json", "harness", "inspect"],
+            vec!["harness", "inspect"],
+        ] {
+            let (code, stdout, stderr) = run_cli_full(&base, &args);
+            assert_eq!(code, 1, "{rel} {args:?}: {stdout} {stderr}");
+            assert!(
+                stdout.contains(rel) || stderr.contains(rel),
+                "{rel} {args:?}: {stdout} {stderr}"
+            );
+            assert!(
+                !stdout.contains("\"pristine\": true"),
+                "{rel} {args:?}: {stdout}"
+            );
+        }
+        std::fs::remove_file(base.join(rel)).unwrap();
+    }
+    let (code, stdout, stderr) = run_cli_full(&base, &["harness", "inspect", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("clone before moving"), "{stdout}");
     let _ = std::fs::remove_dir_all(&base);
 }
 
