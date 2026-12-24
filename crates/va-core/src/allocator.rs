@@ -97,8 +97,8 @@ pub fn usable_model_id(id: &str) -> bool {
 /// Load and validate `.ai/model_knowledge.json`. The file is
 /// stranger-repo input: bounded, regular-file only, symlinked
 /// `.ai` or file refused, and every shape that used to apply
-/// silently (unknown mode/class, duplicate or ambiguous alias,
-/// empty name, zero context, control characters) refuses named
+/// silently (unknown field/mode/class, duplicate or ambiguous
+/// alias, empty name, zero context, control characters) refuses named
 /// instead of allocating on a misread table.
 pub fn load_knowledge(root: &Path) -> Result<ModelKnowledge, String> {
     let direct = root.ends_with("model_knowledge.json");
@@ -138,7 +138,7 @@ pub fn load_knowledge(root: &Path) -> Result<ModelKnowledge, String> {
         .map_err(|e| format!("Could not read {}: {}", p.display(), e))?;
     // ADR-380: one leading BOM binds, as in the role map.
     let content = crate::router::strip_one_bom(&content);
-    let mut knowledge: ModelKnowledge = serde_json::from_str(content)
+    let value: serde_json::Value = serde_json::from_str(content)
         .map_err(|e| format!("Could not parse {}: {}", p.display(), e))?;
     // ADR-252: the derive rejects a repeated struct field,
     // but repeated class/mode map keys last-wins inside the
@@ -149,8 +149,80 @@ pub fn load_knowledge(root: &Path) -> Result<ModelKnowledge, String> {
             p.display()
         ));
     }
+    // ADR-402: a stated field no reader binds refuses
+    // instead of being dropped. The seeded metadata keys
+    // state provenance and bind as metadata; the classes
+    // map and the metadata values state their own keys.
+    reject_unknown_knowledge_fields(&value).map_err(|e| format!("Invalid {}: {e}", p.display()))?;
+    let mut knowledge: ModelKnowledge = serde_json::from_value(value)
+        .map_err(|e| format!("Could not parse {}: {}", p.display(), e))?;
     validate_knowledge(&mut knowledge).map_err(|e| format!("Invalid {}: {}", p.display(), e))?;
     Ok(knowledge)
+}
+
+/// ADR-402: close the table, each mode requirement, and
+/// each model entry against their exact field sets,
+/// judged explicitly so the refusal names the shape and
+/// the field. A shape of the wrong type is left to the
+/// typed parse, which names it.
+fn reject_unknown_knowledge_fields(value: &serde_json::Value) -> Result<(), String> {
+    fn close(
+        object: &serde_json::Map<String, serde_json::Value>,
+        context: &str,
+        allowed: &[&str],
+    ) -> Result<(), String> {
+        for field in object.keys() {
+            if !allowed.contains(&field.as_str()) {
+                return Err(format!(
+                    "{context} carries unknown field `{field}`; refusing to drop stated configuration"
+                ));
+            }
+        }
+        Ok(())
+    }
+    let Some(table) = value.as_object() else {
+        return Ok(());
+    };
+    close(
+        table,
+        "model knowledge",
+        &[
+            "$schema_note",
+            "version",
+            "curated",
+            "SOURCES",
+            "classes",
+            "mode_requirements",
+            "models",
+            "routers",
+        ],
+    )?;
+    if let Some(requirements) = table
+        .get("mode_requirements")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (mode, requirement) in requirements {
+            if let Some(requirement) = requirement.as_object() {
+                close(
+                    requirement,
+                    &format!("mode requirement `{mode}`"),
+                    &["primary_class", "fallback_classes", "why"],
+                )?;
+            }
+        }
+    }
+    if let Some(models) = table.get("models").and_then(serde_json::Value::as_array) {
+        for (index, entry) in models.iter().enumerate() {
+            if let Some(entry) = entry.as_object() {
+                close(
+                    entry,
+                    &format!("model entry {index}"),
+                    &["name", "aliases", "class", "context_tokens", "notes"],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_knowledge(k: &mut ModelKnowledge) -> Result<(), String> {
@@ -940,6 +1012,81 @@ mod tests {
             let dir = write_knowledge(tag, body);
             let err = load_knowledge(&dir).unwrap_err();
             assert!(err.contains(needle), "{tag}: {err}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn load_knowledge_refuses_fields_no_reader_binds() {
+        // ADR-402: the knowledge table is hand-stated
+        // configuration doctor certifies, but a field no
+        // reader binds was dropped at success: a typo'd
+        // `context_token` lost the stated context, a typo'd
+        // `versoin` bypassed the version judgement, and a
+        // typo'd `whyy` lost the stated reason. The seeded
+        // metadata keys state provenance and still bind as
+        // metadata; every other stated field must bind.
+        let base = |extra_top: &str, requirement: &str, entry: &str| {
+            format!(
+                "{{\"version\":1{extra_top},\"classes\":{{\"fast\":\"f\",\"reasoner\":\"r\",\"coder\":\"c\",\"flagship\":\"g\",\"workhorse\":\"w\"}},\"mode_requirements\":{{\"chat\":{requirement}}},\"models\":[{entry}]}}"
+            )
+        };
+        let requirement = r#"{"primary_class":"fast","fallback_classes":[],"why":"quick"}"#;
+        let entry =
+            r#"{"name":"M","aliases":["m1"],"class":"fast","context_tokens":128000,"notes":"n"}"#;
+        let good = base(
+            r#","$schema_note":"s","curated":"c","SOURCES":{},"routers":{}"#,
+            requirement,
+            entry,
+        );
+        let dir = write_knowledge("unknown-field-good", &good);
+        let kb = load_knowledge(&dir).expect("seeded metadata shape binds");
+        assert_eq!(kb.models[0].context_tokens, Some(128000));
+        let _ = fs::remove_dir_all(&dir);
+
+        for (tag, body, field) in [
+            (
+                "unknown-field-top",
+                base(r#","bogus":1"#, requirement, entry),
+                "bogus",
+            ),
+            (
+                "unknown-field-version-typo",
+                base("", requirement, entry).replacen("\"version\":1", "\"versoin\":99", 1),
+                "versoin",
+            ),
+            (
+                "unknown-field-requirement",
+                base(
+                    "",
+                    r#"{"primary_class":"fast","fallback_classes":[],"whyy":"quick"}"#,
+                    entry,
+                ),
+                "whyy",
+            ),
+            (
+                "unknown-field-entry-typo",
+                base(
+                    "",
+                    requirement,
+                    r#"{"name":"M","aliases":["m1"],"class":"fast","context_token":128000}"#,
+                ),
+                "context_token",
+            ),
+            (
+                "unknown-field-entry",
+                base(
+                    "",
+                    requirement,
+                    r#"{"name":"M","aliases":["m1"],"class":"fast","bogus":1}"#,
+                ),
+                "bogus",
+            ),
+        ] {
+            let dir = write_knowledge(tag, &body);
+            let err = load_knowledge(&dir).unwrap_err();
+            assert!(err.contains("unknown field"), "{tag}: {err}");
+            assert!(err.contains(field), "{tag}: {err}");
             let _ = fs::remove_dir_all(&dir);
         }
     }
