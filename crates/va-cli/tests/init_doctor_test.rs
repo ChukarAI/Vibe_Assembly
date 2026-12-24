@@ -2253,3 +2253,71 @@ fn doctors_and_up_judge_stated_run_environment() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn graph_resolved_json_states_the_resolved_outcome() {
+    // ADR-392: `graph --resolved --json` stated its outcome
+    // only on stderr (the honest limit ADR-389 named), so a
+    // JSON caller asking for type-resolved edges held a
+    // document indistinguishable from the text-edge fallback
+    // at exit 0, and `graph --json path` dropped it too.
+    let base = std::env::temp_dir().join(format!("va-graph-resolved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(base.join("code.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+    let run_env = |args: &[&str], timeout: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(args)
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .env("VIBE_RUST_ANALYZER_TIMEOUT_MS", timeout)
+            .output()
+            .expect("run vibe-assembly");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    };
+    // No --resolved stated: the document keeps its shape.
+    let (code, stdout, stderr) = run_env(&["graph", "--json"], "0");
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(doc.get("resolved").is_none(), "clean shape: {stdout}");
+    // Disabled by the stated timeout: stated in the document,
+    // with the stderr note unchanged.
+    let (code, stdout, stderr) = run_env(&["graph", "--json", "--resolved"], "0");
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["resolved"]["source"], "disabled", "{stdout}");
+    assert_eq!(doc["resolved"]["edges"], 0, "{stdout}");
+    assert!(
+        stderr.contains("text edges shown"),
+        "human note kept: {stderr}"
+    );
+    // A malformed timeout never attempts rust-analyzer, and
+    // the document names why instead of dropping it.
+    let (code, stdout, stderr) = run_env(&["graph", "--json", "--resolved"], "bogus");
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["resolved"]["source"], "not_attempted", "{stdout}");
+    assert_eq!(doc["resolved"]["edges"], 0, "{stdout}");
+    assert!(
+        doc["resolved"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("VIBE_RUST_ANALYZER_TIMEOUT_MS")),
+        "reason names the variable: {stdout}"
+    );
+    // The path document states it too.
+    let (code, stdout, stderr) = run_env(
+        &["graph", "--json", "--resolved", "path", "alpha", "beta"],
+        "0",
+    );
+    assert_eq!(code, 1, "no path still exits 1: {stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["resolved"]["source"], "disabled", "{stdout}");
+    assert_eq!(doc["found"], false, "{stdout}");
+    let _ = std::fs::remove_dir_all(&base);
+}

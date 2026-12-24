@@ -348,7 +348,8 @@ enum Command {
         #[arg(long)]
         json: bool,
         /// Try rust-analyzer SCIP for type-resolved edges first
-        /// (time-boxed; falls back to text edges with the reason)
+        /// (time-boxed; falls back to text edges with the reason;
+        /// --json states the outcome in a `resolved` field)
         #[arg(long)]
         resolved: bool,
         #[command(subcommand)]
@@ -3950,6 +3951,13 @@ fn run_graph(
     let repomap = RepoMap::scan(root);
     let fingerprint = repomap.fingerprint();
     let mut resolved_edges = Vec::new();
+    // ADR-392: the resolved outcome rides in the JSON
+    // documents, not only on stderr. A caller that stated
+    // --resolved and asked for JSON held a document
+    // indistinguishable from the text-edge fallback at
+    // exit 0 (the limit ADR-389 named); the human stderr
+    // notes below are unchanged.
+    let mut resolved_outcome: Option<serde_json::Value> = None;
     if resolved {
         // ADR-207: the operator timeout/disable applies here
         // too; a malformed value spawns nothing and says why.
@@ -3960,6 +3968,11 @@ fn run_graph(
             Ok(ms) => ms,
             Err(reason) => {
                 eprintln!("graph: rust-analyzer not attempted: {reason}; text edges shown");
+                resolved_outcome = Some(serde_json::json!({
+                    "source": "not_attempted",
+                    "edges": 0,
+                    "reason": reason,
+                }));
                 0
             }
         };
@@ -3971,12 +3984,21 @@ fn run_graph(
                 eprintln!(
                     "graph: rust-analyzer disabled by {RUST_ANALYZER_TIMEOUT_ENV}=0; text edges shown"
                 );
+                resolved_outcome = Some(serde_json::json!({
+                    "source": "disabled",
+                    "edges": 0,
+                    "reason": format!("{RUST_ANALYZER_TIMEOUT_ENV}=0"),
+                }));
             }
         } else if let Some(cached) = load_graph_cache(root, fingerprint, &repomap) {
             eprintln!(
                 "graph: {} resolved edges from fingerprint cache",
                 cached.len()
             );
+            resolved_outcome = Some(serde_json::json!({
+                "source": "cache",
+                "edges": cached.len(),
+            }));
             resolved_edges = cached;
         } else {
             match rust_analyzer_edges(
@@ -3989,11 +4011,20 @@ fn run_graph(
                         "graph: {} resolved edges via rust-analyzer SCIP",
                         edges.len()
                     );
+                    resolved_outcome = Some(serde_json::json!({
+                        "source": "scip",
+                        "edges": edges.len(),
+                    }));
                     store_graph_cache(root, fingerprint, &edges);
                     resolved_edges = edges;
                 }
                 Err(reason) => {
                     eprintln!("graph: {reason}; text edges shown");
+                    resolved_outcome = Some(serde_json::json!({
+                        "source": "fallback",
+                        "edges": 0,
+                        "reason": reason,
+                    }));
                 }
             }
         }
@@ -4013,19 +4044,20 @@ fn run_graph(
                     })
                 })
                 .collect();
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": if path.found { "ok" } else { "error" },
-                    "from": path.from,
-                    "to": path.to,
-                    "found": path.found,
-                    "max_hops": path.max_hops,
-                    "hops": hops,
-                    "ambiguous_not_traversed": path.ambiguous_not_traversed,
-                    "note": path.note,
-                })
-            );
+            let mut doc = serde_json::json!({
+                "status": if path.found { "ok" } else { "error" },
+                "from": path.from,
+                "to": path.to,
+                "found": path.found,
+                "max_hops": path.max_hops,
+                "hops": hops,
+                "ambiguous_not_traversed": path.ambiguous_not_traversed,
+                "note": path.note,
+            });
+            if let Some(outcome) = &resolved_outcome {
+                doc["resolved"] = outcome.clone();
+            }
+            println!("{doc}");
         } else {
             print!("{}", repomap.render_symbol_path(&path, 8192));
         }
@@ -4037,7 +4069,11 @@ fn run_graph(
     }
     let graph = repomap.graph(&resolved_edges);
     if json {
-        match serde_json::to_string_pretty(&graph) {
+        let mut doc = serde_json::to_value(&graph).unwrap_or_default();
+        if let Some(outcome) = &resolved_outcome {
+            doc["resolved"] = outcome.clone();
+        }
+        match serde_json::to_string_pretty(&doc) {
             Ok(text) => {
                 println!("{text}");
                 ExitCode::SUCCESS
